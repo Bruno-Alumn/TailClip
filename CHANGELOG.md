@@ -3,6 +3,11 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.2.2] - 2026-12-17
+
+### Added
+- `tailclip rotate-token` replaces the hub's token, for when it may have leaked. Devices paired with the old token stop syncing until you pair them again.
+
 ## [0.2.1] - 2026-12-17
 
 ### Fixed

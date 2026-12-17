@@ -16,8 +16,8 @@ matters more than most small projects'.
   `%APPDATA%\TailClip\config.json` on Windows, `~/.config/tailclip/agent.sh` in
   Termux, and an HttpOnly cookie in a browser. Anyone with the token can read and
   write your clipboard, so treat it like a password. There is one token for all
-  devices: to revoke one, delete the token file, restart the hub and pair the
-  others again.
+  devices: to revoke it, run `tailclip rotate-token` on the hub and pair
+  your devices again.
 
 - **Files never run as pages.** The hub serves stored files as downloads with
   `Content-Security-Policy: sandbox` and `nosniff`; only raster images are shown

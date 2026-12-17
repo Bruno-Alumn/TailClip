@@ -107,6 +107,7 @@ installs without you: the hub only checks and tells you, unless you set
 | `tailclip status` | Shows the hub's address and the connected devices |
 | `tailclip send <file>` | Sends a file from the hub machine without copying it |
 | `tailclip update` | Installs a new release of the hub, if there is one |
+| `tailclip rotate-token` | Replaces the hub's token if it leaked; every device then pairs again |
 | **Devices › Clear history…** in the web app | Deletes every stored clip and file from the hub |
 
 ## Troubleshooting
