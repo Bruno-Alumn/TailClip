@@ -105,6 +105,10 @@ fn main() {
             let _ = app.welcome.show();
         }
     }
+    // After an install or a move, point "Open at login" at this copy of the app.
+    if login_item_enabled() {
+        set_login_item(true);
+    }
     app.refresh();
     app.check_updates(false);
 
