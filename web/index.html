@@ -273,10 +273,37 @@ dialog::backdrop { background: rgb(8 12 20 / 0.42); overflow: hidden; overscroll
 .update .btns { display: flex; align-items: center; gap: 6px 16px; flex-wrap: wrap; }
 .update a { color: var(--link); font-size: 14px; font-weight: 550; }
 .update .err, .ver .err { color: var(--danger); }
-.update .bar { margin: 10px 0 2px; }
-.update .bar span { width: 40%; animation: slide 1.2s ease-in-out infinite alternate; }
-@keyframes slide { from { margin-left: 0; } to { margin-left: 60%; } }
-@media (prefers-reduced-motion: reduce) { .update .bar span { animation: none; width: 100%; opacity: 0.5; } }
+.update .busy { display: flex; align-items: center; gap: 10px; }
+/* Indeterminate <progress> drawn as a spinner: announced as busy, no value to report. */
+@property --arc-start { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+@property --arc-end { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+@property --progress-dash-animation { syntax: "*"; inherits: false; initial-value: , progress-dash 3s ease-in-out infinite; }
+progress.spinner:indeterminate::-webkit-progress-bar { display: none; background: none; }
+progress.spinner:indeterminate::-webkit-progress-value { display: none; background: none; }
+progress.spinner:indeterminate::-moz-progress-bar { display: none; background: none; }
+progress.spinner:indeterminate {
+  --_from: calc(90deg + var(--arc-start, 0deg));
+  --_to: calc(90deg + var(--arc-end, 158deg));
+  --size: 18px; --thickness: 2.5px; --_dur: 1.5s;
+  flex: none; width: var(--size); height: var(--size); border-radius: 50%; appearance: none;
+  background: conic-gradient(from var(--_from), var(--brand) calc(var(--_to) - var(--_from)), transparent 0) var(--line);
+  animation: progress-spin var(--_dur) linear infinite var(--progress-dash-animation, );
+  @supports (background-clip: border-area) { background-clip: border-area; border: var(--thickness) solid transparent; background-origin: border-box; }
+  @supports not (background-clip: border-area) {
+    border: 0;
+    mask-image: radial-gradient(farthest-side, transparent calc(100% - var(--thickness)), black calc(100% - var(--thickness)));
+  }
+  @media (forced-colors: active) { forced-color-adjust: none; background: conic-gradient(from var(--_from), CanvasText calc(var(--_to) - var(--_from)), transparent 0) Canvas; }
+}
+@media (prefers-reduced-motion: reduce) {
+  progress.spinner:indeterminate { --_dur: 6s; --progress-dash-animation: ; --arc-end: 158deg; }
+}
+@keyframes progress-spin { to { rotate: 1turn; } }
+@keyframes progress-dash {
+  from { --arc-start: 0deg; --arc-end: 3deg; }
+  50% { --arc-start: 100deg; --arc-end: 358deg; }
+  to { --arc-start: 360deg; --arc-end: 363deg; }
+}
 .peer .kind .old { color: var(--danger); }
 .qr { display: grid; place-items: center; width: 216px; height: 216px; margin: 0 0 12px; border-radius: 14px; background: #fff; border: 1px solid var(--line); }
 .qr img { display: block; width: 200px; height: 200px; }
@@ -729,7 +756,7 @@ function renderUpdate() {
   card.hidden = !u.available;
   if (!u.available) return;
   if (busy) {
-    card.innerHTML = `<h2>Updating to ${esc(u.latest)}…</h2><p>The hub restarts by itself and this page reloads when it’s back. Your devices update their agents when they reconnect.</p><div class="bar" aria-hidden="true"><span></span></div>`;
+    card.innerHTML = `<div class="busy"><progress class="spinner" aria-label="Updating"></progress><h2>Updating to ${esc(u.latest)}…</h2></div><p style="margin:6px 0 0">The hub restarts by itself and this page reloads when it’s back. Your devices update their agents when they reconnect.</p>`;
     return;
   }
   const date = u.published_at ? new Date(u.published_at).toLocaleDateString([], { month: "long", day: "numeric" }) : "";
