@@ -314,10 +314,16 @@ class P2PNode(private val ctx: Context) {
             return k to parts["p"]?.takeIf { it.isNotEmpty() }
         }
 
+        /**
+         * This phone's Tailscale address. Only the VPN interface (tun) counts: mobile carriers
+         * also hand out addresses in 100.64.0.0/10, and listening there would expose the port
+         * to the carrier's network.
+         */
         fun tailscaleIp(): InetAddress? = runCatching {
-            NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }.firstOrNull { a ->
-                a is Inet4Address && a.address[0].toInt() and 0xff == 100 && (a.address[1].toInt() and 0xc0) == 64
-            }
+            NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && it.name.startsWith("tun") }
+                .flatMap { it.inetAddresses.toList() }
+                .firstOrNull { a -> a is Inet4Address && a.address[0].toInt() and 0xff == 100 && (a.address[1].toInt() and 0xc0) == 64 }
         }.getOrNull()
 
         private fun hmacHex(key: ByteArray, msg: String): String {
