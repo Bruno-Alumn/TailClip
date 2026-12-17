@@ -3,7 +3,19 @@
 TailClip moves everything you copy between your devices, so its security model
 matters more than most small projects'.
 
-## What protects your clipboard
+## The apps (0.4 and later)
+
+- **Group key.** The first device creates a 256-bit key; others join with an
+  invite or QR code that carries it. It's stored in the Keychain on a Mac and
+  in app-private storage on Windows, Linux and Android, out of backups.
+- **Requests.** Devices send an HMAC derived from the key, never the key
+  itself, and answer 401 to anything without it. They listen only on their
+  Tailscale address; traffic travels inside Tailscale's WireGuard tunnels.
+- **Leaving.** **Leave Group** in Settings forgets the key on that device. To
+  shut a device out, create a new group and invite the others again.
+- **Linux firewall.** The Linux packages open port 8788 to 100.64.0.0/10 only.
+
+## What protects your clipboard (the 0.3 hub)
 
 - **Tailscale.** The hub listens only on the machine's Tailscale address and on
   `127.0.0.1`, never on your LAN or the internet. Traffic between devices travels

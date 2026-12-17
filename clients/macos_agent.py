@@ -27,7 +27,7 @@ DOWNLOADS_DIR = Path.home() / "Downloads" / "TailClip"
 CFG_FILE = CONFIG_DIR / "config.json"
 DEVICE = socket.gethostname().removesuffix(".local")
 PLATFORM = "macos"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 AGENT_FILE = Path(__file__).resolve()
 MAX_AUTO_FILE_BYTES = 150 * 1024 * 1024
 
