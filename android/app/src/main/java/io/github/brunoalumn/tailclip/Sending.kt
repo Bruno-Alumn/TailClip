@@ -1,0 +1,184 @@
+package io.github.brunoalumn.tailclip
+
+import android.app.Activity
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.drawable.Icon
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.OpenableColumns
+import android.service.quicksettings.Tile
+import android.service.quicksettings.TileService
+import android.app.PendingIntent
+import android.webkit.MimeTypeMap
+import android.widget.Toast
+import kotlin.concurrent.thread
+
+/** Sends text and files from this phone to the hub. Blocking; call off the main thread. */
+object Outgoing {
+    class Result(val sent: Int, val error: String?)
+
+    fun sendText(ctx: Context, text: String): Result {
+        val hub = Prefs(ctx).hub() ?: return Result(0, ctx.getString(R.string.err_not_paired))
+        return try {
+            val clip = hub.sendText(text)
+            Prefs(ctx).lastSha = clip.sha256
+            Result(1, null)
+        } catch (e: Exception) {
+            Result(0, errorText(ctx, e))
+        }
+    }
+
+    fun sendUris(ctx: Context, uris: List<Uri>, progress: (Int) -> Unit = {}): Result {
+        val prefs = Prefs(ctx)
+        val hub = prefs.hub() ?: return Result(0, ctx.getString(R.string.err_not_paired))
+        var sent = 0
+        for ((i, uri) in uris.withIndex()) {
+            progress(i)
+            try {
+                val (name, size) = nameAndSize(ctx, uri)
+                val mime = ctx.contentResolver.getType(uri)
+                    ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+                    ?: "application/octet-stream"
+                val clip = ctx.contentResolver.openInputStream(uri)!!.use { hub.sendFile(it, name, mime, size) }
+                prefs.lastSha = clip.sha256
+                sent++
+            } catch (e: Exception) {
+                return Result(sent, errorText(ctx, e))
+            }
+        }
+        return Result(sent, null)
+    }
+
+    fun nameAndSize(ctx: Context, uri: Uri): Pair<String, Long> {
+        var name = uri.lastPathSegment?.substringAfterLast('/') ?: "file"
+        var size = -1L
+        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                c.getString(0)?.let { name = it }
+                if (!c.isNull(1)) size = c.getLong(1)
+            }
+        }
+        return name to size
+    }
+
+    fun errorText(ctx: Context, e: Exception): String = when {
+        e is HubError && e.status == 401 -> ctx.getString(R.string.err_unauthorized)
+        e is HubError && e.status == 413 -> ctx.getString(R.string.err_too_large)
+        else -> ctx.getString(R.string.err_offline)
+    }
+
+    /** Password managers mark what they copy as sensitive; those never leave the phone. */
+    fun isSensitive(desc: ClipDescription?): Boolean =
+        desc?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true ||
+            desc?.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true
+
+    /**
+     * Sends what's on the clipboard. Android only lets the app in front read it, so call
+     * this from a visible activity once its window has focus.
+     */
+    fun sendClipboard(ctx: Context, done: (String) -> Unit) {
+        val cm = ctx.getSystemService(ClipboardManager::class.java)
+        val clip = cm.primaryClip
+        if (clip == null || clip.itemCount == 0) { done(ctx.getString(R.string.clipboard_empty)); return }
+        if (isSensitive(clip.description)) { done(ctx.getString(R.string.clipboard_sensitive)); return }
+        val item = clip.getItemAt(0)
+        val uri = item.uri
+        val text = item.coerceToText(ctx)?.toString()
+        // What arrived from another device is already everywhere; don't send it back.
+        val prefs = Prefs(ctx)
+        val fromHub = if (uri != null) uri.toString() == prefs.lastReceivedUri
+            else text != null && sha256(text) == prefs.lastSha
+        if (fromHub) { done(ctx.getString(R.string.clipboard_already_synced)); return }
+        thread {
+            val r = if (uri != null && uri.scheme == "content") sendUris(ctx, listOf(uri))
+            else if (!text.isNullOrEmpty()) sendText(ctx, text)
+            else Result(0, ctx.getString(R.string.clipboard_empty))
+            done(r.error ?: ctx.getString(R.string.sent_clipboard))
+        }
+    }
+}
+
+fun sha256(text: String): String =
+    java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
+
+/** "Share to TailClip" from any app: text, links, photos and files. */
+class ShareActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (!Prefs(this).paired) {
+            Toast.makeText(this, R.string.err_not_paired, Toast.LENGTH_LONG).show()
+            startActivity(Intent(this, MainActivity::class.java))
+            finish(); return
+        }
+        val uris: List<Uri> = when (intent.action) {
+            Intent.ACTION_SEND -> listOfNotNull(intent.parcelable(Intent.EXTRA_STREAM))
+            Intent.ACTION_SEND_MULTIPLE -> intent.parcelableList(Intent.EXTRA_STREAM)
+            else -> emptyList()
+        }
+        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+        Toast.makeText(this, R.string.sending, Toast.LENGTH_SHORT).show()
+        val app = applicationContext
+        thread {
+            val r = if (uris.isNotEmpty()) Outgoing.sendUris(app, uris)
+            else if (!text.isNullOrBlank()) Outgoing.sendText(app, text)
+            else Outgoing.Result(0, app.getString(R.string.nothing_to_send))
+            runOnUiThread {
+                val msg = r.error ?: resources.getQuantityString(R.plurals.sent_items, r.sent, r.sent)
+                Toast.makeText(app, msg, Toast.LENGTH_SHORT).show()
+                // Stay open until here: the app that shared the files can revoke access once we close.
+                finish()
+            }
+        }
+    }
+}
+
+/** Invisible activity the Quick Settings tile opens: it can read the clipboard once it has focus. */
+class SendClipboardActivity : Activity() {
+    private var sent = false
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus || sent) return
+        sent = true
+        val app = applicationContext
+        Outgoing.sendClipboard(this) { msg ->
+            runOnUiThread {
+                Toast.makeText(app, msg, Toast.LENGTH_SHORT).show()
+                finish()
+            }
+        }
+    }
+}
+
+/** Quick Settings tile: one tap sends whatever you just copied. */
+class SendTileService : TileService() {
+    override fun onStartListening() {
+        qsTile?.apply {
+            state = if (Prefs(this@SendTileService).paired) Tile.STATE_INACTIVE else Tile.STATE_UNAVAILABLE
+            icon = Icon.createWithResource(this@SendTileService, R.drawable.ic_notification)
+            updateTile()
+        }
+    }
+
+    override fun onClick() {
+        val i = Intent(this, SendClipboardActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (Build.VERSION.SDK_INT >= 34) {
+            startActivityAndCollapse(PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_IMMUTABLE))
+        } else {
+            @Suppress("DEPRECATION", "StartActivityAndCollapseDeprecated")
+            startActivityAndCollapse(i)
+        }
+    }
+}
+
+@Suppress("DEPRECATION")
+inline fun <reified T : android.os.Parcelable> Intent.parcelable(key: String): T? =
+    if (Build.VERSION.SDK_INT >= 33) getParcelableExtra(key, T::class.java) else getParcelableExtra(key)
+
+@Suppress("DEPRECATION")
+inline fun <reified T : android.os.Parcelable> Intent.parcelableList(key: String): List<T> =
+    (if (Build.VERSION.SDK_INT >= 33) getParcelableArrayListExtra(key, T::class.java) else getParcelableArrayListExtra(key)) ?: emptyList()

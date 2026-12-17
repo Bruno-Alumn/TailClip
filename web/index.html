@@ -245,6 +245,7 @@ dialog::backdrop { background: rgb(8 12 20 / 0.42); overflow: hidden; overscroll
 .sheet-body { overflow: auto; padding: 0 20px calc(24px + env(safe-area-inset-bottom)); }
 .sheet h2 { margin: 22px 0 8px; font-size: 13px; font-weight: 600; color: var(--text-2); }
 .sheet p { margin: 0 0 10px; color: var(--text-2); font-size: 14px; }
+.sheet p a { color: var(--link); font-weight: 550; }
 .peer { display: flex; align-items: center; gap: 12px; padding: 7px 0; }
 .peer .tile { width: 36px; height: 36px; border-radius: 50%; }
 .peer .name { font-weight: 550; }
@@ -412,7 +413,7 @@ details.more-info p { margin-top: 8px; }
     <div class="update" id="updateCard" aria-live="polite" hidden></div>
     <h2>Online now</h2>
     <div id="peerList"></div>
-    <p class="note" id="outdatedNote" hidden>A device marked out of date updates itself the next time it connects. If it stays that way, run its command under <b>Add a device</b> again.</p>
+    <p class="note" id="outdatedNote" hidden>Computers marked out of date update themselves the next time they connect; if one stays that way, run its command under <b>Add a device</b> again. The Android app offers its update in the app.</p>
 
     <h2><label for="myName">This browser’s name</label></h2>
     <input class="field" id="myName" maxlength="60" autocomplete="off" spellcheck="false" aria-describedby="myNameNote">
@@ -433,7 +434,8 @@ details.more-info p { margin-top: 8px; }
       <div class="cmd"><code data-cmd="win"></code></div>
     </div>
     <div role="tabpanel" id="panel-phone" aria-labelledby="tab-phone" hidden>
-      <p>With Tailscale on, scan this with the phone’s camera or open the link on it. On Android, choose <b>Add to Home Screen</b> in Chrome’s menu to keep it one tap away.</p>
+      <p><b>Android:</b> install the <a href="https://github.com/Bruno-Alumn/TailClip/releases/latest/download/tailclip-android.apk" target="_blank" rel="noopener">TailClip app</a>, turn on Tailscale, then scan this code in the app. It receives in the background and adds TailClip to the share menu.</p>
+      <p><b>iPhone or any other phone:</b> scan the code with the camera to open TailClip in the browser.</p>
       <div class="qr locked" id="qr"></div>
       <div class="cmd"><code data-cmd="phone"></code></div>
     </div>
@@ -705,7 +707,10 @@ function cmpVer(a, b) {
 const AGENT_PLATFORMS = new Set(["macos", "windows", "linux"]);
 function outdated(p) {
   const hub = state.info?.version;
-  if (!hub || !AGENT_PLATFORMS.has(p.platform)) return false;
+  if (!hub) return false;
+  // The Android app reports a version; the web app on a phone doesn't and is always current.
+  if (p.platform === "android") return !!p.version && cmpVer(p.version, hub) < 0;
+  if (!AGENT_PLATFORMS.has(p.platform)) return false;
   return !p.version || cmpVer(p.version, hub) < 0;
 }
 

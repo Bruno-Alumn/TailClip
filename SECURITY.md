@@ -27,6 +27,20 @@ matters more than most small projects'.
   `ExcludeClipboardContentFromMonitorProcessing` and `CanUploadToCloudClipboard`
   on Windows, `x-kde-passwordManagerHint` on Linux).
 
+## The Android app
+
+- The app talks to the hub over plain HTTP, like every other client, so it
+  allows cleartext traffic. Use it only with Tailscale on: the WireGuard tunnel
+  is what encrypts that traffic.
+- It keeps the hub's address and token in app-private storage, excluded from
+  cloud backups and device-to-device transfers, and never logs them. It pairs
+  only from a link you scan or paste in the app; no other app can pair it.
+- It skips clipboard contents Android marks as sensitive when sending. Received
+  files go to `Download/TailClip`, where other apps with storage access can see
+  them, like any download.
+- Releases are signed with one key held by the owner. An APK signed with any
+  other key can't update an installed TailClip.
+
 ## Updates
 
 - The hub asks `api.github.com` for this repository's latest release every 6
@@ -41,6 +55,9 @@ matters more than most small projects'.
   against a damaged download, not against someone who controls this
   repository's releases. Releases are built by GitHub Actions from tagged
   commits.
+- The Android app checks the same GitHub release every 6 hours and links to the
+  new APK. Android's installer verifies the signature, so a tampered APK can't
+  replace the installed app.
 - Agents update from your hub, not from the internet: they fetch their new file
   from the hub with the token, check it against the SHA-256 the hub announced,
   make sure it parses, keep the old file as `.bak`, and restart. Set

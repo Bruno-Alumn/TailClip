@@ -3,6 +3,19 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.3.0] - 2026-12-17
+
+### Added
+- An Android app. Text from your computers lands on the phone's clipboard while the app sits in the background; images and files are saved to Download/TailClip, with a notification.
+- Share a photo, link, text or file to TailClip from any Android app.
+- A Send clipboard tile in Android's Quick Settings sends what you just copied.
+- Pair the app by scanning the QR code under Devices, Phone in the web app.
+- The app checks GitHub for new versions and links to the download.
+
+### Changed
+- The Phone tab in the web app points Android users to the app.
+- Devices marks an Android app that's older than the hub as out of date.
+
 ## [0.2.2] - 2026-12-17
 
 ### Added

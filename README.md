@@ -38,13 +38,14 @@ cloud service and no account.
 - Copy files in Finder, Explorer or your Linux file manager and paste the real files on another computer: up to 5 at a time, 150 MB each.
 - Every file you receive is also saved in `Downloads/TailClip`.
 - On a Mac or Linux desktop, a notification tells you when an image or file is ready to paste.
+- On Android, the TailClip app puts text from your computers on the phone's clipboard while it sits in the background, saves images and files to `Download/TailClip`, and adds **TailClip** to the share menu and a **Send clipboard** tile to Quick Settings.
 
 **On your own devices**
 
 - Runs entirely on your machines over Tailscale. No third-party server sees what you copy.
 - Passwords you copy from 1Password, KeePassXC and other password managers that mark them stay on the device you copied them on.
 - The hub is a single Rust program that uses about 10 MB of memory.
-- A web app for any device with a browser: send files from your phone, look through the last 30 clips, copy or delete them. Add it to Android's home screen and it opens like an app.
+- A web app for any device with a browser: send files from any phone, look through the last 30 clips, copy or delete them.
 
 **Set up once**
 
@@ -66,7 +67,8 @@ the hub. The hub syncs that machine's own Wayland clipboard too.
    This puts the hub and the `tailclip` command in `~/.local/bin` and starts it as a systemd user service.
 2. Run `tailclip pair` on the hub. It prints one command for each kind of device, with your hub's address and token already filled in.
 3. Run the matching command once on each device: in **Terminal** on a Mac, in **PowerShell** on Windows.
-4. On a phone, open the web app on a computer, choose **Devices**, then **Phone** under **Add a device**, and scan the QR code. On Android, choose **Add to Home Screen** in Chrome to keep it one tap away.
+4. On Android, download [`tailclip-android.apk`](https://github.com/Bruno-Alumn/TailClip/releases/latest/download/tailclip-android.apk) on the phone and open it to install. Android asks once to let your browser install apps. Open TailClip, then on a computer open the web app, choose **Devices**, **Phone** and **Show token**, and scan the QR code with the app.
+5. On an iPhone or any other phone, scan the same QR code with the camera to use the web app.
 
 Release builds are for 64-bit Intel or AMD (`x86_64`) and ARM (`aarch64`)
 Linux. Agents run on macOS 12 or later with Python 3, and on Windows 10 or 11
@@ -104,6 +106,8 @@ installs without you: the hub only checks and tells you, unless you set
 | <kbd>⌘</kbd><kbd>C</kbd> or <kbd>Ctrl</kbd><kbd>C</kbd> | Sends what you copied to every other device |
 | Copy files in Finder or Explorer | Uploads them and puts them on the other computers' clipboards as files |
 | Drop files on the web app | Sends them from a phone or any browser |
+| **Share** › **TailClip** on Android | Sends a photo, link, text or file from any app |
+| **Send clipboard** tile on Android | Sends what you just copied on the phone |
 | `tailclip status` | Shows the hub's address and the connected devices |
 | `tailclip send <file>` | Sends a file from the hub machine without copying it |
 | `tailclip update` | Installs a new release of the hub, if there is one |
@@ -160,9 +164,21 @@ behind `tailscale serve` gives it an HTTPS address, and the Copy button appears.
 
 <br>
 
-Android 10 and later stop apps in the background from reading the clipboard, so
-the optional Termux script only sees what you copy while Termux is open.
-Receiving works in the background. To send from the phone, use the web app.
+Android 10 and later let only the app you're using read the clipboard, so no
+app can send what you copy by itself. Send it with the **Send clipboard** tile
+in Quick Settings, the share menu, or the **Clipboard** button in the app.
+Receiving works in the background.
+</details>
+
+<details>
+<summary><strong>Clips stop reaching my Android phone after a while</strong></summary>
+
+<br>
+
+Android pauses apps to save battery. In TailClip's settings, allow it to run in
+the background. On a Samsung phone, also open **Settings › Battery › Background
+usage limits** and make sure TailClip isn't in **Sleeping apps**. Tailscale has
+to stay on too. When the phone reconnects, it catches up with the newest clip.
 </details>
 
 <details>
@@ -183,11 +199,13 @@ leaves your own devices.
 Each agent talks only to your hub: one long-lived connection that announces new
 clips, plus one upload or download per item. The hub listens only on its
 Tailscale address and `127.0.0.1`. The install commands and agent updates come
-from your hub too; only the Android script fetches packages, from Termux's
-repositories.
+from your hub too; only the optional Termux script fetches packages, from
+Termux's repositories. The Android app keeps its hub token in its private
+storage, out of backups and device transfers.
 
-The hub makes one kind of request of its own: every 6 hours it asks GitHub's
-API for the latest TailClip release, sending nothing but its version number. It
+The hub and the Android app make one kind of request of their own: every 6
+hours they ask GitHub's API for the latest TailClip release, sending nothing but
+their version number. It
 downloads a release only when you choose to update. Set
 `TAILCLIP_UPDATE_CHECK=0` to turn the checks off; **Check for updates** under
 **Devices** still works.
@@ -202,8 +220,10 @@ See [SECURITY.md](SECURITY.md) for how the token works.
 
 | Permission | Why it's needed |
 |:--|:--|
-| **Notifications** (Mac) | Tells you when an image or file has arrived and is ready to paste. |
-| **Termux:API** (Android, optional) | Lets the Termux script read and set the clipboard for text sync. |
+| **Notifications** (Mac, Android) | Tells you when an image or file has arrived and is ready to paste. |
+| **Run in the background** (Android) | Keeps the connection to your hub open while the screen is off. Android shows a quiet notification while it does. |
+| **Install unknown apps** (Android, once) | Lets your browser install `tailclip-android.apk`, which isn't on the Play Store. |
+| **Termux:API** (Android, optional) | Lets the older Termux script read and set the clipboard for text sync. |
 
 On Windows and Linux the agents need no extra permissions.
 
@@ -238,6 +258,10 @@ The web app, agents and installers are compiled into the binary. Point
 them. The hub also builds on macOS, without the Wayland agent, which is useful
 for development. `hub-python/server.py` is an older hub with the same core API
 that needs only Python 3, kept as a reference.
+
+The Android app is in `android/`, in Kotlin with Jetpack Compose. It needs JDK
+17 or later and the Android SDK; `cd android && ./gradlew assembleDebug` builds
+it. It takes its version from `VERSION`.
 
 Releases are cut by pushing a `v` tag after updating `VERSION`, the hub's
 `Cargo.toml`, both agents and `CHANGELOG.md`; `scripts/check-version.sh`

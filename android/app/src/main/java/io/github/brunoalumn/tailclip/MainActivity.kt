@@ -1,0 +1,747 @@
+package io.github.brunoalumn.tailclip
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.StatusBarManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.graphics.drawable.Icon
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
+import androidx.compose.material.icons.automirrored.outlined.Notes
+import androidx.compose.material.icons.outlined.AttachFile
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.DateFormat
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.temporal.ChronoUnit
+import java.util.Date
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+        setContent { TailClipTheme { App() } }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (Prefs(this).paired) SyncService.start(this)
+        Updates.check(this)
+    }
+}
+
+private enum class Screen { Home, Settings }
+
+@Composable
+private fun App() {
+    val ctx = LocalContext.current
+    var paired by remember { mutableStateOf(Prefs(ctx).paired) }
+    var screen by remember { mutableStateOf(Screen.Home) }
+    when {
+        !paired -> PairScreen(onPaired = { paired = true; screen = Screen.Home })
+        screen == Screen.Settings -> {
+            BackHandler { screen = Screen.Home }
+            SettingsScreen(onBack = { screen = Screen.Home }, onUnpaired = { paired = false })
+        }
+        else -> HomeScreen(onSettings = { screen = Screen.Settings }, onPairAgain = {
+            SyncService.stop(ctx); Prefs(ctx).unpair(); paired = false
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------- pairing
+
+@Composable
+private fun PairScreen(onPaired: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var link by remember { mutableStateOf("") }
+    val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { onPaired() }
+
+    fun pairWith(raw: String?) {
+        val parsed = raw?.let { Hub.parsePairing(it) }
+        if (parsed == null) { error = ctx.getString(R.string.pair_not_a_link); return }
+        val (url, token) = parsed
+        busy = true; error = null
+        scope.launch {
+            val prefs = Prefs(ctx)
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val hub = Hub(url, token, prefs.deviceName)
+                    hub.info()
+                    hub.history().firstOrNull()?.sha256
+                }
+            }
+            busy = false
+            result.onSuccess { head ->
+                prefs.hubUrl = url
+                prefs.token = token
+                // Whatever is newest on the hub now isn't news; don't overwrite this phone's clipboard with it.
+                prefs.lastSha = head ?: ""
+                SyncService.start(ctx)
+                if (Build.VERSION.SDK_INT >= 33 && !Notifications.canPost(ctx)) {
+                    notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else onPaired()
+            }.onFailure { e ->
+                error = if (e is HubError && e.status == 401) ctx.getString(R.string.pair_bad_token)
+                else ctx.getString(R.string.pair_unreachable, url.removePrefix("http://"))
+            }
+        }
+    }
+
+    Scaffold { pad ->
+        Column(
+            Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()).padding(horizontal = 28.dp),
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Spacer(Modifier.height(40.dp))
+            Image(painterResource(R.drawable.logo), null, Modifier.size(72.dp))
+            Spacer(Modifier.height(24.dp))
+            Text(stringResource(R.string.pair_title), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(12.dp))
+            Text(stringResource(R.string.pair_body), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(10.dp))
+            Text(stringResource(R.string.pair_tailscale), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(32.dp))
+            Button(
+                onClick = {
+                    val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+                    GmsBarcodeScanning.getClient(ctx, options).startScan()
+                        .addOnSuccessListener { pairWith(it.rawValue) }
+                        .addOnFailureListener { error = ctx.getString(R.string.pair_scan_failed) }
+                },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth().height(52.dp),
+            ) {
+                Icon(Icons.Outlined.QrCodeScanner, null)
+                Spacer(Modifier.width(10.dp))
+                Text(stringResource(R.string.pair_scan))
+            }
+            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(20.dp))
+            OutlinedTextField(
+                value = link, onValueChange = { link = it; error = null },
+                label = { Text(stringResource(R.string.pair_link_label)) },
+                placeholder = { Text("http://100.x.y.z:8787/?token=…") },
+                singleLine = true, enabled = !busy,
+                modifier = Modifier.fillMaxWidth(),
+                keyboardOptions = KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Uri, imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(onGo = { pairWith(link) }),
+                trailingIcon = {
+                    if (link.isBlank()) IconButton(onClick = {
+                        val clip = ctx.getSystemService(ClipboardManager::class.java).primaryClip
+                        link = clip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim().orEmpty()
+                    }) { Icon(Icons.Outlined.ContentPaste, stringResource(R.string.pair_paste)) }
+                    else TextButton(onClick = { pairWith(link) }, enabled = !busy) { Text(stringResource(R.string.pair_connect)) }
+                },
+            )
+            Spacer(Modifier.height(20.dp))
+            if (busy) Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+                Text(stringResource(R.string.pair_checking), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
+            Spacer(Modifier.height(40.dp))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------- home
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HomeScreen(onSettings: () -> Unit, onPairAgain: () -> Unit) {
+    val ctx = LocalContext.current
+    val status by SyncState.status.collectAsStateWithLifecycle()
+    val update by Updates.available.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val prefs = remember { Prefs(ctx) }
+
+    fun say(msg: String) = scope.launch { snackbar.showSnackbar(msg) }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(stringResource(R.string.app_name), fontWeight = FontWeight.SemiBold) },
+                actions = {
+                    StatusChip(status, prefs.deviceName)
+                    IconButton(onClick = onSettings) { Icon(Icons.Outlined.Settings, stringResource(R.string.settings)) }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbar) },
+    ) { pad ->
+        LazyColumn(
+            Modifier.fillMaxSize().padding(pad).imePadding(),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (status.conn == Conn.Unauthorized) item {
+                Notice(stringResource(R.string.unauth_title), stringResource(R.string.unauth_body), stringResource(R.string.pair_again), onPairAgain)
+            }
+            update?.let { u ->
+                item {
+                    Notice(stringResource(R.string.update_title, u.version), stringResource(R.string.update_body), stringResource(R.string.update_download)) {
+                        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u.apkUrl)))
+                    }
+                }
+            }
+            item { SetupHints() }
+            item { Composer(onSent = { say(it) }) }
+            val items = status.items
+            if (items.isEmpty() && (status.conn == Conn.Connecting || status.conn == Conn.Idle)) {
+                item {
+                    Row(Modifier.fillMaxWidth().padding(vertical = 48.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Text(stringResource(R.string.status_connecting), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            } else if (items.isEmpty()) {
+                item { EmptyState(status.conn) }
+            } else {
+                item { SectionTitle(stringResource(R.string.latest)) }
+                item { LatestCard(items.first(), ::say) }
+                if (items.size > 1) {
+                    item { SectionTitle(stringResource(R.string.earlier)) }
+                    item {
+                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest)) {
+                            items.drop(1).forEachIndexed { i, clip ->
+                                if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                ClipRow(clip, ::say)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatusChip(s: SyncStatus, me: String) {
+    val dark = isSystemInDarkTheme()
+    val others = s.peers.count { !(it.platform == PLATFORM && it.device == me) }
+    val (color, label) = when (s.conn) {
+        Conn.Connected -> (if (dark) OkGreenDark else OkGreenLight) to
+            if (others == 0) stringResource(R.string.chip_connected) else pluralStringResource(R.plurals.chip_devices, others, others)
+        Conn.Unauthorized -> MaterialTheme.colorScheme.error to stringResource(R.string.chip_signed_out)
+        Conn.Offline -> MaterialTheme.colorScheme.error to stringResource(R.string.chip_offline)
+        else -> MaterialTheme.colorScheme.onSurfaceVariant to stringResource(R.string.chip_connecting)
+    }
+    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerLowest, modifier = Modifier.padding(end = 4.dp)) {
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(8.dp).clip(CircleShape).background(color))
+            Spacer(Modifier.width(8.dp))
+            Text(label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun SectionTitle(text: String) {
+    Text(
+        text, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 4.dp, top = 8.dp),
+    )
+}
+
+@Composable
+private fun Notice(title: String, body: String, action: String, onAction: () -> Unit) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
+        Column(Modifier.padding(16.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(4.dp))
+            Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(12.dp))
+            Button(onClick = onAction) { Text(action) }
+        }
+    }
+}
+
+/** Asks for what background sync needs, one item at a time, and disappears once done. */
+@Composable
+private fun SetupHints() {
+    val ctx = LocalContext.current
+    var tick by remember { mutableIntStateOf(0) }
+    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { tick++ }
+    LifecycleResumed { tick++ }
+    @Suppress("UNUSED_EXPRESSION") tick
+    val needsNotif = Build.VERSION.SDK_INT >= 33 && !Notifications.canPost(ctx)
+    val needsBattery = !ctx.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName)
+    when {
+        needsNotif -> Notice(stringResource(R.string.hint_notif_title), stringResource(R.string.hint_notif_body), stringResource(R.string.allow)) {
+            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        needsBattery -> Notice(stringResource(R.string.hint_battery_title), stringResource(R.string.hint_battery_body), stringResource(R.string.allow)) {
+            requestBatteryExemption(ctx)
+        }
+    }
+}
+
+@SuppressLint("BatteryLife")
+fun requestBatteryExemption(ctx: Context) {
+    ctx.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${ctx.packageName}")))
+}
+
+@Composable
+private fun LifecycleResumed(onResume: () -> Unit) {
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    androidx.compose.runtime.DisposableEffect(owner) {
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, e -> if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME) onResume() }
+        owner.lifecycle.addObserver(obs)
+        onDispose { owner.lifecycle.removeObserver(obs) }
+    }
+}
+
+@Composable
+private fun Composer(onSent: (String) -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var text by remember { mutableStateOf("") }
+    var sending by remember { mutableStateOf(false) }
+
+    fun finish(r: Outgoing.Result, clearText: Boolean) {
+        sending = false
+        if (r.error == null && clearText) text = ""
+        onSent(r.error ?: ctx.resources.getQuantityString(R.plurals.sent_items, r.sent, r.sent))
+    }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        sending = true
+        scope.launch { finish(withContext(Dispatchers.IO) { Outgoing.sendUris(ctx, uris) }, false) }
+    }
+
+    fun sendText() {
+        val t = text.trim()
+        if (t.isEmpty() || sending) return
+        sending = true
+        scope.launch { finish(withContext(Dispatchers.IO) { Outgoing.sendText(ctx, t) }, true) }
+    }
+
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest)) {
+        Column(Modifier.padding(12.dp)) {
+            OutlinedTextField(
+                value = text, onValueChange = { text = it },
+                placeholder = { Text(stringResource(R.string.composer_hint)) },
+                minLines = 2, maxLines = 6,
+                modifier = Modifier.fillMaxWidth(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
+                keyboardActions = KeyboardActions(),
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = {
+                    sending = true
+                    Outgoing.sendClipboard(ctx) { msg -> scope.launch { sending = false; onSent(msg) } }
+                }, enabled = !sending) {
+                    Icon(Icons.Outlined.ContentPaste, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.send_clipboard))
+                }
+                TextButton(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !sending) {
+                    Icon(Icons.Outlined.AttachFile, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.add_files))
+                }
+                Spacer(Modifier.weight(1f))
+                if (sending) CircularProgressIndicator(Modifier.size(20.dp).padding(end = 4.dp), strokeWidth = 2.dp)
+                else Button(onClick = ::sendText, enabled = text.isNotBlank()) { Text(stringResource(R.string.send)) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyState(conn: Conn) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 48.dp, horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            stringResource(if (conn == Conn.Offline) R.string.empty_offline_title else R.string.empty_title),
+            style = MaterialTheme.typography.titleMedium,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            stringResource(if (conn == Conn.Offline) R.string.empty_offline_body else R.string.empty_body),
+            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------- clips
+
+private fun copyText(ctx: Context, text: String) {
+    ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("TailClip", text))
+}
+
+/** Saves a file clip into Download/TailClip and opens it. */
+private suspend fun saveAndOpen(ctx: Context, clip: Clip, say: (String) -> Unit) {
+    val hub = Prefs(ctx).hub() ?: return
+    val uri = withContext(Dispatchers.IO) { runCatching { Incoming.saveToDownloads(ctx, hub, clip) }.getOrNull() }
+    if (uri == null) { say(ctx.getString(R.string.err_offline)); return }
+    say(ctx.getString(R.string.saved_to_downloads))
+    try {
+        ctx.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, clip.mime ?: "*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+    } catch (_: Exception) {
+    }
+}
+
+@Composable
+private fun clipIcon(clip: Clip): ImageVector = if (clip.isText) Icons.AutoMirrored.Outlined.Notes else Icons.AutoMirrored.Outlined.InsertDriveFile
+
+@Composable
+private fun Thumb(clip: Clip, size: Int) {
+    val ctx = LocalContext.current
+    val px = with(androidx.compose.ui.platform.LocalDensity.current) { size.dp.roundToPx() }
+    val bmp by produceState(Thumbs.cached(clip.id), clip.id) {
+        if (value == null && clip.isImage) value = withContext(Dispatchers.IO) { Prefs(ctx).hub()?.let { Thumbs.load(it, clip, px) } }
+    }
+    Box(
+        Modifier.size(size.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainer),
+        contentAlignment = Alignment.Center,
+    ) {
+        val b = bmp
+        if (b != null) Image(b.asImageBitmap(), null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        else if (!clip.isText && !clip.isImage) Text(extOf(clip), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.SemiBold)
+        else Icon(clipIcon(clip), null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+private fun extOf(clip: Clip): String =
+    clip.filename?.substringAfterLast('.', "")?.takeIf { it.length in 1..5 }?.uppercase() ?: "FILE"
+
+@Composable
+private fun MetaLine(clip: Clip) {
+    val ctx = LocalContext.current
+    val me = remember { Prefs(ctx) }
+    val parts = buildList {
+        add(if (Incoming.isMine(me, clip)) ctx.getString(R.string.this_phone) else clip.device)
+        if (!clip.isText) add(fmtSize(clip.size))
+        add(relativeTime(ctx, clip.createdAt))
+    }
+    Text(
+        parts.joinToString(" · "), style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@Composable
+private fun LatestCard(clip: Clip, say: (String) -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest)) {
+        Column(Modifier.padding(16.dp)) {
+            if (clip.isText) {
+                Text(clip.text.orEmpty(), style = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp, lineHeight = 25.sp), maxLines = 10, overflow = TextOverflow.Ellipsis)
+            } else Row(verticalAlignment = Alignment.CenterVertically) {
+                Thumb(clip, if (clip.isImage) 72 else 52)
+                Spacer(Modifier.width(14.dp))
+                Text(clip.filename ?: clip.kind, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            Spacer(Modifier.height(14.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { MetaLine(clip) }
+                Spacer(Modifier.width(12.dp))
+                if (clip.isText) {
+                    Button(onClick = { copyText(ctx, clip.text.orEmpty()); say(ctx.getString(R.string.copied)) }) {
+                        Icon(Icons.Outlined.ContentCopy, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(stringResource(R.string.copy))
+                    }
+                } else {
+                    Button(onClick = { scope.launch { saveAndOpen(ctx, clip, say) } }) {
+                        Icon(Icons.Outlined.FileDownload, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(stringResource(R.string.save))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ClipRow(clip: Clip, say: (String) -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val act: () -> Unit = {
+        if (clip.isText) { copyText(ctx, clip.text.orEmpty()); say(ctx.getString(R.string.copied)) }
+        else scope.launch { saveAndOpen(ctx, clip, say) }
+    }
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = act).padding(horizontal = 14.dp, vertical = 10.dp).heightIn(min = 52.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Thumb(clip, 44)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                if (clip.isText) clip.text.orEmpty().trim().replace('\n', ' ') else clip.filename ?: clip.kind,
+                style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            MetaLine(clip)
+        }
+        Icon(
+            if (clip.isText) Icons.Outlined.ContentCopy else Icons.Outlined.FileDownload,
+            stringResource(if (clip.isText) R.string.copy else R.string.save),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 8.dp).size(20.dp),
+        )
+    }
+}
+
+fun fmtSize(n: Long): String {
+    val units = listOf("B", "KB", "MB", "GB")
+    var v = n.toDouble()
+    var i = 0
+    while (v >= 1024 && i < units.size - 1) { v /= 1024; i++ }
+    return if (i > 0 && v < 10) String.format(java.util.Locale.getDefault(), "%.1f %s", v, units[i]) else "${v.toLong()} ${units[i]}"
+}
+
+fun relativeTime(ctx: Context, iso: String): String {
+    val t = runCatching { OffsetDateTime.parse(iso).toInstant() }.getOrNull() ?: return ""
+    val secs = ChronoUnit.SECONDS.between(t, Instant.now())
+    val zone = ZoneId.systemDefault()
+    val days = ChronoUnit.DAYS.between(t.atZone(zone).toLocalDate(), Instant.now().atZone(zone).toLocalDate())
+    val time = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date.from(t))
+    return when {
+        secs < 45 -> ctx.getString(R.string.just_now)
+        secs < 3600 -> ctx.getString(R.string.min_ago, (secs / 60).coerceAtLeast(1))
+        days == 0L -> time
+        days == 1L -> ctx.getString(R.string.yesterday_at, time)
+        else -> DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date.from(t))
+    }
+}
+
+// ---------------------------------------------------------------------------- settings
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
+    val ctx = LocalContext.current
+    val prefs = remember { Prefs(ctx) }
+    var name by remember { mutableStateOf(prefs.deviceName) }
+    var autoCopy by remember { mutableStateOf(prefs.autoCopy) }
+    var onMobile by remember { mutableStateOf(prefs.downloadOnMobile) }
+    val checking by Updates.checking.collectAsStateWithLifecycle()
+    val result by Updates.lastResult.collectAsStateWithLifecycle()
+    val update by Updates.available.collectAsStateWithLifecycle()
+    var tick by remember { mutableIntStateOf(0) }
+    LifecycleResumed { tick++ }
+
+    fun saveName() {
+        val v = name.trim()
+        if (v.isEmpty()) { name = prefs.deviceName; return }
+        if (v != prefs.deviceName) { prefs.deviceName = v; SyncService.start(ctx, reconnect = true) }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(stringResource(R.string.settings)) },
+                navigationIcon = { IconButton(onClick = { saveName(); onBack() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back)) } },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+            )
+        },
+    ) { pad ->
+        Column(Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).imePadding()) {
+            Group(stringResource(R.string.set_this_phone)) {
+                Column(Modifier.padding(16.dp)) {
+                    OutlinedTextField(
+                        value = name, onValueChange = { name = it.take(60) },
+                        label = { Text(stringResource(R.string.set_name)) },
+                        supportingText = { Text(stringResource(R.string.set_name_help)) },
+                        singleLine = true, modifier = Modifier.fillMaxWidth(),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { saveName() }),
+                    )
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SwitchRow(stringResource(R.string.set_autocopy), stringResource(R.string.set_autocopy_help), autoCopy) { autoCopy = it; prefs.autoCopy = it }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SwitchRow(stringResource(R.string.set_mobile), stringResource(R.string.set_mobile_help), onMobile) { onMobile = it; prefs.downloadOnMobile = it }
+            }
+            @Suppress("UNUSED_EXPRESSION") tick
+            Group(stringResource(R.string.set_background)) {
+                val exempt = ctx.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName)
+                ActionRow(
+                    stringResource(R.string.set_battery),
+                    stringResource(if (exempt) R.string.set_battery_ok else R.string.set_battery_help),
+                    if (exempt) null else stringResource(R.string.allow),
+                ) { requestBatteryExemption(ctx) }
+                if (Build.VERSION.SDK_INT >= 33) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    ActionRow(stringResource(R.string.set_tile), stringResource(R.string.set_tile_help), stringResource(R.string.add)) {
+                        ctx.getSystemService(StatusBarManager::class.java).requestAddTileService(
+                            ComponentName(ctx, SendTileService::class.java), ctx.getString(R.string.tile_label),
+                            Icon.createWithResource(ctx, R.drawable.ic_notification), ContextCompat.getMainExecutor(ctx),
+                        ) {}
+                    }
+                }
+            }
+            Group(stringResource(R.string.set_hub)) {
+                ActionRow(prefs.hubUrl.orEmpty().removePrefix("http://"), stringResource(R.string.set_hub_help), stringResource(R.string.set_unpair)) {
+                    SyncService.stop(ctx); prefs.unpair(); onUnpaired()
+                }
+            }
+            Group(stringResource(R.string.set_about)) {
+                ActionRow(
+                    stringResource(R.string.version, BuildConfig.VERSION_NAME),
+                    when {
+                        checking -> stringResource(R.string.checking)
+                        update != null -> stringResource(R.string.update_title, update!!.version)
+                        else -> result ?: stringResource(R.string.set_about_help)
+                    },
+                    if (update != null) stringResource(R.string.update_download) else stringResource(R.string.check),
+                ) {
+                    val u = update
+                    if (u != null) ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u.apkUrl))) else Updates.check(ctx, force = true)
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    Modifier.fillMaxWidth().clickable { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Bruno-Alumn/TailClip"))) }.padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(stringResource(R.string.set_source), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                    Icon(Icons.Outlined.OpenInNew, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+                }
+            }
+            Spacer(Modifier.height(32.dp))
+        }
+    }
+}
+
+@Composable
+private fun Group(title: String, content: @Composable () -> Unit) {
+    SectionTitle(title)
+    Spacer(Modifier.height(6.dp))
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest)) { content() }
+    Spacer(Modifier.height(12.dp))
+}
+
+@Composable
+private fun SwitchRow(title: String, help: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable { onChange(!checked) }.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(help, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Spacer(Modifier.width(16.dp))
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun ActionRow(title: String, help: String, action: String?, onAction: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(help, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (action != null) {
+            Spacer(Modifier.width(12.dp))
+            FilledTonalButton(onClick = onAction) { Text(action) }
+        }
+    }
+}

@@ -1,0 +1,71 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// The app shares TailClip's version (repo root VERSION), so the hub can tell when the
+// phone is out of date. versionCode must only ever grow: 0.3.0 -> 300, 1.2.3 -> 10203.
+val tailclipVersion = rootProject.file("../VERSION").readText().trim()
+val versionParts = tailclipVersion.split(".").map { it.toInt() }
+
+android {
+    namespace = "io.github.brunoalumn.tailclip"
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
+
+    defaultConfig {
+        applicationId = "io.github.brunoalumn.tailclip"
+        minSdk = 29
+        targetSdk = 36
+        versionName = tailclipVersion
+        versionCode = versionParts[0] * 10000 + versionParts[1] * 100 + versionParts[2]
+    }
+
+    // Release builds are signed only when CI (or you) provide the key through the
+    // environment; the keystore never lives in this repository.
+    val keystore = System.getenv("TAILCLIP_KEYSTORE")
+    signingConfigs {
+        if (keystore != null) {
+            create("release") {
+                storeFile = file(keystore)
+                storePassword = System.getenv("TAILCLIP_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("TAILCLIP_KEY_ALIAS")
+                keyPassword = System.getenv("TAILCLIP_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (keystore != null) signingConfig = signingConfigs.getByName("release")
+        }
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    val composeBom = platform("androidx.compose:compose-bom:2026.12.00")
+    implementation(composeBom)
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended:1.7.8")
+    implementation("androidx.activity:activity-compose:1.13.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
+    implementation("androidx.core:core-ktx:1.20.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
+    // Google's on-device QR scanner: no camera permission, runs in Play services.
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
+}

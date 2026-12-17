@@ -85,3 +85,16 @@ jobs:
           python3 -c "import ast,sys; ast.parse(open('cli/tailclip').read())"
           for f in deploy/*.sh clients/*.sh scripts/*.sh; do sh -n "$f"; done
           pwsh -NoProfile -Command '$bad = 0; foreach ($f in Get-ChildItem clients/*.ps1) { $e = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$e); if ($e) { $e | ForEach-Object { Write-Error "$($f.Name):$($_.Extent.StartLineNumber): $($_.Message)" }; $bad = 1 } }; exit $bad'
+
+  android:
+    name: Android app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Build (debug)
+        working-directory: android
+        run: ./gradlew --no-daemon assembleDebug

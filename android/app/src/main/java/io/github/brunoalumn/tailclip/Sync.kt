@@ -1,0 +1,370 @@
+package io.github.brunoalumn.tailclip
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.Uri
+import android.os.Environment
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.provider.MediaStore
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URLEncoder
+import kotlin.concurrent.thread
+
+private const val TAG = "TailClip"
+
+enum class Conn { Idle, Connecting, Connected, Offline, Unauthorized }
+
+data class SyncStatus(
+    val conn: Conn = Conn.Idle,
+    val peers: List<Peer> = emptyList(),
+    val items: List<Clip> = emptyList(),
+    val hubVersion: String? = null,
+)
+
+/** What the app's screens show. The sync service writes it; the UI only reads it. */
+object SyncState {
+    val status = MutableStateFlow(SyncStatus())
+}
+
+object Notifications {
+    const val STATUS = "status"
+    const val RECEIVED = "received"
+    const val STATUS_ID = 1
+
+    fun createChannels(ctx: Context) {
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel(STATUS, ctx.getString(R.string.channel_status), NotificationManager.IMPORTANCE_MIN).apply {
+                description = ctx.getString(R.string.channel_status_desc)
+                setShowBadge(false)
+            },
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(RECEIVED, ctx.getString(R.string.channel_received), NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = ctx.getString(R.string.channel_received_desc)
+            },
+        )
+    }
+
+    fun canPost(ctx: Context) =
+        ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
+    fun openApp(ctx: Context): PendingIntent = PendingIntent.getActivity(
+        ctx, 0, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    fun received(ctx: Context, id: Int, title: String, text: String, open: PendingIntent) {
+        if (!canPost(ctx)) return
+        val n = NotificationCompat.Builder(ctx, RECEIVED)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        ctx.getSystemService(NotificationManager::class.java).notify(id, n)
+    }
+}
+
+/** Applies clips that arrive from other devices to this phone. */
+object Incoming {
+    private const val AUTO_DOWNLOAD_MOBILE = 25L * 1024 * 1024
+    private const val AUTO_DOWNLOAD_MAX = 150L * 1024 * 1024
+    private val main = Handler(Looper.getMainLooper())
+
+    /** Files saved from the hub this session, so opening one again doesn't download a copy. */
+    val saved = java.util.concurrent.ConcurrentHashMap<String, Uri>()
+
+    fun isMine(prefs: Prefs, clip: Clip) = clip.platform == PLATFORM && clip.device == prefs.deviceName
+
+    fun apply(ctx: Context, prefs: Prefs, hub: Hub, clip: Clip) {
+        if (isMine(prefs, clip) || clip.sha256.isEmpty() || clip.sha256 == prefs.lastSha) return
+        prefs.lastSha = clip.sha256
+        if (clip.isText) {
+            val text = clip.text ?: return
+            if (prefs.autoCopy) setClipboard(ctx, ClipData.newPlainText("TailClip", text))
+            return
+        }
+        val unmetered = !ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
+        val cap = if (unmetered || prefs.downloadOnMobile) AUTO_DOWNLOAD_MAX else AUTO_DOWNLOAD_MOBILE
+        val name = clip.filename ?: "clip-${clip.id}"
+        if (clip.size > cap) {
+            Notifications.received(
+                ctx, clip.id.hashCode(), ctx.getString(R.string.notif_file_waiting, name, clip.device),
+                ctx.getString(R.string.notif_file_waiting_text), Notifications.openApp(ctx),
+            )
+            return
+        }
+        val uri = try {
+            saveToDownloads(ctx, hub, clip)
+        } catch (e: Exception) {
+            Log.w(TAG, "download failed: ${e.message}")
+            return
+        }
+        val open = PendingIntent.getActivity(
+            ctx, clip.id.hashCode(),
+            Intent(Intent.ACTION_VIEW).setDataAndType(uri, clip.mime ?: "*/*")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        if (clip.isImage) {
+            prefs.lastReceivedUri = uri.toString()
+            setClipboard(ctx, ClipData.newUri(ctx.contentResolver, name, uri))
+            Notifications.received(ctx, clip.id.hashCode(), ctx.getString(R.string.notif_image, clip.device), ctx.getString(R.string.notif_image_text), open)
+        } else {
+            Notifications.received(ctx, clip.id.hashCode(), ctx.getString(R.string.notif_file, name, clip.device), ctx.getString(R.string.notif_file_text), open)
+        }
+    }
+
+    private fun setClipboard(ctx: Context, data: ClipData) {
+        main.post { ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(data) }
+    }
+
+    /** Saves into Download/TailClip. Android renames it ("name (1).pdf") if the name is taken. */
+    fun saveToDownloads(ctx: Context, hub: Hub, clip: Clip): Uri {
+        saved[clip.id]?.let { return it }
+        val cr = ctx.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, clip.filename ?: "clip-${clip.id}")
+            put(MediaStore.Downloads.MIME_TYPE, clip.mime ?: "application/octet-stream")
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/TailClip")
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: error("couldn't create the file")
+        try {
+            cr.openOutputStream(uri)!!.use { hub.download(clip, it) }
+        } catch (e: Exception) {
+            cr.delete(uri, null, null)
+            throw e
+        }
+        cr.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+        saved[clip.id] = uri
+        return uri
+    }
+}
+
+/**
+ * Keeps one connection to the hub's event stream open, so clips from other devices
+ * arrive while the app is closed. Runs as a foreground service with a quiet notification.
+ */
+class SyncService : Service() {
+    @Volatile private var running = false
+    @Volatile private var sleeping = false
+    private var worker: Thread? = null
+    @Volatile private var conn: HttpURLConnection? = null
+    private var netCallback: ConnectivityManager.NetworkCallback? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val prefs = Prefs(this)
+        if (!prefs.paired) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        startForeground(
+            Notifications.STATUS_ID, statusNotification(SyncState.status.value),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+        )
+        if (intent?.action == ACTION_RECONNECT) conn?.disconnect()
+        if (!running) {
+            running = true
+            worker = thread(name = "tailclip-events") { loop() }
+            watchNetwork()
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        running = false
+        conn?.disconnect()
+        worker?.interrupt()
+        netCallback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
+        SyncState.status.update { it.copy(conn = Conn.Idle) }
+        super.onDestroy()
+    }
+
+    /** Retry straight away when a network (or Tailscale) comes up instead of waiting out the backoff. */
+    private fun watchNetwork() {
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (sleeping) worker?.interrupt()
+            }
+        }
+        getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(cb)
+        netCallback = cb
+    }
+
+    private fun loop() {
+        var backoff = 1_000L
+        while (running) {
+            val prefs = Prefs(this)
+            val hub = prefs.hub() ?: break
+            if (SyncState.status.value.conn != Conn.Unauthorized) setConn(Conn.Connecting)
+            try {
+                val path = "/api/events?device=" + URLEncoder.encode(prefs.deviceName, "UTF-8") +
+                    "&platform=$PLATFORM&version=${BuildConfig.VERSION_NAME}"
+                // The hub sends a keepalive every 20 s, so a silent minute means the link is gone.
+                val c = hub.open(path, readTimeoutMs = 65_000)
+                conn = c
+                when (val code = c.responseCode) {
+                    200 -> Unit
+                    401 -> { setConn(Conn.Unauthorized); c.disconnect(); backoff = 60_000; throw HubError(401, "unauthorized") }
+                    else -> throw HubError(code, "hub answered $code")
+                }
+                c.inputStream.bufferedReader().use { reader ->
+                    var event = ""
+                    val data = StringBuilder()
+                    while (running) {
+                        val line = reader.readLine() ?: break
+                        when {
+                            line.isEmpty() -> {
+                                if (data.isNotEmpty()) dispatch(prefs, hub, event, data.toString())
+                                event = ""; data.setLength(0)
+                                backoff = 1_000L
+                            }
+                            line.startsWith(":") -> Unit
+                            line.startsWith("event:") -> event = line.substring(6).trim()
+                            line.startsWith("data:") -> data.append(line.substring(5).trim())
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                if (!running) break
+                Log.i(TAG, "event stream: ${e.javaClass.simpleName}")
+            } finally {
+                conn?.disconnect()
+                conn = null
+            }
+            if (!running) break
+            if (SyncState.status.value.conn != Conn.Unauthorized) setConn(Conn.Offline)
+            try {
+                sleeping = true
+                Thread.sleep(backoff)
+            } catch (_: InterruptedException) {
+                backoff = 1_000L
+            } finally {
+                sleeping = false
+            }
+            backoff = (backoff * 2).coerceAtMost(30_000L)
+        }
+    }
+
+    private fun dispatch(prefs: Prefs, hub: Hub, event: String, data: String) {
+        try {
+            when (event) {
+                "hello" -> {
+                    val o = JSONObject(data)
+                    SyncState.status.update {
+                        it.copy(conn = Conn.Connected, peers = parsePeers(o.optJSONArray("peers")), hubVersion = o.optStringOrNull("version"))
+                    }
+                    updateNotification()
+                    // Catch up on what arrived while this phone was offline.
+                    o.optJSONObject("latest")?.let { Incoming.apply(this, prefs, hub, Clip.from(it)) }
+                    refreshHistory(hub)
+                }
+                "clip" -> {
+                    val clip = Clip.from(JSONObject(data))
+                    SyncState.status.update { s -> s.copy(items = (listOf(clip) + s.items.filter { it.id != clip.id }).take(50)) }
+                    Incoming.apply(this, prefs, hub, clip)
+                }
+                "peers" -> {
+                    SyncState.status.update { it.copy(peers = parsePeers(org.json.JSONArray(data))) }
+                    updateNotification()
+                }
+                "delete" -> {
+                    val id = JSONObject(data).optString("id")
+                    SyncState.status.update { s -> s.copy(items = s.items.filter { it.id != id }) }
+                }
+                "clear" -> SyncState.status.update { it.copy(items = emptyList()) }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "couldn't handle $event: ${e.message}")
+        }
+    }
+
+    private fun refreshHistory(hub: Hub) {
+        try {
+            val items = hub.history()
+            SyncState.status.update { it.copy(items = items) }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun setConn(c: Conn) {
+        if (SyncState.status.value.conn == c) return
+        SyncState.status.update { it.copy(conn = c) }
+        updateNotification()
+    }
+
+    private fun updateNotification() {
+        if (!running) return
+        getSystemService(NotificationManager::class.java).notify(Notifications.STATUS_ID, statusNotification(SyncState.status.value))
+    }
+
+    private fun statusNotification(s: SyncStatus): Notification {
+        val others = s.peers.count { !(it.platform == PLATFORM && it.device == Prefs(this).deviceName) }
+        val text = when (s.conn) {
+            Conn.Connected -> if (others == 0) getString(R.string.status_connected_alone)
+                else resources.getQuantityString(R.plurals.status_connected, others, others)
+            Conn.Unauthorized -> getString(R.string.status_unauthorized)
+            Conn.Offline -> getString(R.string.status_offline)
+            else -> getString(R.string.status_connecting)
+        }
+        return NotificationCompat.Builder(this, Notifications.STATUS)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(text)
+            .setContentIntent(Notifications.openApp(this))
+            .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .build()
+    }
+
+    companion object {
+        const val ACTION_RECONNECT = "io.github.brunoalumn.tailclip.RECONNECT"
+
+        fun start(ctx: Context, reconnect: Boolean = false) {
+            val i = Intent(ctx, SyncService::class.java)
+            if (reconnect) i.action = ACTION_RECONNECT
+            ContextCompat.startForegroundService(ctx, i)
+        }
+
+        fun stop(ctx: Context) {
+            ctx.stopService(Intent(ctx, SyncService::class.java))
+        }
+    }
+}
+
+/** Starts syncing after a reboot or an app update, if the phone is paired. */
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == Intent.ACTION_BOOT_COMPLETED || intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            if (Prefs(context).paired) SyncService.start(context)
+        }
+    }
+}

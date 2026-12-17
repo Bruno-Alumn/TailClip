@@ -1,0 +1,68 @@
+package io.github.brunoalumn.tailclip
+
+import android.content.Context
+import android.os.Build
+import android.provider.Settings
+
+/**
+ * Pairing and settings, in app-private storage. The token never leaves this file except
+ * in requests to the hub; backups and device transfers exclude it (see data_extraction_rules).
+ */
+class Prefs(context: Context) {
+    private val app = context.applicationContext
+    private val sp = app.getSharedPreferences("tailclip", Context.MODE_PRIVATE)
+
+    var hubUrl: String?
+        get() = sp.getString("hub_url", null)
+        set(v) = sp.edit().putString("hub_url", v).apply()
+
+    var token: String?
+        get() = sp.getString("token", null)
+        set(v) = sp.edit().putString("token", v).apply()
+
+    val paired: Boolean get() = !hubUrl.isNullOrEmpty() && !token.isNullOrEmpty()
+
+    /** Shown to your other devices. Defaults to the phone's own name ("Galaxy S24 Ultra"). */
+    var deviceName: String
+        get() = sp.getString("device_name", null) ?: defaultDeviceName()
+        set(v) = sp.edit().putString("device_name", v.trim().take(60)).apply()
+
+    /** Put text from other devices straight onto this phone's clipboard. */
+    var autoCopy: Boolean
+        get() = sp.getBoolean("auto_copy", true)
+        set(v) = sp.edit().putBoolean("auto_copy", v).apply()
+
+    /** Download files from other devices on mobile data too (otherwise Wi-Fi only above the cap). */
+    var downloadOnMobile: Boolean
+        get() = sp.getBoolean("download_on_mobile", false)
+        set(v) = sp.edit().putBoolean("download_on_mobile", v).apply()
+
+    /** SHA-256 of the last clip this phone received or sent, so nothing is applied twice. */
+    var lastSha: String
+        get() = sp.getString("last_sha", "") ?: ""
+        set(v) = sp.edit().putString("last_sha", v).apply()
+
+    /** The file this phone last put on its clipboard from another device. */
+    var lastReceivedUri: String
+        get() = sp.getString("last_received_uri", "") ?: ""
+        set(v) = sp.edit().putString("last_received_uri", v).apply()
+
+    var lastUpdateCheck: Long
+        get() = sp.getLong("last_update_check", 0)
+        set(v) = sp.edit().putLong("last_update_check", v).apply()
+
+    fun hub(): Hub? {
+        val url = hubUrl ?: return null
+        val tok = token ?: return null
+        return Hub(url, tok, deviceName)
+    }
+
+    fun unpair() {
+        sp.edit().remove("hub_url").remove("token").remove("last_sha").apply()
+    }
+
+    private fun defaultDeviceName(): String =
+        Settings.Global.getString(app.contentResolver, Settings.Global.DEVICE_NAME)
+            ?.takeIf { it.isNotBlank() }
+            ?: Build.MODEL
+}

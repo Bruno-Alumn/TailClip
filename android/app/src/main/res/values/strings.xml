@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TailClip</string>
+    <string name="share_label">TailClip</string>
+    <string name="tile_label">Send clipboard</string>
+
+    <!-- Notifications -->
+    <string name="channel_status">Connection</string>
+    <string name="channel_status_desc">The quiet notification Android requires while TailClip stays connected to your hub.</string>
+    <string name="channel_received">Received files</string>
+    <string name="channel_received_desc">Images and files that arrive from your other devices.</string>
+    <plurals name="status_connected">
+        <item quantity="one">Connected to 1 other device</item>
+        <item quantity="other">Connected to %d other devices</item>
+    </plurals>
+    <string name="status_connected_alone">Connected to your hub</string>
+    <string name="status_connecting">Connecting to your hub…</string>
+    <string name="status_offline">Can’t reach your hub. Is Tailscale on?</string>
+    <string name="status_unauthorized">Pair this phone again to keep syncing</string>
+    <string name="notif_image">Image from %s</string>
+    <string name="notif_image_text">It’s on your clipboard and in Download/TailClip.</string>
+    <string name="notif_file">%1$s from %2$s</string>
+    <string name="notif_file_text">Saved to Download/TailClip. Tap to open.</string>
+    <string name="notif_file_waiting">%1$s from %2$s</string>
+    <string name="notif_file_waiting_text">Large file on mobile data. Open TailClip to download it.</string>
+
+    <!-- Pairing -->
+    <string name="pair_title">Pair with your hub</string>
+    <string name="pair_body">On a computer, open TailClip in the browser, choose Devices, then Phone, and select Show token. Scan the QR code that appears.</string>
+    <string name="pair_tailscale">Tailscale needs to be on, on this phone too.</string>
+    <string name="pair_scan">Scan QR code</string>
+    <string name="pair_paste">Paste</string>
+    <string name="pair_link_label">Or paste the pairing link</string>
+    <string name="pair_connect">Pair</string>
+    <string name="pair_checking">Checking the hub…</string>
+    <string name="pair_not_a_link">That isn’t a TailClip pairing link. It starts with http:// and ends with ?token=…</string>
+    <string name="pair_bad_token">The hub didn’t accept that token. Show the QR code again and scan the new one.</string>
+    <string name="pair_unreachable">Couldn’t reach the hub at %s. Check that Tailscale is on.</string>
+    <string name="pair_scan_failed">The scanner didn’t start. Try pasting the link instead.</string>
+    <string name="pair_again">Pair again</string>
+
+    <!-- Home -->
+    <plurals name="chip_devices">
+        <item quantity="one">1 device</item>
+        <item quantity="other">%d devices</item>
+    </plurals>
+    <string name="chip_connected">Connected</string>
+    <string name="chip_connecting">Connecting</string>
+    <string name="chip_offline">Offline</string>
+    <string name="chip_signed_out">Signed out</string>
+    <string name="settings">Settings</string>
+    <string name="back">Back</string>
+    <string name="latest">Latest</string>
+    <string name="earlier">Earlier</string>
+    <string name="composer_hint">Type or paste to send…</string>
+    <string name="send">Send</string>
+    <string name="send_clipboard">Clipboard</string>
+    <string name="add_files">Files</string>
+    <string name="copy">Copy</string>
+    <string name="save">Save</string>
+    <string name="copied">Copied</string>
+    <string name="saved_to_downloads">Saved to Download/TailClip</string>
+    <string name="empty_title">Nothing here yet</string>
+    <string name="empty_body">Copy something on another device and it shows up here, already on this phone’s clipboard.</string>
+    <string name="empty_offline_title">Can’t reach your hub</string>
+    <string name="empty_offline_body">Check that Tailscale is on. TailClip reconnects by itself.</string>
+    <string name="unauth_title">This phone was signed out</string>
+    <string name="unauth_body">The hub’s token changed. Pair again with the new QR code to keep syncing.</string>
+    <string name="update_title">TailClip %s is available</string>
+    <string name="update_body">Download it and open the file to install. Your settings stay as they are.</string>
+    <string name="update_download">Download</string>
+    <string name="hint_notif_title">Show when files arrive</string>
+    <string name="hint_notif_body">TailClip tells you when an image or file from another device is ready.</string>
+    <string name="hint_battery_title">Keep syncing in the background</string>
+    <string name="hint_battery_body">Android pauses apps to save battery. Allow TailClip to run so clips arrive while the screen is off.</string>
+    <string name="allow">Allow</string>
+
+    <!-- Sending -->
+    <string name="sending">Sending to your devices…</string>
+    <plurals name="sent_items">
+        <item quantity="one">Sent to your devices</item>
+        <item quantity="other">Sent %d items to your devices</item>
+    </plurals>
+    <string name="sent_clipboard">Clipboard sent to your devices</string>
+    <string name="clipboard_empty">The clipboard is empty</string>
+    <string name="clipboard_already_synced">That came from your other devices, so they already have it</string>
+    <string name="clipboard_sensitive">That looks like a password, so it stays on this phone</string>
+    <string name="nothing_to_send">Nothing to send</string>
+    <string name="err_not_paired">Open TailClip and pair it with your hub first</string>
+    <string name="err_unauthorized">The hub signed this phone out. Open TailClip to pair again.</string>
+    <string name="err_too_large">That file is larger than the hub accepts</string>
+    <string name="err_offline">Couldn’t reach your hub. Is Tailscale on?</string>
+
+    <!-- Settings -->
+    <string name="set_this_phone">This phone</string>
+    <string name="set_name">Name</string>
+    <string name="set_name_help">Your other devices see this next to what you send.</string>
+    <string name="set_autocopy">Copy received text</string>
+    <string name="set_autocopy_help">Text from your other devices goes straight onto this phone’s clipboard.</string>
+    <string name="set_mobile">Download large files on mobile data</string>
+    <string name="set_mobile_help">When off, files over 25 MB wait until you’re on Wi-Fi or open them here.</string>
+    <string name="set_background">Background</string>
+    <string name="set_battery">Battery</string>
+    <string name="set_battery_ok">TailClip can run in the background.</string>
+    <string name="set_battery_help">Android may pause TailClip while the screen is off.</string>
+    <string name="set_tile">Quick Settings tile</string>
+    <string name="set_tile_help">Send what you copied with one tap from the notification shade.</string>
+    <string name="add">Add</string>
+    <string name="set_hub">Hub</string>
+    <string name="set_hub_help">The computer this phone syncs through.</string>
+    <string name="set_unpair">Unpair</string>
+    <string name="set_about">About</string>
+    <string name="version">TailClip %s</string>
+    <string name="set_about_help">Checks GitHub for new versions every few hours.</string>
+    <string name="checking">Checking…</string>
+    <string name="check">Check</string>
+    <string name="up_to_date">You’re on the latest version.</string>
+    <string name="update_check_failed">Couldn’t check for updates.</string>
+    <string name="set_source">Source code and help</string>
+
+    <string name="this_phone">This phone</string>
+    <string name="just_now">just now</string>
+    <string name="min_ago">%d min ago</string>
+    <string name="yesterday_at">yesterday, %s</string>
+</resources>

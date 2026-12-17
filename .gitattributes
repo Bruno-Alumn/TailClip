@@ -12,3 +12,8 @@ VERSION text eol=lf
 *.ico binary
 *.icns binary
 *.jpg binary
+
+# Android build: the Gradle wrapper script runs under sh, the jar is binary.
+android/gradlew text eol=lf
+*.bat text eol=crlf
+*.jar binary

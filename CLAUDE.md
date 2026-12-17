@@ -32,6 +32,12 @@ clone with `git config core.hooksPath .githooks`.
   all of them keep working with. The Mac and Windows agents update themselves
   when their file's SHA-256 differs from the one in `hello`, so the hub must
   serve them byte for byte.
+- `android/` is the Android app (Kotlin, Compose; package
+  `io.github.brunoalumn.tailclip`, permanent). `Sync.kt` holds the foreground
+  service and what happens to received clips, `Sending.kt` the share target and
+  Quick Settings tile, `MainActivity.kt` the screens. Its version comes from
+  `VERSION`. Release APKs are signed with the owner's key (`TAILCLIP_KEYSTORE*`
+  environment variables); never commit a keystore.
 - `web/` is the web app and PWA; `web/icons/` its icons. `assets/icon/` holds the
   master icon and the macOS/Windows icon files.
 

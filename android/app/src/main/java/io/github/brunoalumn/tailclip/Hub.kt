@@ -1,0 +1,156 @@
+package io.github.brunoalumn.tailclip
+
+import android.net.Uri
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+
+const val PLATFORM = "android"
+
+data class Clip(
+    val id: String,
+    val kind: String,
+    val text: String?,
+    val filename: String?,
+    val mime: String?,
+    val size: Long,
+    val sha256: String,
+    val device: String,
+    val platform: String,
+    val createdAt: String,
+) {
+    val isText get() = kind == "text"
+    val isImage get() = kind == "image" && (mime ?: "").startsWith("image/") && mime != "image/svg+xml"
+
+    companion object {
+        fun from(o: JSONObject) = Clip(
+            id = o.getString("id"),
+            kind = o.optString("kind", "text"),
+            text = o.optStringOrNull("text"),
+            filename = o.optStringOrNull("filename"),
+            mime = o.optStringOrNull("mime"),
+            size = o.optLong("size"),
+            sha256 = o.optString("sha256"),
+            device = o.optString("device"),
+            platform = o.optString("platform"),
+            createdAt = o.optString("created_at"),
+        )
+    }
+}
+
+data class Peer(val device: String, val platform: String, val version: String?)
+
+fun JSONObject.optStringOrNull(key: String): String? =
+    if (has(key) && !isNull(key)) getString(key) else null
+
+fun parsePeers(a: JSONArray?): List<Peer> =
+    (0 until (a?.length() ?: 0)).map {
+        val p = a!!.getJSONObject(it)
+        Peer(p.optString("device"), p.optString("platform"), p.optStringOrNull("version"))
+    }
+
+class HubError(val status: Int, message: String) : IOException(message)
+
+/** Talks to a TailClip hub over its HTTP API. Every call blocks; use it off the main thread. */
+class Hub(baseUrl: String, private val token: String, private val device: String) {
+    val base = baseUrl.trimEnd('/')
+
+    fun open(path: String, method: String = "GET", readTimeoutMs: Int = 30_000): HttpURLConnection {
+        val c = URL(base + path).openConnection() as HttpURLConnection
+        c.requestMethod = method
+        c.connectTimeout = 10_000
+        c.readTimeout = readTimeoutMs
+        c.setRequestProperty("X-TailClip-Token", token)
+        c.setRequestProperty("X-TailClip-Device", device)
+        c.setRequestProperty("X-TailClip-Platform", PLATFORM)
+        c.setRequestProperty("X-TailClip-Version", BuildConfig.VERSION_NAME)
+        return c
+    }
+
+    private fun check(c: HttpURLConnection): HttpURLConnection {
+        val code = c.responseCode
+        if (code !in 200..299) {
+            c.disconnect()
+            throw HubError(code, if (code == 401) "The hub doesn't accept this phone's token" else "The hub answered $code")
+        }
+        return c
+    }
+
+    private fun json(c: HttpURLConnection): JSONObject =
+        check(c).inputStream.use { JSONObject(it.readBytes().toString(Charsets.UTF_8)) }
+
+    fun info(): JSONObject = json(open("/api/info"))
+
+    fun history(): List<Clip> {
+        val items = json(open("/api/history")).optJSONArray("items") ?: JSONArray()
+        return (0 until items.length()).map { Clip.from(items.getJSONObject(it)) }
+    }
+
+    fun sendText(text: String): Clip {
+        val c = open("/api/clip", "POST")
+        c.doOutput = true
+        c.setRequestProperty("Content-Type", "application/json")
+        val body = JSONObject().put("text", text).put("device", device).put("platform", PLATFORM)
+        c.outputStream.use { it.write(body.toString().toByteArray()) }
+        return Clip.from(json(c).getJSONObject("item"))
+    }
+
+    /** Streams a file to the hub. `progress` gets bytes sent so far. */
+    fun sendFile(input: InputStream, name: String, mime: String, size: Long, progress: (Long) -> Unit = {}): Clip {
+        val c = open("/api/clip", "POST", readTimeoutMs = 120_000)
+        c.doOutput = true
+        if (size > 0) c.setFixedLengthStreamingMode(size) else c.setChunkedStreamingMode(64 * 1024)
+        c.setRequestProperty("Content-Type", mime)
+        c.setRequestProperty("X-TailClip-Filename", URLEncoder.encode(name, "UTF-8").replace("+", "%20"))
+        c.setRequestProperty("X-TailClip-Kind", if (mime.startsWith("image/")) "image" else "file")
+        c.outputStream.use { out -> copy(input, out, progress) }
+        return Clip.from(json(c).getJSONObject("item"))
+    }
+
+    fun download(clip: Clip, out: OutputStream, progress: (Long) -> Unit = {}) {
+        val c = check(open("/api/files/" + Uri.encode(clip.id), readTimeoutMs = 120_000))
+        c.inputStream.use { copy(it, out, progress) }
+    }
+
+    fun fileBytes(clip: Clip, inline: Boolean = true): ByteArray {
+        val c = check(open("/api/files/" + Uri.encode(clip.id) + if (inline) "?inline=1" else ""))
+        return c.inputStream.use { it.readBytes() }
+    }
+
+    fun delete(id: String) {
+        check(open("/api/items/" + Uri.encode(id), "DELETE")).disconnect()
+    }
+
+    private fun copy(input: InputStream, out: OutputStream, progress: (Long) -> Unit) {
+        val buf = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            out.write(buf, 0, n)
+            total += n
+            progress(total)
+        }
+    }
+
+    companion object {
+        /**
+         * Reads a pairing link like `http://100.x.y.z:8787/?token=abc` (what the web app's
+         * QR code and `tailclip pair` show) into the hub's address and token.
+         */
+        fun parsePairing(raw: String): Pair<String, String>? {
+            val text = raw.trim()
+            val match = Regex("""https?://[^\s"'<>]+""").find(text) ?: return null
+            val uri = Uri.parse(match.value)
+            val token = uri.getQueryParameter("token")?.trim()?.takeIf { it.length >= 16 } ?: return null
+            val host = uri.host ?: return null
+            val port = if (uri.port > 0) ":${uri.port}" else ""
+            return "${uri.scheme}://$host$port" to token
+        }
+    }
+}
