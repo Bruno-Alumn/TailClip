@@ -3,467 +3,981 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0a1024">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f6f8">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d1117">
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png">
 <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
-<title>TailClip — Universal Clipboard</title>
+<title>TailClip</title>
 <style>
-  :root {
-    --bg: #0a1024;
-    --card: rgba(255, 255, 255, 0.06);
-    --card-hover: rgba(255, 255, 255, 0.09);
-    --border: rgba(255, 255, 255, 0.12);
-    --text: #eef2fb;
-    --muted: #97a3bd;
-    --accent: #3cc3f7;
-    --accent-bg: rgba(60, 195, 247, 0.15);
-    --danger: #e67e80;
-    --radius: 16px;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
-    background: radial-gradient(circle at top right, #14275e 0%, var(--bg) 55%);
-    color: var(--text);
-    min-height: 100vh;
-    -webkit-font-smoothing: antialiased;
-  }
-  .wrap { max-width: 820px; margin: 0 auto; padding: 20px 16px 64px; }
-  header {
-    display: flex; align-items: center; justify-content: space-between;
-    gap: 12px; margin-bottom: 18px; flex-wrap: wrap;
-  }
-  .brand { display: flex; align-items: center; gap: 10px; }
-  .logo {
-    width: 40px; height: 40px; display: block; flex: none;
-    filter: drop-shadow(0 6px 14px rgba(41,182,246,0.25));
-  }
-  h1 { font-size: 20px; margin: 0; font-weight: 650; letter-spacing: -0.02em; }
-  .sub { font-size: 12px; color: var(--muted); }
-  .status {
-    display: inline-flex; align-items: center; gap: 7px;
-    padding: 6px 12px; border-radius: 999px;
-    background: var(--card); border: 1px solid var(--border);
-    font-size: 12px; color: var(--muted);
-  }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent); }
-  .dot.off { background: var(--danger); box-shadow: none; }
-  .tabs { display: flex; gap: 6px; margin-bottom: 16px; }
-  .tab {
-    flex: 1; padding: 10px 14px; border-radius: 12px; border: 1px solid var(--border);
-    background: var(--card); color: var(--muted); font-size: 14px; font-weight: 500;
-    cursor: pointer; transition: 150ms ease;
-  }
-  .tab.active { background: var(--accent-bg); border-color: rgba(60,195,247,0.45); color: var(--text); }
-  .card {
-    background: var(--card); border: 1px solid var(--border);
-    border-radius: var(--radius); padding: 16px; margin-bottom: 14px;
-    backdrop-filter: blur(16px);
-  }
-  .actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; margin-bottom: 12px; }
-  button.btn, label.btn, a.btn {
-    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-    padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border);
-    background: rgba(255,255,255,0.07); color: var(--text); font-size: 14px; font-weight: 550;
-    cursor: pointer; transition: 140ms ease; text-decoration: none;
-  }
-  button.btn:hover, label.btn:hover, a.btn:hover { background: rgba(255,255,255,0.12); }
-  .btn.primary { background: var(--accent); color: #06122b; border-color: transparent; }
-  .btn.primary:hover { filter: brightness(1.06); background: var(--accent); }
-  .btn.small { padding: 6px 11px; font-size: 12px; border-radius: 9px; }
-  button.danger { color: var(--danger); border-color: rgba(230,126,128,0.3); }
-  textarea, input[type="password"], input[type="text"] {
-    width: 100%; background: rgba(0,0,0,0.28); color: var(--text);
-    border: 1px solid var(--border); border-radius: 12px; padding: 11px 12px;
-    font: inherit; font-size: 14px; outline: none; resize: vertical;
-  }
-  textarea:focus, input:focus { border-color: var(--accent); }
-  .dropzone {
-    border: 1.5px dashed rgba(60,195,247,0.4); border-radius: 14px;
-    padding: 18px; text-align: center; color: var(--muted); font-size: 13px;
-    transition: 150ms ease; cursor: pointer; margin-top: 10px;
-  }
-  .dropzone.over { background: var(--accent-bg); border-color: var(--accent); color: var(--text); }
-  .peers { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
-  .pill {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 5px 10px; border-radius: 999px; font-size: 12px;
-    background: rgba(255,255,255,0.06); border: 1px solid var(--border); color: var(--muted);
-  }
-  .item {
-    background: var(--card); border: 1px solid var(--border);
-    border-radius: 14px; padding: 14px; margin-bottom: 10px;
-  }
-  .item-head {
-    display: flex; justify-content: space-between; align-items: center; gap: 8px;
-    margin-bottom: 8px; font-size: 12px; color: var(--muted); flex-wrap: wrap;
-  }
-  .badge {
-    padding: 2px 8px; border-radius: 999px; background: var(--accent-bg);
-    color: var(--accent); font-weight: 600; font-size: 11px; text-transform: uppercase;
-  }
-  .text-body {
-    white-space: pre-wrap; word-break: break-word; font-size: 14px; line-height: 1.45;
-    max-height: 180px; overflow: auto; background: rgba(0,0,0,0.2);
-    padding: 10px 12px; border-radius: 10px;
-  }
-  .thumb {
-    max-width: 100%; max-height: 260px; border-radius: 10px; display: block;
-    margin: 6px 0; border: 1px solid var(--border);
-  }
-  .file-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    background: rgba(0,0,0,0.22); padding: 10px 12px; border-radius: 10px; flex-wrap: wrap;
-  }
-  .item-btns { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
-  pre.cmd {
-    background: rgba(0,0,0,0.35); border: 1px solid var(--border); border-radius: 10px;
-    padding: 10px 12px; overflow-x: auto; font-size: 12px; color: #d6dedb; margin: 8px 0;
-  }
-  .toast {
-    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
-    background: #13203f; border: 1px solid rgba(60,195,247,0.5); color: var(--text);
-    padding: 10px 16px; border-radius: 999px; font-size: 13px;
-    box-shadow: 0 10px 30px rgba(0,0,0,0.45); opacity: 0; pointer-events: none;
-    transition: 180ms ease; z-index: 99;
-  }
-  .toast.show { opacity: 1; }
-  .hidden { display: none !important; }
+:root {
+  color-scheme: light dark;
+  --bg:         light-dark(#f5f6f8, #0d1117);
+  --surface:    light-dark(#ffffff, #161b24);
+  --surface-2:  light-dark(#eef0f3, #1f2531);
+  --hover:      light-dark(#f7f8fa, #1a1f29);
+  --line:       light-dark(#e3e6eb, #283040);
+  --text:       light-dark(#111827, #e8ecf3);
+  --text-2:     light-dark(#4a5363, #a4aec0);
+  --text-3:     light-dark(#697184, #7e889c);
+  --brand:      light-dark(#0b2a8a, #5ec8f6);
+  --brand-ink:  light-dark(#ffffff, #04132f);
+  --brand-soft: light-dark(#e7efff, #142640);
+  --link:       light-dark(#0a58ca, #72cdf6);
+  --danger:     light-dark(#b42318, #ff8a80);
+  --ok:         light-dark(#137333, #7ee2a8);
+  --focus:      light-dark(#1d6fe8, #72cdf6);
+  --shadow:     light-dark(rgb(16 24 40 / 0.06), rgb(0 0 0 / 0));
+  --radius: 16px;
+  --radius-sm: 10px;
+  --tap: 36px;
+  accent-color: var(--brand);
+}
+@media (pointer: coarse) { :root { --tap: 44px; } }
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; -webkit-tap-highlight-color: transparent; }
+button, a, summary, [role="tab"] { touch-action: manipulation; }
+h1, h2 { text-wrap: balance; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+[hidden] { display: none !important; }
+button, input, textarea { font: inherit; color: inherit; }
+a { color: var(--link); }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+}
+svg.i { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+code, .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 0.92em; }
+
+/* ---------- buttons ---------- */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: var(--tap); padding: 0 14px; border-radius: var(--radius-sm);
+  border: 0; background: var(--surface-2); color: var(--text);
+  font-size: 14px; font-weight: 600; text-decoration: none; cursor: pointer;
+  white-space: nowrap; transition: background-color 120ms, opacity 120ms, color 120ms;
+}
+.btn:hover { background: color-mix(in srgb, var(--surface-2), var(--text) 6%); }
+.btn:disabled { opacity: 0.4; cursor: default; }
+.btn.primary { background: var(--brand); color: var(--brand-ink); }
+.btn.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--brand), var(--text) 12%); }
+.btn.primary:disabled { background: var(--surface-2); color: var(--text-3); opacity: 1; }
+.btn.quiet { background: transparent; color: var(--text-2); }
+.btn.quiet:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
+.btn.icon { width: var(--tap); padding: 0; }
+.btn.danger { color: var(--danger); }
+.btn.danger.solid { background: var(--danger); color: light-dark(#fff, #2a0b08); }
+.btn.done, .btn.done:hover { color: var(--ok); }
+.btn.primary.done { background: var(--brand); color: var(--brand-ink); }
+
+/* ---------- layout ---------- */
+.wrap { max-width: 680px; margin: 0 auto; padding: 0 16px calc(48px + env(safe-area-inset-bottom)); }
+.top {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: calc(14px + env(safe-area-inset-top)) 0 14px;
+}
+.brand { display: flex; align-items: center; gap: 10px; margin: 0; font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
+.brand img { width: 30px; height: 30px; display: block; }
+.devices-btn { gap: 8px; padding: 0 12px 0 6px; background: var(--surface); border: 1px solid var(--line); font-weight: 550; color: var(--text-2); }
+.devices-btn:hover { background: var(--hover); color: var(--text); }
+.stack { display: flex; }
+.stack:empty { display: none; }
+.stack span {
+  display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%;
+  background: var(--surface-2); color: var(--text-2); border: 2px solid var(--surface);
+}
+.stack span + span { margin-left: -7px; }
+.stack svg.i { width: 13px; height: 13px; }
+
+.banner {
+  display: flex; align-items: center; gap: 10px; margin: 0 0 12px; padding: 10px 14px;
+  border-radius: var(--radius-sm); font-size: 14px;
+  background: light-dark(#fff4e5, #2b2112); color: light-dark(#8a4b00, #f5c26b);
+}
+
+/* ---------- composer ---------- */
+.composer {
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: 0 1px 2px var(--shadow);
+  transition: border-color 120ms, box-shadow 120ms;
+}
+.composer:focus-within {
+  border-color: color-mix(in srgb, var(--focus), transparent 40%);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus), transparent 86%);
+}
+.composer textarea {
+  display: block; width: 100%; padding: 14px 16px 4px; border: 0; background: transparent; resize: none;
+  font-size: 16px; line-height: 1.5; outline: none;
+  field-sizing: content; height: auto; min-block-size: 2lh; max-block-size: 10lh;
+}
+@supports not (field-sizing: content) { .composer textarea { height: calc(3lh + 18px); } }
+.composer textarea::placeholder { color: var(--text-3); }
+.staged { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 12px 0; }
+.chip { display: flex; align-items: center; gap: 8px; max-width: 100%; padding: 4px; border-radius: 12px; background: var(--surface-2); font-size: 13px; }
+.chip .thumb, .chip .tile { width: 36px; height: 36px; border-radius: 8px; flex: none; }
+.chip .tile { background: var(--surface); }
+.chip .thumb { object-fit: cover; display: block; }
+.chip .meta { min-width: 0; line-height: 1.3; }
+.chip .name { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
+.chip .size { color: var(--text-3); font-size: 12px; }
+.chip .btn.icon { --tap: 30px; border-radius: 8px; }
+.composer-bar { display: flex; align-items: center; gap: 4px; padding: 8px; }
+.composer-bar .hint { margin-left: 2px; color: var(--text-3); font-size: 13px; }
+.composer-bar .grow { flex: 1; }
+@media (pointer: coarse) { .composer-bar .hint { display: none; } }
+.form-error { margin: 8px 4px 0; color: var(--danger); font-size: 14px; }
+
+/* ---------- lists ---------- */
+.section-title { margin: 28px 4px 10px; font-size: 13px; font-weight: 600; color: var(--text-2); }
+.card {
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: 0 1px 2px var(--shadow); overflow: hidden;
+}
+.list { list-style: none; margin: 0; padding: 0; }
+.tile {
+  display: grid; place-items: center; width: 44px; height: 44px; flex: none;
+  border-radius: 10px; background: var(--surface-2); color: var(--text-2);
+  font-size: 11px; font-weight: 700; letter-spacing: 0.02em;
+}
+img.tile { object-fit: cover; }
+
+.from { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--text-3); font-size: 13px; font-variant-numeric: tabular-nums; }
+.from svg.i { width: 15px; height: 15px; }
+.from .who { color: var(--text-2); font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.from > :not(.who) { flex: none; white-space: nowrap; }
+
+/* latest */
+.latest { padding: 16px 16px 12px; }
+.latest .text {
+  margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 16px; line-height: 1.55;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 10; overflow: hidden;
+}
+.latest .text.open { display: block; }
+.latest .link { font-size: 16px; font-weight: 550; overflow-wrap: anywhere; }
+.latest .media { display: block; border-radius: 12px; overflow: hidden; background: var(--surface-2); }
+.latest .media img { display: block; width: 100%; max-height: 380px; object-fit: contain; }
+.latest .file { display: flex; align-items: center; gap: 14px; }
+.latest .file .tile { width: 52px; height: 52px; font-size: 12px; }
+.latest .file .name { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+.latest .file .size { color: var(--text-3); font-size: 13px; }
+.latest footer { display: flex; align-items: center; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+.latest footer .actions { display: flex; gap: 6px; margin-left: auto; }
+.more { margin-top: 6px; padding: 0; border: 0; background: none; color: var(--link); font-size: 14px; font-weight: 550; cursor: pointer; }
+
+/* earlier */
+.day { margin: 0; padding: 12px 16px 4px; font-size: 12px; font-weight: 600; color: var(--text-3); }
+.list + .day { border-top: 1px solid var(--line); }
+.row { display: flex; align-items: center; gap: 12px; padding: 10px 8px 10px 16px; }
+.row + .row, .item + .item { border-top: 1px solid var(--line); }
+.item .row:hover { background: var(--hover); }
+.row .body, .row-main { flex: 1; min-width: 0; }
+.row-main { display: block; padding: 2px 0; border: 0; background: none; text-align: left; cursor: pointer; border-radius: 6px; }
+.line { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.line.name { font-weight: 550; }
+.row .from { margin-top: 2px; }
+.row .actions { display: flex; gap: 2px; flex: none; }
+.item.open .row-main .line { display: block; max-height: 45vh; overflow: auto; white-space: pre-wrap; }
+.row-more { padding: 2px 16px 14px 72px; }
+.row-more img { display: block; max-width: 100%; max-height: 320px; margin: 0 0 12px; border-radius: 10px; }
+.row-more .btns { display: flex; flex-wrap: wrap; gap: 6px; }
+@media (max-width: 480px) { .row-more { padding-left: 16px; } }
+.del { opacity: 0; }
+.latest:hover .del, .latest:focus-within .del { opacity: 1; }
+@media (pointer: coarse) { .del { opacity: 1; } }
+
+/* sending */
+.sending { margin-top: 10px; }
+.sending .row { padding-left: 12px; }
+.bar { height: 4px; margin-top: 6px; border-radius: 2px; background: var(--surface-2); overflow: hidden; }
+.bar span { display: block; height: 100%; width: 0; background: var(--brand); transition: width 150ms linear; }
+.row .err { color: var(--danger); font-size: 13px; margin-top: 2px; }
+.undo { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 8px 8px 16px; color: var(--text-2); font-size: 14px; }
+.latest-undo { margin-bottom: 10px; }
+
+/* empty */
+.empty { padding: 44px 24px; text-align: center; margin-top: 28px; }
+.empty svg.i { width: 36px; height: 36px; color: var(--text-3); stroke-width: 1.4; }
+.empty h2 { margin: 10px 0 6px; font-size: 16px; }
+.empty p { margin: 0 auto; max-width: 36ch; color: var(--text-2); }
+
+/* ---------- sign in ---------- */
+.login { min-height: 100dvh; display: grid; place-items: center; padding: 24px; }
+.login .box { width: 100%; max-width: 360px; text-align: center; }
+.login img { width: 64px; height: 64px; }
+.login h1 { margin: 16px 0 6px; font-size: 22px; letter-spacing: -0.01em; }
+.login p { margin: 0 0 22px; color: var(--text-2); }
+.login form { display: grid; gap: 10px; text-align: left; }
+.login label { font-size: 13px; font-weight: 600; color: var(--text-2); }
+.login .form-error { margin: 0; color: var(--danger); }
+.login .btn { min-height: 44px; }
+.field {
+  width: 100%; min-height: 44px; padding: 10px 12px; border-radius: var(--radius-sm);
+  border: 1px solid var(--line); background: var(--surface); font-size: 16px;
+}
+.field:focus { outline: none; border-color: var(--focus); box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus), transparent 86%); }
+
+/* ---------- devices sheet ---------- */
+dialog { color: var(--text); background: var(--surface); border: 0; padding: 0; }
+dialog:modal { overscroll-behavior: contain; }
+dialog::backdrop { background: rgb(8 12 20 / 0.42); overflow: hidden; overscroll-behavior: contain; }
+.sheet { width: 100%; max-width: 100%; max-height: 90dvh; margin: auto 0 0; border-radius: 18px 18px 0 0; }
+@media (min-width: 760px) {
+  .sheet { width: 420px; height: 100dvh; max-height: 100dvh; margin: 0 0 0 auto; border-radius: 0; border-left: 1px solid var(--line); }
+}
+.sheet[open] { display: flex; flex-direction: column; animation: sheet-up 220ms cubic-bezier(.2, .8, .2, 1); }
+@media (min-width: 760px) { .sheet[open] { animation-name: sheet-in; } }
+@keyframes sheet-up { from { transform: translateY(24px); opacity: 0; } }
+@keyframes sheet-in { from { transform: translateX(24px); opacity: 0; } }
+.sheet-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 12px 4px 20px; }
+.sheet-head h1 { margin: 0; font-size: 18px; }
+.sheet-body { overflow: auto; padding: 0 20px calc(24px + env(safe-area-inset-bottom)); }
+.sheet h2 { margin: 22px 0 8px; font-size: 13px; font-weight: 600; color: var(--text-2); }
+.sheet p { margin: 0 0 10px; color: var(--text-2); font-size: 14px; }
+.peer { display: flex; align-items: center; gap: 12px; padding: 7px 0; }
+.peer .tile { width: 36px; height: 36px; border-radius: 50%; }
+.peer .name { font-weight: 550; }
+.peer .kind { color: var(--text-3); font-size: 13px; }
+.you { margin-left: 8px; padding: 1px 8px; border-radius: 999px; background: var(--brand-soft); color: var(--link); font-size: 12px; font-weight: 600; }
+.seg { display: flex; gap: 4px; padding: 3px; border-radius: 12px; background: var(--surface-2); margin-bottom: 12px; }
+.seg button {
+  flex: 1; min-height: 34px; border: 0; border-radius: 9px; background: transparent; color: var(--text-2);
+  font-size: 14px; font-weight: 600; cursor: pointer;
+}
+.seg button[aria-selected="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px var(--shadow), 0 0 0 1px var(--line); }
+.cmd { margin: 0 0 8px; padding: 12px 14px; border-radius: 12px; background: var(--surface-2); }
+.cmd code { display: block; white-space: pre-wrap; word-break: break-all; font-size: 13px; line-height: 1.5; color: var(--text); }
+.cmd-actions { display: flex; gap: 6px; margin: 0 0 12px; }
+.note { color: var(--text-3); font-size: 13px; }
+.hub-line { margin-top: 26px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--text-3); font-size: 13px; }
+.hub-line .btn { margin: 8px 0 0 -10px; padding: 0 10px; }
+details.more-info { margin-top: 4px; }
+details.more-info summary { cursor: pointer; color: var(--text-2); font-size: 14px; font-weight: 550; padding: 4px 0; }
+details.more-info p { margin-top: 8px; }
+
+/* confirm */
+.alert { width: min(400px, calc(100% - 32px)); border-radius: 18px; padding: 22px 20px 16px; }
+.alert h1 { margin: 0 0 6px; font-size: 18px; }
+.alert p { margin: 0 0 18px; color: var(--text-2); }
+.alert form { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* drop overlay */
+.drop { position: fixed; inset: 0; z-index: 10; display: grid; padding: 16px; background: color-mix(in srgb, var(--bg), transparent 12%); }
+.drop div {
+  display: grid; place-items: center; border-radius: 22px; font-size: 18px; font-weight: 600;
+  border: 2px dashed color-mix(in srgb, var(--brand), transparent 30%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <div class="brand">
-      <img class="logo" src="/icons/icon-192.png" alt="">
-      <div>
-        <h1>TailClip</h1>
-        <div class="sub">Universal Clipboard & File Sync over Tailscale</div>
-      </div>
-    </div>
-    <div class="status"><span id="dot" class="dot off"></span><span id="statusText">Connecting…</span></div>
+
+<!-- Signed out -->
+<main class="login" id="login" hidden>
+  <div class="box">
+    <img src="/icons/icon-192.png" width="64" height="64" alt="">
+    <h1>Connect to your hub</h1>
+    <p>Paste the token from your TailClip hub. Run <code translate="no">tailclip pair</code> on the hub to see it, along with a link that signs a browser in for you.</p>
+    <form id="loginForm">
+      <label for="token">Token</label>
+      <input class="field" id="token" name="token" type="password" autocomplete="off" spellcheck="false" required>
+      <p class="form-error" id="loginError" role="alert" hidden></p>
+      <button class="btn primary" type="submit">Connect</button>
+    </form>
+  </div>
+</main>
+
+<!-- Signed in -->
+<div class="wrap" id="app" hidden>
+  <header class="top">
+    <h1 class="brand" translate="no"><img src="/icons/icon-192.png" width="30" height="30" alt="">TailClip</h1>
+    <button class="btn devices-btn" id="devicesBtn" type="button" aria-haspopup="dialog">
+      <span class="stack" id="stack" aria-hidden="true"></span>
+      <span id="devicesLabel">Devices</span>
+    </button>
   </header>
 
-  <div id="loginView" class="card hidden">
-    <h3 style="margin-top:0">Pair This Device</h3>
-    <p class="sub" style="margin-bottom:12px">Enter your TailClip secret token (or scan the pairing URL from your Linux laptop).</p>
-    <input id="tokenInput" type="password" placeholder="Paste TailClip token">
-    <div style="margin-top:10px"><button class="btn primary" onclick="doLogin()">Sign In</button></div>
-  </div>
-
-  <div id="appView" class="hidden">
-    <div class="tabs">
-      <button id="tabClip" class="tab active" onclick="showTab('clip')">Clipboard & Files</button>
-      <button id="tabSetup" class="tab" onclick="showTab('setup')">Connect Devices</button>
+  <main>
+    <div class="banner" id="offline" role="status" hidden>
+      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5M12 16v.01"/></svg>
+      <span>Can’t reach your hub. Trying again…</span>
     </div>
 
-    <div id="peersBar" class="peers"></div>
-
-    <div id="clipPane">
-      <div class="card">
-        <div class="actions">
-          <button class="btn primary" onclick="sendFromClipboard()">↑ Push Clipboard</button>
-          <button class="btn" onclick="copyLatest()">↓ Copy Latest</button>
-          <label class="btn" style="margin:0">
-            ＋ Send Files / Photos
-            <input id="filePicker" type="file" multiple class="hidden" onchange="uploadFiles(this.files)">
-          </label>
-        </div>
-        <textarea id="quickText" rows="2" placeholder="Type, paste text/images (Ctrl+V / Cmd+V), or drop files below…"></textarea>
-        <div style="display:flex;justify-content:flex-end;margin-top:8px;gap:8px">
-          <button class="btn small primary" onclick="sendTypedText()">Send Text</button>
-        </div>
-        <div id="dropzone" class="dropzone" onclick="document.getElementById('filePicker').click()">
-          Drop files or images here to send them to your Mac, Windows, Linux and Android devices
-        </div>
+    <form class="composer" id="composer">
+      <label for="draft" class="sr-only">Send to your devices</label>
+      <textarea id="draft" rows="2" placeholder="Type or paste to send…" enterkeyhint="send"></textarea>
+      <div class="staged" id="staged" hidden></div>
+      <div class="composer-bar">
+        <button class="btn quiet" type="button" id="attachBtn">
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5l-7.8 7.8a5 5 0 0 1-7.1-7.1l8.2-8.2a3.3 3.3 0 0 1 4.7 4.7l-8.2 8.2a1.7 1.7 0 0 1-2.4-2.4l7.5-7.5"/></svg>
+          Add files
+        </button>
+        <input type="file" id="filePicker" multiple hidden>
+        <span class="hint">or drop them anywhere</span>
+        <span class="grow"></span>
+        <button class="btn primary" type="submit" id="sendBtn" disabled>Send</button>
       </div>
+    </form>
+    <p class="form-error" id="composerError" role="alert" hidden></p>
 
-      <div style="display:flex;justify-content:space-between;align-items:center;margin:14px 2px 8px">
-        <span class="sub" id="histCount">History</span>
-        <button class="btn small danger" onclick="clearAll()">Clear History</button>
-      </div>
-      <div id="historyList"></div>
+    <div class="card sending" id="sending" hidden><ul class="list" id="sendingList" aria-label="Sending"></ul></div>
+
+    <section id="latestSection" aria-labelledby="latestTitle" hidden>
+      <h2 class="section-title" id="latestTitle">Latest</h2>
+      <div id="latestUndo"></div>
+      <article class="card latest" id="latest"></article>
+    </section>
+
+    <section id="earlierSection" aria-labelledby="earlierTitle" hidden>
+      <h2 class="section-title" id="earlierTitle">Earlier</h2>
+      <div class="card earlier" id="earlier"></div>
+    </section>
+
+    <div class="card empty" id="empty" hidden>
+      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="5" width="12" height="16" rx="2"/><path d="M9 5V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v1M9.5 11h5M9.5 15h3"/></svg>
+      <h2>Nothing here yet</h2>
+      <p>Copy text, an image or a file on any of your devices and it shows up here. You can also type or drop something above.</p>
     </div>
-
-    <div id="setupPane" class="hidden">
-      <div class="card">
-        <h3 style="margin-top:0">MacBook (Automatic Text, Images & Finder Files)</h3>
-        <p class="sub">Run once in Terminal on your MacBook. Installs a silent background LaunchAgent synced over Tailscale:</p>
-        <pre id="macCmd" class="cmd"></pre>
-        <button class="btn small" onclick="copyEl('macCmd')">Copy Mac Command</button>
-      </div>
-      <div class="card">
-        <h3 style="margin-top:0">Windows PC (Automatic Text, Images & Explorer Files)</h3>
-        <p class="sub">Run once in PowerShell on your Windows PC. Zero Python/Node required—auto-starts on login:</p>
-        <pre id="winCmd" class="cmd"></pre>
-        <button class="btn small" onclick="copyEl('winCmd')">Copy Windows Command</button>
-      </div>
-      <div class="card">
-        <h3 style="margin-top:0">Android (PWA + Optional Termux Auto-Sync)</h3>
-        <p class="sub">Open this pairing link in Chrome on your Android phone (while Tailscale is connected) and tap <b>Add to Home Screen</b>:</p>
-        <pre id="pairUrl" class="cmd"></pre>
-        <button class="btn small" onclick="copyEl('pairUrl')">Copy Android Pair Link</button>
-        <p class="sub" style="margin-top:12px">Optional automatic background text sync in Termux (requires Termux:API):</p>
-        <pre id="androidCmd" class="cmd"></pre>
-        <button class="btn small" onclick="copyEl('androidCmd')">Copy Termux Command</button>
-      </div>
-    </div>
-  </div>
+  </main>
 </div>
-<div id="toast" class="toast"></div>
+
+<!-- Devices -->
+<dialog class="sheet" id="devices" closedby="any" aria-labelledby="devicesTitle">
+  <div class="sheet-head">
+    <h1 id="devicesTitle">Devices</h1>
+    <form method="dialog"><button class="btn quiet icon" aria-label="Close"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></form>
+  </div>
+  <div class="sheet-body">
+    <h2>Online now</h2>
+    <div id="peerList"></div>
+
+    <h2><label for="myName">This browser’s name</label></h2>
+    <input class="field" id="myName" maxlength="60" autocomplete="off" spellcheck="false" aria-describedby="myNameNote">
+    <p class="note" id="myNameNote" style="margin-top:6px">Your other devices see this next to what you send from here.</p>
+
+    <h2 id="addTitle">Add a device</h2>
+    <div class="seg" role="tablist" aria-labelledby="addTitle">
+      <button role="tab" type="button" id="tab-mac" aria-controls="panel-mac" aria-selected="true">Mac</button>
+      <button role="tab" type="button" id="tab-win" aria-controls="panel-win" aria-selected="false" tabindex="-1">Windows</button>
+      <button role="tab" type="button" id="tab-phone" aria-controls="panel-phone" aria-selected="false" tabindex="-1">Phone</button>
+    </div>
+    <div role="tabpanel" id="panel-mac" aria-labelledby="tab-mac">
+      <p>Open Terminal on the Mac and run this once. It installs a small background agent that starts when you log in.</p>
+      <div class="cmd"><code data-cmd="mac"></code></div>
+    </div>
+    <div role="tabpanel" id="panel-win" aria-labelledby="tab-win" hidden>
+      <p>Open PowerShell on the PC and run this once. The agent starts at every login and connects about a minute later.</p>
+      <div class="cmd"><code data-cmd="win"></code></div>
+    </div>
+    <div role="tabpanel" id="panel-phone" aria-labelledby="tab-phone" hidden>
+      <p>With Tailscale on, open this link on the phone. On Android, choose <b>Add to Home Screen</b> in Chrome’s menu to keep it one tap away.</p>
+      <div class="cmd"><code data-cmd="phone"></code></div>
+    </div>
+    <div class="cmd-actions">
+      <button class="btn" type="button" id="copyCmd"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg><span>Copy</span></button>
+      <button class="btn quiet" type="button" id="revealCmd" aria-pressed="false">Show token</button>
+    </div>
+    <p class="note">This includes your hub’s token. Anyone who has it can read and send clips, so use it only on your own devices.</p>
+    <details class="more-info" id="termuxInfo" hidden>
+      <summary>Background text sync on Android</summary>
+      <p>Install Termux and Termux:API, then run this in Termux. Android only lets it read what you copy while Termux is open.</p>
+      <div class="cmd"><code data-cmd="termux"></code></div>
+      <div class="cmd-actions"><button class="btn" type="button" id="copyTermux"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg><span>Copy</span></button></div>
+    </details>
+
+    <div class="hub-line">
+      <div id="hubLine"></div>
+      <button class="btn quiet danger" type="button" id="clearBtn">Clear history…</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="alert" id="confirmClear" aria-labelledby="clearTitle">
+  <h1 id="clearTitle">Clear history?</h1>
+  <p id="clearText"></p>
+  <form method="dialog">
+    <button class="btn" value="" autofocus>Cancel</button>
+    <button class="btn danger solid" value="clear">Clear history</button>
+  </form>
+</dialog>
+
+<div class="drop" id="drop" hidden><div>Drop to add to your message</div></div>
+<div class="sr-only" aria-live="polite" id="announce"></div>
 
 <script>
-const DEVICE = (/Android/i.test(navigator.userAgent) ? "Android" :
-  /Macintosh/i.test(navigator.userAgent) ? "Mac Web" :
-  /Windows/i.test(navigator.userAgent) ? "Windows Web" : "Linux Web");
-const PLATFORM = /Android/i.test(navigator.userAgent) ? "android" : "web";
+"use strict";
+const $ = (s, r = document) => r.querySelector(s);
 
-let items = [];
-let info = null;
-let es = null;
+// ---------- icons ----------
+const ICON = {
+  copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  download: '<path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19h14"/>',
+  trash: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/>',
+  x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  open: '<path d="M14 5h5v5M19 5l-8 8M17 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1h4"/>',
+  text: '<path d="M6 7h12M6 12h12M6 17h7"/>',
+  laptop: '<rect x="5" y="5" width="14" height="10" rx="1.5"/><path d="M3 19h18"/>',
+  monitor: '<rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M9 20h6M12 16v4"/>',
+  phone: '<rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 18h2"/>',
+  browser: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18"/>',
+  retry: '<path d="M4 12a8 8 0 0 1 14-5.3M20 4v4h-4M20 12a8 8 0 0 1-14 5.3M4 20v-4h4"/>',
+};
+const icon = (name) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICON[name]}</svg>`;
+const PLATFORM = {
+  macos: ["Mac", "laptop"], windows: ["Windows PC", "monitor"], linux: ["Linux", "monitor"],
+  android: ["Android", "phone"], ios: ["iPhone or iPad", "phone"], web: ["Browser", "browser"],
+};
+const platformOf = (p) => PLATFORM[p] || [p || "Device", "browser"];
 
-function toast(msg) {
-  const t = document.getElementById("toast");
-  t.textContent = msg;
-  t.classList.add("show");
-  clearTimeout(t._tid);
-  t._tid = setTimeout(() => t.classList.remove("show"), 2200);
+// ---------- this browser ----------
+const ua = navigator.userAgent;
+const MY_PLATFORM = /Android/i.test(ua) ? "android"
+  : (/iPhone|iPad|iPod/i.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) ? "ios" : "web";
+function defaultName() {
+  if (MY_PLATFORM === "android") return "Android phone";
+  if (MY_PLATFORM === "ios") return /iPad|Macintosh/.test(ua) ? "iPad" : "iPhone";
+  if (/Macintosh/.test(ua)) return "Mac browser";
+  if (/Windows/.test(ua)) return "Windows browser";
+  return "Linux browser";
 }
+let myName = localStorage.getItem("tailclip.name") || defaultName();
+const finePointer = matchMedia("(pointer: fine)").matches;
+const canCopyImage = window.isSecureContext && !!navigator.clipboard?.write && typeof ClipboardItem !== "undefined";
 
+// ---------- state ----------
+const state = { items: [], peers: [], info: null, staged: [], sending: [], loaded: false, cmds: {} };
+let es = null, offlineTimer = null, seq = 0;
+
+// ---------- helpers ----------
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function fmtSize(n) {
-  if (!n) return "0 B";
-  const u = ["B", "KB", "MB", "GB"];
-  let i = 0; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
-  return `${n.toFixed(i ? 1 : 0)} ${u[i]}`;
+  const u = ["B", "KB", "MB", "GB"]; let i = 0; n = n || 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  const num = new Intl.NumberFormat(undefined, { maximumFractionDigits: i && n < 10 ? 1 : 0 }).format(n);
+  return `${num}\u00a0${u[i]}`;
+}
+const startOfDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+const daysAgo = (d) => Math.round((startOfDay(new Date()) - startOfDay(d)) / 864e5);
+const timeOf = (d) => d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+function when(iso) {
+  const d = new Date(iso), s = (Date.now() - d) / 1000;
+  if (s < 45) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  const n = daysAgo(d);
+  if (n === 0) return timeOf(d);
+  if (n === 1) return `yesterday, ${timeOf(d)}`;
+  return `${d.toLocaleDateString([], { month: "short", day: "numeric" })}, ${timeOf(d)}`;
+}
+function dayLabel(iso) {
+  const d = new Date(iso), n = daysAgo(d);
+  if (n === 0) return "Today";
+  if (n === 1) return "Yesterday";
+  return d.toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
+}
+const ext = (name) => { const m = /\.([a-z0-9]{1,5})$/i.exec(name || ""); return m ? m[1].toUpperCase() : "FILE"; };
+const isImage = (it) => it.kind === "image" && /^image\//.test(it.mime || "") && it.mime !== "image/svg+xml";
+const fileUrl = (it, inline) => `/api/files/${encodeURIComponent(it.id)}${inline ? "?inline=1" : ""}`;
+function singleUrl(text) {
+  const t = (text || "").trim();
+  if (!/^https?:\/\/\S+$/i.test(t)) return null;
+  try { return new URL(t); } catch { return null; }
+}
+function announce(msg) { const a = $("#announce"); a.textContent = ""; setTimeout(() => { a.textContent = msg; }, 50); }
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, opts);
+  if (r.status === 401) { showLogin(); throw new Error("signed out"); }
+  return r;
 }
 
-function fmtTime(iso) {
-  try { return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); }
-  catch { return ""; }
-}
-
-function esc(s) {
-  return String(s || "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
-}
-
-function showTab(name) {
-  document.getElementById("clipPane").classList.toggle("hidden", name !== "clip");
-  document.getElementById("setupPane").classList.toggle("hidden", name !== "setup");
-  document.getElementById("tabClip").classList.toggle("active", name === "clip");
-  document.getElementById("tabSetup").classList.toggle("active", name === "setup");
-}
-
-async function doLogin() {
-  const token = document.getElementById("tokenInput").value.trim();
-  const r = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token }) });
-  if (r.ok) { location.reload(); } else { toast("Invalid token"); }
-}
-
-function renderPeers(peers) {
-  const bar = document.getElementById("peersBar");
-  if (!peers || !peers.length) { bar.innerHTML = ""; return; }
-  bar.innerHTML = peers.map(p => `<span class="pill"><span class="dot"></span>${esc(p.device)} · ${esc(p.platform)}</span>`).join("");
-}
-
-function renderHistory() {
-  const el = document.getElementById("historyList");
-  document.getElementById("histCount").textContent = `Recent Items (${items.length})`;
-  if (!items.length) {
-    el.innerHTML = `<div class="card sub" style="text-align:center">Nothing synced yet — copy text, a screenshot, or a file on any device.</div>`;
-    return;
+// ---------- copying ----------
+async function copyText(text) {
+  if (window.isSecureContext && navigator.clipboard?.writeText) {
+    try { await navigator.clipboard.writeText(text); return true; } catch {}
   }
-  el.innerHTML = items.map(it => {
-    let body = "";
-    if (it.kind === "text") {
-      body = `<div class="text-body">${esc(it.text)}</div>`;
-    } else if (it.kind === "image") {
-      body = `<img class="thumb" src="/api/files/${encodeURIComponent(it.id)}?inline=1" alt="${esc(it.filename)}">
-              <div class="sub">${esc(it.filename)} · ${fmtSize(it.size)}</div>`;
-    } else {
-      body = `<div class="file-row"><div><b>${esc(it.filename)}</b><div class="sub">${fmtSize(it.size)} · ${esc(it.mime)}</div></div>
-              <a class="btn small primary" href="/api/files/${encodeURIComponent(it.id)}">Download</a></div>`;
-    }
-    const copyBtn = it.kind === "text"
-      ? `<button class="btn small primary" onclick="copyTextItem('${it.id}')">Copy Text</button>`
-      : `<a class="btn small" href="/api/files/${encodeURIComponent(it.id)}">Save File</a>`;
-    return `<div class="item">
-      <div class="item-head">
-        <span><span class="badge">${esc(it.kind)}</span> &nbsp;${esc(it.device)} (${esc(it.platform)})</span>
-        <span>${fmtTime(it.created_at)}</span>
-      </div>
-      ${body}
-      <div class="item-btns">
-        ${copyBtn}
-        <button class="btn small danger" onclick="delItem('${it.id}')">Delete</button>
-      </div>
-    </div>`;
+  // The hub is plain HTTP inside the tailnet, where the async clipboard API is off; execCommand still works.
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+  document.body.append(ta); ta.select();
+  let ok = false; try { ok = document.execCommand("copy"); } catch {}
+  ta.remove(); return ok;
+}
+async function copyImage(it) {
+  const blob = await (await fetch(fileUrl(it, true))).blob();
+  await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
+}
+function flashDone(btn, label = "Copied") {
+  if (btn.dataset.busy) return;
+  btn.dataset.busy = "1";
+  const html = btn.innerHTML;
+  btn.classList.add("done");
+  btn.innerHTML = icon("check") + (btn.classList.contains("icon") ? "" : `<span>${label}</span>`);
+  announce(label);
+  setTimeout(() => { btn.classList.remove("done"); btn.innerHTML = html; delete btn.dataset.busy; }, 1600);
+}
+
+// ---------- rendering ----------
+function fromLine(it, { size: withSize = true } = {}) {
+  const [, ic] = platformOf(it.platform);
+  const who = it.device === myName ? "This browser" : it.device;
+  const size = withSize && it.kind !== "text" ? `<span aria-hidden="true">·</span><span>${fmtSize(it.size)}</span>` : "";
+  return `<span class="from">${icon(ic)}<span class="who">${esc(who)}</span>${size}<span aria-hidden="true">·</span><time datetime="${esc(it.created_at)}">${esc(when(it.created_at))}</time></span>`;
+}
+// The labelled actions for one clip, most useful last (it sits nearest the thumb and the eye).
+function actionButtons(it, { primaryLast = true } = {}) {
+  const id = esc(it.id), out = [];
+  if (it.kind === "text") {
+    const url = singleUrl(it.text);
+    if (url) out.push(`<a class="btn" href="${esc(url.href)}" target="_blank" rel="noopener noreferrer">${icon("open")}<span>Open</span></a>`);
+    out.push(`<button class="btn primary" type="button" data-act="copy" data-id="${id}">${icon("copy")}<span>Copy</span></button>`);
+  } else {
+    const copyable = canCopyImage && it.mime === "image/png"; // browsers only put PNG on the clipboard
+    out.push(`<a class="btn${copyable ? "" : " primary"}" href="${fileUrl(it)}" download="${esc(it.filename || "")}">${icon("download")}<span>${isImage(it) ? "Save" : "Download"}</span></a>`);
+    if (copyable) out.push(`<button class="btn primary" type="button" data-act="copy-image" data-id="${id}">${icon("copy")}<span>Copy</span></button>`);
+  }
+  return primaryLast ? out : out.reverse();
+}
+const delButton = (it, labelled) => labelled
+  ? `<button class="btn quiet danger" type="button" data-act="delete" data-id="${esc(it.id)}">${icon("trash")}<span>Delete</span></button>`
+  : `<button class="btn icon quiet del" type="button" data-act="delete" data-id="${esc(it.id)}" aria-label="Delete from history">${icon("trash")}</button>`;
+// The single icon button a collapsed row shows: copy text, or save the file.
+function quickAction(it) {
+  if (it.kind === "text") return `<button class="btn icon quiet" type="button" data-act="copy" data-id="${esc(it.id)}" aria-label="Copy text">${icon("copy")}</button>`;
+  return `<a class="btn icon quiet" href="${fileUrl(it)}" download="${esc(it.filename || "")}" aria-label="${isImage(it) ? "Save" : "Download"} ${esc(it.filename || "file")}">${icon("download")}</a>`;
+}
+
+function renderLatest(it) {
+  const el = $("#latest");
+  let body;
+  if (it.kind === "text") {
+    const url = singleUrl(it.text);
+    body = url
+      ? `<a class="link" href="${esc(url.href)}" target="_blank" rel="noopener noreferrer">${esc(it.text.trim())}</a>`
+      : `<p class="text" id="latestText">${esc(it.text)}</p><button class="more" type="button" data-act="expand" hidden>Show all</button>`;
+  } else if (isImage(it)) {
+    body = `<a class="media" href="${fileUrl(it, true)}" target="_blank" rel="noopener" aria-label="Open ${esc(it.filename || "image")} full size"><img src="${fileUrl(it, true)}" alt="${esc(it.filename || "Image")}" decoding="async"></a>`;
+  } else {
+    body = `<div class="file"><span class="tile" aria-hidden="true">${esc(ext(it.filename))}</span><div><div class="name">${esc(it.filename || "File")}</div><div class="size">${fmtSize(it.size)}</div></div></div>`;
+  }
+  el.dataset.id = it.id;
+  el.innerHTML = `${body}<footer>${fromLine(it, { size: false })}<div class="actions">${delButton(it, false)}${actionButtons(it).join("")}</div></footer>`;
+  const t = $("#latestText");
+  if (t) requestAnimationFrame(() => { el.querySelector(".more").hidden = t.scrollHeight <= t.clientHeight + 2; });
+}
+
+const expanded = new Set();
+const deleting = new Map(); // id -> timer; shown as "Deleted · Undo" until the timer fires
+const UNDO_MS = 5000;
+function undoHtml(it) {
+  return `<div class="undo" role="status"><span>Deleted ${it.kind === "text" ? "text" : esc(it.filename || it.kind)}</span><button class="btn quiet" type="button" data-act="undo" data-id="${esc(it.id)}">Undo</button></div>`;
+}
+async function commitDelete(id) {
+  deleting.delete(id);
+  const before = state.items;
+  state.items = state.items.filter((x) => x.id !== id); renderItems();
+  try { const r = await api(`/api/items/${encodeURIComponent(id)}`, { method: "DELETE" }); if (!r.ok && r.status !== 404) throw new Error(); }
+  catch (err) { if (err.message !== "signed out") { state.items = before; renderItems(); announce("Couldn’t delete. Check that the hub is reachable."); } }
+}
+// Leaving the page during the undo window still deletes what was deleted.
+addEventListener("pagehide", () => {
+  for (const [id, t] of deleting) { clearTimeout(t); fetch(`/api/items/${encodeURIComponent(id)}`, { method: "DELETE", keepalive: true }); }
+  deleting.clear();
+});
+function rowHtml(it) {
+  const open = expanded.has(it.id), id = esc(it.id);
+  let lead, line, more = "";
+  if (it.kind === "text") {
+    lead = `<span class="tile" aria-hidden="true">${icon("text")}</span>`;
+    line = `<span class="line">${esc(open ? it.text : it.preview || it.text)}</span>`;
+  } else if (isImage(it)) {
+    lead = `<img class="tile" src="${fileUrl(it, true)}" width="44" height="44" alt="" loading="lazy" decoding="async">`;
+    line = `<span class="line name">${esc(it.filename || "Image")}</span>`;
+    if (open) more = `<a href="${fileUrl(it, true)}" target="_blank" rel="noopener" aria-label="Open ${esc(it.filename || "image")} full size"><img src="${fileUrl(it, true)}" alt="${esc(it.filename || "Image")}"></a>`;
+  } else {
+    lead = `<span class="tile" aria-hidden="true">${esc(ext(it.filename))}</span>`;
+    line = `<span class="line name">${esc(it.filename || "File")}</span>`;
+  }
+  const panel = open ? `<div class="row-more" id="more-${id}">${more}<div class="btns">${actionButtons(it, { primaryLast: false }).join("")}${delButton(it, true)}</div></div>` : "";
+  return `<li class="item${open ? " open" : ""}"><div class="row">${lead}<button class="row-main" type="button" data-act="toggle" data-id="${id}" aria-expanded="${open}"${open ? ` aria-controls="more-${id}"` : ""}>${line}${fromLine(it)}</button><div class="actions">${open ? "" : quickAction(it)}</div></div>${panel}</li>`;
+}
+
+function renderItems() {
+  const li = state.items.findIndex((x) => !deleting.has(x.id));
+  const latest = li >= 0 ? state.items[li] : null;
+  const above = state.items.slice(0, li >= 0 ? li : state.items.length); // deleted while they were the latest
+  const rest = li >= 0 ? state.items.slice(li + 1) : [];
+  $("#latestUndo").innerHTML = above.map((it) => `<div class="card latest-undo">${undoHtml(it)}</div>`).join("");
+  $("#latestSection").hidden = !latest && above.length === 0;
+  $("#latest").hidden = !latest;
+  $("#earlierSection").hidden = rest.length === 0;
+  $("#empty").hidden = !!latest || above.length > 0 || !state.loaded;
+  // Re-render the latest card only when it changes, so an open "Show all" or a loaded image stays put.
+  if (latest && $("#latest").dataset.id !== latest.id) renderLatest(latest);
+  let html = "", day = null;
+  for (const it of rest) {
+    const d = dayLabel(it.created_at);
+    if (d !== day) { html += `${day ? "</ul>" : ""}<h3 class="day">${esc(d)}</h3><ul class="list">`; day = d; }
+    html += deleting.has(it.id) ? `<li class="item">${undoHtml(it)}</li>` : rowHtml(it);
+  }
+  $("#earlier").innerHTML = day ? html + "</ul>" : "";
+}
+function refreshTimes() {
+  for (const t of document.querySelectorAll("time[datetime]")) t.textContent = when(t.getAttribute("datetime"));
+}
+
+function renderPeers() {
+  const peers = state.peers, n = peers.length;
+  $("#devicesLabel").textContent = n === 1 ? "1 device" : `${n} devices`;
+  $("#devicesBtn").setAttribute("aria-label", `${n === 1 ? "1 device" : `${n} devices`} online. Show devices`);
+  $("#stack").innerHTML = peers.slice(0, 3).map((p) => `<span>${icon(platformOf(p.platform)[1])}</span>`).join("");
+  const isMe = (p) => p.device === myName && p.platform === MY_PLATFORM;
+  const ordered = [...peers.filter(isMe), ...peers.filter((p) => !isMe(p))];
+  $("#peerList").innerHTML = n ? ordered.map((p) => {
+    const [kind, ic] = platformOf(p.platform);
+    const mine = p.device === myName && p.platform === MY_PLATFORM;
+    return `<div class="peer"><span class="tile" aria-hidden="true">${icon(ic)}</span><div><div class="name">${esc(p.device)}${mine ? '<span class="you">This browser</span>' : ""}</div><div class="kind">${esc(kind)}</div></div></div>`;
+  }).join("") : `<p>No devices are connected right now.</p>`;
+}
+
+function renderStaged() {
+  const box = $("#staged");
+  box.hidden = state.staged.length === 0;
+  box.innerHTML = state.staged.map((s) => `
+    <div class="chip">
+      ${s.preview ? `<img class="thumb" src="${s.preview}" width="36" height="36" alt="">` : `<span class="tile" aria-hidden="true">${esc(ext(s.file.name))}</span>`}
+      <div class="meta"><div class="name">${esc(s.file.name)}</div><div class="size">${fmtSize(s.file.size)}</div></div>
+      <button class="btn quiet icon" type="button" data-act="unstage" data-key="${s.key}" aria-label="Remove ${esc(s.file.name)}">${icon("x")}</button>
+    </div>`).join("");
+  updateSend();
+}
+
+function renderSending() {
+  $("#sending").hidden = state.sending.length === 0;
+  $("#sendingList").innerHTML = state.sending.map((s) => {
+    const pct = s.file.size ? Math.min(100, Math.round((s.loaded / s.file.size) * 100)) : 0;
+    const status = s.error
+      ? `<div class="err">${esc(s.error)}</div>`
+      : `<div class="from">Sending · ${pct}% of ${fmtSize(s.file.size)}</div><div class="bar" role="progressbar" aria-label="Sending ${esc(s.file.name)}" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span style="width:${pct}%"></span></div>`;
+    const btns = s.error
+      ? `<button class="btn icon quiet" type="button" data-act="retry" data-key="${s.key}" aria-label="Try sending ${esc(s.file.name)} again">${icon("retry")}</button><button class="btn icon quiet" type="button" data-act="dismiss" data-key="${s.key}" aria-label="Dismiss">${icon("x")}</button>`
+      : `<button class="btn icon quiet" type="button" data-act="cancel" data-key="${s.key}" aria-label="Stop sending ${esc(s.file.name)}">${icon("x")}</button>`;
+    return `<li class="row"><span class="tile" aria-hidden="true">${esc(ext(s.file.name))}</span><div class="body"><span class="line name">${esc(s.file.name)}</span>${status}</div><div class="actions">${btns}</div></li>`;
   }).join("");
 }
 
-async function copyTextItem(id) {
-  const it = items.find(x => x.id === id);
-  if (!it) return;
-  try {
-    await navigator.clipboard.writeText(it.text);
-    toast("Copied to clipboard!");
-  } catch {
-    const ta = document.createElement("textarea");
-    ta.value = it.text; document.body.appendChild(ta); ta.select();
-    document.execCommand("copy"); ta.remove();
-    toast("Copied to clipboard!");
+function renderSetup() {
+  const info = state.info; if (!info) return;
+  const url = info.url, token = new URL(info.pair_url).searchParams.get("token") || "";
+  const shown = $("#revealCmd").getAttribute("aria-pressed") === "true" ? token : "•".repeat(10);
+  state.cmds = {
+    mac: `curl -fsSL "${url}/install/macos.sh?token=${token}" | bash`,
+    win: `irm "${url}/install/windows.ps1?token=${token}" | iex`,
+    phone: info.pair_url,
+    termux: `curl -fsSL "${url}/install/android-termux.sh?token=${token}" | bash`,
+  };
+  for (const code of document.querySelectorAll("[data-cmd]")) {
+    code.textContent = token ? state.cmds[code.dataset.cmd].split(encodeURIComponent(token)).join(shown).split(token).join(shown) : state.cmds[code.dataset.cmd];
   }
+  $("#hubLine").textContent = `Hub: ${info.hostname} · ${url.replace(/^https?:\/\//, "")}`;
 }
 
-async function copyLatest() {
-  if (!items.length) return toast("Clipboard history is empty");
-  const top = items[0];
-  if (top.kind === "text") return copyTextItem(top.id);
-  window.location.href = `/api/files/${encodeURIComponent(top.id)}`;
+// ---------- data ----------
+async function loadHistory() {
+  const d = await (await api("/api/history")).json();
+  state.items = d.items || [];
+  if (d.peers) state.peers = d.peers;
+  state.loaded = true;
+  $("#latest").dataset.id = "";
+  renderItems(); renderPeers();
 }
 
-async function sendText(text) {
-  if (!text) return;
-  const r = await fetch("/api/clip", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-TailClip-Device": DEVICE, "X-TailClip-Platform": PLATFORM },
-    body: JSON.stringify({ text, device: DEVICE, platform: PLATFORM }),
+function setOnline(ok) {
+  clearTimeout(offlineTimer);
+  if (ok) { $("#offline").hidden = true; return; }
+  // A short blip (hub restart, network change) reconnects by itself; only say something if it lasts.
+  offlineTimer = setTimeout(() => {
+    $("#offline").hidden = false;
+    api("/api/info").catch(() => {}); // notices an expired sign-in
+  }, 4000);
+}
+
+function connect() {
+  if (es) es.close();
+  es = new EventSource(`/api/events?device=${encodeURIComponent(myName)}&platform=${MY_PLATFORM}`);
+  es.onopen = () => setOnline(true);
+  es.onerror = () => setOnline(false);
+  // Sent on every (re)connect: reload so nothing that happened while away stays missing.
+  es.addEventListener("hello", () => { setOnline(true); loadHistory().catch(() => {}); });
+  es.addEventListener("peers", (e) => { state.peers = JSON.parse(e.data); renderPeers(); });
+  es.addEventListener("clip", (e) => {
+    const it = JSON.parse(e.data);
+    state.items = [it, ...state.items.filter((x) => x.id !== it.id)].slice(0, 50);
+    renderItems();
+    if (it.device !== myName) announce(`New ${it.kind} from ${it.device}`);
   });
-  if (r.ok) toast("Synced across all devices!");
+  es.addEventListener("delete", (e) => { const { id } = JSON.parse(e.data); clearTimeout(deleting.get(id)); deleting.delete(id); state.items = state.items.filter((x) => x.id !== id); renderItems(); });
+  es.addEventListener("clear", () => { state.items = []; renderItems(); });
 }
 
-async function sendTypedText() {
-  const el = document.getElementById("quickText");
-  const text = el.value;
-  if (!text.trim()) return;
-  await sendText(text);
-  el.value = "";
+// ---------- sending ----------
+function updateSend() { $("#sendBtn").disabled = !$("#draft").value.trim() && state.staged.length === 0; }
+function showComposerError(msg) { const el = $("#composerError"); el.textContent = msg; el.hidden = !msg; }
+function stage(files) {
+  const limitMb = state.info?.max_upload_mb || 250, max = limitMb * 1024 * 1024;
+  const tooBig = [];
+  for (const file of files) {
+    if (file.size > max) { tooBig.push(file.name); continue; }
+    if (!file.size) continue;
+    state.staged.push({ key: ++seq, file, preview: /^image\//.test(file.type) ? URL.createObjectURL(file) : null });
+  }
+  showComposerError(tooBig.length ? `${tooBig.join(", ")} ${tooBig.length > 1 ? "are" : "is"} larger than the hub accepts (${limitMb}\u00a0MB).` : "");
+  renderStaged();
+  if (finePointer) $("#draft").focus();
+}
+function unstage(key) {
+  const i = state.staged.findIndex((s) => s.key === key);
+  if (i >= 0) { const [s] = state.staged.splice(i, 1); if (s.preview) URL.revokeObjectURL(s.preview); }
+  renderStaged();
 }
 
-async function sendFromClipboard() {
-  try {
-    if (navigator.clipboard.read) {
-      const clipItems = await navigator.clipboard.read();
-      for (const ci of clipItems) {
-        const imgType = ci.types.find(t => t.startsWith("image/"));
-        if (imgType) {
-          const blob = await ci.getType(imgType);
-          const ext = imgType.split("/")[1] || "png";
-          await uploadBlob(blob, `clipboard.${ext}`, imgType, "image");
-          return;
-        }
+function upload(entry) {
+  return new Promise((done) => {
+  entry.loaded = 0; entry.error = null;
+  const xhr = new XMLHttpRequest();
+  entry.xhr = xhr;
+  xhr.open("POST", "/api/clip");
+  xhr.setRequestHeader("Content-Type", entry.file.type || "application/octet-stream");
+  xhr.setRequestHeader("X-TailClip-Filename", encodeURIComponent(entry.file.name || "file"));
+  xhr.setRequestHeader("X-TailClip-Kind", /^image\//.test(entry.file.type) ? "image" : "file");
+  xhr.setRequestHeader("X-TailClip-Device", myName);
+  xhr.setRequestHeader("X-TailClip-Platform", MY_PLATFORM);
+  let last = 0;
+  xhr.upload.onprogress = (e) => {
+    entry.loaded = e.loaded;
+    if (e.timeStamp - last > 100 || e.loaded === e.total) { last = e.timeStamp; renderSending(); }
+  };
+  xhr.onload = () => {
+    if (xhr.status >= 200 && xhr.status < 300) {
+      state.sending = state.sending.filter((s) => s !== entry);
+      announce(`Sent ${entry.file.name}`);
+    } else if (xhr.status === 401) {
+      showLogin();
+    } else {
+      entry.error = xhr.status === 413 ? `Larger than the hub accepts (${state.info?.max_upload_mb || 250}\u00a0MB)` : `Couldn’t send (error ${xhr.status}). Try again.`;
+    }
+    renderSending(); done();
+  };
+  xhr.onerror = () => { entry.error = "Couldn’t reach the hub. Check Tailscale, then try again."; renderSending(); done(); };
+  xhr.onabort = () => { state.sending = state.sending.filter((s) => s !== entry); renderSending(); done(); };
+  xhr.send(entry.file);
+  renderSending();
+  });
+}
+
+async function send() {
+  const text = $("#draft").value;
+  const files = state.staged.splice(0);
+  showComposerError("");
+  $("#draft").value = "";
+  const uploads = files.map((s) => {
+    if (s.preview) URL.revokeObjectURL(s.preview);
+    const entry = { key: s.key, file: s.file };
+    state.sending.push(entry);
+    return upload(entry);
+  });
+  renderStaged();
+  // The text goes after the files have arrived, so it ends up as the newest clip on every clipboard.
+  await Promise.all(uploads);
+  if (text.trim()) {
+    try {
+      const r = await api("/api/clip", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, device: myName, platform: MY_PLATFORM }),
+      });
+      if (!r.ok) throw new Error(String(r.status));
+      announce("Sent");
+    } catch (e) {
+      if (e.message !== "signed out") {
+        const d = $("#draft"); if (!d.value) d.value = text; // give the text back so nothing is lost
+        showComposerError("Couldn’t send. Check that the hub is reachable, then try again.");
       }
     }
-    const text = await navigator.clipboard.readText();
-    if (text) await sendText(text);
-    else toast("Clipboard is empty");
-  } catch {
-    toast("Tap the text box and paste (Ctrl+V / Cmd+V)");
-    document.getElementById("quickText").focus();
   }
+  updateSend();
 }
 
-async function uploadBlob(blob, filename, mime, kind) {
-  toast(`Uploading ${filename}…`);
-  const r = await fetch("/api/clip", {
-    method: "POST",
-    headers: {
-      "Content-Type": mime || "application/octet-stream",
-      "X-TailClip-Filename": encodeURIComponent(filename),
-      "X-TailClip-Kind": kind || (mime && mime.startsWith("image/") ? "image" : "file"),
-      "X-TailClip-Device": DEVICE,
-      "X-TailClip-Platform": PLATFORM,
-    },
-    body: blob,
-  });
-  if (r.ok) toast(`Synced ${filename}!`);
-  else toast("Upload failed");
-}
-
-async function uploadFiles(fileList) {
-  for (const f of Array.from(fileList || [])) {
-    await uploadBlob(f, f.name, f.type || "application/octet-stream", f.type.startsWith("image/") ? "image" : "file");
-  }
-  document.getElementById("filePicker").value = "";
-}
-
-async function delItem(id) {
-  await fetch(`/api/items/${encodeURIComponent(id)}`, { method: "DELETE" });
-}
-
-async function clearAll() {
-  if (!confirm("Clear synced clipboard history?")) return;
-  await fetch("/api/clear", { method: "POST" });
-}
-
-function copyEl(id) {
-  navigator.clipboard.writeText(document.getElementById(id).textContent).then(() => toast("Copied command!"));
-}
-
-// Direct Ctrl+V / Cmd+V image or file paste anywhere on the page
-window.addEventListener("paste", async (e) => {
-  const files = e.clipboardData && e.clipboardData.files;
-  if (files && files.length) {
+// ---------- events ----------
+$("#composer").addEventListener("submit", (e) => { e.preventDefault(); if (!$("#sendBtn").disabled) send(); });
+$("#draft").addEventListener("input", updateSend);
+$("#draft").addEventListener("keydown", (e) => {
+  // With a keyboard, Enter sends and Shift+Enter adds a line. On touch screens Enter adds a line.
+  if (e.key === "Enter" && !e.shiftKey && finePointer) {
     e.preventDefault();
-    await uploadFiles(files);
+    if (e.isComposing || e.keyCode === 229) return;
+    $("#composer").requestSubmit();
+  }
+});
+$("#attachBtn").addEventListener("click", () => $("#filePicker").click());
+$("#filePicker").addEventListener("change", (e) => { stage([...e.target.files]); e.target.value = ""; });
+
+window.addEventListener("paste", (e) => {
+  if ($("#app").hidden || document.querySelector("dialog[open]")) return;
+  const files = [...(e.clipboardData?.files || [])];
+  if (files.length) { e.preventDefault(); stage(files); return; }
+  if (e.target !== $("#draft") && !(e.target instanceof HTMLInputElement)) {
+    const text = e.clipboardData?.getData("text/plain");
+    if (text) { e.preventDefault(); const d = $("#draft"); d.value += text; d.focus(); updateSend(); }
   }
 });
 
-const dz = document.getElementById("dropzone");
-dz.addEventListener("dragover", e => { e.preventDefault(); dz.classList.add("over"); });
-dz.addEventListener("dragleave", () => dz.classList.remove("over"));
-dz.addEventListener("drop", async e => { e.preventDefault(); dz.classList.remove("over"); await uploadFiles(e.dataTransfer.files); });
+// Full-window drop target, shown only while files are dragged over the page.
+let dragDepth = 0;
+const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+window.addEventListener("dragenter", (e) => { if (!hasFiles(e) || $("#app").hidden) return; e.preventDefault(); dragDepth++; $("#drop").hidden = false; });
+window.addEventListener("dragover", (e) => { if (hasFiles(e)) e.preventDefault(); });
+window.addEventListener("dragleave", () => { if (dragDepth && --dragDepth === 0) $("#drop").hidden = true; });
+window.addEventListener("drop", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault(); dragDepth = 0; $("#drop").hidden = true;
+  stage([...e.dataTransfer.files]);
+});
 
-function connectSSE() {
-  if (es) es.close();
-  es = new EventSource(`/api/events?device=${encodeURIComponent(DEVICE)}&platform=${encodeURIComponent(PLATFORM)}`);
-  es.onopen = () => {
-    document.getElementById("dot").classList.remove("off");
-    document.getElementById("statusText").textContent = "Live on Tailscale";
-  };
-  es.onerror = () => {
-    document.getElementById("dot").classList.add("off");
-    document.getElementById("statusText").textContent = "Reconnecting…";
-  };
-  es.addEventListener("hello", e => { const d = JSON.parse(e.data); renderPeers(d.peers); });
-  es.addEventListener("peers", e => renderPeers(JSON.parse(e.data)));
-  es.addEventListener("clip", e => {
-    const it = JSON.parse(e.data);
-    items = [it, ...items.filter(x => x.id !== it.id)].slice(0, 30);
-    renderHistory();
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-act]"); if (!b) return;
+  const act = b.dataset.act, id = b.dataset.id, key = Number(b.dataset.key);
+  const it = id && state.items.find((x) => x.id === id);
+  if (act === "copy" && it) { if (await copyText(it.text)) flashDone(b); else announce("Couldn’t copy"); }
+  else if (act === "copy-image" && it) {
+    try { await copyImage(it); flashDone(b); } catch { announce("Couldn’t copy the image. Use Save instead."); }
+  }
+  else if (act === "toggle") {
+    if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
+    renderItems();
+    document.querySelector(`[data-act="toggle"][data-id="${CSS.escape(id)}"]`)?.focus();
+  }
+  else if (act === "expand") { const t = $("#latestText"); const open = t.classList.toggle("open"); b.textContent = open ? "Show less" : "Show all"; }
+  else if (act === "delete" && it) {
+    expanded.delete(id);
+    deleting.set(id, setTimeout(() => commitDelete(id), UNDO_MS));
+    renderItems();
+    document.querySelector(`[data-act="undo"][data-id="${CSS.escape(id)}"]`)?.focus();
+  }
+  else if (act === "undo" && it) {
+    clearTimeout(deleting.get(id)); deleting.delete(id);
+    $("#latest").dataset.id = ""; renderItems(); announce("Restored");
+  }
+  else if (act === "unstage") unstage(key);
+  else if (act === "cancel") state.sending.find((s) => s.key === key)?.xhr.abort();
+  else if (act === "retry") { const s = state.sending.find((x) => x.key === key); if (s) upload(s); }
+  else if (act === "dismiss") { state.sending = state.sending.filter((s) => s.key !== key); renderSending(); }
+});
+
+// Devices sheet
+const devices = $("#devices");
+$("#devicesBtn").addEventListener("click", () => { renderPeers(); renderSetup(); $("#myName").value = myName; devices.showModal(); });
+$("#myName").addEventListener("change", (e) => {
+  const v = e.target.value.trim().slice(0, 60);
+  if (!v) { e.target.value = myName; return; }
+  myName = v; localStorage.setItem("tailclip.name", v);
+  $("#latest").dataset.id = "";
+  connect(); renderItems();
+});
+const tabs = [...document.querySelectorAll('.seg [role="tab"]')];
+function selectTab(tab) {
+  for (const t of tabs) {
+    const on = t === tab;
+    t.setAttribute("aria-selected", String(on)); t.tabIndex = on ? 0 : -1;
+    $("#" + t.getAttribute("aria-controls")).hidden = !on;
+  }
+  $("#termuxInfo").hidden = tab.id !== "tab-phone";
+}
+for (const t of tabs) {
+  t.addEventListener("click", () => selectTab(t));
+  t.addEventListener("keydown", (e) => {
+    const i = tabs.indexOf(t);
+    const n = e.key === "ArrowRight" ? tabs[(i + 1) % tabs.length] : e.key === "ArrowLeft" ? tabs[(i + tabs.length - 1) % tabs.length] : null;
+    if (n) { e.preventDefault(); selectTab(n); n.focus(); }
   });
-  es.addEventListener("delete", e => {
-    const d = JSON.parse(e.data);
-    items = items.filter(x => x.id !== d.id);
-    renderHistory();
-  });
-  es.addEventListener("clear", () => { items = []; renderHistory(); });
+}
+$("#revealCmd").addEventListener("click", (e) => {
+  const on = e.currentTarget.getAttribute("aria-pressed") !== "true";
+  e.currentTarget.setAttribute("aria-pressed", String(on));
+  e.currentTarget.textContent = on ? "Hide token" : "Show token";
+  renderSetup();
+});
+$("#copyCmd").addEventListener("click", async (e) => {
+  const tab = tabs.find((t) => t.getAttribute("aria-selected") === "true");
+  const which = { "tab-mac": "mac", "tab-win": "win", "tab-phone": "phone" }[tab.id];
+  if (await copyText(state.cmds[which])) flashDone(e.currentTarget);
+});
+$("#copyTermux").addEventListener("click", async (e) => { if (await copyText(state.cmds.termux)) flashDone(e.currentTarget); });
+$("#clearBtn").addEventListener("click", () => {
+  const n = state.items.length;
+  $("#clearText").textContent = n
+    ? `This deletes ${n === 1 ? "the 1 clip" : `all ${n} clips`} and their files from the hub. Whatever is on your devices’ clipboards stays there.`
+    : "The history is already empty.";
+  $("#confirmClear").showModal();
+});
+$("#confirmClear").addEventListener("close", async (e) => {
+  const d = e.currentTarget, v = d.returnValue; d.returnValue = "";
+  if (v === "clear") { try { await api("/api/clear", { method: "POST" }); devices.close(); announce("History cleared"); } catch {} }
+});
+// Light dismiss for browsers without <dialog closedby>.
+if (!("closedBy" in HTMLDialogElement.prototype)) {
+  const outside = (e, d) => { const r = d.getBoundingClientRect(); return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom; };
+  for (const d of document.querySelectorAll('dialog[closedby="any"]')) {
+    let down = false;
+    d.addEventListener("pointerdown", (e) => { down = outside(e, d); });
+    d.addEventListener("pointerup", (e) => { if (down && outside(e, d)) d.close(); });
+  }
 }
 
+// Sign in
+function showLogin() {
+  if (es) { es.close(); es = null; }
+  for (const d of document.querySelectorAll("dialog[open]")) d.close();
+  $("#app").hidden = true; $("#login").hidden = false;
+  if (finePointer) $("#token").focus();
+}
+$("#loginForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const er = $("#loginError");
+  try {
+    const r = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: $("#token").value.trim() }) });
+    if (r.ok) { location.reload(); return; }
+    er.textContent = "That token didn’t work. Check it on the hub with tailclip pair.";
+  } catch { er.textContent = "Couldn’t reach the hub. Check that Tailscale is connected."; }
+  er.hidden = false;
+});
+
+// ---------- start ----------
 async function boot() {
   const r = await fetch("/api/info");
-  if (r.status === 401) {
-    document.getElementById("loginView").classList.remove("hidden");
-    return;
-  }
-  info = await r.json();
-  document.getElementById("appView").classList.remove("hidden");
-  const token = new URL(info.pair_url).searchParams.get("token");
-  document.getElementById("pairUrl").textContent = info.pair_url;
-  document.getElementById("macCmd").textContent = `curl -fsSL "${info.url}/install/macos.sh?token=${token}" | bash`;
-  document.getElementById("winCmd").textContent = `irm "${info.url}/install/windows.ps1?token=${token}" | iex`;
-  document.getElementById("androidCmd").textContent = `curl -fsSL "${info.url}/install/android-termux.sh?token=${token}" | bash`;
-
-  const hr = await fetch("/api/history");
-  const hd = await hr.json();
-  items = hd.items || [];
-  renderPeers(hd.peers || info.peers);
-  renderHistory();
-  connectSSE();
+  if (r.status === 401) { showLogin(); return; }
+  state.info = await r.json();
+  state.peers = state.info.peers || [];
+  $("#app").hidden = false;
+  if (!finePointer) $("#draft").setAttribute("enterkeyhint", "enter");
+  renderPeers();
+  await loadHistory().catch(() => {});
+  connect();
+  setInterval(refreshTimes, 30000); // keeps "2 min ago" honest
 }
-boot();
+boot().catch(() => { $("#app").hidden = false; setOnline(false); });
 </script>
 </body>
 </html>

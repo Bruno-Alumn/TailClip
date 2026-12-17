@@ -27,7 +27,7 @@ Everything goes through a small hub on one of your own machines, so there's no
 cloud service and no account.
 
 <p align="center">
-  <img src="docs/media/web-app.png" width="520" alt="The TailClip web app: five connected devices listed across the top, a box to type in or drop files on, and the latest clips below it: a note copied on a MacBook, a sunset photo from a Pixel phone and a PDF from a Windows PC, each with buttons to copy, save or delete it.">
+  <img src="docs/media/web-app.png" width="520" alt="The TailClip web app: a box to type in or drop files on, a note copied on a MacBook shown as the latest clip with a Copy button, and earlier clips below it from a Pixel phone, a Windows PC and a ThinkPad, each with one button to copy or download it.">
 </p>
 
 ## Features
@@ -79,7 +79,7 @@ update the hub, pull and run `deploy/install-hub.sh` again.
 
 1. **Copy something.** Text, a screenshot or a file, the way you always do.
 2. **Paste it on another device.** It's already on that device's clipboard. Files are also in `Downloads/TailClip`.
-3. **Open the web app for everything else.** `tailclip open` on the hub, or the pairing link on any other device, shows recent clips and connected devices, and takes files you drop on it.
+3. **Open the web app for everything else.** `tailclip open` on the hub, or the pairing link on any other device, shows recent clips and takes text and files to send. **Devices** lists what's connected and has the commands for adding another one.
 
 | Action | What it does |
 |:--|:--|
@@ -88,7 +88,7 @@ update the hub, pull and run `deploy/install-hub.sh` again.
 | Drop files on the web app | Sends them from a phone or any browser |
 | `tailclip status` | Shows the hub's address and the connected devices |
 | `tailclip send <file>` | Sends a file from the hub machine without copying it |
-| **Clear History** in the web app | Deletes every stored clip and file from the hub |
+| **Devices › Clear history…** in the web app | Deletes every stored clip and file from the hub |
 
 ## Troubleshooting
 
@@ -108,13 +108,13 @@ Make sure Tailscale is connected on both ends. If nothing helps,
 </details>
 
 <details>
-<summary><strong>Push Clipboard in the browser does nothing</strong></summary>
+<summary><strong>Images in the web app have Save but no Copy</strong></summary>
 
 <br>
 
-Browsers only let pages read the clipboard over HTTPS, and the hub serves plain
-HTTP inside your tailnet. Paste into the text box instead, or drop the file on
-the page. Putting the hub behind `tailscale serve` gives it an HTTPS address.
+Browsers only let a page put images on the clipboard over HTTPS, and the hub
+serves plain HTTP inside your tailnet. Text copies either way. Putting the hub
+behind `tailscale serve` gives it an HTTPS address, and the Copy button appears.
 </details>
 
 <details>

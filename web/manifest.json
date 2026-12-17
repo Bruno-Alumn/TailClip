@@ -3,8 +3,8 @@
   "short_name": "TailClip",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0a1024",
-  "theme_color": "#0a1024",
+  "background_color": "#0d1117",
+  "theme_color": "#0d1117",
   "description": "Private clipboard and file sync over Tailscale",
   "icons": [
     {
