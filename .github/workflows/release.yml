@@ -2,10 +2,12 @@ name: Release
 
 # Pushing a tag like v0.2.0 builds static Linux hubs for x86_64 and ARM64 and publishes
 # them with a SHA256SUMS file. Hubs find the release through GitHub's API, check each
-# download against SHA256SUMS and only install it when the user asks.
+# download against SHA256SUMS and only install it when the user asks. Running it by
+# hand from the Actions tab builds and checks everything without publishing.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,7 +19,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Tag, VERSION, Cargo, agents and changelog
-        run: scripts/check-version.sh "${GITHUB_REF_NAME#v}"
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then scripts/check-version.sh "${GITHUB_REF_NAME#v}"; else scripts/check-version.sh; fi
 
   build:
     name: Build ${{ matrix.asset }}
@@ -42,7 +45,8 @@ jobs:
           bin=hub-rust/target/${{ matrix.target }}/release/tailclip-rs
           file "$bin"
           out=$("$bin" --version)
-          [ "$out" = "tailclip-rs ${GITHUB_REF_NAME#v}" ] || { echo "::error::the binary reports '$out'"; exit 1; }
+          [ "$out" = "tailclip-rs $(cat VERSION)" ] || { echo "::error::the binary reports '$out'"; exit 1; }
+          "$bin" --help >/dev/null
           cp "$bin" ${{ matrix.asset }}
       - uses: actions/upload-artifact@v7
         with:
@@ -53,6 +57,7 @@ jobs:
   publish:
     name: Publish
     needs: build
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -169,16 +169,16 @@ impl Updater {
         if self.busy.swap(true, Ordering::SeqCst) {
             return self.status();
         }
-        notify(&self.set(|s| {
-            s.state = "checking".into();
-            s.error = None;
-        }));
+        notify(&self.set(|s| s.state = "checking".into()));
         let result = self.fetch_latest();
         self.busy.store(false, Ordering::SeqCst);
         let st = self.set(|s| {
             s.checked_at = Some(chrono::Utc::now().timestamp());
             match result {
                 Ok(rel) => {
+                    // A failed install stays on screen until a newer release replaces it.
+                    let keep_install_error = s.error.as_deref().is_some_and(|e| e.starts_with("Update failed"))
+                        && s.latest.as_deref() == Some(rel.version.as_str());
                     s.available = is_newer(&rel.version, VERSION);
                     s.latest = Some(rel.version);
                     s.notes = rel.notes;
@@ -192,8 +192,12 @@ impl Updater {
                             .unwrap_or(false);
                     s.asset_url = rel.asset_url;
                     s.sums_url = rel.sums_url;
-                    s.state = "idle".into();
-                    s.error = None;
+                    if keep_install_error {
+                        s.state = "error".into();
+                    } else {
+                        s.state = "idle".into();
+                        s.error = None;
+                    }
                 }
                 Err(e) => {
                     s.state = "error".into();

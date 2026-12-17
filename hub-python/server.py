@@ -359,9 +359,14 @@ class TailClipHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(size))
-            disp = "inline" if qs.get("inline") == ["1"] else "attachment"
+            # Files come from any device, so never let the browser run one as a page on
+            # the hub's origin: only raster images go inline, and everything is sandboxed.
+            inline_ok = mime in ("image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp")
+            disp = "inline" if inline_ok and qs.get("inline") == ["1"] else "attachment"
             self.send_header("Content-Disposition", f'{disp}; filename="{fname}"')
             self.send_header("Cache-Control", "private, max-age=3600")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
             self.end_headers()
             with fpath.open("rb") as f:
                 shutil.copyfileobj(f, self.wfile, length=256 * 1024)

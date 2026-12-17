@@ -188,6 +188,19 @@ fn screenshot_name() -> String {
         .to_string()
 }
 
+/// PID of the `wl-paste --watch` process, so an in-place restart can stop it: exec skips
+/// `kill_on_drop`, and the watcher would otherwise outlive the old hub.
+static WATCHER_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+fn stop_clipboard_watcher() {
+    let pid = WATCHER_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if pid > 0 {
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+}
+
 fn ct_eq(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
@@ -885,6 +898,7 @@ fn start_install(state: Arc<AppState>) {
             println!("[TailClip-RS] Updated; restarting into {}", exe.display());
             // Give open event streams a moment to deliver the "restarting" state.
             tokio::time::sleep(Duration::from_millis(700)).await;
+            stop_clipboard_watcher();
             update::exec_into(&exe);
         }
     });
@@ -1423,6 +1437,9 @@ fn start_embedded_agent(state: Arc<AppState>) {
 
             match child {
                 Ok(mut proc) => {
+                    if let Some(pid) = proc.id() {
+                        WATCHER_PID.store(pid as i32, std::sync::atomic::Ordering::SeqCst);
+                    }
                     if let Some(stdout) = proc.stdout.take() {
                         let mut lines = BufReader::new(stdout).lines();
                         while let Ok(Some(_)) = lines.next_line().await {
