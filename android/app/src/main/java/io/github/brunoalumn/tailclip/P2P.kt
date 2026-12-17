@@ -219,6 +219,8 @@ class P2PNode(private val ctx: Context) {
             // One address is one device: a device seen at an address replaces older identities there.
             if (seen && info.addr.isNotEmpty()) {
                 peers.value = peers.value.filter { (id, p) -> id == info.id || p.info.addr != info.addr }
+            } else if (info.addr.isNotEmpty() && peers.value[info.id] == null && peers.value.values.any { it.info.addr == info.addr }) {
+                return
             }
             val old = peers.value[info.id]
             val merged = Peer(

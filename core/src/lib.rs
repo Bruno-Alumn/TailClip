@@ -53,10 +53,15 @@ pub struct Clip {
     pub origin_name: String,
     /// Hybrid logical clock stamp, see `Node::tick`.
     pub stamp: u64,
-    /// "text" for now; images and files come later.
+    /// "text", "image" or "file".
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// File name, for "image" and "file".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
     pub size: u64,
     pub sha256: String,
     pub created_at: String,
@@ -295,6 +300,8 @@ pub struct Node {
     pub token: String,
     pub state: Mutex<State>,
     pub events: tokio::sync::broadcast::Sender<Event>,
+    /// Images and files this device can hand out, by SHA-256.
+    pub blobs: Mutex<HashMap<String, PathBuf>>,
     agent: ureq::Agent,
 }
 
@@ -324,6 +331,7 @@ impl Node {
                 not_tailclip: HashMap::new(),
             }),
             events: tokio::sync::broadcast::channel(32).0,
+            blobs: Mutex::new(HashMap::new()),
             agent,
         });
         node.save();
@@ -346,6 +354,16 @@ impl Node {
         if let Ok(b) = serde_json::to_vec_pretty(&saved) {
             let _ = private_write(&config_dir().join("state.json"), &b);
         }
+    }
+
+    /// The version this node reports to peers (the app's, not the library's).
+    pub fn set_version(&self, v: &str) {
+        self.me.lock().unwrap().version = v.to_string();
+    }
+
+    pub fn rename(&self, name: &str) {
+        self.me.lock().unwrap().name = name.to_string();
+        self.save();
     }
 
     pub fn hello(&self) -> Hello {
@@ -384,9 +402,14 @@ impl Node {
             return;
         }
         let mut st = self.state.lock().unwrap();
-        // One address is one device: a device seen at an address replaces older identities there.
-        if seen && !info.addr.is_empty() {
-            st.peers.retain(|id, p| *id == info.id || p.info.addr != info.addr);
+        // One address is one device: a device seen at an address replaces older identities
+        // there, and gossip about a different identity at a known address is ignored.
+        if !info.addr.is_empty() {
+            if seen {
+                st.peers.retain(|id, p| *id == info.id || p.info.addr != info.addr);
+            } else if !st.peers.contains_key(&info.id) && st.peers.values().any(|p| p.info.addr == info.addr) {
+                return;
+            }
         }
         let changed = match st.peers.get_mut(&info.id) {
             Some(p) => {
@@ -501,6 +524,8 @@ impl Node {
             origin_name: me.name,
             stamp: st.clock,
             kind: "text".into(),
+            name: None,
+            mime: None,
             size: text.len() as u64,
             sha256: hex::encode(Sha256::digest(text.as_bytes())),
             text: Some(text),
@@ -510,6 +535,106 @@ impl Node {
         drop(st);
         self.save();
         clip
+    }
+
+    /// Creates a clip for an image or file copied on this device and keeps the file servable.
+    pub fn new_file_clip(&self, kind: &str, path: &std::path::Path, name: String, mime: String) -> std::io::Result<Clip> {
+        let mut f = fs::File::open(path)?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 1 << 16];
+        let mut size = 0u64;
+        loop {
+            let n = std::io::Read::read(&mut f, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            size += n as u64;
+            hasher.update(&buf[..n]);
+        }
+        let sha = hex::encode(hasher.finalize());
+        self.blobs.lock().unwrap().insert(sha.clone(), path.to_path_buf());
+        let me = self.me();
+        let mut st = self.state.lock().unwrap();
+        st.clock = tick(st.clock);
+        let clip = Clip {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            origin: me.id,
+            origin_name: me.name,
+            stamp: st.clock,
+            kind: kind.into(),
+            text: None,
+            name: Some(name),
+            mime: Some(mime),
+            size,
+            sha256: sha,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        st.newest = Some(clip.clone());
+        drop(st);
+        self.save();
+        Ok(clip)
+    }
+
+    /// Fetches an announced image or file into `dir/<sha256>`: from its origin first, then any peer.
+    pub fn fetch_blob(&self, clip: &Clip, dir: &std::path::Path) -> Option<PathBuf> {
+        let dest = dir.join(&clip.sha256);
+        if let Some(p) = self.blobs.lock().unwrap().get(&clip.sha256).cloned() {
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let sources: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            let mut all: Vec<&Peer> = st.peers.values().filter(|p| !p.info.addr.is_empty()).collect();
+            all.sort_by_key(|p| p.info.id != clip.origin);
+            all.into_iter().map(|p| p.info.addr.clone()).collect()
+        };
+        let _ = fs::create_dir_all(dir);
+        for addr in sources {
+            let url = format!("http://{addr}/v1/blob/{}", clip.sha256);
+            let res = self
+                .agent
+                .get(&url)
+                .config()
+                .timeout_global(Some(Duration::from_secs(300)))
+                .build()
+                .header("X-TailClip-Key", &self.token)
+                .header("X-TailClip-Peer", &self.peer_header())
+                .call();
+            let Ok(mut res) = res else { continue };
+            if !res.status().is_success() {
+                continue;
+            }
+            let tmp = dir.join(format!("{}.part", clip.sha256));
+            let Ok(mut out) = fs::File::create(&tmp) else { continue };
+            let mut reader = res.body_mut().with_config().limit(200 * 1024 * 1024).reader();
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 1 << 16];
+            let mut ok = true;
+            loop {
+                match std::io::Read::read(&mut reader, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        hasher.update(&buf[..n]);
+                        if std::io::Write::write_all(&mut out, &buf[..n]).is_err() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            drop(out);
+            if ok && hex::encode(hasher.finalize()) == clip.sha256 && fs::rename(&tmp, &dest).is_ok() {
+                self.blobs.lock().unwrap().insert(clip.sha256.clone(), dest.clone());
+                return Some(dest);
+            }
+            let _ = fs::remove_file(&tmp);
+        }
+        None
     }
 
     /// Sends a clip to every known peer at once. Returns (name, result, milliseconds) per peer.
@@ -551,8 +676,13 @@ impl Node {
     /// One discovery round: ask Tailscale who's online and greet the ones we don't know yet,
     /// plus any peers gossip told us about.
     pub fn discover(self: &Arc<Self>) {
+        self.discover_with(tailnet())
+    }
+
+    /// A discovery round using a Tailscale status the caller already read.
+    pub fn discover_with(self: &Arc<Self>, net: Option<Tailnet>) {
         let mut candidates: Vec<String> = Vec::new();
-        if let Some(net) = tailnet() {
+        if let Some(net) = net {
             if let Some(ip) = &net.self_ip {
                 self.me.lock().unwrap().addr = format!("{ip}:{PORT}");
             }
@@ -697,6 +827,33 @@ pub mod server {
         Json(PushReply { accepted, newest }).into_response()
     }
 
+    async fn blob(
+        AxState(node): AxState<Arc<Node>>,
+        axum::extract::Path(sha): axum::extract::Path<String>,
+        h: HeaderMap,
+    ) -> Response {
+        if !authed(&node, &h) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let path = node.blobs.lock().unwrap().get(&sha).cloned();
+        let mime = node
+            .state
+            .lock()
+            .unwrap()
+            .newest
+            .as_ref()
+            .filter(|c| c.sha256 == sha)
+            .and_then(|c| c.mime.clone())
+            .unwrap_or_else(|| "application/octet-stream".into());
+        match path {
+            Some(p) => match tokio::fs::read(&p).await {
+                Ok(data) => ([(axum::http::header::CONTENT_TYPE, mime)], data).into_response(),
+                Err(_) => StatusCode::NOT_FOUND.into_response(),
+            },
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
     #[derive(Deserialize)]
     struct SendReq {
         text: String,
@@ -748,9 +905,63 @@ pub mod server {
             .route("/v1/hello", get(hello))
             .route("/v1/newest", get(newest))
             .route("/v1/clip", post(clip))
+            .route("/v1/blob/{sha}", get(blob))
             .route("/local/send", post(local_send))
             .route("/local/status", get(local_status))
             .with_state(node)
+    }
+
+    /// Runs a node: listens on the Tailscale address (moving when it changes, or waiting
+    /// while Tailscale is off) and looks for peers every `every`. With `local`, also
+    /// listens on 127.0.0.1 for the `tailclipd` CLI. Never returns.
+    pub async fn run(node: Arc<Node>, every: Duration, local: bool) {
+        if local {
+            let n = Arc::clone(&node);
+            tokio::spawn(async move { listen(n, "127.0.0.1".into()).await });
+        }
+        let mut bound: Option<String> = None;
+        let mut task: Option<tokio::task::JoinHandle<()>> = None;
+        loop {
+            let net = tokio::task::spawn_blocking(tailnet).await.ok().flatten();
+            let ip = net.as_ref().and_then(|n| n.self_ip.clone());
+            if ip != bound {
+                if let Some(t) = task.take() {
+                    t.abort();
+                }
+                node.me.lock().unwrap().addr = ip.as_ref().map(|i| format!("{i}:{PORT}")).unwrap_or_default();
+                if let Some(ip) = &ip {
+                    let n = Arc::clone(&node);
+                    let ip = ip.clone();
+                    task = Some(tokio::spawn(async move { listen(n, ip).await }));
+                } else {
+                    log("Tailscale is off; waiting for it");
+                }
+                bound = ip;
+                let _ = node.events.send(Event::PeersChanged);
+            }
+            let n = Arc::clone(&node);
+            let _ = tokio::task::spawn_blocking(move || n.discover_with(net)).await;
+            tokio::time::sleep(every).await;
+        }
+    }
+
+    async fn listen(node: Arc<Node>, host: String) {
+        let Ok(addr) = format!("{host}:{PORT}").parse::<SocketAddr>() else { return };
+        // The address can take a moment to come up after Tailscale connects.
+        for _ in 0..10 {
+            match tokio::net::TcpListener::bind(addr).await {
+                Ok(l) => {
+                    log(format!("listening on {addr}"));
+                    let app = router(Arc::clone(&node)).into_make_service_with_connect_info::<SocketAddr>();
+                    let _ = axum::serve(l, app).await;
+                    return;
+                }
+                Err(e) => {
+                    log(format!("can't listen on {addr} yet: {e}"));
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+            }
+        }
     }
 
     /// Listens on the Tailscale address (never the LAN) and on 127.0.0.1 for local control.
@@ -794,6 +1005,8 @@ mod tests {
             stamp,
             kind: "text".into(),
             text: Some("x".into()),
+            name: None,
+            mime: None,
             size: 1,
             sha256: String::new(),
             created_at: String::new(),
@@ -836,4 +1049,9 @@ mod tests {
         assert_ne!(k.request_token(), GroupKey::generate().request_token());
         assert!(parse_invite("tailclip://join?p=1.2.3.4:1").is_none());
     }
+}
+
+/// Lowercase hex SHA-256, as clips carry it.
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
 }

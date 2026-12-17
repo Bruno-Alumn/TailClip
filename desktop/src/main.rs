@@ -1,0 +1,861 @@
+//! TailClip for Windows (and Linux): a tray app that syncs the clipboard peer to peer over
+//! Tailscale, using tailclip-core. The UI is Slint (ui/app.slint).
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod clip;
+mod hub;
+mod settings;
+
+use settings::Settings;
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tailclip_core::{self as core, Clip, Event, GroupKey, Node};
+
+slint::include_modules!();
+
+pub const VERSION: &str = env!("TAILCLIP_VERSION");
+pub const PLATFORM: &str = if cfg!(windows) { "windows" } else { "linux" };
+const REPO: &str = "Bruno-Alumn/TailClip";
+
+thread_local! {
+    static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+}
+
+fn with_app(f: impl FnOnce(&Rc<App>)) {
+    let app = APP.with(|a| a.borrow().clone());
+    if let Some(app) = app {
+        f(&app);
+    }
+}
+
+/// Runs `f` on the UI thread with the app.
+fn on_ui(f: impl FnOnce(&Rc<App>) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(move || with_app(f));
+}
+
+struct App {
+    rt: tokio::runtime::Runtime,
+    flyout: Flyout,
+    settings_win: SettingsWindow,
+    welcome: WelcomeWindow,
+    tray: RefCell<Option<tray_icon::TrayIcon>>,
+    node: RefCell<Option<Arc<Node>>>,
+    settings: RefCell<Settings>,
+    /// SHA-256 of the last clip put on (or taken from) this clipboard, so nothing echoes.
+    last_sha: RefCell<String>,
+    newest_file: RefCell<Option<PathBuf>>,
+    hub: RefCell<Option<hub::Hub>>,
+    hub_ok: Cell<bool>,
+    update_url: RefCell<Option<String>>,
+    flyout_hidden_at: Cell<Option<Instant>>,
+}
+
+fn main() {
+    if !single_instance() {
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("no async runtime");
+    let app = Rc::new(App {
+        rt,
+        flyout: Flyout::new().expect("flyout"),
+        settings_win: SettingsWindow::new().expect("settings"),
+        welcome: WelcomeWindow::new().expect("welcome"),
+        tray: RefCell::new(None),
+        node: RefCell::new(None),
+        settings: RefCell::new(Settings::load()),
+        last_sha: RefCell::new(String::new()),
+        newest_file: RefCell::new(None),
+        hub: RefCell::new(None),
+        hub_ok: Cell::new(false),
+        update_url: RefCell::new(None),
+        flyout_hidden_at: Cell::new(None),
+    });
+    APP.with(|a| *a.borrow_mut() = Some(Rc::clone(&app)));
+
+    app.wire(&app.flyout.global::<AppState>());
+    app.wire(&app.settings_win.global::<AppState>());
+    app.wire(&app.welcome.global::<AppState>());
+    app.watch_flyout_focus();
+    app.make_tray();
+    clip::watch(|| {
+        // Apps often write a copy in several steps; read once it has settled.
+        slint::Timer::single_shot(Duration::from_millis(150), || with_app(|a| a.on_local_copy()));
+    });
+
+    // `TailClip --join <invite>`: joins without the welcome window (scripts and testing).
+    let args: Vec<String> = std::env::args().collect();
+    let join = args.iter().position(|a| a == "--join").and_then(|i| args.get(i + 1)).cloned();
+    match (core::load_key(), join) {
+        (Some(key), _) => app.start_node(key),
+        (None, Some(link)) => app.join_group(link),
+        (None, None) => {
+            let _ = app.welcome.show();
+        }
+    }
+    app.refresh();
+    app.check_updates(false);
+
+    // Keeps "2 min ago" honest.
+    let timer = slint::Timer::default();
+    timer.start(slint::TimerMode::Repeated, Duration::from_secs(30), || with_app(|a| a.refresh()));
+
+    let _ = slint::run_event_loop_until_quit();
+}
+
+impl App {
+    fn each(&self, f: impl Fn(&AppState)) {
+        f(&self.flyout.global::<AppState>());
+        f(&self.settings_win.global::<AppState>());
+        f(&self.welcome.global::<AppState>());
+    }
+
+    fn wire(&self, g: &AppState) {
+        g.on_copy_clip(|| with_app(|a| a.copy_clip()));
+        g.on_show_file(|| with_app(|a| a.show_file()));
+        g.on_toggle_pause(|| with_app(|a| a.toggle_pause()));
+        g.on_open_settings(|tab| with_app(|a| a.open_settings(tab)));
+        g.on_quit(|| slint::quit_event_loop().unwrap_or_default());
+        g.on_notice_clicked(|| with_app(|a| a.notice_clicked()));
+        g.on_rename(|n| with_app(|a| a.rename(n.to_string())));
+        g.on_set_login(|v| with_app(|a| a.set_login(v)));
+        g.on_set_sync_files(|v| with_app(|a| a.set_sync_files(v)));
+        g.on_copy_invite(|| with_app(|a| a.copy_invite()));
+        g.on_pair_hub(|l| with_app(|a| a.pair_hub(l.to_string())));
+        g.on_unpair_hub(|| with_app(|a| a.unpair_hub()));
+        g.on_leave_group(|| with_app(|a| a.leave_group()));
+        g.on_check_updates(|| with_app(|a| a.check_updates(true)));
+        g.on_open_source(|| {
+            let _ = open::that(format!("https://github.com/{REPO}"));
+        });
+        g.on_create_group(|| with_app(|a| a.create_group()));
+        g.on_join_group(|t| with_app(|a| a.join_group(t.to_string())));
+        g.on_close_welcome(|| with_app(|a| {
+            let _ = a.welcome.hide();
+        }));
+    }
+
+    // ------------------------------------------------------------------ tray and flyout
+
+    fn make_tray(&self) {
+        use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+        let menu = Menu::new();
+        let open = MenuItem::with_id("open", "Open TailClip", true, None);
+        let pause = MenuItem::with_id("pause", "Pause or resume syncing", true, None);
+        let settings = MenuItem::with_id("settings", "Settings…", true, None);
+        let quit = MenuItem::with_id("quit", "Quit TailClip", true, None);
+        let _ = menu.append_items(&[&open, &pause, &PredefinedMenuItem::separator(), &settings, &quit]);
+
+        let icon = {
+            let img = image::load_from_memory(include_bytes!("../assets/tray-32.png")).expect("tray icon").to_rgba8();
+            let (w, h) = img.dimensions();
+            tray_icon::Icon::from_rgba(img.into_raw(), w, h).expect("tray icon")
+        };
+        let tray = tray_icon::TrayIconBuilder::new()
+            .with_icon(icon)
+            .with_tooltip("TailClip")
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .build()
+            .expect("tray icon");
+        *self.tray.borrow_mut() = Some(tray);
+
+        tray_icon::TrayIconEvent::set_event_handler(Some(|e: tray_icon::TrayIconEvent| {
+            if let tray_icon::TrayIconEvent::Click { button: tray_icon::MouseButton::Left, button_state: tray_icon::MouseButtonState::Up, rect, .. } = e {
+                let (x, y, w, h) = (rect.position.x, rect.position.y, rect.size.width as f64, rect.size.height as f64);
+                on_ui(move |a| a.toggle_flyout(x + w / 2.0, y, y + h));
+            }
+        }));
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(|e: MenuEvent| {
+            let id = e.id.0.clone();
+            on_ui(move |a| match id.as_str() {
+                "open" => a.toggle_flyout(f64::NAN, 0.0, 0.0),
+                "pause" => a.toggle_pause(),
+                "settings" => a.open_settings(0),
+                "quit" => slint::quit_event_loop().unwrap_or_default(),
+                _ => {}
+            });
+        })));
+    }
+
+    /// Shows the flyout above (or below) the tray icon at `cx`, or hides it.
+    fn toggle_flyout(&self, cx: f64, icon_top: f64, icon_bottom: f64) {
+        if self.flyout.window().is_visible() {
+            let _ = self.flyout.hide();
+            return;
+        }
+        // A click on the icon first takes focus from the open flyout (hiding it); don't reopen.
+        if self.flyout_hidden_at.get().is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
+            return;
+        }
+        self.refresh();
+        let _ = self.flyout.show();
+        let size = self.flyout.window().size();
+        let (w, h) = (size.width as f64, size.height as f64);
+        let (left, top, right, bottom) = work_area();
+        let margin = 12.0 * self.flyout.window().scale_factor() as f64;
+        let cx = if cx.is_nan() { right - w / 2.0 - margin } else { cx };
+        let x = (cx - w / 2.0).clamp(left + margin, right - w - margin);
+        let y = if icon_top >= bottom - 4.0 || icon_bottom > bottom || cx.is_nan() { bottom - h - margin } else if icon_bottom <= top + 4.0 { top + margin } else { bottom - h - margin };
+        self.flyout.window().set_position(slint::PhysicalPosition::new(x as i32, y as i32));
+    }
+
+    fn watch_flyout_focus(&self) {
+        use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+        self.flyout.window().on_winit_window_event(|_w, ev| {
+            if let WindowEvent::Focused(false) = ev {
+                with_app(|a| {
+                    let _ = a.flyout.hide();
+                    a.flyout_hidden_at.set(Some(Instant::now()));
+                });
+            }
+            EventResult::Propagate
+        });
+    }
+
+    fn open_settings(&self, tab: i32) {
+        let _ = self.flyout.hide();
+        self.each(|g| g.set_settings_tab(tab));
+        self.refresh();
+        let _ = self.settings_win.show();
+    }
+
+    // ------------------------------------------------------------------ state shown in the UI
+
+    fn refresh(&self) {
+        let node = self.node.borrow().clone();
+        let settings = self.settings.borrow().clone();
+        let me = node.as_ref().map(|n| n.me());
+        let (peers, newest) = match &node {
+            Some(n) => {
+                let st = n.state.lock().unwrap();
+                let mut ps: Vec<core::Peer> = st.peers.values().cloned().collect();
+                ps.sort_by(|a, b| a.info.name.to_lowercase().cmp(&b.info.name.to_lowercase()));
+                (ps, st.newest.clone())
+            }
+            None => (vec![], None),
+        };
+        let online = peers.iter().filter(|p| p.online).count();
+        let listening = me.as_ref().is_some_and(|m| !m.addr.is_empty());
+        let status = if node.is_none() {
+            "Not set up".to_string()
+        } else if !listening {
+            "Tailscale is off".to_string()
+        } else {
+            match online {
+                0 => "No other devices".into(),
+                1 => "1 device".into(),
+                n => format!("{n} devices"),
+            }
+        };
+        let rows: Vec<PeerRow> = peers
+            .iter()
+            .map(|p| PeerRow {
+                name: p.info.name.clone().into(),
+                kind: platform_label(&p.info.platform).into(),
+                detail: p.info.version.clone().into(),
+                online: p.online,
+            })
+            .collect();
+        let (notice_title, notice_text, notice_action) = if node.is_some() && !listening {
+            ("Tailscale is off", "Turn it on and TailClip reconnects by itself.", "Open Tailscale")
+        } else if self.update_url.borrow().is_some() {
+            ("An update is available", "Download it and run it to update TailClip.", "Download")
+        } else {
+            ("", "", "")
+        };
+        let newest_file = self.newest_file.borrow().clone();
+        let thumb = newest
+            .as_ref()
+            .filter(|c| c.kind == "image")
+            .and(newest_file.as_ref())
+            .and_then(|p| thumbnail(p));
+        let invite = node.as_ref().map(|n| core::invite_link(&n.key, &n.me().addr));
+        let qr = invite.as_deref().and_then(qr_image);
+        let hub_status = self
+            .hub
+            .borrow()
+            .as_ref()
+            .map(|h| format!("{} · {}", h.base.trim_start_matches("http://"), if self.hub_ok.get() { "connected" } else { "connecting" }))
+            .unwrap_or_default();
+        let name = me.as_ref().map(|m| m.name.clone()).or(settings.name.clone()).unwrap_or_default();
+
+        self.each(|g| {
+            g.set_status_text(status.clone().into());
+            g.set_status_ok(listening && online > 0);
+            g.set_status_bad(node.is_some() && !listening);
+            g.set_paused(settings.paused);
+            g.set_has_clip(newest.is_some());
+            if let Some(c) = &newest {
+                g.set_clip_is_text(c.kind == "text");
+                g.set_clip_text(c.text.clone().unwrap_or_default().chars().take(600).collect::<String>().into());
+                g.set_clip_name(c.name.clone().unwrap_or_default().into());
+                g.set_clip_meta(format!("{} · {}", c.origin_name, relative_time(&c.created_at)).into());
+                g.set_clip_has_file(newest_file.is_some());
+            }
+            g.set_clip_has_thumb(thumb.is_some());
+            if let Some(t) = &thumb {
+                g.set_clip_thumb(t.clone());
+            }
+            g.set_notice_title(notice_title.into());
+            g.set_notice_text(notice_text.into());
+            g.set_notice_action(notice_action.into());
+            g.set_peers(ModelRc::new(VecModel::from(rows.clone())));
+            g.set_device_name(name.clone().into());
+            g.set_open_at_login(login_item_enabled());
+            g.set_sync_files(settings.sync_files);
+            if let Some(q) = &qr {
+                g.set_invite_qr(q.clone());
+            }
+            g.set_hub_status(hub_status.clone().into());
+            g.set_version(VERSION.into());
+            g.set_update_available(self.update_url.borrow().is_some());
+        });
+        if let Some(t) = self.tray.borrow().as_ref() {
+            let _ = t.set_tooltip(Some(format!("TailClip · {}", if settings.paused { "Paused".into() } else { status })));
+        }
+    }
+
+    // ------------------------------------------------------------------ group
+
+    fn start_node(&self, key: GroupKey) {
+        let name = self.settings.borrow().name.clone().or_else(|| core::tailnet().and_then(|t| t.self_name)).unwrap_or_else(hostname);
+        let node = Node::open(key, name);
+        node.set_version(VERSION);
+        let mut events = node.events.subscribe();
+        self.rt.spawn(async move {
+            while let Ok(e) = events.recv().await {
+                on_ui(move |a| match e {
+                    Event::Received(c) => a.on_received(c),
+                    Event::PeersChanged => a.refresh(),
+                });
+            }
+        });
+        self.rt.spawn(core::server::run(Arc::clone(&node), Duration::from_secs(30), false));
+        *self.node.borrow_mut() = Some(node);
+        let (url, token) = { let s = self.settings.borrow(); (s.hub_url.clone(), s.hub_token.clone()) };
+        if let (Some(url), Some(token)) = (url, token) {
+            self.start_hub(url, token);
+        }
+        if !self.settings.borrow().login_offered {
+            self.settings.borrow_mut().login_offered = true;
+            self.settings.borrow().save();
+            self.set_login(true);
+        }
+        self.refresh();
+    }
+
+    fn create_group(&self) {
+        let key = GroupKey::generate();
+        let _ = core::save_key(&key);
+        self.start_node(key);
+    }
+
+    fn join_group(&self, text: String) {
+        let Some((key, seed)) = core::parse_invite(&text) else {
+            self.each(|g| g.set_welcome_error("That isn’t a TailClip invite. Copy it again from another device’s Add a device screen.".into()));
+            return;
+        };
+        let _ = core::save_key(&key);
+        self.start_node(key);
+        self.each(|g| {
+            g.set_welcome_error(SharedString::new());
+        });
+        self.welcome.set_step(2);
+        if let (Some(seed), Some(node)) = (seed, self.node.borrow().clone()) {
+            self.rt.spawn_blocking(move || {
+                let _ = node.greet(&seed);
+            });
+        }
+    }
+
+    fn leave_group(&self) {
+        if !confirm("Leave your TailClip group?", "This computer stops syncing. To join again, you need an invite from one of your devices.") {
+            return;
+        }
+        let _ = std::fs::remove_file(core::config_dir().join("group.key"));
+        let _ = std::fs::remove_file(core::config_dir().join("state.json"));
+        // The node keeps running until restart; quitting is the clean way out.
+        slint::quit_event_loop().unwrap_or_default();
+    }
+
+    fn rename(&self, name: String) {
+        let name: String = name.trim().chars().take(60).collect();
+        if name.is_empty() {
+            return;
+        }
+        self.settings.borrow_mut().name = Some(name.clone());
+        self.settings.borrow().save();
+        if let Some(n) = self.node.borrow().as_ref() {
+            n.rename(&name);
+        }
+        self.refresh();
+    }
+
+    fn copy_invite(&self) {
+        if let Some(n) = self.node.borrow().as_ref() {
+            // Written as our own clipboard change, so it isn't synced to other devices.
+            clip::write_text(&core::invite_link(&n.key, &n.me().addr));
+            self.each(|g| g.set_invite_copied(true));
+        }
+    }
+
+    // ------------------------------------------------------------------ copying here → everywhere
+
+    fn on_local_copy(&self) {
+        let Some(node) = self.node.borrow().clone() else { return };
+        let settings = self.settings.borrow().clone();
+        if settings.paused {
+            return;
+        }
+        let Some(copied) = clip::read() else { return };
+        let hub = self.hub.borrow().clone();
+        match copied {
+            clip::Copied::Text(t) => {
+                let sha = core::sha256_hex(t.as_bytes());
+                if *self.last_sha.borrow() == sha {
+                    return;
+                }
+                *self.last_sha.borrow_mut() = sha;
+                let c = node.new_text_clip(t.clone());
+                self.rt.spawn_blocking(move || {
+                    node.push_all(&c);
+                    if let Some(h) = hub {
+                        h.send_text(&t);
+                    }
+                });
+            }
+            clip::Copied::Image(png) => {
+                if !settings.sync_files {
+                    return;
+                }
+                let sha = core::sha256_hex(&png);
+                if *self.last_sha.borrow() == sha {
+                    return;
+                }
+                *self.last_sha.borrow_mut() = sha.clone();
+                let path = settings::blob_dir().join(&sha);
+                if std::fs::write(&path, &png).is_err() {
+                    return;
+                }
+                let name = chrono::Local::now().format("Screenshot %Y-%m-%d at %H.%M.%S.png").to_string();
+                *self.newest_file.borrow_mut() = Some(path.clone());
+                self.share_file(node, hub, "image", path, name, "image/png".into());
+            }
+            clip::Copied::Files(files) => {
+                if !settings.sync_files {
+                    return;
+                }
+                let Some(f) = files.into_iter().find(|f| f.metadata().map(|m| m.is_file() && m.len() > 0 && m.len() <= 150_000_000).unwrap_or(false)) else { return };
+                let Some(sha) = settings::sha2_shim::sha256_file(&f) else { return };
+                if *self.last_sha.borrow() == sha {
+                    return;
+                }
+                *self.last_sha.borrow_mut() = sha;
+                let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+                let mime = mime_for(&name);
+                let kind = if mime.starts_with("image/") { "image" } else { "file" };
+                *self.newest_file.borrow_mut() = Some(f.clone());
+                self.share_file(node, hub, kind, f, name, mime);
+            }
+        }
+        self.refresh();
+    }
+
+    fn share_file(&self, node: Arc<Node>, hub: Option<hub::Hub>, kind: &'static str, path: PathBuf, name: String, mime: String) {
+        self.rt.spawn_blocking(move || {
+            if let Ok(c) = node.new_file_clip(kind, &path, name.clone(), mime.clone()) {
+                node.push_all(&c);
+            }
+            if let Some(h) = hub {
+                h.send_file(&path, &name, &mime, kind);
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------ everywhere → here
+
+    fn on_received(&self, c: Clip) {
+        self.refresh();
+        let Some(node) = self.node.borrow().clone() else { return };
+        let settings = self.settings.borrow().clone();
+        if c.origin == node.me().id || *self.last_sha.borrow() == c.sha256 || settings.paused {
+            return;
+        }
+        *self.last_sha.borrow_mut() = c.sha256.clone();
+        let hub = self.hub.borrow().clone();
+        if c.kind == "text" {
+            let text = c.text.clone().unwrap_or_default();
+            clip::write_text(&text);
+            if let Some(h) = hub {
+                self.rt.spawn_blocking(move || h.send_text(&text));
+            }
+            return;
+        }
+        if !settings.sync_files || c.size > 150_000_000 {
+            return;
+        }
+        self.rt.spawn_blocking(move || {
+            let Some(blob) = node.fetch_blob(&c, &settings::blob_dir()) else { return };
+            let name = c.name.clone().unwrap_or_else(|| "clip".into());
+            let (dest, exists) = settings::unique_download(&name, &c.sha256);
+            if !exists && std::fs::copy(&blob, &dest).is_err() {
+                return;
+            }
+            if let Some(h) = hub {
+                h.send_file(&dest, &name, c.mime.as_deref().unwrap_or("application/octet-stream"), &c.kind);
+            }
+            let is_png = c.kind == "image" && (c.mime.as_deref() == Some("image/png") || name.to_lowercase().ends_with(".png"));
+            on_ui(move |a| {
+                *a.newest_file.borrow_mut() = Some(dest.clone());
+                if is_png { clip::write_image(&dest) } else { clip::write_file(&dest) }
+                a.refresh();
+            });
+        });
+    }
+
+    fn on_hub_item(&self, item: hub::Item) {
+        let Some(node) = self.node.borrow().clone() else { return };
+        let settings = self.settings.borrow().clone();
+        if item.device == node.me().name || *self.last_sha.borrow() == item.sha256 || settings.paused {
+            return;
+        }
+        *self.last_sha.borrow_mut() = item.sha256.clone();
+        // Carry it into the peer group too, so new apps get what hub-only devices copy.
+        if item.kind == "text" {
+            let text = item.text.clone().unwrap_or_default();
+            clip::write_text(&text);
+            let c = node.new_text_clip(text);
+            self.rt.spawn_blocking(move || node.push_all(&c));
+            self.refresh();
+            return;
+        }
+        if !settings.sync_files {
+            return;
+        }
+        let Some(h) = self.hub.borrow().clone() else { return };
+        self.rt.spawn_blocking(move || {
+            let name = item.filename.clone().unwrap_or_else(|| "clip".into());
+            let (dest, exists) = settings::unique_download(&name, &item.sha256);
+            if !exists && h.download(&item, &dest).is_none() {
+                return;
+            }
+            let mime = item.mime.clone().unwrap_or_else(|| "application/octet-stream".into());
+            let kind = if item.kind == "image" { "image" } else { "file" };
+            if let Ok(c) = node.new_file_clip(kind, &dest, name, mime.clone()) {
+                node.push_all(&c);
+            }
+            on_ui(move |a| {
+                *a.newest_file.borrow_mut() = Some(dest.clone());
+                if kind == "image" && mime == "image/png" { clip::write_image(&dest) } else { clip::write_file(&dest) }
+                a.refresh();
+            });
+        });
+    }
+
+    // ------------------------------------------------------------------ hub (until every device runs 1.0)
+
+    fn pair_hub(&self, link: String) {
+        let Some((url, token)) = hub::parse_link(&link) else {
+            self.each(|g| g.set_hub_error("That isn’t a hub pairing link. It starts with http:// and ends with ?token=…".into()));
+            return;
+        };
+        {
+            let mut s = self.settings.borrow_mut();
+            s.hub_url = Some(url.clone());
+            s.hub_token = Some(token.clone());
+            s.save();
+        }
+        self.each(|g| g.set_hub_error(SharedString::new()));
+        self.start_hub(url, token);
+    }
+
+    fn start_hub(&self, url: String, token: String) {
+        let name = self.node.borrow().as_ref().map(|n| n.me().name).unwrap_or_else(hostname);
+        let h = hub::Hub::new(url, token, name);
+        h.listen(|item| on_ui(move |a| a.on_hub_item(item)), |ok| on_ui(move |a| { a.hub_ok.set(ok); a.refresh(); }));
+        *self.hub.borrow_mut() = Some(h);
+        self.refresh();
+    }
+
+    fn unpair_hub(&self) {
+        {
+            let mut s = self.settings.borrow_mut();
+            s.hub_url = None;
+            s.hub_token = None;
+            s.save();
+        }
+        // The listener thread stops with the app; nothing more is sent to the hub from now on.
+        *self.hub.borrow_mut() = None;
+        self.refresh();
+    }
+
+    // ------------------------------------------------------------------ actions
+
+    fn copy_clip(&self) {
+        let Some(node) = self.node.borrow().clone() else { return };
+        let Some(c) = node.state.lock().unwrap().newest.clone() else { return };
+        *self.last_sha.borrow_mut() = c.sha256.clone();
+        if c.kind == "text" {
+            clip::write_text(&c.text.unwrap_or_default());
+        } else if let Some(f) = self.newest_file.borrow().as_ref() {
+            if c.kind == "image" { clip::write_image(f) } else { clip::write_file(f) }
+        }
+        let _ = self.flyout.hide();
+    }
+
+    fn show_file(&self) {
+        if let Some(f) = self.newest_file.borrow().as_ref() {
+            reveal(f);
+        }
+    }
+
+    fn toggle_pause(&self) {
+        let paused = !self.settings.borrow().paused;
+        self.settings.borrow_mut().paused = paused;
+        self.settings.borrow().save();
+        self.refresh();
+    }
+
+    fn set_sync_files(&self, v: bool) {
+        self.settings.borrow_mut().sync_files = v;
+        self.settings.borrow().save();
+    }
+
+    fn set_login(&self, on: bool) {
+        set_login_item(on);
+        self.refresh();
+    }
+
+    fn notice_clicked(&self) {
+        if let Some(url) = self.update_url.borrow().clone() {
+            let _ = open::that(url);
+        } else if cfg!(windows) {
+            let _ = open::that("tailscale:");
+        }
+    }
+
+    fn check_updates(&self, by_user: bool) {
+        if let Some(url) = self.update_url.borrow().clone() {
+            let _ = open::that(url);
+            return;
+        }
+        let now = chrono::Utc::now().timestamp();
+        if !by_user && now - self.settings.borrow().last_update_check < 6 * 3600 {
+            return;
+        }
+        self.settings.borrow_mut().last_update_check = now;
+        self.settings.borrow().save();
+        self.each(|g| g.set_update_note("Checking…".into()));
+        self.rt.spawn_blocking(move || {
+            let found = latest_release();
+            on_ui(move |a| {
+                let note = match &found {
+                    Ok(Some(_)) => "",
+                    Ok(None) => "You’re on the latest version.",
+                    Err(_) => "Couldn’t check for updates.",
+                };
+                *a.update_url.borrow_mut() = found.ok().flatten();
+                a.each(|g| g.set_update_note(note.into()));
+                a.refresh();
+            });
+        });
+    }
+}
+
+// ---------------------------------------------------------------------- helpers
+
+fn platform_label(p: &str) -> &'static str {
+    match p {
+        "macos" => "Mac",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        "android" => "Android",
+        _ => "Device",
+    }
+}
+
+fn relative_time(iso: &str) -> String {
+    let Ok(t) = chrono::DateTime::parse_from_rfc3339(iso) else { return String::new() };
+    let secs = (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds();
+    match secs {
+        s if s < 45 => "just now".into(),
+        s if s < 3600 => format!("{} min ago", (s / 60).max(1)),
+        s if s < 86_400 => t.with_timezone(&chrono::Local).format("%H:%M").to_string(),
+        _ => t.with_timezone(&chrono::Local).format("%b %-d").to_string(),
+    }
+}
+
+fn mime_for(name: &str) -> String {
+    let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+    .into()
+}
+
+fn hostname() -> String {
+    std::env::var(if cfg!(windows) { "COMPUTERNAME" } else { "HOSTNAME" }).unwrap_or_else(|_| "Computer".into())
+}
+
+fn thumbnail(path: &std::path::Path) -> Option<slint::Image> {
+    let img = image::open(path).ok()?.thumbnail(88, 88).to_rgba8();
+    let (w, h) = img.dimensions();
+    let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(img.as_raw(), w, h);
+    Some(slint::Image::from_rgba8(buf))
+}
+
+fn qr_image(text: &str) -> Option<slint::Image> {
+    let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M).ok()?;
+    let n = code.width();
+    let scale = 4usize;
+    let quiet = 2usize;
+    let size = (n + 2 * quiet) * scale;
+    let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(size as u32, size as u32);
+    let px = buf.make_mut_slice();
+    for (i, p) in px.iter_mut().enumerate() {
+        let (x, y) = (i % size / scale, i / size / scale);
+        let dark = x >= quiet && y >= quiet && x < n + quiet && y < n + quiet && code[(x - quiet, y - quiet)] == qrcode::Color::Dark;
+        let v = if dark { 0 } else { 255 };
+        *p = slint::Rgba8Pixel { r: v, g: v, b: v, a: 255 };
+    }
+    Some(slint::Image::from_rgba8(buf))
+}
+
+/// GitHub's latest release: the download URL of this platform's build, if it's newer.
+fn latest_release() -> Result<Option<String>, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).build().into();
+    let v: serde_json::Value = agent
+        .get(format!("https://api.github.com/repos/{REPO}/releases/latest"))
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", &format!("TailClip-{PLATFORM}/{VERSION}"))
+        .call()
+        .map_err(|e| e.to_string())?
+        .body_mut()
+        .read_json()
+        .map_err(|e| e.to_string())?;
+    let tag = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v');
+    let newer = {
+        let p = |s: &str| s.split('.').map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+        p(tag) > p(VERSION)
+    };
+    let asset = v["assets"].as_array().and_then(|a| {
+        a.iter().find_map(|x| {
+            let name = x["name"].as_str()?;
+            (name.contains(PLATFORM) && !name.ends_with(".sha256")).then(|| x["browser_download_url"].as_str().map(str::to_string)).flatten()
+        })
+    });
+    Ok(if newer { asset } else { None })
+}
+
+// ---------------------------------------------------------------------- per-platform bits
+
+#[cfg(windows)]
+fn single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = "Local\\TailClipApp\0".encode_utf16().collect();
+    unsafe {
+        CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+#[cfg(not(windows))]
+fn single_instance() -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn work_area() -> (f64, f64, f64, f64) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
+    let mut r = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+    unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut RECT as *mut _, 0);
+    }
+    (r.left as f64, r.top as f64, r.right as f64, r.bottom as f64)
+}
+
+#[cfg(not(windows))]
+fn work_area() -> (f64, f64, f64, f64) {
+    (0.0, 32.0, 1920.0, 1080.0)
+}
+
+#[cfg(windows)]
+fn login_item_enabled() -> bool {
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+        .and_then(|k| k.get_value::<String, _>("TailClip"))
+        .is_ok()
+}
+
+#[cfg(windows)]
+fn set_login_item(on: bool) {
+    let Ok((key, _)) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run") else { return };
+    if on {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = key.set_value("TailClip", &format!("\"{}\" --background", exe.display()));
+        }
+    } else {
+        let _ = key.delete_value("TailClip");
+    }
+}
+
+#[cfg(not(windows))]
+fn login_item_enabled() -> bool {
+    autostart_file().is_file()
+}
+
+#[cfg(not(windows))]
+fn autostart_file() -> PathBuf {
+    let base = std::env::var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
+    base.join("autostart").join("tailclip.desktop")
+}
+
+#[cfg(not(windows))]
+fn set_login_item(on: bool) {
+    let f = autostart_file();
+    if on {
+        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "tailclip".into());
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(&f, format!("[Desktop Entry]\nType=Application\nName=TailClip\nExec={exe} --background\nX-GNOME-Autostart-enabled=true\n"));
+    } else {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+#[cfg(windows)]
+fn confirm(title: &str, text: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDOK, MB_ICONWARNING, MB_OKCANCEL};
+    let t: Vec<u16> = format!("{title}\0").encode_utf16().collect();
+    let b: Vec<u16> = format!("{text}\0").encode_utf16().collect();
+    unsafe { MessageBoxW(std::ptr::null_mut(), b.as_ptr(), t.as_ptr(), MB_OKCANCEL | MB_ICONWARNING) == IDOK }
+}
+
+#[cfg(not(windows))]
+fn confirm(_title: &str, _text: &str) -> bool {
+    true
+}
+
+fn reveal(path: &std::path::Path) {
+    if cfg!(windows) {
+        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
+    } else if let Some(dir) = path.parent() {
+        let _ = open::that(dir);
+    }
+}
+
+#[allow(dead_code)]
+fn unused(_: &dyn Model<Data = PeerRow>) {}

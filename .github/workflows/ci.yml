@@ -109,3 +109,12 @@ jobs:
         run: |
           swift build -c release
           swift test
+
+  desktop:
+    name: Windows app
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        working-directory: desktop
+        run: cargo build --release

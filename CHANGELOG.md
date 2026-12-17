@@ -7,6 +7,7 @@ its GitHub release, and the hub shows its bullet points when it offers the updat
 
 ### Added
 - TailClip for Mac: a menu bar app, 1.4 MB and signed and notarized. It shows the latest clip and needs about 0.1% of a CPU core while idle, where the Python agent needed about 14%. It syncs peer to peer over Tailscale, and can also pass clips to and from a 0.x hub while other devices still use one.
+- TailClip for Windows: a notification-area app with a flyout (latest clip, pause, add a device, settings), event-driven clipboard syncing of text, images and files, and the same hub bridge. It uses 23 MB of memory and no CPU while idle.
 - Peer-to-peer sync without a hub (preview): `core/` (`tailclipd`) for computers, and peer mode in the Android app.
 
 ## [0.3.0] - 2026-12-17

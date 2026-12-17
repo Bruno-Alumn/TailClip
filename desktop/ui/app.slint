@@ -1,0 +1,436 @@
+// TailClip for Windows and Linux. Three windows share one state global (Slint creates a
+// copy per window; the Rust side keeps them in step).
+import { Button, Switch, LineEdit, TabWidget, ScrollView, Palette } from "std-widgets.slint";
+
+export struct PeerRow {
+    name: string,
+    kind: string,
+    detail: string,
+    online: bool,
+}
+
+export global AppState {
+    // status
+    in-out property <string> status-text: "Starting…";
+    in-out property <bool> status-ok;
+    in-out property <bool> status-bad;
+    in-out property <bool> paused;
+    // newest clip
+    in-out property <bool> has-clip;
+    in-out property <bool> clip-is-text;
+    in-out property <string> clip-text;
+    in-out property <string> clip-name;
+    in-out property <string> clip-meta;
+    in-out property <image> clip-thumb;
+    in-out property <bool> clip-has-thumb;
+    in-out property <bool> clip-has-file;
+    // a notice that needs the user (Tailscale off, update available)
+    in-out property <string> notice-title;
+    in-out property <string> notice-text;
+    in-out property <string> notice-action;
+    // settings
+    in-out property <[PeerRow]> peers;
+    in-out property <string> device-name;
+    in-out property <bool> open-at-login;
+    in-out property <bool> sync-files: true;
+    in-out property <image> invite-qr;
+    in-out property <bool> invite-copied;
+    in-out property <string> hub-status;
+    in-out property <string> hub-error;
+    in-out property <string> version;
+    in-out property <string> update-note;
+    in-out property <bool> update-available;
+    in-out property <string> welcome-error;
+    in-out property <int> settings-tab;
+
+    callback copy-clip();
+    callback show-file();
+    callback toggle-pause();
+    callback open-settings(int);
+    callback quit();
+    callback notice-clicked();
+    callback rename(string);
+    callback set-login(bool);
+    callback set-sync-files(bool);
+    callback copy-invite();
+    callback pair-hub(string);
+    callback unpair-hub();
+    callback leave-group();
+    callback check-updates();
+    callback open-source();
+    callback create-group();
+    callback join-group(string);
+    callback close-welcome();
+}
+
+component Dot inherits Rectangle {
+    in property <color> fill;
+    width: 7px;
+    height: 7px;
+    border-radius: 3.5px;
+    background: fill;
+}
+
+component MenuRow inherits Rectangle {
+    in property <string> text;
+    in property <string> glyph;
+    in property <string> shortcut;
+    callback clicked();
+    height: 32px;
+    border-radius: 4px;
+    background: area.has-hover ? Palette.foreground.with-alpha(0.07) : transparent;
+    area := TouchArea {
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        Text { text: glyph; width: 16px; vertical-alignment: center; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.6); font-size: 13px; }
+        Text { text: root.text; vertical-alignment: center; font-size: 13px; color: Palette.foreground; }
+        Rectangle { horizontal-stretch: 1; }
+        Text { text: shortcut; vertical-alignment: center; font-size: 12px; color: Palette.foreground.with-alpha(0.5); }
+    }
+}
+
+// The panel that opens from the tray icon.
+export component Flyout inherits Window {
+    title: "TailClip";
+    no-frame: true;
+    always-on-top: true;
+    width: 340px;
+    background: Palette.background;
+    default-font-size: 13px;
+
+    Rectangle {
+        border-width: 1px;
+        border-color: Palette.border;
+        border-radius: 8px;
+        clip: true;
+
+        VerticalLayout {
+            padding: 6px;
+            spacing: 0px;
+
+            // header
+            HorizontalLayout {
+                padding: 10px;
+                spacing: 8px;
+                Text { text: "TailClip"; font-size: 14px; font-weight: 600; vertical-alignment: center; color: Palette.foreground; }
+                Rectangle { horizontal-stretch: 1; }
+                Dot {
+                    y: (parent.height - self.height) / 2;
+                    fill: AppState.paused ? #e8912d : AppState.status-bad ? #d13438 : AppState.status-ok ? #13a10e : Palette.foreground.with-alpha(0.35);
+                }
+                Text { text: AppState.paused ? "Paused" : AppState.status-text; font-size: 12px; vertical-alignment: center; color: Palette.foreground.with-alpha(0.65); }
+            }
+
+            Rectangle { height: 1px; background: Palette.border; }
+
+            VerticalLayout {
+                padding: 8px;
+                spacing: 8px;
+
+                if AppState.notice-title != "": Rectangle {
+                    border-radius: 6px;
+                    background: AppState.status-bad ? #d1343816 : Palette.accent-background.with-alpha(0.10);
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 3px;
+                        Text { text: AppState.notice-title; font-weight: 600; color: Palette.foreground; }
+                        Text { text: AppState.notice-text; wrap: word-wrap; font-size: 12px; color: Palette.foreground.with-alpha(0.7); }
+                        HorizontalLayout {
+                            alignment: start;
+                            padding-top: 4px;
+                            Button { text: AppState.notice-action; clicked => { AppState.notice-clicked(); } }
+                        }
+                    }
+                }
+
+                if AppState.has-clip: Rectangle {
+                    border-radius: 6px;
+                    background: Palette.foreground.with-alpha(0.045);
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            Text { text: "Latest"; font-size: 11px; font-weight: 600; color: Palette.foreground.with-alpha(0.6); }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text { text: AppState.clip-meta; font-size: 11px; color: Palette.foreground.with-alpha(0.6); overflow: elide; }
+                        }
+                        if AppState.clip-is-text: Text {
+                            text: AppState.clip-text;
+                            wrap: word-wrap;
+                            overflow: elide;
+                            max-height: 6 * 18px;
+                            color: Palette.foreground;
+                        }
+                        if !AppState.clip-is-text: HorizontalLayout {
+                            spacing: 10px;
+                            Rectangle {
+                                width: 44px;
+                                height: 44px;
+                                border-radius: 6px;
+                                clip: true;
+                                background: Palette.foreground.with-alpha(0.06);
+                                if AppState.clip-has-thumb: Image { source: AppState.clip-thumb; image-fit: cover; width: 44px; height: 44px; }
+                                if !AppState.clip-has-thumb: Text { text: "📄"; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            Text { text: AppState.clip-name; vertical-alignment: center; overflow: elide; color: Palette.foreground; }
+                        }
+                        HorizontalLayout {
+                            alignment: end;
+                            spacing: 6px;
+                            if !AppState.clip-is-text && AppState.clip-has-file: Button { text: "Show in Folder"; clicked => { AppState.show-file(); } }
+                            Button { text: AppState.clip-is-text ? "Copy" : "Copy File"; primary: true; clicked => { AppState.copy-clip(); } }
+                        }
+                    }
+                }
+
+                if !AppState.has-clip: VerticalLayout {
+                    padding: 14px;
+                    spacing: 4px;
+                    Text { text: "Nothing copied yet"; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
+                    Text { text: "Copy something on any of your devices."; font-size: 12px; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.6); }
+                }
+            }
+
+            Rectangle { height: 1px; background: Palette.border; }
+
+            VerticalLayout {
+                padding: 4px;
+                MenuRow { text: AppState.paused ? "Resume syncing" : "Pause syncing"; glyph: AppState.paused ? "▶" : "Ⅱ"; clicked => { AppState.toggle-pause(); } }
+                MenuRow { text: "Add a device…"; glyph: "+"; clicked => { AppState.open-settings(1); } }
+                MenuRow { text: "Settings…"; glyph: "⚙"; clicked => { AppState.open-settings(0); } }
+                MenuRow { text: "Quit TailClip"; glyph: "⏻"; clicked => { AppState.quit(); } }
+            }
+        }
+    }
+}
+
+component Section inherits VerticalLayout {
+    in property <string> title;
+    spacing: 6px;
+    Text { text: title; font-size: 13px; font-weight: 600; color: Palette.foreground; }
+    Rectangle {
+        border-radius: 6px;
+        background: Palette.foreground.with-alpha(0.04);
+        border-width: 1px;
+        border-color: Palette.border;
+        VerticalLayout {
+            padding: 12px;
+            spacing: 10px;
+            @children
+        }
+    }
+}
+
+component Row inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> hint;
+    spacing: 12px;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        Text { text: label; color: Palette.foreground; }
+        if hint != "": Text { text: hint; font-size: 12px; wrap: word-wrap; color: Palette.foreground.with-alpha(0.6); }
+    }
+    @children
+}
+
+export component SettingsWindow inherits Window {
+    title: "TailClip Settings";
+    icon: @image-url("../assets/icon-64.png");
+    preferred-width: 520px;
+    preferred-height: 600px;
+    min-width: 460px;
+    min-height: 480px;
+    background: Palette.background;
+    default-font-size: 13px;
+
+    TabWidget {
+        current-index <=> AppState.settings-tab;
+        Tab {
+            title: "General";
+            ScrollView {
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 18px;
+                    Section {
+                        title: "This computer";
+                        Row {
+                            label: "Name";
+                            hint: "Your other devices see this next to what you copy here.";
+                            name := LineEdit {
+                                width: 200px;
+                                text: AppState.device-name;
+                                accepted(t) => { AppState.rename(t); }
+                            }
+                        }
+                        Row {
+                            label: "Open at login";
+                            Switch { checked: AppState.open-at-login; toggled => { AppState.set-login(self.checked); } }
+                        }
+                    }
+                    Section {
+                        title: "Syncing";
+                        Row {
+                            label: "Pause syncing";
+                            Switch { checked: AppState.paused; toggled => { AppState.toggle-pause(); } }
+                        }
+                        Row {
+                            label: "Sync images and files";
+                            hint: "Files up to 150 MB arrive in Downloads\\TailClip and on the clipboard. Text always syncs.";
+                            Switch { checked: AppState.sync-files; toggled => { AppState.set-sync-files(self.checked); } }
+                        }
+                    }
+                }
+            }
+        }
+        Tab {
+            title: "Devices";
+            ScrollView {
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 18px;
+                    Section {
+                        title: "Your devices";
+                        if AppState.peers.length == 0: Text { text: "No other devices yet. Add one below."; color: Palette.foreground.with-alpha(0.6); }
+                        for p in AppState.peers: HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text { text: p.name; color: Palette.foreground; }
+                                Text { text: p.kind + (p.detail != "" ? " · " + p.detail : ""); font-size: 12px; color: Palette.foreground.with-alpha(0.6); }
+                            }
+                            Dot { y: (parent.height - self.height) / 2; fill: p.online ? #13a10e : Palette.foreground.with-alpha(0.25); }
+                            Text { text: p.online ? "Online" : "Offline"; vertical-alignment: center; font-size: 12px; color: Palette.foreground.with-alpha(0.6); }
+                        }
+                    }
+                    Section {
+                        title: "Add a device";
+                        HorizontalLayout {
+                            spacing: 16px;
+                            Rectangle {
+                                width: 156px;
+                                height: 156px;
+                                border-radius: 8px;
+                                background: white;
+                                Image { source: AppState.invite-qr; width: 140px; height: 140px; image-rendering: pixelated; }
+                            }
+                            VerticalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Text { text: "Phone: open the TailClip app and scan this code."; wrap: word-wrap; color: Palette.foreground; }
+                                Text { text: "Computer: copy the invite, then paste it into TailClip on the other computer."; wrap: word-wrap; color: Palette.foreground; }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    Button { text: AppState.invite-copied ? "Copied" : "Copy invite"; clicked => { AppState.copy-invite(); } }
+                                }
+                                Text { text: "The code and invite let a device into your group. Only use them on your own devices."; wrap: word-wrap; font-size: 12px; color: Palette.foreground.with-alpha(0.6); }
+                            }
+                        }
+                    }
+                    Section {
+                        title: "Older devices";
+                        Text { text: "Devices still on TailClip 0.3 sync through a hub. Pair with it here and TailClip passes clips between them and your group."; wrap: word-wrap; font-size: 12px; color: Palette.foreground.with-alpha(0.7); }
+                        if AppState.hub-status != "": Row {
+                            label: "Hub";
+                            hint: AppState.hub-status;
+                            Button { text: "Stop using the hub"; clicked => { AppState.unpair-hub(); } }
+                        }
+                        if AppState.hub-status == "": HorizontalLayout {
+                            spacing: 8px;
+                            hub := LineEdit { placeholder-text: "http://100.x.y.z:8787/?token=…"; horizontal-stretch: 1; accepted(t) => { AppState.pair-hub(t); } }
+                            Button { text: "Pair"; clicked => { AppState.pair-hub(hub.text); } }
+                        }
+                        if AppState.hub-error != "": Text { text: AppState.hub-error; color: #d13438; wrap: word-wrap; }
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        Button { text: "Leave group…"; clicked => { AppState.leave-group(); } }
+                    }
+                }
+            }
+        }
+        Tab {
+            title: "About";
+            VerticalLayout {
+                padding: 28px;
+                spacing: 10px;
+                alignment: start;
+                Image { source: @image-url("../assets/icon-64.png"); height: 64px; image-fit: contain; }
+                Text { text: "TailClip"; font-size: 20px; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
+                Text { text: "Version " + AppState.version; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.6); }
+                HorizontalLayout {
+                    alignment: center;
+                    Button { text: AppState.update-available ? "Download update" : "Check for updates"; primary: AppState.update-available; clicked => { AppState.check-updates(); } }
+                }
+                if AppState.update-note != "": Text { text: AppState.update-note; horizontal-alignment: center; font-size: 12px; color: Palette.foreground.with-alpha(0.6); }
+                HorizontalLayout {
+                    alignment: center;
+                    Button { text: "Source code and help"; clicked => { AppState.open-source(); } }
+                }
+                Text { text: "Made with Slint"; horizontal-alignment: center; font-size: 11px; color: Palette.foreground.with-alpha(0.45); }
+            }
+        }
+    }
+}
+
+export component WelcomeWindow inherits Window {
+    title: "Welcome to TailClip";
+    icon: @image-url("../assets/icon-64.png");
+    width: 440px;
+    height: 420px;
+    background: Palette.background;
+    default-font-size: 13px;
+    in-out property <int> step: 0;
+
+    VerticalLayout {
+        padding: 32px;
+        spacing: 14px;
+        alignment: start;
+        Image { source: @image-url("../assets/icon-64.png"); height: 64px; image-fit: contain; }
+
+        if step == 0: VerticalLayout {
+            spacing: 12px;
+            Text { text: "Welcome to TailClip"; font-size: 20px; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
+            Text {
+                text: "Copy on one device, paste on another. Your devices talk to each other directly over Tailscale, with no server in between.";
+                wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
+            }
+            Button { text: "Join my other devices"; primary: true; clicked => { root.step = 1; } }
+            Button { text: "This is my first device"; clicked => { AppState.create-group(); root.step = 2; } }
+        }
+
+        if step == 1: VerticalLayout {
+            spacing: 12px;
+            Text { text: "Join your devices"; font-size: 20px; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
+            Text {
+                text: "On a device that already has TailClip, open Add a Device and copy the invite. Then paste it here.";
+                wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
+            }
+            invite := LineEdit { placeholder-text: "tailclip://join?…"; accepted(t) => { AppState.join-group(t); } }
+            if AppState.welcome-error != "": Text { text: AppState.welcome-error; wrap: word-wrap; color: #d13438; }
+            HorizontalLayout {
+                spacing: 8px;
+                Button { text: "Back"; clicked => { root.step = 0; } }
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "Join"; primary: true; enabled: invite.text != ""; clicked => { AppState.join-group(invite.text); } }
+            }
+        }
+
+        if step == 2: VerticalLayout {
+            spacing: 12px;
+            Text { text: "You’re all set"; font-size: 20px; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
+            Text {
+                text: "TailClip lives in the notification area, next to the clock. Click its icon to see the latest clip, or to add your phone and other computers.";
+                wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
+            }
+            HorizontalLayout {
+                alignment: center;
+                Button { text: "Done"; primary: true; clicked => { AppState.close-welcome(); } }
+            }
+        }
+    }
+}

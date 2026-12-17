@@ -96,10 +96,16 @@ fn main() {
             let r = local("/local/status", None);
             println!("{} ({}), clock {}", r["me"]["name"].as_str().unwrap_or("?"), r["me"]["addr"].as_str().unwrap_or("?"), r["clock"]);
             match r["newest"].as_object() {
-                Some(c) => println!("newest: \"{}\" from {} (t={})", c["text"].as_str().unwrap_or(""), c["origin_name"].as_str().unwrap_or("?"), c["stamp"]),
+                Some(c) => println!(
+                    "newest: {} from {} (t={})",
+                    c.get("text").and_then(|t| t.as_str()).map(|t| format!("\"{t}\"")).or_else(|| c.get("name").and_then(|n| n.as_str()).map(str::to_string)).unwrap_or_default(),
+                    c.get("origin_name").and_then(|v| v.as_str()).unwrap_or("?"),
+                    c.get("stamp").cloned().unwrap_or_default()
+                ),
                 None => println!("newest: nothing yet"),
             }
             for p in r["peers"].as_array().into_iter().flatten() {
+                let _ = &p["name"];
                 println!(
                     "  {} {:<24} {:<8} {:<22} {}",
                     if p["online"].as_bool() == Some(true) { "●" } else { "○" },
@@ -140,18 +146,10 @@ async fn run() {
         }
     });
 
+    let _ = ip;
     let every = std::env::var("TAILCLIP_DISCOVER_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(30u64);
-    let d = Arc::clone(&node);
-    tokio::spawn(async move {
-        loop {
-            let n = Arc::clone(&d);
-            let _ = tokio::task::spawn_blocking(move || n.discover()).await;
-            tokio::time::sleep(Duration::from_secs(every)).await;
-        }
-    });
-
     tokio::select! {
-        _ = server::serve(Arc::clone(&node), ip) => {},
+        _ = server::run(Arc::clone(&node), Duration::from_secs(every), true) => {},
         _ = tokio::signal::ctrl_c() => log("stopping"),
     }
 }

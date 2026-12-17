@@ -45,6 +45,11 @@ clone with `git config core.hooksPath .githooks`.
   `make` builds and signs `dist/TailClip.app` (version from `VERSION`);
   `scripts/release-macos.sh` notarizes and attaches the DMG to a release.
   `TailClip --snapshot <dir>` renders the screens to PNGs, light and dark.
+- `desktop/` is the Windows (and next, Linux) tray app: Rust, `tailclip-core`, a
+  Slint UI (`ui/app.slint`, Fluent style), `tray-icon`, and the event-driven
+  Windows clipboard listener (`src/clip.rs`). Build it on Windows with
+  `cargo build --release`; on a Mac `cargo check` checks everything but the
+  Windows-only modules.
 - `core/` is the Rust engine for Windows and Linux plus `tailclipd`, a headless
   node for testing. Keep `core/`, `macos/` and `android/` in step with
   `docs/design/protocol.md`; the HMAC test vector is shared.

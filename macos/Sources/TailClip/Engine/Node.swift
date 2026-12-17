@@ -165,6 +165,8 @@ final class Node {
             // identity there (an app reinstalled, or a test daemon replaced by the app).
             if seen, !info.addr.isEmpty {
                 for (id, p) in peerMap where id != info.id && p.info.addr == info.addr { peerMap[id] = nil }
+            } else if !info.addr.isEmpty, peerMap[info.id] == nil, peerMap.values.contains(where: { $0.info.addr == info.addr }) {
+                return false
             }
             let old = peerMap[info.id]
             var merged = PeerState(info: info, online: seen || (old?.online ?? false), lastFail: old?.lastFail)

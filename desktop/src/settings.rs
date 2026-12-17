@@ -1,0 +1,110 @@
+//! App settings (not the group key, which tailclip-core keeps in its own folder).
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Settings {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default = "yes")]
+    pub sync_files: bool,
+    #[serde(default)]
+    pub hub_url: Option<String>,
+    #[serde(default)]
+    pub hub_token: Option<String>,
+    #[serde(default)]
+    pub login_offered: bool,
+    #[serde(default)]
+    pub last_update_check: i64,
+}
+
+fn yes() -> bool {
+    true
+}
+
+pub fn app_dir() -> PathBuf {
+    let base = if cfg!(windows) {
+        std::env::var("APPDATA").map(PathBuf::from).unwrap_or_else(|_| ".".into())
+    } else {
+        std::env::var("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".config"))
+    };
+    let d = if cfg!(windows) { base.join("TailClip") } else { base.join("tailclip") };
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// Images and files received or copied here, so peers can fetch them.
+pub fn blob_dir() -> PathBuf {
+    let d = if cfg!(windows) {
+        std::env::var("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|_| app_dir()).join("TailClip").join("blobs")
+    } else {
+        std::env::var("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".cache"))
+            .join("tailclip")
+            .join("blobs")
+    };
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+pub fn downloads_dir() -> PathBuf {
+    let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_else(|_| ".".into());
+    let d = PathBuf::from(home).join("Downloads").join("TailClip");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// A path in Downloads/TailClip that doesn't overwrite a different file of the same name.
+pub fn unique_download(name: &str, sha: &str) -> (PathBuf, bool) {
+    use sha2_shim::sha256_file;
+    let dir = downloads_dir();
+    let p = std::path::Path::new(name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file").to_string();
+    let ext = p.extension().and_then(|s| s.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
+    for n in 1..1000 {
+        let file = if n == 1 { name.to_string() } else { format!("{stem} ({n}){ext}") };
+        let cand = dir.join(file);
+        if !cand.exists() {
+            return (cand, false);
+        }
+        if sha256_file(&cand).as_deref() == Some(sha) {
+            return (cand, true);
+        }
+    }
+    (dir.join(format!("{}-{name}", chrono::Utc::now().timestamp_millis())), false)
+}
+
+pub mod sha2_shim {
+    /// SHA-256 of a file, through the core's hashing (it already depends on sha2).
+    pub fn sha256_file(p: &std::path::Path) -> Option<String> {
+        let data = std::fs::read(p).ok()?;
+        Some(tailclip_core::sha256_hex(&data))
+    }
+}
+
+impl Settings {
+    fn file() -> PathBuf {
+        app_dir().join("app.json")
+    }
+
+    pub fn load() -> Self {
+        std::fs::read(Self::file())
+            .ok()
+            // Windows tools (PowerShell's Set-Content) often start UTF-8 with a byte-order mark.
+            .map(|b| b.strip_prefix(b"\xEF\xBB\xBF").map(<[u8]>::to_vec).unwrap_or(b))
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Settings { sync_files: true, ..Default::default() })
+    }
+
+    pub fn save(&self) {
+        if let Ok(b) = serde_json::to_vec_pretty(self) {
+            let _ = std::fs::write(Self::file(), b);
+        }
+    }
+}
