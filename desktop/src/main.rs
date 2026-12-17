@@ -4,6 +4,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod clip;
+#[cfg(not(windows))]
+mod hypr;
 mod hub;
 mod settings;
 mod tray;
@@ -55,15 +57,14 @@ struct App {
     hub_ok: Cell<bool>,
     update_url: RefCell<Option<String>>,
     flyout_hidden_at: Cell<Option<Instant>>,
+    /// The panel has had focus since it was shown: only then does losing it close the panel.
+    flyout_focused: Cell<bool>,
 }
 
 fn main() {
     if !single_instance() {
         return;
     }
-    // Wayland compositors and docks match windows to the app (and its icon) by this ID.
-    #[cfg(not(windows))]
-    let _ = slint::set_xdg_app_id("tailclip");
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("no async runtime");
     let app = Rc::new(App {
         rt,
@@ -80,11 +81,18 @@ fn main() {
         hub_ok: Cell::new(false),
         update_url: RefCell::new(None),
         flyout_hidden_at: Cell::new(None),
+        flyout_focused: Cell::new(false),
     });
     APP.with(|a| *a.borrow_mut() = Some(Rc::clone(&app)));
+    // Wayland compositors and docks match windows to the app (and its icon) by this ID.
+    // Slint applies it to windows opened from now on.
+    #[cfg(not(windows))]
+    if let Err(e) = slint::set_xdg_app_id("tailclip") {
+        eprintln!("TailClip: app ID not set: {e}");
+    }
 
     #[cfg(not(windows))]
-    app.each(|g| g.set_tray_hint("TailClip lives in your system tray. Its menu has the latest clip and the main controls; click the icon to open Settings and add your phone and other computers.".into()));
+    app.each(|g| g.set_tray_hint("TailClip lives in your system tray, next to the clock. Click its icon to see the latest clip, or to add your phone and other computers.".into()));
     app.wire(&app.flyout.global::<AppState>());
     app.wire(&app.settings_win.global::<AppState>());
     app.wire(&app.welcome.global::<AppState>());
@@ -153,7 +161,28 @@ impl App {
 
     // ------------------------------------------------------------------ tray and flyout
 
+    /// Linux: shows the panel under the pointer (where the tray icon was clicked), or hides it.
+    #[cfg(not(windows))]
+    fn toggle_flyout_here(&self) {
+        if self.flyout.window().is_visible() {
+            let _ = self.flyout.hide();
+            return;
+        }
+        if self.flyout_hidden_at.get().is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
+            return;
+        }
+        self.refresh();
+        self.flyout_focused.set(false);
+        if let Err(e) = self.flyout.show() {
+            eprintln!("TailClip: couldn't open the panel: {e}");
+        }
+        if hypr::available() {
+            self.rt.spawn_blocking(|| hypr::place_under_pointer("TailClip"));
+        }
+    }
+
     /// Shows the flyout above (or below) the tray icon at `cx`, or hides it.
+    #[cfg(windows)]
     fn toggle_flyout(&self, cx: f64, icon_top: f64, icon_bottom: f64) {
         if self.flyout.window().is_visible() {
             let _ = self.flyout.hide();
@@ -178,11 +207,16 @@ impl App {
     fn watch_flyout_focus(&self) {
         use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
         self.flyout.window().on_winit_window_event(|_w, ev| {
-            if let WindowEvent::Focused(false) = ev {
-                with_app(|a| {
-                    let _ = a.flyout.hide();
-                    a.flyout_hidden_at.set(Some(Instant::now()));
-                });
+            match ev {
+                WindowEvent::Focused(true) => with_app(|a| a.flyout_focused.set(true)),
+                // Wayland compositors can report "not focused" before the first focus.
+                WindowEvent::Focused(false) => with_app(|a| {
+                    if a.flyout_focused.replace(false) {
+                        let _ = a.flyout.hide();
+                        a.flyout_hidden_at.set(Some(Instant::now()));
+                    }
+                }),
+                _ => {}
             }
             EventResult::Propagate
         });
@@ -848,10 +882,7 @@ fn work_area() -> (f64, f64, f64, f64) {
     (r.left as f64, r.top as f64, r.right as f64, r.bottom as f64)
 }
 
-#[cfg(not(windows))]
-fn work_area() -> (f64, f64, f64, f64) {
-    (0.0, 32.0, 1920.0, 1080.0)
-}
+
 
 #[cfg(windows)]
 fn login_item_enabled() -> bool {

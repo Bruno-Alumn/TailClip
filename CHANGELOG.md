@@ -3,6 +3,14 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [Unreleased]
+
+### Changed
+- Linux: the tray icon is a monochrome glyph like the Mac's menu bar icon, white or black to follow the desktop's dark or light mode. Clicking it opens the same panel as on Mac and Windows; on Hyprland the panel floats right under the icon. Right-click shows a short menu.
+
+### Fixed
+- Linux: windows now carry the app ID "tailclip", so docks and window rules recognize them.
+
 ## [0.4.0] - 2026-12-17
 
 ### Added

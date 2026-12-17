@@ -35,6 +35,8 @@ wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # Tray icon over D-Bus (StatusNotifierItem), no GTK.
 ksni = "0.3"
+# Already used by ksni; reads the desktop's dark or light mode from the XDG portal.
+zbus = "5"
 
 [build-dependencies]
 slint-build = "1.19"

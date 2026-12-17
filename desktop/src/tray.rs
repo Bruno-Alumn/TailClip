@@ -1,6 +1,7 @@
 //! The tray icon. Windows: the notification-area icon opens the flyout next to it.
-//! Linux: a StatusNotifierItem over D-Bus whose menu is the main interface, since Wayland
-//! doesn't let an app place a pop-up next to the icon; clicking the icon opens Settings.
+//! Linux: a StatusNotifierItem over D-Bus with a monochrome glyph that follows the
+//! system's dark or light mode, like a Mac menu bar icon. Clicking it opens the same
+//! panel (placed under the pointer on Hyprland); right-clicking shows a short menu.
 
 use crate::{on_ui, App};
 #[cfg(not(windows))]
@@ -69,7 +70,56 @@ pub struct LinuxTray {
     latest: Option<String>,
     /// A problem the user can fix from the menu: (what's wrong, the action).
     fix: Option<(String, String)>,
-    icons: Vec<ksni::Icon>,
+    dark: bool,
+}
+
+/// The white glyph, or black for light mode, as StatusNotifierItem pixmaps (ARGB32,
+/// network byte order) at 32 and 64 px.
+#[cfg(not(windows))]
+fn glyph(dark: bool) -> Vec<ksni::Icon> {
+    [&include_bytes!("../assets/tray-mono-32.png")[..], &include_bytes!("../assets/tray-mono-64.png")[..]]
+        .iter()
+        .map(|png| {
+            let (rgba, w, h) = icon_rgba(png);
+            let v = if dark { 255 } else { 0 };
+            let data = rgba.chunks_exact(4).flat_map(|p| [p[3], v, v, v]).collect();
+            ksni::Icon { width: w as i32, height: h as i32, data }
+        })
+        .collect()
+}
+
+/// Whether the desktop asks apps for dark mode (XDG desktop portal).
+#[cfg(not(windows))]
+pub fn prefers_dark() -> bool {
+    let read = || -> Option<u32> {
+        let conn = zbus::blocking::Connection::session().ok()?;
+        let reply = conn
+            .call_method(
+                Some("org.freedesktop.portal.Desktop"),
+                "/org/freedesktop/portal/desktop",
+                Some("org.freedesktop.portal.Settings"),
+                "ReadOne",
+                &("org.freedesktop.appearance", "color-scheme"),
+            )
+            .ok()?;
+        let v: zbus::zvariant::OwnedValue = reply.body().deserialize().ok()?;
+        u32::try_from(v).ok()
+    };
+    // 1 = dark, 2 = light, 0 = no preference (most bars are dark then).
+    read() != Some(2)
+}
+
+/// Calls `on_change` when the desktop switches between dark and light mode.
+#[cfg(not(windows))]
+fn watch_color_scheme(on_change: impl Fn(bool) + Send + 'static) {
+    std::thread::spawn(move || {
+        let Ok(conn) = zbus::blocking::Connection::session() else { return };
+        let Ok(proxy) = zbus::blocking::Proxy::new(&conn, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings") else { return };
+        let Ok(signals) = proxy.receive_signal("SettingChanged") else { return };
+        for _ in signals {
+            on_change(prefers_dark());
+        }
+    });
 }
 
 #[cfg(not(windows))]
@@ -88,13 +138,13 @@ impl ksni::Tray for LinuxTray {
         "TailClip".into()
     }
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        self.icons.clone()
+        glyph(self.dark)
     }
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip { title: "TailClip".into(), description: self.status.clone(), ..Default::default() }
     }
     fn activate(&mut self, _x: i32, _y: i32) {
-        on_ui(|a| a.open_settings(0));
+        on_ui(|a| a.toggle_flyout_here());
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
@@ -121,18 +171,19 @@ impl ksni::Tray for LinuxTray {
 impl App {
     pub fn make_tray(&self) {
         use ksni::TrayMethods;
-        let icons = [&include_bytes!("../assets/tray-32.png")[..], &include_bytes!("../assets/tray-64.png")[..]]
-            .iter()
-            .map(|png| {
-                let (rgba, w, h) = icon_rgba(png);
-                // StatusNotifierItem wants ARGB32 in network byte order.
-                let data = rgba.chunks_exact(4).flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
-                ksni::Icon { width: w as i32, height: h as i32, data }
-            })
-            .collect();
-        let tray = LinuxTray { status: "Starting…".into(), paused: false, latest: None, fix: None, icons };
+        let tray = LinuxTray { status: "Starting…".into(), paused: false, latest: None, fix: None, dark: prefers_dark() };
         match self.rt.block_on(tray.spawn()) {
-            Ok(h) => *self.tray.borrow_mut() = Some(h),
+            Ok(h) => {
+                let handle = h.clone();
+                let rt = self.rt.handle().clone();
+                watch_color_scheme(move |dark| {
+                    let h = handle.clone();
+                    rt.spawn(async move {
+                        h.update(move |t| t.dark = dark).await;
+                    });
+                });
+                *self.tray.borrow_mut() = Some(h);
+            }
             Err(e) => {
                 // No tray on this desktop: keep the app reachable through its window.
                 eprintln!("TailClip: no system tray ({e}); showing Settings instead");
