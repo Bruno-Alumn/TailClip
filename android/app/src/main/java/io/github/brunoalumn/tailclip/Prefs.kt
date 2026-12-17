@@ -51,6 +51,31 @@ class Prefs(context: Context) {
         get() = sp.getLong("last_update_check", 0)
         set(v) = sp.edit().putLong("last_update_check", v).apply()
 
+    // Peer-to-peer preview (see P2P.kt). The group key is as secret as the hub token.
+    var p2pKey: String?
+        get() = sp.getString("p2p_key", null)
+        set(v) = sp.edit().putString("p2p_key", v).apply()
+    var p2pSeed: String?
+        get() = sp.getString("p2p_seed", null)
+        set(v) = sp.edit().putString("p2p_seed", v).apply()
+    val p2pId: String
+        get() = sp.getString("p2p_id", null) ?: java.util.UUID.randomUUID().toString().replace("-", "").also {
+            sp.edit().putString("p2p_id", it).apply()
+        }
+    var p2pClock: Long
+        get() = sp.getLong("p2p_clock", 0)
+        set(v) = sp.edit().putLong("p2p_clock", v).apply()
+    var p2pNewest: String?
+        get() = sp.getString("p2p_newest", null)
+        set(v) = sp.edit().putString("p2p_newest", v).apply()
+    var p2pPeers: String?
+        get() = sp.getString("p2p_peers", null)
+        set(v) = sp.edit().putString("p2p_peers", v).apply()
+
+    fun leaveP2P() {
+        sp.edit().remove("p2p_key").remove("p2p_seed").remove("p2p_clock").remove("p2p_newest").remove("p2p_peers").apply()
+    }
+
     fun hub(): Hub? {
         val url = hubUrl ?: return null
         val tok = token ?: return null

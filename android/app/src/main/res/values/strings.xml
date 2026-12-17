@@ -106,6 +106,17 @@
     <string name="set_tile">Quick Settings tile</string>
     <string name="set_tile_help">Send what you copied with one tap from the notification shade.</string>
     <string name="add">Add</string>
+    <string name="set_p2p">Peer to peer (preview)</string>
+    <string name="p2p_title">Peer group</string>
+    <string name="p2p_help">Sync directly with your other devices, no hub. Scan the code from tailclipd invite-qr.</string>
+    <string name="p2p_join">Join</string>
+    <string name="p2p_leave">Leave</string>
+    <string name="p2p_bad_invite">That isn’t a TailClip peer invite.</string>
+    <string name="p2p_no_tailscale">Tailscale is off, so peers can’t reach this phone.</string>
+    <plurals name="p2p_peers">
+        <item quantity="one">%1$d of %2$d peers reachable.</item>
+        <item quantity="other">%1$d of %2$d peers reachable.</item>
+    </plurals>
     <string name="set_hub">Hub</string>
     <string name="set_hub_help">The computer this phone syncs through.</string>
     <string name="set_unpair">Unpair</string>

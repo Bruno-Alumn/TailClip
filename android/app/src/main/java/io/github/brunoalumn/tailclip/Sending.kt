@@ -23,6 +23,7 @@ object Outgoing {
 
     fun sendText(ctx: Context, text: String): Result {
         val hub = Prefs(ctx).hub() ?: return Result(0, ctx.getString(R.string.err_not_paired))
+        P2P.node?.let { n -> thread { n.sendText(text) } }
         return try {
             val clip = hub.sendText(text)
             Prefs(ctx).lastSha = clip.sha256

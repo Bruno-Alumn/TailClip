@@ -1,0 +1,36 @@
+[package]
+name = "tailclip-core"
+version = "0.0.1"
+edition = "2021"
+description = "TailClip 1.0 engine: peer discovery over Tailscale, pairing and clip sync (spike)"
+publish = false
+
+[lib]
+name = "tailclip_core"
+
+[[bin]]
+name = "tailclipd"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+hex = "0.4"
+hmac = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal"] }
+ureq = { version = "3", default-features = false, features = ["json"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+uuid = { version = "1", features = ["v4"] }
+getrandom = "0.3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

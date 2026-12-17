@@ -680,6 +680,7 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
                     }
                 }
             }
+            Group(stringResource(R.string.set_p2p)) { P2PSettings() }
             Group(stringResource(R.string.set_hub)) {
                 ActionRow(prefs.hubUrl.orEmpty().removePrefix("http://"), stringResource(R.string.set_hub_help), stringResource(R.string.set_unpair)) {
                     SyncService.stop(ctx); prefs.unpair(); onUnpaired()
@@ -708,6 +709,40 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
                 }
             }
             Spacer(Modifier.height(32.dp))
+        }
+    }
+}
+
+/** Peer-to-peer preview: join a group with `tailclipd invite-qr`, see who's reachable. */
+@Composable
+private fun P2PSettings() {
+    val ctx = LocalContext.current
+    val prefs = remember { Prefs(ctx) }
+    var joined by remember { mutableStateOf(prefs.p2pKey != null) }
+    var note by remember { mutableStateOf<String?>(null) }
+    val node = P2P.node
+    val peers by (node?.peers ?: kotlinx.coroutines.flow.MutableStateFlow(emptyMap())).collectAsStateWithLifecycle()
+    if (!joined) {
+        ActionRow(stringResource(R.string.p2p_title), note ?: stringResource(R.string.p2p_help), stringResource(R.string.p2p_join)) {
+            val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+            GmsBarcodeScanning.getClient(ctx, options).startScan().addOnSuccessListener { code ->
+                val invite = code.rawValue?.let { P2PNode.parseInvite(it) }
+                if (invite == null) { note = ctx.getString(R.string.p2p_bad_invite); return@addOnSuccessListener }
+                prefs.p2pKey = invite.first
+                prefs.p2pSeed = invite.second
+                joined = true
+                Thread { P2P.start(ctx) }.start()
+            }
+        }
+    } else {
+        val online = peers.values.count { it.online }
+        ActionRow(
+            stringResource(R.string.p2p_title),
+            pluralStringResource(R.plurals.p2p_peers, online, online, peers.size) +
+                if (P2PNode.tailscaleIp() == null) " " + stringResource(R.string.p2p_no_tailscale) else "",
+            stringResource(R.string.p2p_leave),
+        ) {
+            P2P.stop(); prefs.leaveP2P(); joined = false
         }
     }
 }

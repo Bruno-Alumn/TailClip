@@ -194,11 +194,22 @@ class SyncService : Service() {
             running = true
             worker = thread(name = "tailclip-events") { loop() }
             watchNetwork()
+            thread(name = "tailclip-p2p-start") { P2P.start(this) }
+            registerReceiver(screenOn, android.content.IntentFilter(Intent.ACTION_SCREEN_ON))
         }
         return START_STICKY
     }
 
+    private val screenOn = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            // Android may have held back pushes while the phone dozed; ask peers for news.
+            P2P.node?.let { n -> thread { n.listen(); n.catchUp("screen on") } }
+        }
+    }
+
     override fun onDestroy() {
+        runCatching { unregisterReceiver(screenOn) }
+        P2P.stop()
         running = false
         conn?.disconnect()
         worker?.interrupt()
@@ -212,6 +223,7 @@ class SyncService : Service() {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 if (sleeping) worker?.interrupt()
+                P2P.node?.let { n -> thread { Thread.sleep(1_500); n.listen(); n.catchUp("network") } }
             }
         }
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(cb)
