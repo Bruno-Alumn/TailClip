@@ -3,6 +3,13 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.2.1] - 2026-12-17
+
+### Fixed
+- The hub no longer writes the pairing link, which includes your token, to its log. Run `tailclip pair` to see it.
+- The hub's token folder, history and stored files are readable only by your user.
+- `TAILCLIP_NOTIFY_SEND` works as another name for `TAILCLIP_NOTIFY`.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added

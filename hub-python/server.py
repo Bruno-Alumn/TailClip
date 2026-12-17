@@ -555,7 +555,7 @@ def main():
     STATE = HubState(token)
 
     print(f"[TailClip] Listening on http://{TAILSCALE_IP}:{PORT} (and 127.0.0.1:{PORT})", flush=True)
-    print(f"[TailClip] Pair URL:    http://{TAILSCALE_IP}:{PORT}/?token={quote(token)}", flush=True)
+    print("[TailClip] Run `tailclip pair` for the pairing link (it carries the token, so it isn't logged).", flush=True)
     runner = DualBindRunner(TAILSCALE_IP, PORT)
     try:
         runner.serve_forever()

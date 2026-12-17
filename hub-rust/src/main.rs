@@ -97,6 +97,8 @@ fn hostname_str() -> String {
 fn ensure_token() -> String {
     let cfg = config_dir();
     let _ = fs::create_dir_all(&cfg);
+    // The token is the only secret: keep its folder private to this user.
+    let _ = fs::set_permissions(&cfg, fs::Permissions::from_mode(0o700));
     let tfile = cfg.join("token");
     if let Ok(existing) = fs::read_to_string(&tfile) {
         let tok = existing.trim().to_string();
@@ -285,6 +287,10 @@ impl AppState {
         let files_dir = ddir.join("files");
         let history_file = ddir.join("history.json");
         let _ = fs::create_dir_all(&files_dir);
+        // Clip history and files are as private as the clipboard itself.
+        for dir in [&ddir, &files_dir] {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
 
         let mut items = Vec::new();
         if let Ok(raw) = fs::read_to_string(&history_file) {
@@ -1357,7 +1363,9 @@ fn start_embedded_agent(state: Arc<AppState>) {
     // are not on the service's PATH (e.g. installed through Nix).
     let wl_paste = env::var("TAILCLIP_WL_PASTE").unwrap_or_else(|_| which_or("wl-paste", "wl-paste"));
     let wl_copy = env::var("TAILCLIP_WL_COPY").unwrap_or_else(|_| which_or("wl-copy", "wl-copy"));
-    let notify_bin = env::var("TAILCLIP_NOTIFY").unwrap_or_else(|_| which_or("notify-send", "notify-send"));
+    let notify_bin = env::var("TAILCLIP_NOTIFY")
+        .or_else(|_| env::var("TAILCLIP_NOTIFY_SEND"))
+        .unwrap_or_else(|_| which_or("notify-send", "notify-send"));
     let dl_dir = downloads_dir();
     let _ = fs::create_dir_all(&dl_dir);
 
@@ -1702,7 +1710,7 @@ async fn async_main() {
         .unwrap_or(8787);
     let token = ensure_token();
     let ts_ip = detect_tailscale_ip();
-    let state = AppState::new(token.clone(), ts_ip.clone(), port);
+    let state = AppState::new(token, ts_ip.clone(), port);
     sync_cli_beside_binary();
     start_update_checks(Arc::clone(&state));
 
@@ -1738,12 +1746,9 @@ async fn async_main() {
         "[TailClip-RS] Unified Hub + Wayland Agent on http://{}:{} (and 127.0.0.1:{})",
         ts_ip, port, port
     );
-    println!(
-        "[TailClip-RS] Pair URL: http://{}:{}/?token={}",
-        ts_ip,
-        port,
-        urlencoding::encode(&token)
-    );
+    // The pairing link carries the token, so it never goes to the log (journald keeps
+    // logs readable to the user's other tools); `tailclip pair` prints it on request.
+    println!("[TailClip-RS] {VERSION}: run `tailclip pair` for the pairing link");
 
     let hosts: Vec<String> = if ts_ip == "127.0.0.1" {
         vec!["127.0.0.1".into()]
