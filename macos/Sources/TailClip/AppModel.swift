@@ -242,11 +242,14 @@ final class AppModel {
 
     private func receivedFromHub(_ item: HubBridge.Item) {
         guard item.device != deviceName, item.sha256 != lastSha, !paused, let node else { return }
+        // A peer's clip already went to the whole group directly; apply its hub copy here
+        // (in case the direct push didn't get through) but don't send it on again.
+        let fromPeer = node.peers.contains(where: { $0.info.name == item.device })
         lastSha = item.sha256
         // Carry it into the peer group too, so phones and new apps get what hub-only devices copy.
         if item.kind == "text", let t = item.text {
             watcher.write(text: t)
-            node.share(kind: "text", text: t)
+            if !fromPeer { node.share(kind: "text", text: t) }
             return
         }
         guard syncFiles else { return }
@@ -257,7 +260,7 @@ final class AppModel {
             if !exists { try? FileManager.default.moveItem(at: tmp, to: dest) }
             newestFile = dest
             if item.kind == "image", item.mime == "image/png" { watcher.write(image: dest) } else { watcher.write(file: dest) }
-            node.share(kind: item.kind, file: dest, name: name, mime: item.mime ?? "application/octet-stream")
+            if !fromPeer { node.share(kind: item.kind, file: dest, name: name, mime: item.mime ?? "application/octet-stream") }
             notify("\(item.kind == "image" ? "Image" : name) from \(item.device)", item.kind == "image" ? "It’s on your clipboard." : "Saved to Downloads/TailClip.")
         }
     }

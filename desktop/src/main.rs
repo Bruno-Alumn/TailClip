@@ -6,6 +6,7 @@
 mod clip;
 mod hub;
 mod settings;
+mod tray;
 
 use settings::Settings;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -43,7 +44,8 @@ struct App {
     flyout: Flyout,
     settings_win: SettingsWindow,
     welcome: WelcomeWindow,
-    tray: RefCell<Option<tray_icon::TrayIcon>>,
+    tray: RefCell<Option<tray::Handle>>,
+    firewall_blocked: Cell<bool>,
     node: RefCell<Option<Arc<Node>>>,
     settings: RefCell<Settings>,
     /// SHA-256 of the last clip put on (or taken from) this clipboard, so nothing echoes.
@@ -59,6 +61,9 @@ fn main() {
     if !single_instance() {
         return;
     }
+    // Wayland compositors and docks match windows to the app (and its icon) by this ID.
+    #[cfg(not(windows))]
+    let _ = slint::set_xdg_app_id("tailclip");
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("no async runtime");
     let app = Rc::new(App {
         rt,
@@ -66,6 +71,7 @@ fn main() {
         settings_win: SettingsWindow::new().expect("settings"),
         welcome: WelcomeWindow::new().expect("welcome"),
         tray: RefCell::new(None),
+        firewall_blocked: Cell::new(false),
         node: RefCell::new(None),
         settings: RefCell::new(Settings::load()),
         last_sha: RefCell::new(String::new()),
@@ -77,6 +83,8 @@ fn main() {
     });
     APP.with(|a| *a.borrow_mut() = Some(Rc::clone(&app)));
 
+    #[cfg(not(windows))]
+    app.each(|g| g.set_tray_hint("TailClip lives in your system tray. Its menu has the latest clip and the main controls; click the icon to open Settings and add your phone and other computers.".into()));
     app.wire(&app.flyout.global::<AppState>());
     app.wire(&app.settings_win.global::<AppState>());
     app.wire(&app.welcome.global::<AppState>());
@@ -140,47 +148,6 @@ impl App {
     }
 
     // ------------------------------------------------------------------ tray and flyout
-
-    fn make_tray(&self) {
-        use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-        let menu = Menu::new();
-        let open = MenuItem::with_id("open", "Open TailClip", true, None);
-        let pause = MenuItem::with_id("pause", "Pause or resume syncing", true, None);
-        let settings = MenuItem::with_id("settings", "Settings…", true, None);
-        let quit = MenuItem::with_id("quit", "Quit TailClip", true, None);
-        let _ = menu.append_items(&[&open, &pause, &PredefinedMenuItem::separator(), &settings, &quit]);
-
-        let icon = {
-            let img = image::load_from_memory(include_bytes!("../assets/tray-32.png")).expect("tray icon").to_rgba8();
-            let (w, h) = img.dimensions();
-            tray_icon::Icon::from_rgba(img.into_raw(), w, h).expect("tray icon")
-        };
-        let tray = tray_icon::TrayIconBuilder::new()
-            .with_icon(icon)
-            .with_tooltip("TailClip")
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .build()
-            .expect("tray icon");
-        *self.tray.borrow_mut() = Some(tray);
-
-        tray_icon::TrayIconEvent::set_event_handler(Some(|e: tray_icon::TrayIconEvent| {
-            if let tray_icon::TrayIconEvent::Click { button: tray_icon::MouseButton::Left, button_state: tray_icon::MouseButtonState::Up, rect, .. } = e {
-                let (x, y, w, h) = (rect.position.x, rect.position.y, rect.size.width as f64, rect.size.height as f64);
-                on_ui(move |a| a.toggle_flyout(x + w / 2.0, y, y + h));
-            }
-        }));
-        MenuEvent::set_event_handler(Some(std::sync::Arc::new(|e: MenuEvent| {
-            let id = e.id.0.clone();
-            on_ui(move |a| match id.as_str() {
-                "open" => a.toggle_flyout(f64::NAN, 0.0, 0.0),
-                "pause" => a.toggle_pause(),
-                "settings" => a.open_settings(0),
-                "quit" => slint::quit_event_loop().unwrap_or_default(),
-                _ => {}
-            });
-        })));
-    }
 
     /// Shows the flyout above (or below) the tray icon at `cx`, or hides it.
     fn toggle_flyout(&self, cx: f64, icon_top: f64, icon_bottom: f64) {
@@ -262,7 +229,9 @@ impl App {
             })
             .collect();
         let (notice_title, notice_text, notice_action) = if node.is_some() && !listening {
-            ("Tailscale is off", "Turn it on and TailClip reconnects by itself.", "Open Tailscale")
+            ("Tailscale is off", "Turn it on and TailClip reconnects by itself.", if cfg!(windows) { "Open Tailscale" } else { "" })
+        } else if self.firewall_blocked.get() {
+            ("Your other devices can’t reach this computer", "The firewall blocks TailClip, so this computer can send but not receive. Allow it once and TailClip works both ways.", "Allow…")
         } else if self.update_url.borrow().is_some() {
             ("An update is available", "Download it and run it to update TailClip.", "Download")
         } else {
@@ -315,9 +284,12 @@ impl App {
             g.set_version(VERSION.into());
             g.set_update_available(self.update_url.borrow().is_some());
         });
-        if let Some(t) = self.tray.borrow().as_ref() {
-            let _ = t.set_tooltip(Some(format!("TailClip · {}", if settings.paused { "Paused".into() } else { status })));
-        }
+        let latest = newest.as_ref().map(|c| match &c.text {
+            Some(t) => t.split_whitespace().collect::<Vec<_>>().join(" "),
+            None => c.name.clone().unwrap_or_default(),
+        });
+        let fix = (notice_action != "" && notice_title != "").then(|| (notice_title.to_string(), notice_action.to_string()));
+        self.update_tray(if settings.paused { "Paused".into() } else { status }, settings.paused, latest, fix);
     }
 
     // ------------------------------------------------------------------ group
@@ -337,6 +309,13 @@ impl App {
         });
         self.rt.spawn(core::server::run(Arc::clone(&node), Duration::from_secs(30), false));
         *self.node.borrow_mut() = Some(node);
+        self.rt.spawn_blocking(|| {
+            let blocked = firewall_blocked();
+            on_ui(move |a| {
+                a.firewall_blocked.set(blocked);
+                a.refresh();
+            });
+        });
         let (url, token) = { let s = self.settings.borrow(); (s.hub_url.clone(), s.hub_token.clone()) };
         if let (Some(url), Some(token)) = (url, token) {
             self.start_hub(url, token);
@@ -524,13 +503,18 @@ impl App {
         if item.device == node.me().name || *self.last_sha.borrow() == item.sha256 || settings.paused {
             return;
         }
+        // A peer's clip already went to the whole group directly; apply its hub copy here
+        // (in case the direct push didn't get through) but don't send it on again.
+        let from_peer = node.state.lock().unwrap().peers.values().any(|p| p.info.name == item.device);
         *self.last_sha.borrow_mut() = item.sha256.clone();
         // Carry it into the peer group too, so new apps get what hub-only devices copy.
         if item.kind == "text" {
             let text = item.text.clone().unwrap_or_default();
             clip::write_text(&text);
-            let c = node.new_text_clip(text);
-            self.rt.spawn_blocking(move || node.push_all(&c));
+            if !from_peer {
+                let c = node.new_text_clip(text);
+                self.rt.spawn_blocking(move || node.push_all(&c));
+            }
             self.refresh();
             return;
         }
@@ -546,8 +530,10 @@ impl App {
             }
             let mime = item.mime.clone().unwrap_or_else(|| "application/octet-stream".into());
             let kind = if item.kind == "image" { "image" } else { "file" };
-            if let Ok(c) = node.new_file_clip(kind, &dest, name, mime.clone()) {
-                node.push_all(&c);
+            if !from_peer {
+                if let Ok(c) = node.new_file_clip(kind, &dest, name, mime.clone()) {
+                    node.push_all(&c);
+                }
             }
             on_ui(move |a| {
                 *a.newest_file.borrow_mut() = Some(dest.clone());
@@ -632,7 +618,16 @@ impl App {
     }
 
     fn notice_clicked(&self) {
-        if let Some(url) = self.update_url.borrow().clone() {
+        if self.firewall_blocked.get() {
+            // Asks for the password in the system's own dialog (polkit), not a terminal.
+            self.rt.spawn_blocking(|| {
+                let ok = open_firewall();
+                on_ui(move |a| {
+                    a.firewall_blocked.set(!ok && firewall_blocked());
+                    a.refresh();
+                });
+            });
+        } else if let Some(url) = self.update_url.borrow().clone() {
             let _ = open::that(url);
         } else if cfg!(windows) {
             let _ = open::that("tailscale:");
@@ -774,6 +769,50 @@ fn single_instance() -> bool {
 
 #[cfg(not(windows))]
 fn single_instance() -> bool {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    let path = PathBuf::from(dir).join("tailclip-app.sock");
+    let listener = match UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(_) if UnixStream::connect(&path).is_ok() => return false,
+        Err(_) => {
+            // Left behind by a crash.
+            let _ = std::fs::remove_file(&path);
+            match UnixListener::bind(&path) {
+                Ok(l) => l,
+                Err(_) => return true,
+            }
+        }
+    };
+    Box::leak(Box::new(listener));
+    true
+}
+
+const FIREWALL_RULE: &str = r#"rule family="ipv4" source address="100.64.0.0/10" port port="8788" protocol="tcp" accept"#;
+
+/// Whether firewalld is running and doesn't let Tailscale devices reach TailClip's port.
+#[cfg(not(windows))]
+fn firewall_blocked() -> bool {
+    let ok = |args: &[&str]| std::process::Command::new("firewall-cmd").args(args).output().map(|o| o.status.success()).unwrap_or(false);
+    ok(&["--state"]) && !ok(&[&format!("--query-rich-rule={FIREWALL_RULE}")]) && !ok(&["--query-port=8788/tcp"])
+}
+
+/// Opens TailClip's port to Tailscale addresses only. firewalld asks for the password
+/// through the desktop's polkit agent.
+#[cfg(not(windows))]
+fn open_firewall() -> bool {
+    let run = |args: &[&str]| std::process::Command::new("firewall-cmd").args(args).status().map(|s| s.success()).unwrap_or(false);
+    let rule = format!("--add-rich-rule={FIREWALL_RULE}");
+    run(&["--permanent", &rule]) && run(&[&rule])
+}
+
+#[cfg(windows)]
+fn firewall_blocked() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn open_firewall() -> bool {
     true
 }
 
@@ -814,25 +853,52 @@ fn set_login_item(on: bool) {
 }
 
 #[cfg(not(windows))]
-fn login_item_enabled() -> bool {
-    autostart_file().is_file()
+fn config_home() -> PathBuf {
+    std::env::var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"))
+}
+
+/// Sessions managed by systemd (Hyprland with uwsm, GNOME, KDE) start TailClip as a user
+/// service tied to the graphical session; others get an XDG autostart entry.
+#[cfg(not(windows))]
+fn systemd_session() -> bool {
+    std::process::Command::new("systemctl").args(["--user", "is-active", "--quiet", "graphical-session.target"]).status().map(|s| s.success()).unwrap_or(false)
 }
 
 #[cfg(not(windows))]
-fn autostart_file() -> PathBuf {
-    let base = std::env::var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
-    base.join("autostart").join("tailclip.desktop")
+fn login_item_enabled() -> bool {
+    config_home().join("systemd/user/graphical-session.target.wants/tailclip.service").exists()
+        || config_home().join("autostart/tailclip.desktop").is_file()
 }
 
 #[cfg(not(windows))]
 fn set_login_item(on: bool) {
-    let f = autostart_file();
-    if on {
-        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "tailclip".into());
-        let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let _ = std::fs::write(&f, format!("[Desktop Entry]\nType=Application\nName=TailClip\nExec={exe} --background\nX-GNOME-Autostart-enabled=true\n"));
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "tailclip".into());
+    let unit = config_home().join("systemd/user/tailclip.service");
+    let desktop = config_home().join("autostart/tailclip.desktop");
+    let systemctl = |args: &[&str]| {
+        let _ = std::process::Command::new("systemctl").arg("--user").args(args).status();
+    };
+    if !on {
+        systemctl(&["disable", "tailclip.service"]);
+        let _ = std::fs::remove_file(&unit);
+        let _ = std::fs::remove_file(&desktop);
+        return;
+    }
+    if systemd_session() {
+        let _ = std::fs::create_dir_all(unit.parent().unwrap());
+        let _ = std::fs::write(
+            &unit,
+            format!(
+                "[Unit]\nDescription=TailClip clipboard sync\nPartOf=graphical-session.target\nAfter=graphical-session.target\n\n\
+                 [Service]\nExecStart={exe} --background\nRestart=on-failure\nRestartSec=3\n\n\
+                 [Install]\nWantedBy=graphical-session.target\n"
+            ),
+        );
+        systemctl(&["daemon-reload"]);
+        systemctl(&["enable", "tailclip.service"]);
     } else {
-        let _ = std::fs::remove_file(f);
+        let _ = std::fs::create_dir_all(desktop.parent().unwrap());
+        let _ = std::fs::write(&desktop, format!("[Desktop Entry]\nType=Application\nName=TailClip\nExec={exe} --background\nIcon=tailclip\nX-GNOME-Autostart-enabled=true\n"));
     }
 }
 

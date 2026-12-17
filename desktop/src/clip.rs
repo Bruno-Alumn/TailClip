@@ -158,15 +158,191 @@ mod win {
 
 #[cfg(not(windows))]
 mod other {
+    //! Wayland: a data-control listener tells us when the selection changes (event-driven,
+    //! no polling, no wl-paste processes); wl-clipboard-rs reads and serves contents.
     use super::Copied;
-    use std::path::Path;
+    use std::io::Read;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use wayland_client::globals::{registry_queue_init, GlobalListContents};
+    use wayland_client::protocol::{wl_registry, wl_seat};
+    use wayland_client::{event_created_child, Connection, Dispatch, Proxy, QueueHandle};
+    use wayland_protocols_wlr::data_control::v1::client::{
+        zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
+        zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
+        zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
+    };
+    use wl_clipboard_rs::copy::{self, MimeSource, MimeType as CopyMime, Source};
+    use wl_clipboard_rs::paste::{self, ClipboardType, MimeType, Seat};
 
-    // Linux gets its own module (Wayland data-control) in the next step.
-    pub fn watch(_on_change: fn()) {}
-    pub fn read() -> Option<Copied> {
-        None
+    /// Our own writes come back as selection changes; ignore them until this time (ms).
+    static IGNORE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+    fn now_ms() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
     }
-    pub fn write_text(_text: &str) {}
-    pub fn write_image(_png: &Path) {}
-    pub fn write_file(_path: &Path) {}
+
+    fn mark_own_write() {
+        IGNORE_UNTIL.store(now_ms() + 400, Ordering::SeqCst);
+    }
+
+    struct Watch {
+        on_change: fn(),
+        first: bool,
+        current: Option<ZwlrDataControlOfferV1>,
+        finished: bool,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Watch {
+        fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wl_seat::WlSeat, ()> for Watch {
+        fn event(_: &mut Self, _: &wl_seat::WlSeat, _: wl_seat::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<ZwlrDataControlManagerV1, ()> for Watch {
+        fn event(_: &mut Self, _: &ZwlrDataControlManagerV1, _: <ZwlrDataControlManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<ZwlrDataControlOfferV1, ()> for Watch {
+        fn event(_: &mut Self, _: &ZwlrDataControlOfferV1, _: <ZwlrDataControlOfferV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<ZwlrDataControlDeviceV1, ()> for Watch {
+        fn event(st: &mut Self, _: &ZwlrDataControlDeviceV1, ev: zwlr_data_control_device_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            match ev {
+                zwlr_data_control_device_v1::Event::Selection { id } => {
+                    if let Some(old) = st.current.take() {
+                        old.destroy();
+                    }
+                    st.current = id;
+                    // The compositor reports the existing selection when we connect; that isn't news.
+                    if std::mem::replace(&mut st.first, false) {
+                        return;
+                    }
+                    if st.current.is_some() && now_ms() >= IGNORE_UNTIL.load(Ordering::SeqCst) {
+                        let f = st.on_change;
+                        let _ = slint::invoke_from_event_loop(f);
+                    }
+                }
+                zwlr_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => offer.destroy(),
+                zwlr_data_control_device_v1::Event::Finished => st.finished = true,
+                _ => {}
+            }
+        }
+        event_created_child!(Watch, ZwlrDataControlDeviceV1, [
+            zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ZwlrDataControlOfferV1, ()),
+        ]);
+    }
+
+    fn watch_loop(on_change: fn()) -> Result<(), String> {
+        let conn = Connection::connect_to_env().map_err(|e| e.to_string())?;
+        let (globals, mut queue) = registry_queue_init::<Watch>(&conn).map_err(|e| e.to_string())?;
+        let qh = queue.handle();
+        let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=7, ()).map_err(|e| e.to_string())?;
+        let mgr: ZwlrDataControlManagerV1 = globals.bind(&qh, 1..=2, ()).map_err(|_| "the compositor doesn't offer data-control".to_string())?;
+        let _device = mgr.get_data_device(&seat, &qh, ());
+        let mut st = Watch { on_change, first: true, current: None, finished: false };
+        while !st.finished {
+            queue.blocking_dispatch(&mut st).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Calls `on_change` on the UI thread whenever another app changes the clipboard.
+    pub fn watch(on_change: fn()) {
+        std::thread::spawn(move || loop {
+            if let Err(e) = watch_loop(on_change) {
+                eprintln!("TailClip: clipboard watch stopped ({e}); retrying");
+            }
+            // The compositor restarted or the session isn't up yet.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        });
+    }
+
+    fn get(mime: &str) -> Option<Vec<u8>> {
+        let (mut pipe, _) = paste::get_contents(ClipboardType::Regular, Seat::Unspecified, MimeType::Specific(mime)).ok()?;
+        let mut out = Vec::new();
+        pipe.read_to_end(&mut out).ok()?;
+        Some(out)
+    }
+
+    fn decode_uri(s: &str) -> String {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn encode_path(p: &str) -> String {
+        p.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+
+    pub fn read() -> Option<Copied> {
+        let types = paste::get_mime_types(ClipboardType::Regular, Seat::Unspecified).ok()?;
+        // Password managers (KeePassXC, KDE apps) mark secrets so clipboard tools skip them.
+        if types.contains("x-kde-passwordManagerHint") && get("x-kde-passwordManagerHint").is_none_or(|v| v.starts_with(b"secret")) {
+            return None;
+        }
+        if types.contains("text/uri-list") {
+            if let Some(raw) = get("text/uri-list") {
+                let files: Vec<PathBuf> = String::from_utf8_lossy(&raw)
+                    .lines()
+                    .filter_map(|l| l.trim().strip_prefix("file://"))
+                    .map(|p| PathBuf::from(decode_uri(p)))
+                    .take(5)
+                    .collect();
+                if !files.is_empty() {
+                    return Some(Copied::Files(files));
+                }
+            }
+        }
+        if types.contains("image/png") {
+            return get("image/png").map(Copied::Image);
+        }
+        let (mut pipe, _) = paste::get_contents(ClipboardType::Regular, Seat::Unspecified, MimeType::Text).ok()?;
+        let mut text = String::new();
+        pipe.read_to_string(&mut text).ok()?;
+        (!text.is_empty()).then_some(Copied::Text(text))
+    }
+
+    fn set(sources: Vec<MimeSource>) {
+        mark_own_write();
+        // Served from a background thread until another app takes the clipboard.
+        if let Err(e) = copy::Options::new().copy_multi(sources) {
+            eprintln!("TailClip: couldn't set the clipboard: {e}");
+        }
+    }
+
+    pub fn write_text(text: &str) {
+        set(vec![MimeSource { source: Source::Bytes(text.as_bytes().into()), mime_type: CopyMime::Text }]);
+    }
+
+    pub fn write_image(png: &Path) {
+        let Ok(data) = std::fs::read(png) else { return };
+        set(vec![MimeSource { source: Source::Bytes(data.into()), mime_type: CopyMime::Specific("image/png".into()) }]);
+    }
+
+    /// File managers paste the file itself: uri-list for most, the GNOME format for Nautilus.
+    pub fn write_file(path: &Path) {
+        let uri = format!("file://{}", encode_path(&path.to_string_lossy()));
+        set(vec![
+            MimeSource { source: Source::Bytes(format!("{uri}\r\n").into_bytes().into()), mime_type: CopyMime::Specific("text/uri-list".into()) },
+            MimeSource { source: Source::Bytes(format!("copy\n{uri}").into_bytes().into()), mime_type: CopyMime::Specific("x-special/gnome-copied-files".into()) },
+        ]);
+    }
 }

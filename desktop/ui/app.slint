@@ -42,6 +42,7 @@ export global AppState {
     in-out property <bool> update-available;
     in-out property <string> welcome-error;
     in-out property <int> settings-tab;
+    in-out property <string> tray-hint: "TailClip lives in the notification area, next to the clock. Click its icon to see the latest clip, or to add your phone and other computers.";
 
     callback copy-clip();
     callback show-file();
@@ -256,6 +257,21 @@ export component SettingsWindow inherits Window {
                 VerticalLayout {
                     padding: 18px;
                     spacing: 18px;
+                    if AppState.notice-title != "": Rectangle {
+                        border-radius: 6px;
+                        background: AppState.status-bad ? #d1343816 : Palette.accent-background.with-alpha(0.10);
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 4px;
+                            Text { text: AppState.notice-title; font-weight: 600; color: Palette.foreground; }
+                            Text { text: AppState.notice-text; wrap: word-wrap; font-size: 12px; color: Palette.foreground.with-alpha(0.7); }
+                            if AppState.notice-action != "": HorizontalLayout {
+                                alignment: start;
+                                padding-top: 4px;
+                                Button { text: AppState.notice-action; clicked => { AppState.notice-clicked(); } }
+                            }
+                        }
+                    }
                     Section {
                         title: "This computer";
                         Row {
@@ -424,7 +440,7 @@ export component WelcomeWindow inherits Window {
             spacing: 12px;
             Text { text: "You’re all set"; font-size: 20px; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
             Text {
-                text: "TailClip lives in the notification area, next to the clock. Click its icon to see the latest clip, or to add your phone and other computers.";
+                text: AppState.tray-hint;
                 wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
             }
             HorizontalLayout {

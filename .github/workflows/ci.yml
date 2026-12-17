@@ -118,3 +118,14 @@ jobs:
       - name: Build
         working-directory: desktop
         run: cargo build --release
+
+  desktop-linux:
+    name: Linux app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libwayland-dev libfontconfig1-dev libdbus-1-dev
+      - name: Build
+        working-directory: desktop
+        run: cargo build --release
