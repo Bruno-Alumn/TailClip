@@ -691,8 +691,12 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
             }
             Group(stringResource(R.string.set_p2p)) { P2PSettings() }
             Group(stringResource(R.string.set_hub)) {
-                ActionRow(prefs.hubUrl.orEmpty().removePrefix("http://"), stringResource(R.string.set_hub_help), stringResource(R.string.set_unpair)) {
-                    SyncService.stop(ctx); prefs.unpair(); onUnpaired()
+                if (prefs.hubPaired) {
+                    ActionRow(prefs.hubUrl.orEmpty().removePrefix("http://"), stringResource(R.string.set_hub_help), stringResource(R.string.set_unpair)) {
+                        SyncService.stop(ctx); prefs.unpair(); onUnpaired()
+                    }
+                } else {
+                    HubPairRow()
                 }
             }
             Group(stringResource(R.string.set_about)) {
@@ -718,6 +722,32 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
                 }
             }
             Spacer(Modifier.height(32.dp))
+        }
+    }
+}
+
+/** Pairs with a hub while already in a peer group, so both run side by side until 1.0. */
+@Composable
+private fun HubPairRow() {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var note by remember { mutableStateOf<String?>(null) }
+    ActionRow(stringResource(R.string.set_no_hub), note ?: stringResource(R.string.set_no_hub_help), stringResource(R.string.pair_scan_short)) {
+        val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+        GmsBarcodeScanning.getClient(ctx, options).startScan().addOnSuccessListener { code ->
+            val parsed = code.rawValue?.let { Hub.parsePairing(it) }
+            if (parsed == null) { note = ctx.getString(R.string.pair_not_a_link); return@addOnSuccessListener }
+            val (url, token) = parsed
+            note = ctx.getString(R.string.pair_checking)
+            scope.launch {
+                val prefs = Prefs(ctx)
+                val r = withContext(Dispatchers.IO) { runCatching { Hub(url, token, prefs.deviceName).let { it.info(); it.history().firstOrNull()?.sha256 } } }
+                r.onSuccess { head ->
+                    prefs.hubUrl = url; prefs.token = token; prefs.lastSha = head ?: ""
+                    SyncService.stop(ctx); SyncService.start(ctx)
+                    note = ctx.getString(R.string.set_hub_paired)
+                }.onFailure { note = ctx.getString(R.string.pair_unreachable, url.removePrefix("http://")) }
+            }
         }
     }
 }
