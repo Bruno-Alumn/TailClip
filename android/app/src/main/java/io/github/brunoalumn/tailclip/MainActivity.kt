@@ -161,6 +161,15 @@ private fun PairScreen(onPaired: () -> Unit) {
     val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { onPaired() }
 
     fun pairWith(raw: String?) {
+        // A peer-group invite (tailclip://join?...) joins without any hub.
+        raw?.let { P2PNode.parseInvite(it) }?.let { (key, seed) ->
+            val prefs = Prefs(ctx)
+            prefs.p2pKey = key
+            prefs.p2pSeed = seed
+            SyncService.start(ctx)
+            if (Build.VERSION.SDK_INT >= 33 && !Notifications.canPost(ctx)) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS) else onPaired()
+            return
+        }
         val parsed = raw?.let { Hub.parsePairing(it) }
         if (parsed == null) { error = ctx.getString(R.string.pair_not_a_link); return }
         val (url, token) = parsed

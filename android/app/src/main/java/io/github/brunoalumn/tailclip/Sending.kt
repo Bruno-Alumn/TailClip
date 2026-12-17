@@ -22,7 +22,13 @@ object Outgoing {
     class Result(val sent: Int, val error: String?)
 
     fun sendText(ctx: Context, text: String): Result {
-        val hub = Prefs(ctx).hub() ?: return Result(0, ctx.getString(R.string.err_not_paired))
+        val hub = Prefs(ctx).hub()
+        if (hub == null) {
+            val node = P2P.node ?: return Result(0, ctx.getString(R.string.err_not_paired))
+            val reached = node.sendText(text)
+            Prefs(ctx).lastSha = sha256(text)
+            return if (reached > 0) Result(1, null) else Result(0, ctx.getString(R.string.err_no_peers))
+        }
         P2P.node?.let { n -> thread { n.sendText(text) } }
         return try {
             val clip = hub.sendText(text)
@@ -35,7 +41,7 @@ object Outgoing {
 
     fun sendUris(ctx: Context, uris: List<Uri>, progress: (Int) -> Unit = {}): Result {
         val prefs = Prefs(ctx)
-        val hub = prefs.hub() ?: return Result(0, ctx.getString(R.string.err_not_paired))
+        val hub = prefs.hub() ?: return Result(0, ctx.getString(if (prefs.p2pKey != null) R.string.err_p2p_files else R.string.err_not_paired))
         var sent = 0
         for ((i, uri) in uris.withIndex()) {
             progress(i)

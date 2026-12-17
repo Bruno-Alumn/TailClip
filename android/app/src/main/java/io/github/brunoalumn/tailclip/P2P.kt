@@ -44,6 +44,29 @@ class P2PNode(private val ctx: Context) {
     data class Peer(val info: PeerInfo, val online: Boolean)
 
     private val prefs = Prefs(ctx)
+
+    /** Without a hub, the screens and notification show the peer group's state. */
+    private fun publish() {
+        if (prefs.hubPaired) return
+        val list = peers.value.values
+        val clip = synchronized(lock) { newest }?.let { c ->
+            Clip(
+                id = c.optString("id"), kind = "text", text = c.optString("text"), filename = null, mime = null,
+                size = c.optLong("size"), sha256 = c.optString("sha256"),
+                device = c.optString("origin_name"), platform = if (c.optString("origin") == prefs.p2pId) PLATFORM else "",
+                createdAt = c.optString("created_at"),
+            )
+        }
+        val online = list.filter { it.online }
+        SyncState.status.value = SyncState.status.value.copy(
+            conn = if (online.isNotEmpty()) Conn.Connected else if (tailscaleIp() == null) Conn.Offline else Conn.Connecting,
+            peers = online.map { Peer(it.info.name, it.info.platform, it.info.version) } +
+                Peer(prefs.deviceName, PLATFORM, BuildConfig.VERSION_NAME),
+            items = listOfNotNull(clip),
+            hubVersion = null,
+        )
+        P2P.onChange?.invoke()
+    }
     private val key: ByteArray = Base64.decode(prefs.p2pKey!!, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
     private val token: String = hmacHex(key, "tailclip-p2p-v1 request")
     private val pool = Executors.newCachedThreadPool()
@@ -175,6 +198,7 @@ class P2PNode(private val ctx: Context) {
             newest = clip
             prefs.p2pNewest = clip.toString()
         }
+        publish()
         Log.i(TAG, "$how: clip from ${clip.optString("origin_name")} (t=${stampOf(clip)})")
         val text = clip.optString("text")
         if (clip.optString("origin") != prefs.p2pId && text.isNotEmpty() && prefs.autoCopy) {
@@ -200,10 +224,12 @@ class P2PNode(private val ctx: Context) {
             }
         }
         if (added && seen) Log.i(TAG, "found ${info.name} (${info.platform}) at ${info.addr}")
+        publish()
     }
 
-    private fun markOffline(id: String) = synchronized(lock) {
-        peers.value[id]?.let { peers.value = peers.value + (id to it.copy(online = false)) }
+    private fun markOffline(id: String) {
+        synchronized(lock) { peers.value[id]?.let { peers.value = peers.value + (id to it.copy(online = false)) } }
+        publish()
     }
 
     // ------------------------------------------------------------------ talking to peers
@@ -237,6 +263,7 @@ class P2PNode(private val ctx: Context) {
 
     /** Asks every known peer for news: on start, when the network returns, when the screen turns on. */
     fun catchUp(reason: String) {
+        publish()
         val all = peers.value.values.map { it.info }.filter { it.addr.isNotEmpty() }
         Log.i(TAG, "catching up ($reason) with ${all.size} peers")
         for (p in all) pool.execute { if (!greet(p.addr)) markOffline(p.id) }
@@ -252,6 +279,7 @@ class P2PNode(private val ctx: Context) {
                 .put("size", text.toByteArray().size).put("sha256", sha256(text)).put("created_at", java.time.Instant.now().toString())
                 .also { newest = it; prefs.p2pNewest = it.toString() }
         }
+        publish()
         val targets = peers.value.values.map { it.info }.filter { it.addr.isNotEmpty() }
         val results = targets.map { p ->
             pool.submit<Boolean> {
@@ -316,6 +344,8 @@ class P2PNode(private val ctx: Context) {
 /** The phone's single node, alive while the sync service runs. */
 object P2P {
     @Volatile var node: P2PNode? = null
+    /** Lets the sync service refresh its notification when peers come and go. */
+    @Volatile var onChange: (() -> Unit)? = null
 
     fun start(ctx: Context) {
         if (Prefs(ctx).p2pKey == null) return

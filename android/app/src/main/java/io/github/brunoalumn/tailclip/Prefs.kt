@@ -20,7 +20,10 @@ class Prefs(context: Context) {
         get() = sp.getString("token", null)
         set(v) = sp.edit().putString("token", v).apply()
 
-    val paired: Boolean get() = !hubUrl.isNullOrEmpty() && !token.isNullOrEmpty()
+    val hubPaired: Boolean get() = !hubUrl.isNullOrEmpty() && !token.isNullOrEmpty()
+
+    /** Paired with a hub, or a member of a peer group (or both, during the move to 1.0). */
+    val paired: Boolean get() = hubPaired || p2pKey != null
 
     /** Shown to your other devices. Defaults to the phone's own name ("Galaxy S24 Ultra"). */
     var deviceName: String
@@ -84,6 +87,7 @@ class Prefs(context: Context) {
 
     fun unpair() {
         sp.edit().remove("hub_url").remove("token").remove("last_sha").apply()
+        leaveP2P()
     }
 
     private fun defaultDeviceName(): String =

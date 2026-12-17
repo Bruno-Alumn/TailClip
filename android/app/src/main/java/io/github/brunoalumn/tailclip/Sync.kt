@@ -194,6 +194,7 @@ class SyncService : Service() {
             running = true
             worker = thread(name = "tailclip-events") { loop() }
             watchNetwork()
+            P2P.onChange = { updateNotification() }
             thread(name = "tailclip-p2p-start") { P2P.start(this) }
             registerReceiver(screenOn, android.content.IntentFilter(Intent.ACTION_SCREEN_ON))
         }
@@ -234,6 +235,7 @@ class SyncService : Service() {
         var backoff = 1_000L
         while (running) {
             val prefs = Prefs(this)
+            // In a peer group without a hub, the peer node does all the work.
             val hub = prefs.hub() ?: break
             if (SyncState.status.value.conn != Conn.Unauthorized) setConn(Conn.Connecting)
             try {

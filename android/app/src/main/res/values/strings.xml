@@ -33,7 +33,7 @@
     <string name="pair_link_label">Or paste the pairing link</string>
     <string name="pair_connect">Pair</string>
     <string name="pair_checking">Checking the hub…</string>
-    <string name="pair_not_a_link">That isn’t a TailClip pairing link. It starts with http:// and ends with ?token=…</string>
+    <string name="pair_not_a_link">That isn’t a TailClip pairing code. Scan the QR code another of your devices shows.</string>
     <string name="pair_bad_token">The hub didn’t accept that token. Show the QR code again and scan the new one.</string>
     <string name="pair_unreachable">Couldn’t reach the hub at %s. Check that Tailscale is on.</string>
     <string name="pair_scan_failed">The scanner didn’t start. Try pasting the link instead.</string>
@@ -89,6 +89,8 @@
     <string name="err_not_paired">Open TailClip and pair it with your hub first</string>
     <string name="err_unauthorized">The hub signed this phone out. Open TailClip to pair again.</string>
     <string name="err_too_large">That file is larger than the hub accepts</string>
+    <string name="err_no_peers">None of your other devices could be reached. Is Tailscale on?</string>
+    <string name="err_p2p_files">Sending files to a peer group isn’t in this preview yet</string>
     <string name="err_offline">Couldn’t reach your hub. Is Tailscale on?</string>
 
     <!-- Settings -->
