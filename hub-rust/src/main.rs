@@ -194,10 +194,19 @@ static WATCHER_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32:
 
 fn stop_clipboard_watcher() {
     let pid = WATCHER_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
-    if pid > 0 {
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
+    if pid <= 0 {
+        return;
+    }
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    // Reap it here: after exec nothing would, and it would linger as a zombie.
+    for _ in 0..40 {
+        let mut status = 0;
+        if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } != 0 {
+            return;
         }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
