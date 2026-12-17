@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""TailClip Linux (Wayland / Hyprland) automatic clipboard & file sync daemon.
+
+Watches Wayland clipboard changes (text, PNG images, and Finder/file-manager
+text/uri-list files) and syncs bidirectionally in real time over Tailscale SSE.
+Zero third-party Python packages required.
+"""
+from pathlib import Path
+from urllib.parse import quote, unquote, urlparse
+import hashlib
+import json
+import mimetypes
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+CONFIG_DIR = Path(os.environ.get("TAILCLIP_CONFIG_DIR", Path.home() / ".config" / "tailclip"))
+DOWNLOADS_DIR = Path(os.environ.get("TAILCLIP_DOWNLOAD_DIR", Path.home() / "Downloads" / "TailClip"))
+HUB_URL = os.environ.get("TAILCLIP_URL", "http://127.0.0.1:8787").rstrip("/")
+TOKEN_FILE = CONFIG_DIR / "token"
+DEVICE = os.environ.get("TAILCLIP_DEVICE", socket.gethostname())
+PLATFORM = "linux"
+MAX_AUTO_FILE_BYTES = 150 * 1024 * 1024  # 150 MB auto-sync ceiling
+
+WL_PASTE = os.environ.get("TAILCLIP_WL_PASTE") or shutil.which("wl-paste") or "wl-paste"
+WL_COPY = os.environ.get("TAILCLIP_WL_COPY") or shutil.which("wl-copy") or "wl-copy"
+NOTIFY = os.environ.get("TAILCLIP_NOTIFY") or shutil.which("notify-send")
+
+state_lock = threading.Lock()
+last_sha = ""
+suppress_until = 0.0
+active_copy_proc = None
+
+
+def read_token() -> str:
+    env_tok = os.environ.get("TAILCLIP_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    return TOKEN_FILE.read_text().strip()
+
+
+def notify(title: str, body: str):
+    try:
+        if NOTIFY and os.path.exists(NOTIFY):
+            subprocess.Popen([NOTIFY, "-a", "TailClip", "-t", "3500", title, body],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def wl_list_types() -> list[str]:
+    try:
+        r = subprocess.run([WL_PASTE, "--list-types"], capture_output=True, text=True, timeout=1.5)
+        if r.returncode == 0:
+            return [line.strip() for line in r.stdout.splitlines() if line.strip()]
+    except Exception:
+        pass
+    return []
+
+
+def wl_get(mime: str) -> bytes | None:
+    try:
+        r = subprocess.run([WL_PASTE, "--no-newline", "--type", mime], capture_output=True, timeout=3.0)
+        if r.returncode == 0 and r.stdout:
+            return r.stdout
+    except Exception:
+        pass
+    return None
+
+
+def wl_set(mime: str, data: bytes):
+    global active_copy_proc
+    # wl-copy stays alive serving the clipboard until replaced; clean up old handle.
+    if active_copy_proc is not None and active_copy_proc.poll() is None:
+        try:
+            active_copy_proc.terminate()
+        except Exception:
+            pass
+    p = subprocess.Popen([WL_COPY, "--type", mime], stdin=subprocess.PIPE,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        p.stdin.write(data)
+        p.stdin.close()
+    except Exception:
+        pass
+    active_copy_proc = p
+
+
+def push_text(token: str, text: str):
+    body = json.dumps({"text": text, "device": DEVICE, "platform": PLATFORM}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{HUB_URL}/api/clip",
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-TailClip-Token": token,
+            "X-TailClip-Device": DEVICE,
+            "X-TailClip-Platform": PLATFORM,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        resp.read()
+
+
+def push_binary(token: str, data: bytes, filename: str, mime: str, kind: str):
+    req = urllib.request.Request(
+        f"{HUB_URL}/api/clip",
+        data=data,
+        method="POST",
+        headers={
+            "Content-Type": mime or "application/octet-stream",
+            "X-TailClip-Token": token,
+            "X-TailClip-Device": DEVICE,
+            "X-TailClip-Platform": PLATFORM,
+            "X-TailClip-Filename": quote(filename),
+            "X-TailClip-Kind": kind,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        resp.read()
+
+
+def upload_file_path(token: str, fpath: Path):
+    if not fpath.is_file():
+        return
+    size = fpath.stat().st_size
+    if size <= 0 or size > MAX_AUTO_FILE_BYTES:
+        return
+    data = fpath.read_bytes()
+    sha = hashlib.sha256(data).hexdigest()
+    global last_sha
+    with state_lock:
+        if sha == last_sha:
+            return
+        last_sha = sha
+    mime = mimetypes.guess_type(fpath.name)[0] or "application/octet-stream"
+    kind = "image" if mime.startswith("image/") else "file"
+    push_binary(token, data, fpath.name, mime, kind)
+
+
+def check_local_clipboard(token: str):
+    global last_sha
+    with state_lock:
+        if time.monotonic() < suppress_until:
+            return
+
+    types = wl_list_types()
+    if not types:
+        return
+
+    # 1. Copied file(s) from Finder / file manager (text/uri-list)
+    if "text/uri-list" in types:
+        raw = wl_get("text/uri-list")
+        if raw:
+            lines = [ln.strip() for ln in raw.decode("utf-8", "ignore").splitlines()
+                     if ln.strip() and not ln.strip().startswith("#")]
+            for uri in lines[:5]:
+                if uri.startswith("file://"):
+                    p = Path(unquote(urlparse(uri).path))
+                    if p.is_file():
+                        try:
+                            upload_file_path(token, p)
+                        except Exception as e:
+                            print(f"[TailClip-Linux] file push err: {e}", file=sys.stderr, flush=True)
+            return
+
+    # 2. Copied image (screenshots / browser image copy)
+    if "image/png" in types:
+        raw = wl_get("image/png")
+        if raw and len(raw) <= MAX_AUTO_FILE_BYTES:
+            sha = hashlib.sha256(raw).hexdigest()
+            with state_lock:
+                if sha == last_sha:
+                    return
+                last_sha = sha
+            try:
+                push_binary(token, raw, "screenshot.png", "image/png", "image")
+            except Exception as e:
+                print(f"[TailClip-Linux] image push err: {e}", file=sys.stderr, flush=True)
+            return
+
+    # 3. Copied plain text
+    for t in ("text/plain;charset=utf-8", "text/plain", "UTF8_STRING"):
+        if t in types:
+            raw = wl_get(t)
+            if raw:
+                text = raw.decode("utf-8", "ignore")
+                if not text:
+                    return
+                sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                with state_lock:
+                    if sha == last_sha:
+                        return
+                    last_sha = sha
+                try:
+                    push_text(token, text)
+                except Exception as e:
+                    print(f"[TailClip-Linux] text push err: {e}", file=sys.stderr, flush=True)
+            return
+
+
+def apply_remote_item(token: str, item: dict):
+    global last_sha, suppress_until
+    if not item or item.get("device") == DEVICE:
+        return
+    sha = item.get("sha256", "")
+    with state_lock:
+        if sha and sha == last_sha:
+            return
+        last_sha = sha
+        suppress_until = time.monotonic() + 1.8
+
+    kind = item.get("kind")
+    src = item.get("device", "Other device")
+
+    if kind == "text":
+        text = item.get("text", "")
+        if text:
+            wl_set("text/plain;charset=utf-8", text.encode("utf-8"))
+        return
+
+    # Download image or file from hub
+    item_id = item.get("id")
+    fname = item.get("filename") or f"clip-{item_id}.bin"
+    req = urllib.request.Request(
+        f"{HUB_URL}/api/files/{quote(item_id)}",
+        headers={"X-TailClip-Token": token},
+    )
+    DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    dest = DOWNLOADS_DIR / fname
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        data = resp.read()
+    dest.write_bytes(data)
+
+    with state_lock:
+        suppress_until = time.monotonic() + 2.0
+
+    if kind == "image" and (item.get("mime") == "image/png" or fname.lower().endswith(".png")):
+        wl_set("image/png", data)
+        notify("TailClip · Image Ready", f"From {src} — press Cmd+V to paste ({fname})")
+    else:
+        uri = dest.as_uri() + "\r\n"
+        wl_set("text/uri-list", uri.encode("utf-8"))
+        notify("TailClip · File Ready", f"{fname} from {src} — press Cmd+V or check ~/Downloads/TailClip")
+
+
+def sse_loop(token: str):
+    backoff = 1.0
+    while True:
+        try:
+            url = f"{HUB_URL}/api/events?device={quote(DEVICE)}&platform={quote(PLATFORM)}"
+            req = urllib.request.Request(url, headers={"X-TailClip-Token": token})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                backoff = 1.0
+                event_name = ""
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", "ignore").rstrip("\r\n")
+                    if not line:
+                        event_name = ""
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    if line.startswith("event:"):
+                        event_name = line[6:].strip()
+                    elif line.startswith("data:") and event_name == "clip":
+                        try:
+                            item = json.loads(line[5:].strip())
+                            apply_remote_item(token, item)
+                        except Exception as e:
+                            print(f"[TailClip-Linux] apply err: {e}", file=sys.stderr, flush=True)
+        except Exception as e:
+            print(f"[TailClip-Linux] SSE reconnect in {backoff:.0f}s: {e}", file=sys.stderr, flush=True)
+            time.sleep(backoff)
+            backoff = min(backoff * 1.8, 15.0)
+
+
+def watch_loop(token: str):
+    """Event-driven wl-paste --watch loop (0% idle CPU)."""
+    while True:
+        try:
+            proc = subprocess.Popen(
+                [WL_PASTE, "--watch", "echo", "CHANGED"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            assert proc.stdout is not None
+            for _ in proc.stdout:
+                check_local_clipboard(token)
+            proc.wait()
+        except Exception as e:
+            print(f"[TailClip-Linux] watch err: {e}", file=sys.stderr, flush=True)
+        time.sleep(1.5)
+
+
+def main():
+    token = read_token()
+    DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    t_sse = threading.Thread(target=sse_loop, args=(token,), daemon=True)
+    t_sse.start()
+    print(f"[TailClip-Linux] Watching Wayland clipboard for {DEVICE} -> {HUB_URL}", flush=True)
+    watch_loop(token)
+
+
+if __name__ == "__main__":
+    main()

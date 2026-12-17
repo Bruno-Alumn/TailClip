@@ -1,0 +1,7 @@
+Copyright (c) 2026 Bruno-Alumn. All rights reserved.
+
+There is no open-source license: the code may be read here, but not copied,
+modified or redistributed without the owner's permission.
+
+The Rust crates the hub is built with come under their own licenses; see
+hub-rust/Cargo.toml for the list.

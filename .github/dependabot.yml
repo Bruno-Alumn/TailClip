@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # Keep the CI actions current.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  # The hub's Rust crates.
+  - package-ecosystem: cargo
+    directory: /hub-rust
+    schedule:
+      interval: weekly

@@ -1,0 +1,13 @@
+# Secret scanning for this repository (run by CI and locally with
+# `gitleaks git --config .gitleaks.toml`). Extends the default rule set.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Placeholders and test fixtures, not credentials"
+# Installer templates: the hub replaces these markers with the real values when it
+# serves a script to an authenticated device.
+regexes = [
+  '''__TOKEN__''',
+  '''__HUB_URL__''',
+]
