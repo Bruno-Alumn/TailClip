@@ -265,7 +265,8 @@ it. It takes its version from `VERSION`.
 
 Releases are cut by pushing a `v` tag after updating `VERSION`, the hub's
 `Cargo.toml`, both agents and `CHANGELOG.md`; `scripts/check-version.sh`
-checks that they agree.
+checks that they agree. The Android app is signed on the owner's machine and
+attached with `scripts/release-android.sh`.
 
 Enable the repository's hooks in a clone with
 `git config core.hooksPath .githooks`; see [CLAUDE.md](CLAUDE.md) for the

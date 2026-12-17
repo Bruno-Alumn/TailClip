@@ -50,7 +50,13 @@ clone with `git config core.hooksPath .githooks`.
 2. Commit, then tag `vX.Y.Z` on `main` and push the tag. `release.yml` builds
    static musl binaries for x86_64 and aarch64, writes `SHA256SUMS`, and
    publishes the release with that changelog section as its notes. Its bullet
-   points are what hubs show when they offer the update.
+   points are what hubs show when they offer the update. It also checks that
+   the Android app builds.
+3. With the tag checked out on the owner's Mac, run
+   `scripts/release-android.sh`. It signs the APK with the key in
+   `~/.config/tailclip-android/` (password in the Keychain), attaches
+   `tailclip-android.apk` to the release and adds it to `SHA256SUMS`. The key
+   is never uploaded anywhere.
 
 ## Checks before committing
 

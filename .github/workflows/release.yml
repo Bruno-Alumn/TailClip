@@ -1,7 +1,8 @@
 name: Release
 
-# Pushing a tag like v0.2.0 builds static Linux hubs for x86_64 and ARM64 and the signed
-# Android app, and publishes them with a SHA256SUMS file. Hubs find the release through GitHub's API, check each
+# Pushing a tag like v0.2.0 builds static Linux hubs for x86_64 and ARM64 and publishes
+# them with a SHA256SUMS file. The Android app is checked here, then signed and attached
+# on the owner's Mac with scripts/release-android.sh. Hubs find the release through GitHub's API, check each
 # download against SHA256SUMS and only install it when the user asks. Running it by
 # hand from the Actions tab builds and checks everything without publishing.
 on:
@@ -55,7 +56,7 @@ jobs:
           if-no-files-found: error
 
   android:
-    name: Build tailclip-android.apk
+    name: Android app builds
     needs: check
     runs-on: ubuntu-latest
     steps:
@@ -64,39 +65,17 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      # The signing key lives only in the repository's secrets and the owner's own copy.
-      # Without it the APK can't be published: phones only accept updates signed with
-      # the key the app was first installed with.
-      - name: Signing key
-        env:
-          KEYSTORE_B64: ${{ secrets.TAILCLIP_KEYSTORE_B64 }}
-        run: |
-          if [ -z "$KEYSTORE_B64" ]; then
-            if [ "$GITHUB_REF_TYPE" = tag ]; then echo "::error::TAILCLIP_KEYSTORE_B64 is not set"; exit 1; fi
-            echo "No signing key: building an unsigned check only."; exit 0
-          fi
-          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
-          echo "TAILCLIP_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
-      - name: Build (release)
+      # The signed APK is built and attached on the owner's Mac by
+      # scripts/release-android.sh, so the signing key never leaves it. This job only
+      # checks that the release builds and carries the right version.
+      - name: Build (release, unsigned)
         working-directory: android
-        env:
-          TAILCLIP_KEYSTORE_PASSWORD: ${{ secrets.TAILCLIP_KEYSTORE_PASSWORD }}
-          TAILCLIP_KEY_PASSWORD: ${{ secrets.TAILCLIP_KEYSTORE_PASSWORD }}
-          TAILCLIP_KEY_ALIAS: tailclip
         run: ./gradlew --no-daemon assembleRelease
-      - name: Check the APK
+      - name: Check the version
         run: |
-          apk=android/app/build/outputs/apk/release/app-release.apk
-          [ -f "$apk" ] || apk=android/app/build/outputs/apk/release/app-release-unsigned.apk
           aapt2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | tail -n1)
-          "$aapt2" dump badging "$apk" | grep -q "versionName='$(cat VERSION)'" || { echo "::error::the APK has the wrong version"; exit 1; }
-          cp "$apk" tailclip-android.apk
-      - uses: actions/upload-artifact@v7
-        if: env.TAILCLIP_KEYSTORE != ''
-        with:
-          name: tailclip-android.apk
-          path: tailclip-android.apk
-          if-no-files-found: error
+          "$aapt2" dump badging android/app/build/outputs/apk/release/app-release-unsigned.apk | grep -q "versionName='$(cat VERSION)'" \
+            || { echo "::error::the APK has the wrong version"; exit 1; }
 
   publish:
     name: Publish
