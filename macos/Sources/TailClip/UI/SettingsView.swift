@@ -1,0 +1,186 @@
+import AppKit
+import SwiftUI
+
+struct SettingsView: View {
+    @Environment(AppModel.self) private var model
+    @AppStorage("settingsTab") private var tab = "general"
+
+    var body: some View {
+        TabView(selection: $tab) {
+            GeneralTab().tabItem { Label("General", systemImage: "gearshape") }.tag("general")
+            DevicesTab().tabItem { Label("Devices", systemImage: "laptopcomputer.and.iphone") }.tag("devices")
+            AboutTab().tabItem { Label("About", systemImage: "info.circle") }.tag("about")
+        }
+        .frame(width: 500)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+// MARK: General
+
+private struct GeneralTab: View {
+    @Environment(AppModel.self) private var model
+    @State private var name = ""
+    @State private var login = false
+
+    var body: some View {
+        @Bindable var model = model
+        Form {
+            Section {
+                TextField("Name", text: $name, prompt: Text("Mac"))
+                    .onSubmit { saveName() }
+                    .onDisappear { saveName() }
+                Text("Your other devices see this next to what you copy here.").font(.callout).foregroundStyle(.secondary)
+                Toggle("Open at login", isOn: $login).onChange(of: login) { _, v in model.launchAtLogin = v }
+            }
+            Section("Syncing") {
+                Toggle("Pause syncing", isOn: $model.paused)
+                Toggle("Sync images and files", isOn: $model.syncFiles)
+                Text("Files up to 150 MB arrive in Downloads › TailClip and on the clipboard. Text always syncs.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Section("Clipboard access") {
+                LabeledContent("Status") {
+                    HStack(spacing: 6) {
+                        StatusDot(color: model.access == .alwaysAllow ? .green : .orange)
+                        Text(accessText)
+                    }
+                }
+                Text("macOS asks before an app reads what you copy without you pasting. TailClip needs Always Allow to send your copies; receiving works either way.")
+                    .font(.callout).foregroundStyle(.secondary)
+                if model.access != .alwaysAllow {
+                    HStack {
+                        if model.access == .default { Button("Ask Now") { model.askForClipboardAccess() } }
+                        Button("Open Privacy Settings") { model.openClipboardSettings() }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { name = model.deviceName; login = model.launchAtLogin }
+    }
+
+    private var accessText: String {
+        switch model.access {
+        case .alwaysAllow: return "Always allowed"
+        case .alwaysDeny: return "Denied"
+        case .ask: return "Asks each time"
+        default: return "Not asked yet"
+        }
+    }
+
+    private func saveName() {
+        let v = name.trimmingCharacters(in: .whitespaces)
+        if !v.isEmpty, v != model.deviceName { model.deviceName = String(v.prefix(60)) }
+    }
+}
+
+// MARK: Devices
+
+private struct DevicesTab: View {
+    @Environment(AppModel.self) private var model
+    @State private var copied = false
+    @State private var hubLink = ""
+    @State private var hubError: String?
+    @State private var confirmLeave = false
+
+    var body: some View {
+        Form {
+            Section("Your devices") {
+                if model.peers.isEmpty {
+                    Text("No other devices yet. Add one below.").foregroundStyle(.secondary)
+                }
+                ForEach(model.peers, id: \.info.id) { p in
+                    HStack(spacing: 10) {
+                        Image(systemName: platformSymbol(p.info.platform)).frame(width: 22).foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(p.info.name)
+                            Text([platformLabel(p.info.platform), p.info.version].filter { !$0.isEmpty }.joined(separator: " · "))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        HStack(spacing: 5) {
+                            StatusDot(color: p.online ? .green : .secondary.opacity(0.5))
+                            Text(p.online ? "Online" : "Offline").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            if let link = model.inviteLink {
+                Section("Add a device") {
+                    HStack(alignment: .top, spacing: 16) {
+                        if let qr = qrImage(link, size: 140) {
+                            Image(nsImage: qr).interpolation(.none).resizable().frame(width: 140, height: 140)
+                                .padding(8).background(RoundedRectangle(cornerRadius: 10).fill(.white))
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("**Phone:** open the TailClip app and scan this code.")
+                            Text("**Computer:** copy the invite, then paste it into TailClip on the other computer.")
+                            Button(copied ? "Copied" : "Copy Invite") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(link, forType: .string)
+                                copied = true
+                            }
+                            Text("The code and invite let a device into your group. Only share them with your own devices.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        .font(.callout)
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+            Section {
+                if let hub = model.hubAddress {
+                    LabeledContent("Hub") {
+                        HStack(spacing: 6) {
+                            StatusDot(color: model.hubConnected ? .green : .orange)
+                            Text(hub).foregroundStyle(.secondary)
+                        }
+                    }
+                    Button("Stop Using the Hub") { model.unpairHub() }
+                } else {
+                    TextField("Hub pairing link", text: $hubLink, prompt: Text("http://100.x.y.z:8787/?token=…"))
+                        .onSubmit { hubError = model.pairHub(hubLink); if hubError == nil { hubLink = "" } }
+                    if let hubError { Text(hubError).foregroundStyle(.red).font(.callout) }
+                }
+            } header: {
+                Text("Older devices")
+            } footer: {
+                Text("Devices still running TailClip 0.3 sync through a hub. Pair with it here and TailClip passes clips between them and your group.")
+            }
+            Section {
+                Button("Leave Group…", role: .destructive) { confirmLeave = true }
+            }
+        }
+        .formStyle(.grouped)
+        .confirmationDialog("Leave your TailClip group?", isPresented: $confirmLeave) {
+            Button("Leave Group", role: .destructive) { model.leaveGroup() }
+        } message: {
+            Text("This Mac stops syncing. To join again, you need an invite from one of your devices.")
+        }
+    }
+}
+
+// MARK: About
+
+private struct AboutTab: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 72, height: 72)
+            Text("TailClip").font(.title2.weight(.semibold))
+            Text("Version \(appVersion)").foregroundStyle(.secondary)
+            if let u = model.update {
+                Button("Download TailClip \(u.version)") { NSWorkspace.shared.open(u.url) }.buttonStyle(.borderedProminent)
+            } else {
+                Button(model.checkingUpdate ? "Checking…" : "Check for Updates") { model.checkForUpdate(force: true) }
+                    .disabled(model.checkingUpdate)
+                if let note = model.updateNote { Text(note).font(.callout).foregroundStyle(.secondary) }
+            }
+            Link("Source code and help", destination: URL(string: "https://github.com/Bruno-Alumn/TailClip")!).font(.callout)
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity)
+    }
+}

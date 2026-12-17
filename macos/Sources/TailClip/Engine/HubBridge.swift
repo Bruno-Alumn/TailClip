@@ -1,0 +1,104 @@
+import Foundation
+
+/// Talks to a 0.x TailClip hub, so this Mac keeps syncing with devices that haven't moved
+/// to peer-to-peer yet. Goes away with the hub.
+final class HubBridge {
+    struct Item: Decodable {
+        var id: String
+        var kind: String
+        var text: String?
+        var filename: String?
+        var mime: String?
+        var size: UInt64
+        var sha256: String
+        var device: String
+        var platform: String
+    }
+
+    let base: String
+    private let token: String
+    private let device: String
+    private var task: Task<Void, Never>?
+    private let session: URLSession
+
+    /// Called on the main queue.
+    var onItem: (Item) -> Void = { _ in }
+    var onConnected: (Bool) -> Void = { _ in }
+
+    /// Reads a pairing link like `http://100.x.y.z:8787/?token=abc`.
+    static func parse(_ link: String) -> (base: String, token: String)? {
+        guard let c = URLComponents(string: link.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = c.scheme, scheme.hasPrefix("http"), let host = c.host,
+              let token = c.queryItems?.first(where: { $0.name == "token" })?.value, token.count >= 16 else { return nil }
+        return ("\(scheme)://\(host)\(c.port.map { ":\($0)" } ?? "")", token)
+    }
+
+    init(base: String, token: String, device: String) {
+        self.base = base
+        self.token = token
+        self.device = device
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 70
+        session = URLSession(configuration: cfg)
+    }
+
+    func start() {
+        task = Task.detached { [weak self] in
+            var backoff: UInt64 = 1
+            while !Task.isCancelled, let self {
+                do {
+                    var r = self.request("/api/events?device=\(self.device.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")&platform=\(platformName)&version=\(appVersion)")
+                    r.timeoutInterval = 70
+                    let (bytes, resp) = try await self.session.bytes(for: r)
+                    guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.userAuthenticationRequired) }
+                    DispatchQueue.main.async { self.onConnected(true) }
+                    backoff = 1
+                    var event = ""
+                    for try await line in bytes.lines {
+                        if line.hasPrefix("event:") { event = line.dropFirst(6).trimmingCharacters(in: .whitespaces) }
+                        else if line.hasPrefix("data:"), event == "clip",
+                                let item = try? JSONDecoder().decode(Item.self, from: Data(line.dropFirst(5).utf8)) {
+                            DispatchQueue.main.async { self.onItem(item) }
+                        }
+                    }
+                } catch {}
+                DispatchQueue.main.async { self.onConnected(false) }
+                try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
+                backoff = min(backoff * 2, 30)
+            }
+        }
+    }
+
+    func stop() { task?.cancel() }
+
+    private func request(_ path: String) -> URLRequest {
+        var r = URLRequest(url: URL(string: base + path)!)
+        r.setValue(token, forHTTPHeaderField: "X-TailClip-Token")
+        r.setValue(device, forHTTPHeaderField: "X-TailClip-Device")
+        r.setValue(platformName, forHTTPHeaderField: "X-TailClip-Platform")
+        return r
+    }
+
+    func sendText(_ text: String) async {
+        var r = request("/api/clip")
+        r.httpMethod = "POST"
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try? JSONSerialization.data(withJSONObject: ["text": text, "device": device, "platform": platformName])
+        _ = try? await session.data(for: r)
+    }
+
+    func sendFile(_ url: URL, name: String, mime: String, kind: String) async {
+        var r = request("/api/clip")
+        r.httpMethod = "POST"
+        r.setValue(mime, forHTTPHeaderField: "Content-Type")
+        r.setValue(name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "file", forHTTPHeaderField: "X-TailClip-Filename")
+        r.setValue(kind, forHTTPHeaderField: "X-TailClip-Kind")
+        _ = try? await session.upload(for: r, fromFile: url)
+    }
+
+    func download(_ item: Item) async -> URL? {
+        guard let (tmp, resp) = try? await session.download(for: request("/api/files/\(item.id)")),
+              (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return tmp
+    }
+}

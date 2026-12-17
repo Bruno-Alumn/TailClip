@@ -365,20 +365,29 @@ impl Node {
         if !clip.is_newer_than(st.newest.as_ref()) {
             return false;
         }
+        // A device that never held a clip takes a caught-up one as its starting point.
+        let first_ever = st.newest.is_none();
         log(format!("{how}: \"{}\" from {} (t={})", preview(&clip), clip.origin_name, clip.stamp));
         st.newest = Some(clip.clone());
         drop(st);
         self.save();
-        let _ = self.events.send(Event::Received(clip));
+        if !(first_ever && how.starts_with("caught up")) {
+            let _ = self.events.send(Event::Received(clip));
+        }
         true
     }
 
     /// Records a device we heard from (a request carried its PeerInfo, or gossip named it).
     pub fn learn(&self, info: PeerInfo, seen: bool) {
-        if info.id == self.me().id || info.id.is_empty() {
+        let me = self.me();
+        if info.id == me.id || info.id.is_empty() || (!info.addr.is_empty() && info.addr == me.addr) {
             return;
         }
         let mut st = self.state.lock().unwrap();
+        // One address is one device: a device seen at an address replaces older identities there.
+        if seen && !info.addr.is_empty() {
+            st.peers.retain(|id, p| *id == info.id || p.info.addr != info.addr);
+        }
         let changed = match st.peers.get_mut(&info.id) {
             Some(p) => {
                 let was = (p.info.clone(), p.online);
@@ -798,6 +807,14 @@ mod tests {
         assert!(clip(2, "b").is_newer_than(Some(&clip(2, "a"))));
         assert!(!clip(2, "a").is_newer_than(Some(&clip(2, "a"))));
         assert!(clip(1, "a").is_newer_than(None));
+    }
+
+    #[test]
+    fn request_token_matches_the_spec() {
+        // HMAC-SHA256(key = bytes 0..32, "tailclip-p2p-v1 request"); the same vector is in
+        // macos/Tests/TailClipTests/ProtocolTests.swift.
+        let key = GroupKey((0u8..32).collect::<Vec<_>>().try_into().unwrap());
+        assert_eq!(key.request_token(), "641d4c068f0248a04b8c7afd2fff0447a06cd9304daebc8b8cbd9b011a964b90");
     }
 
     #[test]

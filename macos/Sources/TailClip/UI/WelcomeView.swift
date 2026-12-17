@@ -1,0 +1,108 @@
+import AppKit
+import SwiftUI
+
+/// First run: start a group or join one, then allow clipboard access.
+struct WelcomeView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismissWindow) private var dismissWindow
+    @State private var step = 0
+    @State private var invite = ""
+    @State private var error: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 64, height: 64).padding(.top, 28)
+            Group {
+                switch step {
+                case 0: start
+                case 1: join
+                default: access
+                }
+            }
+            .padding(.horizontal, 36)
+            .padding(.bottom, 28)
+        }
+        .frame(width: 440)
+        .onAppear { if model.phase == .running { step = 2 } }
+    }
+
+    private var start: some View {
+        VStack(spacing: 14) {
+            Text("Welcome to TailClip").font(.title2.weight(.semibold)).padding(.top, 14)
+            Text("Copy on one device, paste on another. Your devices talk to each other directly over Tailscale, with no server in between.")
+                .multilineTextAlignment(.center).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: 8) {
+                choice("Join My Other Devices", "TailClip is already on another device.", primary: true) { step = 1 }
+                choice("This Is My First Device", "Start a new group here, then add the rest.", primary: false) {
+                    model.createGroup()
+                    step = 2
+                }
+            }
+            .padding(.top, 6)
+        }
+    }
+
+    private func choice(_ title: String, _ detail: String, primary: Bool, perform: @escaping () -> Void) -> some View {
+        Button(action: perform) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 13, weight: .semibold))
+                Text(detail).font(.system(size: 11.5)).foregroundStyle(primary ? .white.opacity(0.85) : .secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .foregroundStyle(primary ? .white : .primary)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(primary ? Color.accentColor : Color.primary.opacity(0.06)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var join: some View {
+        VStack(spacing: 12) {
+            Text("Join your devices").font(.title2.weight(.semibold)).padding(.top, 14)
+            Text("On a device that already has TailClip, open **Add a Device** and copy the invite. Then paste it here.")
+                .multilineTextAlignment(.center).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            TextField("Invite", text: $invite, prompt: Text("tailclip://join?…"))
+                .textFieldStyle(.roundedBorder).onSubmit(submit)
+            if let error { Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+            HStack {
+                Button("Back") { step = 0; error = nil }
+                Spacer()
+                Button("Join", action: submit).keyboardShortcut(.defaultAction).disabled(invite.isEmpty)
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    private func submit() {
+        error = model.join(invite)
+        if error == nil { step = 2 }
+    }
+
+    private var access: some View {
+        VStack(spacing: 12) {
+            Text(model.access == .alwaysAllow ? "You’re all set" : "One last thing").font(.title2.weight(.semibold)).padding(.top, 14)
+            if model.access != .alwaysAllow {
+                Text("macOS asks before an app reads what you copy. Choose **Allow**, then set TailClip to **Always Allow** in Privacy & Security so your copies can reach your other devices.")
+                    .multilineTextAlignment(.center).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 6) {
+                StatusDot(color: model.access == .alwaysAllow ? .green : .orange)
+                Text(model.access == .alwaysAllow ? "Clipboard access is on" : "Clipboard access isn’t on yet").font(.callout)
+            }
+            HStack {
+                if model.access != .alwaysAllow {
+                    Button("Allow Access") {
+                        model.askForClipboardAccess()
+                        model.openClipboardSettings()
+                    }
+                }
+                Spacer()
+                Button("Done") { dismissWindow(id: "welcome") }.keyboardShortcut(.defaultAction)
+            }
+            .padding(.top, 4)
+            Text("TailClip lives in the menu bar. Add your phone and other computers from **Add a Device** there.")
+                .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 6)
+        }
+    }
+}

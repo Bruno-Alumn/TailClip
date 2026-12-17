@@ -1,0 +1,88 @@
+import AppKit
+import CoreImage.CIFilterBuiltins
+import SwiftUI
+
+/// The menu bar glyph: a template image, so macOS tints it for light, dark and tinted menu bars.
+let menuBarIcon: NSImage = {
+    let img = Bundle.main.image(forResource: "MenuIconTemplate") ?? NSImage(systemSymbolName: "paperclip", accessibilityDescription: "TailClip")!
+    img.isTemplate = true
+    img.size = NSSize(width: 18, height: 18)
+    return img
+}()
+
+func qrImage(_ text: String, size: CGFloat) -> NSImage? {
+    let f = CIFilter.qrCodeGenerator()
+    f.message = Data(text.utf8)
+    f.correctionLevel = "M"
+    guard let out = f.outputImage else { return nil }
+    let scale = (size / out.extent.width).rounded(.down)
+    let scaled = out.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+    let rep = NSCIImageRep(ciImage: scaled)
+    let img = NSImage(size: rep.size)
+    img.addRepresentation(rep)
+    return img
+}
+
+func platformSymbol(_ p: String) -> String {
+    switch p {
+    case "macos": return "laptopcomputer"
+    case "windows": return "pc"
+    case "linux": return "desktopcomputer"
+    case "android": return "smartphone"
+    default: return "display"
+    }
+}
+
+func platformLabel(_ p: String) -> String {
+    switch p {
+    case "macos": return "Mac"
+    case "windows": return "Windows"
+    case "linux": return "Linux"
+    case "android": return "Android"
+    default: return "Device"
+    }
+}
+
+func relativeTime(_ d: Date) -> String {
+    let s = Date().timeIntervalSince(d)
+    if s < 45 { return "just now" }
+    let f = RelativeDateTimeFormatter()
+    f.unitsStyle = .short
+    return f.localizedString(for: d, relativeTo: Date())
+}
+
+func fileSize(_ n: UInt64) -> String {
+    ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
+}
+
+/// A small status dot with a label, used in the menu header and device lists.
+struct StatusDot: View {
+    var color: Color
+    var body: some View {
+        Circle().fill(color).frame(width: 7, height: 7)
+    }
+}
+
+/// A rounded notice with an action, for things that need the user (permissions, updates).
+struct Notice: View {
+    var symbol: String
+    var title: String
+    var message: String
+    var action: String
+    var tint: Color = .accentColor
+    var perform: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: symbol).font(.system(size: 15, weight: .medium)).foregroundStyle(tint).frame(width: 20)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.system(size: 12.5, weight: .semibold))
+                Text(message).font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button(action, action: perform).buttonStyle(.link).font(.system(size: 11.5, weight: .medium)).padding(.top, 2)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(tint.opacity(0.08)))
+    }
+}

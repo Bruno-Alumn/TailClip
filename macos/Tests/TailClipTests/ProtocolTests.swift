@@ -1,0 +1,46 @@
+import XCTest
+@testable import TailClip
+
+/// Conformance with docs/design/protocol.md and the Rust and Kotlin implementations.
+final class ProtocolTests: XCTestCase {
+    func testRequestTokenMatchesTheSpec() {
+        // HMAC-SHA256(key = bytes 0...31, "tailclip-p2p-v1 request"); the same vector is in core/src/lib.rs.
+        let key = GroupKey(bytes: Data(0..<32))
+        XCTAssertEqual(key.requestToken, "641d4c068f0248a04b8c7afd2fff0447a06cd9304daebc8b8cbd9b011a964b90")
+    }
+
+    func testOrderingIsStampThenOrigin() {
+        func clip(_ s: UInt64, _ o: String) -> Clip {
+            Clip(id: "\(s)\(o)", origin: o, originName: o, stamp: s, kind: "text", text: "x", size: 1, sha256: "", createdAt: "")
+        }
+        XCTAssertTrue(clip(2, "a").isNewer(than: clip(1, "z")))
+        XCTAssertFalse(clip(1, "z").isNewer(than: clip(2, "a")))
+        XCTAssertTrue(clip(2, "b").isNewer(than: clip(2, "a")))
+        XCTAssertFalse(clip(2, "a").isNewer(than: clip(2, "a")))
+        XCTAssertTrue(clip(1, "a").isNewer(than: nil))
+    }
+
+    func testTickNeverGoesBack() {
+        let far: UInt64 = UInt64.max / 2
+        XCTAssertEqual(tick(far), far + 1)
+        let a = tick(0)
+        XCTAssertGreaterThan(tick(a), a)
+    }
+
+    func testInviteRoundTrip() {
+        let k = GroupKey.generate()
+        let link = Invite(key: k, peer: "100.1.2.3:8788").link
+        let back = Invite(link)
+        XCTAssertEqual(back?.key, k)
+        XCTAssertEqual(back?.peer, "100.1.2.3:8788")
+        XCTAssertNil(Invite("tailclip://join?p=1.2.3.4:1"))
+        XCTAssertNil(Invite("http://100.1.2.3:8787/?token=abc"))
+    }
+
+    func testClipJSONUsesSnakeCase() throws {
+        let c = Clip(id: "i", origin: "o", originName: "Mac", stamp: 5, kind: "text", text: "hi", size: 2, sha256: "s", createdAt: "t")
+        let json = String(data: try jsonEncoder.encode(c), encoding: .utf8)!
+        XCTAssertTrue(json.contains("\"origin_name\":\"Mac\""))
+        XCTAssertTrue(json.contains("\"created_at\":\"t\""))
+    }
+}

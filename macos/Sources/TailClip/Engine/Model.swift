@@ -1,0 +1,166 @@
+import CryptoKit
+import Foundation
+
+/// TailClip peer protocol v1 types (docs/design/protocol.md).
+let peerPort: UInt16 = 8788
+let platformName = "macos"
+let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+
+struct Clip: Codable, Equatable, Identifiable {
+    var id: String
+    var origin: String
+    var originName: String
+    var stamp: UInt64
+    var kind: String
+    var text: String?
+    var name: String?
+    var mime: String?
+    var size: UInt64
+    var sha256: String
+    var createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, origin, stamp, kind, text, name, mime, size, sha256
+        case originName = "origin_name"
+        case createdAt = "created_at"
+    }
+
+    /// Newer means a later stamp; ties go to the higher origin ID.
+    func isNewer(than other: Clip?) -> Bool {
+        guard let o = other else { return true }
+        return stamp != o.stamp ? stamp > o.stamp : origin > o.origin
+    }
+
+    var isText: Bool { kind == "text" }
+    var isImage: Bool { kind == "image" }
+    var created: Date { ISO8601DateFormatter.lenient(createdAt) ?? Date() }
+}
+
+struct PeerInfo: Codable, Equatable, Hashable {
+    var id: String
+    var name: String
+    var platform: String
+    var addr: String = ""
+    var version: String = ""
+
+    init(id: String, name: String, platform: String, addr: String = "", version: String = "") {
+        self.id = id; self.name = name; self.platform = platform; self.addr = addr; self.version = version
+    }
+
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        platform = try c.decodeIfPresent(String.self, forKey: .platform) ?? ""
+        addr = try c.decodeIfPresent(String.self, forKey: .addr) ?? ""
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? ""
+    }
+}
+
+struct Hello: Codable {
+    var me: PeerInfo
+    var clock: UInt64
+    var newest: Clip?
+    var peers: [PeerInfo]
+}
+
+struct PushReply: Codable {
+    var accepted: Bool
+    var newest: Clip?
+}
+
+/// The secret every device in a TailClip group shares.
+struct GroupKey: Equatable {
+    let bytes: Data
+
+    static func generate() -> GroupKey {
+        GroupKey(bytes: SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) })
+    }
+
+    init(bytes: Data) { self.bytes = bytes }
+
+    init?(base64url s: String) {
+        var b = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while b.count % 4 != 0 { b += "=" }
+        guard let d = Data(base64Encoded: b), d.count == 32 else { return nil }
+        bytes = d
+    }
+
+    var base64url: String {
+        bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+
+    /// What goes in `X-TailClip-Key`; derived, so the key itself never travels.
+    var requestToken: String {
+        let mac = HMAC<SHA256>.authenticationCode(for: Data("tailclip-p2p-v1 request".utf8), using: SymmetricKey(data: bytes))
+        return Data(mac).hex
+    }
+}
+
+struct Invite: Equatable {
+    var key: GroupKey
+    var peer: String?
+
+    /// `tailclip://join?k=<key>&p=<ip:port>`
+    init?(_ raw: String) {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.hasPrefix("tailclip://join?"), let comps = URLComponents(string: s) else { return nil }
+        var k: GroupKey?
+        for item in comps.queryItems ?? [] {
+            if item.name == "k", let v = item.value { k = GroupKey(base64url: v) }
+            if item.name == "p", let v = item.value, !v.isEmpty { peer = v }
+        }
+        guard let key = k else { return nil }
+        self.key = key
+    }
+
+    init(key: GroupKey, peer: String?) { self.key = key; self.peer = peer }
+
+    var link: String { "tailclip://join?k=\(key.base64url)&p=\(peer ?? "")" }
+}
+
+/// Hybrid logical clock: now in milliseconds, but never behind the last stamp seen.
+func tick(_ last: UInt64) -> UInt64 {
+    let now = UInt64(Date().timeIntervalSince1970 * 1000)
+    return max(now, last + 1)
+}
+
+extension Data {
+    var hex: String { map { String(format: "%02x", $0) }.joined() }
+    var sha256Hex: String { Data(SHA256.hash(data: self)).hex }
+
+    var base64urlNoPad: String {
+        base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+
+    init?(base64urlNoPad s: String) {
+        var b = s.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while b.count % 4 != 0 { b += "=" }
+        self.init(base64Encoded: b)
+    }
+}
+
+extension ISO8601DateFormatter {
+    static func lenient(_ s: String) -> Date? {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = f.date(from: s) { return d }
+        f.formatOptions = [.withInternetDateTime]
+        return f.date(from: s)
+    }
+
+    static func now() -> String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f.string(from: Date())
+    }
+}
+
+let jsonEncoder: JSONEncoder = {
+    let e = JSONEncoder()
+    e.outputFormatting = [.sortedKeys]
+    return e
+}()

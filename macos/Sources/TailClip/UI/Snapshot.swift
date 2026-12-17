@@ -1,0 +1,37 @@
+import AppKit
+import SwiftUI
+
+/// `TailClip --snapshot <dir>` draws the app's screens into PNGs, light and dark, then quits.
+/// For reviewing the design without clicking through the menu bar.
+@MainActor
+enum Snapshot {
+    static func run(to dir: String) {
+        let model = AppModel.shared
+        model.loadSampleForSnapshot()
+        let out = URL(fileURLWithPath: dir)
+        try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        let screens: [(String, AnyView, CGFloat)] = [
+            ("menu", AnyView(MenuView().environment(model).background(.regularMaterial)), 320),
+            ("settings", AnyView(SettingsView().environment(model)), 500),
+            ("welcome", AnyView(WelcomeView().environment(model)), 440),
+        ]
+        for (name, view, width) in screens {
+            for (mode, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+                let host = NSHostingView(rootView: view.frame(width: width))
+                host.appearance = NSAppearance(named: appearance)
+                let size = host.fittingSize
+                let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+                window.appearance = NSAppearance(named: appearance)
+                window.backgroundColor = appearance == .darkAqua ? NSColor(white: 0.16, alpha: 1) : NSColor(white: 0.96, alpha: 1)
+                window.contentView = host
+                host.frame = NSRect(origin: .zero, size: size)
+                host.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+                guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { continue }
+                host.cacheDisplay(in: host.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: out.appendingPathComponent("\(name)-\(mode).png"))
+            }
+        }
+        exit(0)
+    }
+}

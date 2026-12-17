@@ -38,6 +38,16 @@ clone with `git config core.hooksPath .githooks`.
   Quick Settings tile, `MainActivity.kt` the screens. Its version comes from
   `VERSION`. Release APKs are signed with the owner's key (`TAILCLIP_KEYSTORE*`
   environment variables); never commit a keystore.
+- `macos/` is the Mac menu bar app (Swift, SwiftUI, SwiftPM + Makefile; bundle ID
+  `io.github.brunoalumn.tailclip`). `Engine/` speaks the peer protocol
+  (`docs/design/protocol.md`) and bridges to a 0.x hub; `Clipboard/` watches the
+  pasteboard; `UI/` holds the menu panel, Settings and the welcome window.
+  `make` builds and signs `dist/TailClip.app` (version from `VERSION`);
+  `scripts/release-macos.sh` notarizes and attaches the DMG to a release.
+  `TailClip --snapshot <dir>` renders the screens to PNGs, light and dark.
+- `core/` is the Rust engine for Windows and Linux plus `tailclipd`, a headless
+  node for testing. Keep `core/`, `macos/` and `android/` in step with
+  `docs/design/protocol.md`; the HMAC test vector is shared.
 - `web/` is the web app and PWA; `web/icons/` its icons. `assets/icon/` holds the
   master icon and the macOS/Windows icon files.
 

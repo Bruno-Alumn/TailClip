@@ -191,16 +191,20 @@ class P2PNode(private val ctx: Context) {
 
     /** Takes a clip if it's newer than ours, and puts its text on the clipboard. */
     fun accept(clip: JSONObject, how: String): Boolean {
+        val firstEver: Boolean
         synchronized(lock) {
             clock = maxOf(clock, stampOf(clip))
             prefs.p2pClock = clock
             if (!isNewer(clip, newest)) return false
+            firstEver = newest == null
             newest = clip
             prefs.p2pNewest = clip.toString()
         }
         publish()
         Log.i(TAG, "$how: clip from ${clip.optString("origin_name")} (t=${stampOf(clip)})")
         val text = clip.optString("text")
+        // Just joined: what we caught up on is the starting point, not news to paste.
+        if (firstEver && how.startsWith("caught up")) return true
         if (clip.optString("origin") != prefs.p2pId && text.isNotEmpty() && prefs.autoCopy) {
             prefs.lastSha = clip.optString("sha256")
             main.post { ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("TailClip", text)) }
@@ -212,6 +216,10 @@ class P2PNode(private val ctx: Context) {
         if (info.id.isEmpty() || info.id == prefs.p2pId) return
         var added = false
         synchronized(lock) {
+            // One address is one device: a device seen at an address replaces older identities there.
+            if (seen && info.addr.isNotEmpty()) {
+                peers.value = peers.value.filter { (id, p) -> id == info.id || p.info.addr != info.addr }
+            }
             val old = peers.value[info.id]
             val merged = Peer(
                 info.copy(addr = info.addr.ifEmpty { old?.info?.addr ?: "" }),

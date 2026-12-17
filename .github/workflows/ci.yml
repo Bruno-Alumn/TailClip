@@ -98,3 +98,14 @@ jobs:
       - name: Build (debug)
         working-directory: android
         run: ./gradlew --no-daemon assembleDebug
+
+  macos:
+    name: Mac app
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and test
+        working-directory: macos
+        run: |
+          swift build -c release
+          swift test

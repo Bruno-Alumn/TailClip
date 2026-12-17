@@ -1,0 +1,198 @@
+import AppKit
+import SwiftUI
+
+/// The panel that opens from the menu bar icon: the newest clip, what needs attention, and a few actions.
+struct MenuView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Divider().padding(.horizontal, 12)
+            VStack(alignment: .leading, spacing: 10) {
+                if model.phase == .welcome {
+                    welcome
+                } else {
+                    notices
+                    newestCard
+                }
+            }
+            .padding(12)
+            Divider().padding(.horizontal, 12)
+            actions.padding(.vertical, 6)
+        }
+        .frame(width: 320)
+    }
+
+    // MARK: header
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Image(nsImage: menuBarIcon).renderingMode(.template).foregroundStyle(.secondary)
+            Text("TailClip").font(.system(size: 13, weight: .semibold))
+            Spacer()
+            if model.phase == .running {
+                HStack(spacing: 6) {
+                    StatusDot(color: statusColor)
+                    Text(statusText).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                }
+                .help(statusHelp)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+    }
+
+    private var statusColor: Color {
+        if model.paused { return .orange }
+        if !model.listening { return .red }
+        return model.onlinePeers.isEmpty ? .secondary : .green
+    }
+
+    private var statusText: String {
+        if model.paused { return "Paused" }
+        if !model.listening { return "Tailscale is off" }
+        let n = model.onlinePeers.count
+        return n == 0 ? "No other devices" : n == 1 ? "1 device" : "\(n) devices"
+    }
+
+    private var statusHelp: String {
+        model.onlinePeers.map(\.info.name).joined(separator: ", ")
+    }
+
+    // MARK: content
+
+    private var welcome: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Set up TailClip").font(.system(size: 13, weight: .semibold))
+            Text("Copy on one device, paste on another, over your own Tailscale network.")
+                .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Button("Get Started…") { openWindow(id: "welcome"); NSApp.activate(ignoringOtherApps: true) }
+                .buttonStyle(.borderedProminent).controlSize(.regular).padding(.top, 2)
+        }
+    }
+
+    @ViewBuilder private var notices: some View {
+        if !model.tailscaleInstalled {
+            Notice(symbol: "network.slash", title: "Tailscale isn’t installed",
+                   message: "TailClip finds your other devices through Tailscale.", action: "Get Tailscale", tint: .red) {
+                NSWorkspace.shared.open(URL(string: "https://tailscale.com/download/mac")!)
+            }
+        } else if !model.listening {
+            Notice(symbol: "network.slash", title: "Tailscale is off",
+                   message: "Turn it on and TailClip reconnects by itself.", action: "Open Tailscale", tint: .red) {
+                NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Tailscale.app"))
+            }
+        }
+        if model.access != .alwaysAllow {
+            Notice(symbol: "doc.on.clipboard", title: "Allow clipboard access",
+                   message: "macOS asks before apps read what you copy. Set TailClip to Always Allow so it can send your copies.",
+                   action: "Open Settings", tint: .orange) { model.openClipboardSettings() }
+        }
+        if let u = model.update {
+            Notice(symbol: "arrow.down.circle", title: "TailClip \(u.version) is available",
+                   message: "Download it and drag it to Applications to update.", action: "Download") { NSWorkspace.shared.open(u.url) }
+        }
+    }
+
+    @ViewBuilder private var newestCard: some View {
+        if let c = model.newest {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Latest").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(c.originName) · \(relativeTime(c.created))").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                if c.isText {
+                    Text(c.text ?? "").font(.system(size: 12.5)).lineLimit(6).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    HStack(spacing: 10) {
+                        thumb(c).frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(c.name ?? "File").font(.system(size: 12.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                            Text(fileSize(c.size)).font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                HStack {
+                    Spacer()
+                    if !c.isText, model.newestFile != nil {
+                        Button("Show in Finder") { model.revealNewest() }.controlSize(.small)
+                    }
+                    Button(c.isText ? "Copy" : "Copy File") { model.copyNewest() }.controlSize(.small).keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(11)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.045)))
+        } else {
+            VStack(spacing: 4) {
+                Image(systemName: "doc.on.clipboard").font(.system(size: 20, weight: .light)).foregroundStyle(.tertiary)
+                Text("Nothing copied yet").font(.system(size: 12, weight: .medium))
+                Text("Copy something on any of your devices.").font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
+        }
+    }
+
+    @ViewBuilder private func thumb(_ c: Clip) -> some View {
+        if c.isImage, let f = model.newestFile, let img = NSImage(contentsOf: f) {
+            Image(nsImage: img).resizable().aspectRatio(contentMode: .fill)
+        } else {
+            ZStack {
+                Color.primary.opacity(0.06)
+                Image(systemName: c.isImage ? "photo" : "doc").font(.system(size: 17)).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    // MARK: actions
+
+    private var actions: some View {
+        VStack(spacing: 0) {
+            if model.phase == .running {
+                MenuRow(title: model.paused ? "Resume Syncing" : "Pause Syncing", symbol: model.paused ? "play" : "pause") { model.paused.toggle() }
+                MenuRow(title: "Add a Device…", symbol: "plus") { openSettingsTab("devices") }
+            }
+            MenuRow(title: "Settings…", symbol: "gearshape", shortcut: "⌘,") { openSettingsTab("general") }
+            MenuRow(title: "Quit TailClip", symbol: "power", shortcut: "⌘Q") { NSApp.terminate(nil) }
+        }
+        .padding(.horizontal, 6)
+    }
+
+    private func openSettingsTab(_ tab: String) {
+        UserDefaults.standard.set(tab, forKey: "settingsTab")
+        openSettings()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+/// A full-width row that highlights on hover, like a menu item.
+struct MenuRow: View {
+    var title: String
+    var symbol: String
+    var shortcut: String? = nil
+    var perform: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: perform) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol).font(.system(size: 12)).frame(width: 16).foregroundStyle(hover ? .white : .secondary)
+                Text(title).font(.system(size: 13))
+                Spacer()
+                if let shortcut { Text(shortcut).font(.system(size: 12)).foregroundStyle(hover ? .white.opacity(0.8) : .secondary) }
+            }
+            .foregroundStyle(hover ? .white : .primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4.5)
+            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(hover ? Color.accentColor : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+    }
+}

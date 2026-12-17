@@ -10,4 +10,7 @@ description = "Placeholders and test fixtures, not credentials"
 regexes = [
   '''__TOKEN__''',
   '''__HUB_URL__''',
+  # Protocol test vector: HMAC-SHA256 of the public test key bytes 0..31
+  # (docs/design/protocol.md); shared by the Rust and Swift tests.
+  '''641d4c068f0248a04b8c7afd2fff0447a06cd9304daebc8b8cbd9b011a964b90''',
 ]
