@@ -76,6 +76,20 @@ clone with `git config core.hooksPath .githooks`.
    `tailclip-android.apk` to the release and adds it to `SHA256SUMS`. The key
    is never uploaded anywhere.
 
+## Installers
+
+- **Mac:** `macos/` `make dmg` makes a notarized disk image with a link to
+  Applications; `scripts/release-macos.sh` attaches it to a release.
+- **Windows:** `packaging/windows/TailClip.iss` (Inno Setup 6), a per-user
+  install into `%LOCALAPPDATA%\Programs\TailClip` with no admin prompt. Built
+  by the release workflow on GitHub's Windows runners (`TailClip-Setup-<v>-windows-x64.exe`).
+- **Linux:** `packaging/linux/package.sh` makes a `.deb` (amd64, arm64) and an
+  Arch `.pkg.tar.zst` (x86_64). Their install scripts open TCP 8788 to
+  100.64.0.0/10 in firewalld or ufw, and remove it again on uninstall.
+- The desktop apps' update check picks the installer whose name ends with its
+  platform's suffix (`installer_suffix()` in `desktop/src/main.rs`); keep the
+  file names in step.
+
 ## Checks before committing
 
 - `cd hub-rust && cargo test`. On a Mac with a shimmed `cc`, add

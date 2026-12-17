@@ -745,13 +745,30 @@ fn latest_release() -> Result<Option<String>, String> {
         let p = |s: &str| s.split('.').map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
         p(tag) > p(VERSION)
     };
+    let want = installer_suffix();
     let asset = v["assets"].as_array().and_then(|a| {
         a.iter().find_map(|x| {
             let name = x["name"].as_str()?;
-            (name.contains(PLATFORM) && !name.ends_with(".sha256")).then(|| x["browser_download_url"].as_str().map(str::to_string)).flatten()
+            (name.starts_with("TailClip-") && name.ends_with(&want)).then(|| x["browser_download_url"].as_str().map(str::to_string)).flatten()
         })
     });
-    Ok(if newer { asset } else { None })
+    // No installer of this kind in the release: send the user to the release page.
+    let page = v["html_url"].as_str().map(str::to_string);
+    Ok(if newer { asset.or(page) } else { None })
+}
+
+/// The end of the installer's file name for this computer, e.g. "windows-x64.exe",
+/// "linux-amd64.deb" or "linux-x86_64.pkg.tar.zst" (see packaging/).
+fn installer_suffix() -> String {
+    if cfg!(windows) {
+        return "windows-x64.exe".into();
+    }
+    let arm = cfg!(target_arch = "aarch64");
+    if std::path::Path::new("/usr/bin/pacman").exists() {
+        format!("linux-{}.pkg.tar.zst", if arm { "aarch64" } else { "x86_64" })
+    } else {
+        format!("linux-{}.deb", if arm { "arm64" } else { "amd64" })
+    }
 }
 
 // ---------------------------------------------------------------------- per-platform bits

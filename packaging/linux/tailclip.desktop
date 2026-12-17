@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TailClip
+GenericName=Clipboard sync
+Comment=Copy on one device, paste on another, over Tailscale
+Exec=tailclip-app
+Icon=tailclip
+Terminal=false
+Categories=Utility;Network;
+Keywords=clipboard;sync;tailscale;
+StartupWMClass=tailclip

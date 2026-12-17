@@ -27,8 +27,11 @@ bundle: build
 
 dmg: bundle
 	scripts/notarize.sh $(BUNDLE)
-	rm -f $(DMG)
-	hdiutil create -quiet -volname "$(APP)" -srcfolder $(BUNDLE) -ov -format ULFO $(DMG)
+	rm -rf $(DMG) dist/dmg && mkdir -p dist/dmg
+	ditto $(BUNDLE) dist/dmg/$(APP).app
+	ln -s /Applications dist/dmg/Applications
+	hdiutil create -quiet -volname "$(APP)" -srcfolder dist/dmg -ov -format ULFO $(DMG)
+	rm -rf dist/dmg
 	scripts/sign_app.sh $(DMG)
 	scripts/notarize.sh $(DMG)
 	@ls -la $(DMG)

@@ -77,9 +77,89 @@ jobs:
           "$aapt2" dump badging android/app/build/outputs/apk/release/app-release-unsigned.apk | grep -q "versionName='$(cat VERSION)'" \
             || { echo "::error::the APK has the wrong version"; exit 1; }
 
+  windows:
+    name: Windows installer
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the app
+        working-directory: desktop
+        run: cargo build --release --locked
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - name: Installer
+        shell: pwsh
+        working-directory: packaging/windows
+        run: |
+          $v = (Get-Content ../../VERSION -Raw).Trim()
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$v" TailClip.iss
+          if ($LASTEXITCODE) { exit 1 }
+          Get-ChildItem ../../dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-installer
+          path: dist/TailClip-Setup-*.exe
+          if-no-files-found: error
+
+  linux:
+    name: Linux app (${{ matrix.deb }})
+    needs: check
+    strategy:
+      matrix:
+        include:
+          # 22.04's glibc is old enough for most current distributions.
+          - { runner: ubuntu-22.04, deb: amd64, arch: x86_64 }
+          - { runner: ubuntu-22.04-arm, deb: arm64, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libwayland-dev libfontconfig1-dev libdbus-1-dev
+      - name: Build the app
+        working-directory: desktop
+        run: cargo build --release --locked
+      - name: Debian package
+        run: |
+          cp desktop/target/release/TailClip tailclip-app-${{ matrix.arch }}
+          packaging/linux/package.sh deb tailclip-app-${{ matrix.arch }} "$(cat VERSION)" ${{ matrix.deb }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-deb-${{ matrix.deb }}
+          path: dist/TailClip-*.deb
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-binary-${{ matrix.arch }}
+          path: tailclip-app-${{ matrix.arch }}
+          if-no-files-found: error
+
+  arch:
+    name: Arch package
+    needs: linux
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-binary-x86_64
+      - name: Package
+        run: |
+          useradd -m builder
+          chown -R builder .
+          su builder -c 'packaging/linux/package.sh arch tailclip-app-x86_64 "$(cat VERSION)" x86_64'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-arch
+          path: dist/TailClip-*.pkg.tar.zst
+          if-no-files-found: error
+
   publish:
     name: Publish
-    needs: [build, android]
+    needs: [build, android, windows, linux, arch]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
@@ -90,9 +170,11 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Only what's released
+        run: rm -f dist/tailclip-app-*
       - name: Checksums
         working-directory: dist
-        run: sha256sum tailclip-* > SHA256SUMS && cat SHA256SUMS
+        run: sha256sum tailclip-* TailClip-* > SHA256SUMS && cat SHA256SUMS
       - name: Release notes from CHANGELOG.md
         run: |
           v="${GITHUB_REF_NAME#v}"
