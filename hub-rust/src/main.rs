@@ -39,21 +39,12 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
-fn app_dir() -> PathBuf {
-    if let Ok(v) = env::var("TAILCLIP_APP_DIR") {
-        if !v.is_empty() {
-            return PathBuf::from(v);
-        }
-    }
-    if Path::new("web/index.html").is_file() {
-        return PathBuf::from(".");
-    }
-    if Path::new("../web/index.html").is_file() {
-        return PathBuf::from("..");
-    }
-    // Installed layout: web/ and clients/ copied to ~/.local/share/tailclip/app
-    data_dir().join("app")
-}
+mod assets;
+mod setup;
+mod update;
+
+use setup::sync_cli_beside_binary;
+use update::VERSION;
 
 fn home_dir() -> PathBuf {
     PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()))
@@ -163,6 +154,40 @@ fn safe_filename(name: &str) -> String {
     }
 }
 
+/// Where to save a received file in `dir` without overwriting a different file of the
+/// same name: "report.pdf", then "report (2).pdf", "report (3).pdf"... A file that
+/// already holds the same bytes is reused.
+fn unique_dest(dir: &Path, fname: &str, data: &[u8]) -> PathBuf {
+    let p = Path::new(fname);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = p.extension().and_then(|s| s.to_str());
+    for n in 1..1000 {
+        let name = match (n, ext) {
+            (1, _) => fname.to_string(),
+            (_, Some(e)) => format!("{stem} ({n}).{e}"),
+            (_, None) => format!("{stem} ({n})"),
+        };
+        let cand = dir.join(&name);
+        match fs::metadata(&cand) {
+            Err(_) => return cand,
+            Ok(m) if m.len() == data.len() as u64 => {
+                if fs::read(&cand).map(|d| d == data).unwrap_or(false) {
+                    return cand;
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+    dir.join(format!("{}-{fname}", Uuid::new_v4().simple()))
+}
+
+/// Name for an image copied without a file, like a screenshot.
+fn screenshot_name() -> String {
+    chrono::Local::now()
+        .format("Screenshot %Y-%m-%d at %H.%M.%S.png")
+        .to_string()
+}
+
 fn ct_eq(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
@@ -196,6 +221,8 @@ struct PeerInfo {
     device: String,
     platform: String,
     connected_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -219,6 +246,7 @@ struct AppState {
     history_file: PathBuf,
     inner: Mutex<InnerState>,
     tx: broadcast::Sender<SseBroadcast>,
+    updater: update::Updater,
 }
 
 impl AppState {
@@ -267,6 +295,7 @@ impl AppState {
                 peers: HashMap::new(),
             }),
             tx,
+            updater: update::Updater::new(),
         })
     }
 
@@ -419,12 +448,19 @@ fn unauthorized() -> Response {
 // ============================================================================
 // HTTP Routes
 // ============================================================================
-async fn handle_manifest() -> Response {
-    let p = app_dir().join("web/manifest.json");
-    match tokio::fs::read(&p).await {
-        Ok(data) => ([(header::CONTENT_TYPE, "application/manifest+json")], data).into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+fn asset_response(path: &str, ctype: &'static str, cache: &'static str) -> Response {
+    match assets::get(path) {
+        Some(data) => (
+            [(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, cache)],
+            data.into_owned(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+async fn handle_manifest() -> Response {
+    asset_response("web/manifest.json", "application/manifest+json", "no-cache")
 }
 
 /// App icons for the web UI, PWA and browser tab. Public like the manifest; fixed names only.
@@ -435,17 +471,7 @@ async fn handle_icon(AxumPath(name): AxumPath<String>) -> Response {
         | "icon-maskable-512.png" => "image/png",
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    match tokio::fs::read(app_dir().join("web/icons").join(&name)).await {
-        Ok(data) => (
-            [
-                (header::CONTENT_TYPE, ctype),
-                (header::CACHE_CONTROL, "public, max-age=86400"),
-            ],
-            data,
-        )
-            .into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
+    asset_response(&format!("web/icons/{name}"), ctype, "public, max-age=86400")
 }
 
 async fn handle_favicon() -> Response {
@@ -473,22 +499,12 @@ async fn handle_index(
                 .into_response();
         }
     }
-    let p = app_dir().join("web/index.html");
-    match tokio::fs::read(&p).await {
-        Ok(data) => (
-            [
-                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            data,
-        )
-            .into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
+    asset_response("web/index.html", "text/html; charset=utf-8", "no-store")
 }
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
-    Json(json!({ "ok": true, "host": state.ts_ip, "port": state.port })).into_response()
+    Json(json!({ "ok": true, "host": state.ts_ip, "port": state.port, "version": VERSION }))
+        .into_response()
 }
 
 async fn handle_login(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
@@ -528,6 +544,8 @@ async fn handle_info(
         "hostname": hostname_str(),
         "peers": peers,
         "max_upload_mb": state.max_upload_bytes / (1024 * 1024),
+        "version": VERSION,
+        "update": state.updater.status(),
     }))
     .into_response()
 }
@@ -608,6 +626,16 @@ async fn handle_events(
         .chars()
         .take(32)
         .collect();
+    let version: Option<String> = qs
+        .get("version")
+        .cloned()
+        .or_else(|| {
+            headers
+                .get("x-tailclip-version")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+        })
+        .map(|v| v.chars().take(24).collect());
 
     let sub_id = Uuid::new_v4().simple().to_string()[..12].to_string();
     let rx = state.tx.subscribe();
@@ -619,11 +647,19 @@ async fn handle_events(
                 device,
                 platform,
                 connected_at: Utc::now().timestamp(),
+                version,
             },
         );
         let peers = AppState::peers_locked(&g.peers);
         state.broadcast("peers", &peers);
-        json!({ "latest": g.items.first(), "peers": peers }).to_string()
+        json!({
+            "latest": g.items.first(),
+            "peers": peers,
+            "version": VERSION,
+            "agents": assets::agent_hashes(),
+            "update": state.updater.status(),
+        })
+        .to_string()
     };
 
     let guard = PeerGuard {
@@ -685,7 +721,14 @@ async fn handle_get_file(
         .mime
         .unwrap_or_else(|| "application/octet-stream".into());
     let fname = safe_filename(item.filename.as_deref().unwrap_or("file.bin"));
-    let disp = if qs.get("inline").map(|s| s.as_str()) == Some("1") {
+    // Files come from any device on the tailnet, so the browser must never run them as
+    // a page on the hub's origin: only raster images are shown inline, and every
+    // response is sandboxed and must not be sniffed as another type.
+    let inline_ok = matches!(
+        mime.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif" | "image/bmp"
+    );
+    let disp = if inline_ok && qs.get("inline").map(|s| s.as_str()) == Some("1") {
         "inline"
     } else {
         "attachment"
@@ -701,6 +744,8 @@ async fn handle_get_file(
             format!("{}; filename=\"{}\"", disp, fname),
         )
         .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CONTENT_SECURITY_POLICY, "sandbox; default-src 'none'")
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -714,7 +759,6 @@ async fn handle_install_script(
     if !is_authed(&state, &headers, &qs) {
         return unauthorized();
     }
-    let clients_dir = app_dir().join("clients");
     let (fname, ctype, substitute) = match name.as_str() {
         "macos.sh" => ("install_macos.sh", "text/plain; charset=utf-8", true),
         "macos_agent.py" => ("macos_agent.py", "text/x-python; charset=utf-8", false),
@@ -723,16 +767,27 @@ async fn handle_install_script(
         "android-termux.sh" => ("android_termux.sh", "text/plain; charset=utf-8", true),
         _ => return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response(),
     };
-    let Ok(raw) = tokio::fs::read_to_string(clients_dir.join(fname)).await else {
+    let Some(raw) = assets::get(&format!("clients/{fname}")) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "Script missing" }))).into_response();
     };
+    // Agents are served byte for byte: they compare their own file's hash with the one
+    // the hub advertises, so any change here would make them update forever.
     let body = if substitute {
-        raw.replace("__HUB_URL__", &base_url(&state, &headers))
+        String::from_utf8_lossy(&raw)
+            .replace("__HUB_URL__", &base_url(&state, &headers))
             .replace("__TOKEN__", &state.token)
+            .into_bytes()
     } else {
-        raw
+        raw.into_owned()
     };
-    ([(header::CONTENT_TYPE, ctype)], body).into_response()
+    (
+        [
+            (header::CONTENT_TYPE, ctype),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn handle_clear(
@@ -760,6 +815,138 @@ async fn handle_delete_item(
     (
         if ok { StatusCode::OK } else { StatusCode::NOT_FOUND },
         Json(json!({ "ok": ok })),
+    )
+        .into_response()
+}
+
+// ============================================================================
+// Updates and pairing
+// ============================================================================
+async fn handle_update_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(qs): Query<HashMap<String, String>>,
+) -> Response {
+    if !is_authed(&state, &headers, &qs) {
+        return unauthorized();
+    }
+    Json(state.updater.status()).into_response()
+}
+
+async fn handle_update_check(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(qs): Query<HashMap<String, String>>,
+) -> Response {
+    if !is_authed(&state, &headers, &qs) {
+        return unauthorized();
+    }
+    let st = Arc::clone(&state);
+    let status = tokio::task::spawn_blocking(move || {
+        st.updater.check(&|s| st.broadcast("update", s))
+    })
+    .await;
+    match status {
+        Ok(s) => Json(s).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn handle_update_install(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(qs): Query<HashMap<String, String>>,
+) -> Response {
+    if !is_authed(&state, &headers, &qs) {
+        return unauthorized();
+    }
+    let status = state.updater.status();
+    if !status.available || !status.can_install {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "There's no update this hub can install.", "update": status })),
+        )
+            .into_response();
+    }
+    start_install(Arc::clone(&state));
+    (StatusCode::ACCEPTED, Json(state.updater.status())).into_response()
+}
+
+/// Installs the pending update in the background and restarts into it. Progress reaches
+/// web apps as `update` events.
+fn start_install(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let st = Arc::clone(&state);
+        let res = tokio::task::spawn_blocking(move || {
+            st.updater.install(&|s| st.broadcast("update", s))
+        })
+        .await;
+        if let Ok(Ok(exe)) = res {
+            println!("[TailClip-RS] Updated; restarting into {}", exe.display());
+            // Give open event streams a moment to deliver the "restarting" state.
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            update::exec_into(&exe);
+        }
+    });
+}
+
+/// Checks for a release shortly after start and then every few hours.
+fn start_update_checks(state: Arc<AppState>) {
+    if !update::auto_check_enabled() {
+        return;
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        loop {
+            let st = Arc::clone(&state);
+            let status = tokio::task::spawn_blocking(move || {
+                st.updater.check(&|s| st.broadcast("update", s))
+            })
+            .await;
+            if let Ok(s) = status {
+                if s.available && s.can_install && update::auto_install_enabled() {
+                    start_install(Arc::clone(&state));
+                }
+            }
+            tokio::time::sleep(update::check_interval()).await;
+        }
+    });
+}
+
+/// QR code of the pairing link, for adding a phone with its camera.
+async fn handle_pair_qr(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(qs): Query<HashMap<String, String>>,
+) -> Response {
+    if !is_authed(&state, &headers, &qs) {
+        return unauthorized();
+    }
+    // Same link as the pairing text: the Tailscale address, even when this page was
+    // opened on the hub itself through 127.0.0.1.
+    let base = if state.ts_ip == "127.0.0.1" {
+        base_url(&state, &headers)
+    } else {
+        format!("http://{}:{}", state.ts_ip, state.port)
+    };
+    let url = format!("{}/?token={}", base, urlencoding::encode(&state.token));
+    let Ok(code) = qrcode::QrCode::with_error_correction_level(url.as_bytes(), qrcode::EcLevel::M)
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let svg = code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(200, 200)
+        .quiet_zone(true)
+        .dark_color(qrcode::render::svg::Color("#000000"))
+        .light_color(qrcode::render::svg::Color("#ffffff"))
+        .build();
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        svg,
     )
         .into_response()
 }
@@ -1109,8 +1296,10 @@ fn apply_remote_item(
     let fname = item
         .filename
         .unwrap_or_else(|| format!("clip-{}.bin", item.id));
-    let dest = dl_dir.join(&fname);
-    let _ = fs::write(&dest, &data);
+    let dest = unique_dest(dl_dir, &fname, &data);
+    if !dest.exists() {
+        let _ = fs::write(&dest, &data);
+    }
     {
         let mut g = sync.lock().unwrap();
         g.suppress_until = Instant::now() + Duration::from_millis(2000);
@@ -1121,8 +1310,8 @@ fn apply_remote_item(
         wl_set(sync, wl_copy, "image/png", &data);
         send_notify(
             notify_bin,
-            "TailClip · Image Ready",
-            &format!("From {} — press Cmd+V to paste ({})", item.device, fname),
+            &format!("Image from {}", item.device),
+            "It's on your clipboard. Press Ctrl+V to paste.",
         );
     } else {
         let uri = format!(
@@ -1130,10 +1319,11 @@ fn apply_remote_item(
             urlencoding::encode(&dest.to_string_lossy()).replace("%2F", "/")
         );
         wl_set(sync, wl_copy, "text/uri-list", uri.as_bytes());
+        let saved = dest.file_name().and_then(|n| n.to_str()).unwrap_or(&fname).to_string();
         send_notify(
             notify_bin,
-            "TailClip · File Ready",
-            &format!("{} from {} — press Cmd+V or check ~/Downloads/TailClip", fname, item.device),
+            &format!("{} from {}", saved, item.device),
+            "Saved to Downloads/TailClip. Paste it in your file manager with Ctrl+V.",
         );
     }
 }
@@ -1163,6 +1353,7 @@ fn start_embedded_agent(state: Arc<AppState>) {
                 device: device.clone(),
                 platform: "linux".into(),
                 connected_at: Utc::now().timestamp(),
+                version: Some(VERSION.into()),
             },
         );
     }
@@ -1272,6 +1463,15 @@ fn ingest_local_clipboard(
     if types.is_empty() {
         return;
     }
+    // Password managers (KeePassXC, KDE apps) mark secrets so clipboard tools skip them.
+    if types.iter().any(|t| t == "x-kde-passwordManagerHint") {
+        let secret = wl_get(wl_paste, "x-kde-passwordManagerHint")
+            .map(|v| v.starts_with(b"secret"))
+            .unwrap_or(true);
+        if secret {
+            return;
+        }
+    }
 
     // 1. Copied file(s) (text/uri-list)
     if types.iter().any(|t| t == "text/uri-list") {
@@ -1360,7 +1560,8 @@ fn ingest_local_clipboard(
                     g.last_sha = sha.clone();
                 }
                 let item_id = Uuid::new_v4().simple().to_string()[..12].to_string();
-                let file_id = format!("{}-screenshot.png", item_id);
+                let shot = screenshot_name();
+                let file_id = format!("{}-{}", item_id, safe_filename(&shot));
                 let dest = state.files_dir.join(&file_id);
                 if fs::write(&dest, &raw).is_ok() {
                     state.add_item(ClipItem {
@@ -1368,7 +1569,7 @@ fn ingest_local_clipboard(
                         kind: "image".into(),
                         text: None,
                         preview: None,
-                        filename: Some("screenshot.png".into()),
+                        filename: Some(shot),
                         file_id: Some(file_id),
                         mime: Some("image/png".into()),
                         size: raw.len() as u64,
@@ -1445,6 +1646,10 @@ fn close_inherited_fds() {
 }
 
 fn main() {
+    let args: Vec<String> = env::args().collect();
+    if let Some(code) = setup::run(&args) {
+        std::process::exit(code);
+    }
     // Close any inherited non-stdio FDs BEFORE constructing Tokio's epoll/waker FDs!
     close_inherited_fds();
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1472,6 +1677,8 @@ async fn async_main() {
     let token = ensure_token();
     let ts_ip = detect_tailscale_ip();
     let state = AppState::new(token.clone(), ts_ip.clone(), port);
+    sync_cli_beside_binary();
+    start_update_checks(Arc::clone(&state));
 
     // Embedded Wayland clipboard agent (Linux only; replaces clients/linux_agent.py)
     if cfg!(target_os = "linux") && env::var("TAILCLIP_NO_AGENT").unwrap_or_default() != "1" {
@@ -1495,6 +1702,10 @@ async fn async_main() {
         .route("/api/clip", post(handle_post_clip))
         .route("/api/items/{id}", delete(handle_delete_item))
         .route("/install/{name}", get(handle_install_script))
+        .route("/api/update", get(handle_update_status))
+        .route("/api/update/check", post(handle_update_check))
+        .route("/api/update/install", post(handle_update_install))
+        .route("/api/pair.svg", get(handle_pair_qr))
         .with_state(Arc::clone(&state));
 
     println!(
@@ -1619,6 +1830,23 @@ mod tests {
             drop(tx);
             assert!(next_clip(&mut rx, &|| Some(clip("head"))).await.is_none());
         });
+    }
+
+    #[test]
+    fn test_unique_dest_never_overwrites_a_different_file() {
+        let dir = std::env::temp_dir().join(format!("tailclip-test-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(unique_dest(&dir, "a.txt", b"one"), dir.join("a.txt"));
+        fs::write(dir.join("a.txt"), b"one").unwrap();
+        // Same bytes: reuse. Different bytes: next free name.
+        assert_eq!(unique_dest(&dir, "a.txt", b"one"), dir.join("a.txt"));
+        assert_eq!(unique_dest(&dir, "a.txt", b"two"), dir.join("a (2).txt"));
+        fs::write(dir.join("a (2).txt"), b"two").unwrap();
+        assert_eq!(unique_dest(&dir, "a.txt", b"three"), dir.join("a (3).txt"));
+        assert_eq!(unique_dest(&dir, "README", b"x"), dir.join("README"));
+        fs::write(dir.join("README"), b"y").unwrap();
+        assert_eq!(unique_dest(&dir, "README", b"x"), dir.join("README (2)"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

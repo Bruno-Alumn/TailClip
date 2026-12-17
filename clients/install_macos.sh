@@ -40,7 +40,7 @@ EOF
 launchctl unload "$PLIST" 2>/dev/null || true
 launchctl load -w "$PLIST"
 
-echo "TailClip macOS agent installed and running!"
+echo "TailClip is running on this Mac. It starts at login and updates itself from the hub."
 echo "  Hub:       $HUB_URL"
 echo "  Downloads: ~/Downloads/TailClip"
-echo "  Logs:      /tmp/tailclip-agent.log"
+echo "  Log:       /tmp/tailclip-agent.log"

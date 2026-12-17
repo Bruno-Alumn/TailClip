@@ -33,6 +33,7 @@ $Shortcut.Save()
 Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*windows_agent.ps1*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Process "wscript.exe" -ArgumentList "`"$VbsPath`""
 
-Write-Host "TailClip Windows agent installed and running silently in the background!" -ForegroundColor Green
+Write-Host "TailClip is running in the background. It starts at login and updates itself from the hub." -ForegroundColor Green
 Write-Host "  Hub:       $HubUrl"
 Write-Host "  Downloads: $env:USERPROFILE\Downloads\TailClip"
+Write-Host "  Log:       $AppDir\agent.log"

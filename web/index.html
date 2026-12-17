@@ -90,6 +90,8 @@ code, .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; 
 .brand img { width: 30px; height: 30px; display: block; }
 .devices-btn { gap: 8px; padding: 0 12px 0 6px; background: var(--surface); border: 1px solid var(--line); font-weight: 550; color: var(--text-2); }
 .devices-btn:hover { background: var(--hover); color: var(--text); }
+.devices-btn { position: relative; }
+.devices-btn .dot { position: absolute; top: -3px; right: -3px; width: 11px; height: 11px; border-radius: 50%; background: var(--brand); border: 2px solid var(--bg); }
 .stack { display: flex; }
 .stack:empty { display: none; }
 .stack span {
@@ -260,6 +262,25 @@ dialog::backdrop { background: rgb(8 12 20 / 0.42); overflow: hidden; overscroll
 .note { color: var(--text-3); font-size: 13px; }
 .hub-line { margin-top: 26px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--text-3); font-size: 13px; }
 .hub-line .btn { margin: 8px 0 0 -10px; padding: 0 10px; }
+.hub-line .ver { display: flex; align-items: center; gap: 4px 14px; flex-wrap: wrap; margin-top: 4px; }
+.hub-line .ver .btn { margin: 0 0 0 -10px; }
+.hub-line .ver p { flex-basis: 100%; margin: 0; font-size: 13px; }
+.update { margin: 14px 0 4px; padding: 14px 16px; border-radius: 14px; background: var(--brand-soft); }
+.sheet .update h2 { margin: 0 0 2px; font-size: 15px; color: var(--text); }
+.sheet .update p { margin: 0 0 8px; }
+.update ul { margin: 4px 0 12px; padding-left: 18px; color: var(--text-2); font-size: 14px; }
+.update li + li { margin-top: 2px; }
+.update .btns { display: flex; align-items: center; gap: 6px 16px; flex-wrap: wrap; }
+.update a { color: var(--link); font-size: 14px; font-weight: 550; }
+.update .err, .ver .err { color: var(--danger); }
+.update .bar { margin: 10px 0 2px; }
+.update .bar span { width: 40%; animation: slide 1.2s ease-in-out infinite alternate; }
+@keyframes slide { from { margin-left: 0; } to { margin-left: 60%; } }
+@media (prefers-reduced-motion: reduce) { .update .bar span { animation: none; width: 100%; opacity: 0.5; } }
+.peer .kind .old { color: var(--danger); }
+.qr { display: grid; place-items: center; width: 216px; height: 216px; margin: 0 0 12px; border-radius: 14px; background: #fff; border: 1px solid var(--line); }
+.qr img { display: block; width: 200px; height: 200px; }
+.qr.locked { background: var(--surface-2); border-style: dashed; color: var(--text-3); font-size: 13px; text-align: center; padding: 24px; }
 details.more-info { margin-top: 4px; }
 details.more-info summary { cursor: pointer; color: var(--text-2); font-size: 14px; font-weight: 550; padding: 4px 0; }
 details.more-info p { margin-top: 8px; }
@@ -306,6 +327,7 @@ details.more-info p { margin-top: 8px; }
     <button class="btn devices-btn" id="devicesBtn" type="button" aria-haspopup="dialog">
       <span class="stack" id="stack" aria-hidden="true"></span>
       <span id="devicesLabel">Devices</span>
+      <span class="dot" id="updateDot" hidden></span>
     </button>
   </header>
 
@@ -360,8 +382,10 @@ details.more-info p { margin-top: 8px; }
     <form method="dialog"><button class="btn quiet icon" aria-label="Close"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></form>
   </div>
   <div class="sheet-body">
+    <div class="update" id="updateCard" aria-live="polite" hidden></div>
     <h2>Online now</h2>
     <div id="peerList"></div>
+    <p class="note" id="outdatedNote" hidden>A device marked out of date updates itself the next time it connects. If it stays that way, run its command under <b>Add a device</b> again.</p>
 
     <h2><label for="myName">This browser’s name</label></h2>
     <input class="field" id="myName" maxlength="60" autocomplete="off" spellcheck="false" aria-describedby="myNameNote">
@@ -382,7 +406,8 @@ details.more-info p { margin-top: 8px; }
       <div class="cmd"><code data-cmd="win"></code></div>
     </div>
     <div role="tabpanel" id="panel-phone" aria-labelledby="tab-phone" hidden>
-      <p>With Tailscale on, open this link on the phone. On Android, choose <b>Add to Home Screen</b> in Chrome’s menu to keep it one tap away.</p>
+      <p>With Tailscale on, scan this with the phone’s camera or open the link on it. On Android, choose <b>Add to Home Screen</b> in Chrome’s menu to keep it one tap away.</p>
+      <div class="qr locked" id="qr"></div>
       <div class="cmd"><code data-cmd="phone"></code></div>
     </div>
     <div class="cmd-actions">
@@ -399,6 +424,11 @@ details.more-info p { margin-top: 8px; }
 
     <div class="hub-line">
       <div id="hubLine"></div>
+      <div class="ver">
+        <span id="versionText"></span>
+        <button class="btn quiet" type="button" id="checkUpdate">Check for updates</button>
+        <p id="checkNote" role="status"></p>
+      </div>
       <button class="btn quiet danger" type="button" id="clearBtn">Clear history…</button>
     </div>
   </div>
@@ -458,7 +488,7 @@ const finePointer = matchMedia("(pointer: fine)").matches;
 const canCopyImage = window.isSecureContext && !!navigator.clipboard?.write && typeof ClipboardItem !== "undefined";
 
 // ---------- state ----------
-const state = { items: [], peers: [], info: null, staged: [], sending: [], loaded: false, cmds: {} };
+const state = { items: [], peers: [], info: null, update: null, staged: [], sending: [], loaded: false, cmds: {} };
 let es = null, offlineTimer = null, seq = 0;
 
 // ---------- helpers ----------
@@ -638,18 +668,92 @@ function refreshTimes() {
   for (const t of document.querySelectorAll("time[datetime]")) t.textContent = when(t.getAttribute("datetime"));
 }
 
+// "0.10.0" > "0.9.1"
+function cmpVer(a, b) {
+  const pa = String(a || "").split(".").map(Number), pb = String(b || "").split(".").map(Number);
+  for (let i = 0; i < 3; i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d; }
+  return 0;
+}
+// Agents report their version; one behind the hub (or too old to report one) is out of date.
+const AGENT_PLATFORMS = new Set(["macos", "windows", "linux"]);
+function outdated(p) {
+  const hub = state.info?.version;
+  if (!hub || !AGENT_PLATFORMS.has(p.platform)) return false;
+  return !p.version || cmpVer(p.version, hub) < 0;
+}
+
 function renderPeers() {
   const peers = state.peers, n = peers.length;
-  $("#devicesLabel").textContent = n === 1 ? "1 device" : `${n} devices`;
-  $("#devicesBtn").setAttribute("aria-label", `${n === 1 ? "1 device" : `${n} devices`} online. Show devices`);
+  const count = n === 1 ? "1 device" : `${n} devices`;
+  $("#devicesLabel").textContent = count;
+  $("#devicesBtn").setAttribute("aria-label", `${count} online${state.update?.available ? ", update available" : ""}. Show devices`);
   $("#stack").innerHTML = peers.slice(0, 3).map((p) => `<span>${icon(platformOf(p.platform)[1])}</span>`).join("");
   const isMe = (p) => p.device === myName && p.platform === MY_PLATFORM;
   const ordered = [...peers.filter(isMe), ...peers.filter((p) => !isMe(p))];
   $("#peerList").innerHTML = n ? ordered.map((p) => {
     const [kind, ic] = platformOf(p.platform);
     const mine = p.device === myName && p.platform === MY_PLATFORM;
-    return `<div class="peer"><span class="tile" aria-hidden="true">${icon(ic)}</span><div><div class="name">${esc(p.device)}${mine ? '<span class="you">This browser</span>' : ""}</div><div class="kind">${esc(kind)}</div></div></div>`;
+    const ver = p.version ? ` · ${esc(p.version)}` : "";
+    const old = outdated(p) ? ` · <span class="old">Out of date</span>` : "";
+    return `<div class="peer"><span class="tile" aria-hidden="true">${icon(ic)}</span><div><div class="name">${esc(p.device)}${mine ? '<span class="you">This browser</span>' : ""}</div><div class="kind">${esc(kind)}${ver}${old}</div></div></div>`;
   }).join("") : `<p>No devices are connected right now.</p>`;
+  $("#outdatedNote").hidden = !peers.some(outdated);
+}
+
+// ---------- updates ----------
+// Release notes are Markdown; show their bullet points as plain text.
+function notesHtml(md) {
+  const items = String(md || "").split(/\r?\n/).map((l) => l.trim()).filter((l) => /^[-*] /.test(l))
+    .slice(0, 6).map((l) => l.slice(2).replace(/\*\*|__|`/g, ""));
+  return items.length ? `<ul>${items.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>` : "";
+}
+function setUpdate(u) {
+  if (!u) return;
+  state.update = u;
+  renderUpdate(); renderPeers();
+}
+function renderUpdate() {
+  const u = state.update || {}, card = $("#updateCard");
+  const busy = u.state === "installing" || u.state === "restarting";
+  $("#updateDot").hidden = !u.available;
+  $("#versionText").textContent = `TailClip ${state.info?.version || u.current || ""}`;
+  const check = $("#checkUpdate");
+  check.hidden = !state.info?.version; // the reference Python hub doesn't update itself
+  check.disabled = u.state === "checking" || busy;
+  check.textContent = u.state === "checking" ? "Checking…" : "Check for updates";
+  const note = $("#checkNote");
+  if (!u.available && u.state === "error") { note.className = "err"; note.textContent = u.error || "Couldn’t check for updates."; }
+  else if (!u.available && state.checkedByUser && u.state === "idle") { note.className = ""; note.textContent = "You’re on the latest version."; }
+  else note.textContent = "";
+
+  card.hidden = !u.available;
+  if (!u.available) return;
+  if (busy) {
+    card.innerHTML = `<h2>Updating to ${esc(u.latest)}…</h2><p>The hub restarts by itself and this page reloads when it’s back. Your devices update their agents when they reconnect.</p><div class="bar" aria-hidden="true"><span></span></div>`;
+    return;
+  }
+  const date = u.published_at ? new Date(u.published_at).toLocaleDateString([], { month: "long", day: "numeric" }) : "";
+  const install = u.can_install ? `<button class="btn primary" type="button" data-act="install-update">${u.error ? "Try again" : "Update hub"}</button>` : "";
+  const link = u.url ? `<a href="${esc(u.url)}" target="_blank" rel="noopener">What’s new</a>` : "";
+  card.innerHTML = `<h2>TailClip ${esc(u.latest)} is available</h2>
+    <p>You have ${esc(u.current)}.${date ? ` Released ${esc(date)}.` : ""}</p>
+    ${notesHtml(u.notes)}
+    ${u.error ? `<p class="err">${esc(u.error)}</p>` : ""}
+    <div class="btns">${install}${link}</div>
+    ${u.can_install ? "" : `<p class="note" style="margin:10px 0 0">This hub can’t update itself. On the hub, pull the source and run <code>deploy/install-hub.sh</code>.</p>`}`;
+}
+async function checkForUpdate() {
+  state.checkedByUser = true;
+  setUpdate({ ...(state.update || {}), state: "checking" });
+  try { setUpdate(await (await api("/api/update/check", { method: "POST" })).json()); }
+  catch { setUpdate({ ...(state.update || {}), state: "error", error: "Couldn’t reach the hub." }); }
+}
+async function installUpdate() {
+  try {
+    const r = await api("/api/update/install", { method: "POST" });
+    const d = await r.json();
+    setUpdate(r.ok ? d : { ...(d.update || state.update), error: d.error });
+  } catch { setUpdate({ ...(state.update || {}), error: "Couldn’t reach the hub." }); }
 }
 
 function renderStaged() {
@@ -692,6 +796,15 @@ function renderSetup() {
     code.textContent = token ? state.cmds[code.dataset.cmd].split(encodeURIComponent(token)).join(shown).split(token).join(shown) : state.cmds[code.dataset.cmd];
   }
   $("#hubLine").textContent = `Hub: ${info.hostname} · ${url.replace(/^https?:\/\//, "")}`;
+  // The QR code carries the token too, so it follows the same Show/Hide switch.
+  const qr = $("#qr"), reveal = shown === token && !!token;
+  if (qr.dataset.on !== String(reveal)) {
+    qr.dataset.on = String(reveal);
+    qr.classList.toggle("locked", !reveal);
+    qr.innerHTML = reveal
+      ? `<img src="/api/pair.svg" width="200" height="200" alt="QR code of the link below">`
+      : "Choose Show token to see the QR code.";
+  }
 }
 
 // ---------- data ----------
@@ -720,7 +833,14 @@ function connect() {
   es.onopen = () => setOnline(true);
   es.onerror = () => setOnline(false);
   // Sent on every (re)connect: reload so nothing that happened while away stays missing.
-  es.addEventListener("hello", () => { setOnline(true); loadHistory().catch(() => {}); });
+  es.addEventListener("hello", (e) => {
+    const h = JSON.parse(e.data || "{}");
+    // The hub was updated while this page was open: load the new web app.
+    if (h.version && state.info?.version && h.version !== state.info.version) { location.reload(); return; }
+    setUpdate(h.update);
+    setOnline(true); loadHistory().catch(() => {});
+  });
+  es.addEventListener("update", (e) => setUpdate(JSON.parse(e.data)));
   es.addEventListener("peers", (e) => { state.peers = JSON.parse(e.data); renderPeers(); });
   es.addEventListener("clip", (e) => {
     const it = JSON.parse(e.data);
@@ -888,7 +1008,9 @@ document.addEventListener("click", async (e) => {
 
 // Devices sheet
 const devices = $("#devices");
-$("#devicesBtn").addEventListener("click", () => { renderPeers(); renderSetup(); $("#myName").value = myName; devices.showModal(); });
+$("#devicesBtn").addEventListener("click", () => { renderPeers(); renderSetup(); renderUpdate(); $("#myName").value = myName; devices.showModal(); });
+$("#checkUpdate").addEventListener("click", checkForUpdate);
+$("#updateCard").addEventListener("click", (e) => { if (e.target.closest('[data-act="install-update"]')) installUpdate(); });
 $("#myName").addEventListener("change", (e) => {
   const v = e.target.value.trim().slice(0, 60);
   if (!v) { e.target.value = myName; return; }
@@ -970,7 +1092,9 @@ async function boot() {
   if (r.status === 401) { showLogin(); return; }
   state.info = await r.json();
   state.peers = state.info.peers || [];
+  state.update = state.info.update || null;
   $("#app").hidden = false;
+  renderUpdate();
   if (!finePointer) $("#draft").setAttribute("enterkeyhint", "enter");
   renderPeers();
   await loadHistory().catch(() => {});

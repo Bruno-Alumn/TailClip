@@ -1,0 +1,76 @@
+name: Release
+
+# Pushing a tag like v0.2.0 builds static Linux hubs for x86_64 and ARM64 and publishes
+# them with a SHA256SUMS file. Hubs find the release through GitHub's API, check each
+# download against SHA256SUMS and only install it when the user asks.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Versions agree
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag, VERSION, Cargo, agents and changelog
+        run: scripts/check-version.sh "${GITHUB_REF_NAME#v}"
+
+  build:
+    name: Build ${{ matrix.asset }}
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, target: x86_64-unknown-linux-musl, asset: tailclip-rs-x86_64-linux }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, asset: tailclip-rs-aarch64-linux }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          rustup target add ${{ matrix.target }}
+      - name: Build (static)
+        working-directory: hub-rust
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Runs and reports the tag's version
+        run: |
+          bin=hub-rust/target/${{ matrix.target }}/release/tailclip-rs
+          file "$bin"
+          out=$("$bin" --version)
+          [ "$out" = "tailclip-rs ${GITHUB_REF_NAME#v}" ] || { echo "::error::the binary reports '$out'"; exit 1; }
+          cp "$bin" ${{ matrix.asset }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum tailclip-rs-* > SHA256SUMS && cat SHA256SUMS
+      - name: Release notes from CHANGELOG.md
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v head="## [$v]" 'index($0, head) == 1 { on = 1; next } /^## \[/ { if (on) exit } on' CHANGELOG.md > notes.md
+          cat notes.md
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "TailClip ${GITHUB_REF_NAME#v}" --notes-file notes.md

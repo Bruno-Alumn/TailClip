@@ -21,14 +21,30 @@ clone with `git config core.hooksPath .githooks`.
 ## Layout
 
 - `hub-rust/` is the hub that runs in production (Axum HTTP + SSE, plus the
-  built-in Wayland agent on Linux). `hub-python/` is the older reference hub with
-  the same API; keep the two compatible.
+  built-in Wayland agent on Linux). `src/assets.rs` compiles `web/`, `clients/`,
+  `cli/tailclip` and the systemd unit into the binary; `src/update.rs` checks
+  GitHub releases and swaps the binary; `src/setup.rs` handles `--install`,
+  `--rollback` and `--version`. `hub-python/` is the older reference hub with
+  the core API (no updates or QR pairing); keep the shared endpoints compatible.
 - `clients/` holds the device agents and the installer templates the hub serves
   at `/install/*`. The protocol (headers, SSE events `hello`, `clip`, `peers`,
-  `delete`, `clear`) is shared by every client: change it only in a way all of
-  them keep working with.
+  `delete`, `clear`, `update`) is shared by every client: change it only in a way
+  all of them keep working with. The Mac and Windows agents update themselves
+  when their file's SHA-256 differs from the one in `hello`, so the hub must
+  serve them byte for byte.
 - `web/` is the web app and PWA; `web/icons/` its icons. `assets/icon/` holds the
   master icon and the macOS/Windows icon files.
+
+## Releases
+
+1. Bump the version in `VERSION`, `hub-rust/Cargo.toml` (then build so
+   `Cargo.lock` follows), `VERSION` in `clients/macos_agent.py` and
+   `$AgentVersion` in `clients/windows_agent.ps1`, and add a `## [x.y.z]`
+   section to `CHANGELOG.md`. `scripts/check-version.sh` checks all of them.
+2. Commit, then tag `vX.Y.Z` on `main` and push the tag. `release.yml` builds
+   static musl binaries for x86_64 and aarch64, writes `SHA256SUMS`, and
+   publishes the release with that changelog section as its notes. Its bullet
+   points are what hubs show when they offer the update.
 
 ## Checks before committing
 

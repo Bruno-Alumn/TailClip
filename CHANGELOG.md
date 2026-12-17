@@ -1,0 +1,31 @@
+# Changelog
+
+Every release of TailClip, newest first. Each version's section becomes the notes on
+its GitHub release, and the hub shows its bullet points when it offers the update.
+
+## [0.2.0] - 2026-12-17
+
+### Added
+- The hub checks GitHub for new releases every 6 hours and offers them in the Devices panel. **Update hub** downloads the build for your machine, checks it against the release's SHA256SUMS, swaps it in and restarts. `tailclip update` does the same from a terminal.
+- Mac and Windows agents update themselves from the hub after it updates, so one click updates every device.
+- Release builds: static Linux binaries for x86_64 and ARM64. Installing the hub no longer needs Rust: download one file and run `tailclip-rs --install`.
+- Scan a QR code to pair a phone.
+- The Devices panel shows each device's agent version and marks ones that are out of date.
+- `tailclip-rs --rollback` puts back the version an update replaced.
+
+### Changed
+- The web app, agents and installers are built into the hub binary, so an update replaces everything at once.
+- Passwords copied from a password manager that marks them as private (1Password, KeePassXC and most others) stay on the device they were copied on.
+- Received files never overwrite a different file with the same name in `Downloads/TailClip`; the new one is saved as "name (2)".
+- Copied images without a file name are named after the time they were copied, like "Screenshot 2026-12-17 at 14.05.09.png".
+- Clearer notifications on macOS and Linux.
+
+### Fixed
+- The Mac agent re-read the whole clipboard twice a second and could send the same image twice.
+- The Mac agent sent whatever was on the clipboard when it started, which could replace a newer clip from another device.
+- A file sent through TailClip could run as a web page on the hub when opened in a browser. Files now always download, except images.
+- Only one Windows agent runs at a time.
+
+## [0.1.0] - 2026-12-17
+
+First release: the hub with its built-in Wayland agent, the Mac, Windows and Android clients, and the web app.

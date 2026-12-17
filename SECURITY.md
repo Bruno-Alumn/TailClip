@@ -19,11 +19,38 @@ matters more than most small projects'.
   devices: to revoke one, delete the token file, restart the hub and pair the
   others again.
 
+- **Files never run as pages.** The hub serves stored files as downloads with
+  `Content-Security-Policy: sandbox` and `nosniff`; only raster images are shown
+  inline.
+- **Password managers.** Agents skip clipboard contents marked as private
+  (`org.nspasteboard.ConcealedType` and related types on macOS,
+  `ExcludeClipboardContentFromMonitorProcessing` and `CanUploadToCloudClipboard`
+  on Windows, `x-kde-passwordManagerHint` on Linux).
+
+## Updates
+
+- The hub asks `api.github.com` for this repository's latest release every 6
+  hours (`TAILCLIP_UPDATE_CHECK=0` turns that off). It installs one only when a
+  signed-in user presses **Update hub** or runs `tailclip update`, unless
+  `TAILCLIP_AUTO_UPDATE=1` is set.
+- An update downloads the binary for the hub's platform and the release's
+  `SHA256SUMS` over HTTPS, refuses a binary whose hash doesn't match, runs it
+  with `--version` and refuses it unless it reports the expected version, keeps
+  the old binary as `tailclip-rs.prev`, and only then swaps it in.
+- The checksums come from the same release as the binary, so they protect
+  against a damaged download, not against someone who controls this
+  repository's releases. Releases are built by GitHub Actions from tagged
+  commits.
+- Agents update from your hub, not from the internet: they fetch their new file
+  from the hub with the token, check it against the SHA-256 the hub announced,
+  make sure it parses, keep the old file as `.bak`, and restart. Set
+  `"auto_update": false` in an agent's `config.json` to turn that off.
+
 ## Known limits
 
 - Clipboard history (the last 30 items, files included) is stored unencrypted on
-  the hub in `~/.local/share/tailclip`. That includes anything you copy from a
-  password manager.
+  the hub in `~/.local/share/tailclip`. Password managers that don't mark what
+  they copy as private aren't detected, so those passwords are stored too.
 - Device names are chosen by each device and shown to the others; the agents
   treat them as text only.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TailClip CLI helper: status, pair, send <file>, open."""
+"""TailClip CLI helper: status, pair, send <file>, open, update, version."""
 from pathlib import Path
 from urllib.parse import quote
 import json
@@ -8,6 +8,8 @@ import os
 import socket
 import subprocess
 import sys
+import time
+import urllib.error
 import urllib.request
 
 TOKEN_FILE = Path.home() / ".config" / "tailclip" / "token"
@@ -25,16 +27,71 @@ def token() -> str:
     return TOKEN_FILE.read_text().strip()
 
 
+def hub(path: str, method: str = "GET", timeout: float = 10) -> dict:
+    req = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", method=method,
+                                 headers={"X-TailClip-Token": token()})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode())
+        except Exception:
+            raise SystemExit(f"The hub answered {e.code}.")
+    except OSError:
+        raise SystemExit("The hub isn't running. Start it with: systemctl --user start tailclip-hub")
+
+
 def cmd_status():
-    tok = token()
-    req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/info", headers={"X-TailClip-Token": tok})
-    with urllib.request.urlopen(req, timeout=5) as r:
-        info = json.loads(r.read().decode())
-    print(f"TailClip Hub:  {info['url']}  (ONLINE)")
+    info = hub("/api/info", timeout=5)
+    print(f"TailClip {info.get('version', '?')} hub:  {info['url']}  (online)")
+    up = info.get("update") or {}
+    if up.get("available"):
+        print(f"Update available: {up.get('latest')}. Install it with: tailclip update")
     peers = info.get("peers") or []
-    print(f"Live devices ({len(peers)}):")
+    print(f"Devices online ({len(peers)}):")
     for p in peers:
-        print(f"  - {p['device']} ({p['platform']})")
+        ver = f", {p['version']}" if p.get("version") else ""
+        print(f"  - {p['device']} ({p['platform']}{ver})")
+
+
+def cmd_version():
+    info = hub("/api/info", timeout=5)
+    print(f"tailclip {info.get('version', '?')}")
+
+
+def cmd_update():
+    st = hub("/api/update/check", method="POST", timeout=30)
+    if st.get("error"):
+        raise SystemExit(st["error"])
+    if not st.get("available"):
+        print(f"TailClip {st.get('current')} is the latest version.")
+        return
+    print(f"Updating from {st.get('current')} to {st.get('latest')}...")
+    if not st.get("can_install"):
+        raise SystemExit("This hub can't update itself (no build for this machine, or its folder "
+                         "isn't writable). Pull the source and run deploy/install-hub.sh instead.")
+    st = hub("/api/update/install", method="POST", timeout=30)
+    if st.get("error"):
+        raise SystemExit(st["error"])
+    for _ in range(120):
+        time.sleep(1)
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/health")
+            with urllib.request.urlopen(req, timeout=2) as r:
+                ver = json.loads(r.read().decode()).get("version")
+        except OSError:
+            continue
+        if ver == st.get("latest"):
+            print(f"Done. The hub is running {ver}; your devices update their agents when they reconnect.")
+            return
+        try:
+            cur = hub("/api/update", timeout=5)
+        except SystemExit:
+            continue
+        if cur.get("state") == "error":
+            raise SystemExit(cur.get("error") or "Update failed.")
+    raise SystemExit("The hub didn't come back on the new version. See: journalctl --user -u tailclip-hub")
 
 
 def cmd_pair():
@@ -90,8 +147,12 @@ def main():
         cmd_send(sys.argv[2])
     elif cmd == "open":
         cmd_open()
+    elif cmd == "update":
+        cmd_update()
+    elif cmd in ("version", "--version"):
+        cmd_version()
     else:
-        print("Usage: tailclip [status | pair | open | send <file>]")
+        print("Usage: tailclip [status | pair | open | send <file> | update | version]")
 
 
 if __name__ == "__main__":

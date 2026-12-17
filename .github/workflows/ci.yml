@@ -74,6 +74,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Versions agree
+        run: scripts/check-version.sh
       - name: cargo test
         working-directory: hub-rust
         run: cargo test --locked
@@ -81,5 +83,5 @@ jobs:
         run: |
           python3 -m py_compile hub-python/server.py clients/linux_agent.py clients/macos_agent.py
           python3 -c "import ast,sys; ast.parse(open('cli/tailclip').read())"
-          for f in deploy/*.sh clients/*.sh; do sh -n "$f"; done
+          for f in deploy/*.sh clients/*.sh scripts/*.sh; do sh -n "$f"; done
           pwsh -NoProfile -Command '$bad = 0; foreach ($f in Get-ChildItem clients/*.ps1) { $e = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$e); if ($e) { $e | ForEach-Object { Write-Error "$($f.Name):$($_.Extent.StartLineNumber): $($_.Message)" }; $bad = 1 } }; exit $bad'

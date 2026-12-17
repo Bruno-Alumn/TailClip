@@ -1,6 +1,8 @@
-﻿# TailClip Windows Automatic Clipboard & Explorer File Sync Agent
-# Pure PowerShell + .NET (Windows 10/11 built-in) — zero external dependencies.
-# Syncs Text, Images, and real Explorer Files (GetFileDropList / SetFileDropList) over Tailscale.
+﻿# TailClip Windows agent: syncs text, images and Explorer files with the hub.
+# PowerShell and .NET as shipped with Windows 10 and 11, with no other dependencies.
+# Updates itself: when the hub serves a different copy of this file, the agent downloads
+# it, checks it, replaces itself and restarts. Set "auto_update": false in
+# %APPDATA%\TailClip\config.json to turn that off.
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -24,9 +26,18 @@ function Write-Log([string]$Msg) {
     } catch {}
 }
 
+$AgentVersion = "0.2.0"
+$AgentFile = $PSCommandPath
+
+# One agent at a time. A restarted or updated agent waits for the old one to exit.
+$script:Mutex = [System.Threading.Mutex]::new($false, "Local\TailClipAgent")
+try { $owned = $script:Mutex.WaitOne(20000) } catch [System.Threading.AbandonedMutexException] { $owned = $true }
+if (-not $owned) { Write-Log "Another TailClip agent is running; exiting"; exit }
+
 $cfg = Get-Content -Raw $ConfigPath | ConvertFrom-Json
 $HubUrl = $cfg.url.TrimEnd('/')
 $Token = $cfg.token.Trim()
+$AutoUpdate = $cfg.auto_update -ne $false
 $Device = $env:COMPUTERNAME
 $Platform = "windows"
 $MaxAutoBytes = 150MB
@@ -71,6 +82,67 @@ function Push-ClipBinary([byte[]]$Bytes, [string]$FileName, [string]$Mime, [stri
     Assert-Success ($Http.SendAsync($req).GetAwaiter().GetResult())
 }
 
+# A path in Downloads\TailClip that doesn't overwrite a different file of the same name
+# ("a.pdf", "a (2).pdf", ...). A file with the same bytes is reused.
+function Get-UniqueDest([string]$FileName, [byte[]]$Bytes) {
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($FileName)
+    $ext = [System.IO.Path]::GetExtension($FileName)
+    for ($n = 1; $n -lt 1000; $n++) {
+        $name = if ($n -eq 1) { $FileName } else { "$stem ($n)$ext" }
+        $cand = Join-Path $DownloadsDir $name
+        if (-not (Test-Path -LiteralPath $cand)) { return $cand }
+        $fi = Get-Item -LiteralPath $cand
+        if ($fi.Length -eq $Bytes.Length -and (Get-Sha256Hex ([System.IO.File]::ReadAllBytes($cand))) -eq (Get-Sha256Hex $Bytes)) { return $cand }
+    }
+    return (Join-Path $DownloadsDir ("{0}-{1}" -f [DateTime]::Now.Ticks, $FileName))
+}
+
+function Get-ScreenshotName { return (Get-Date -Format "'Screenshot 'yyyy-MM-dd' at 'HH.mm.ss'.png'") }
+
+# Password managers mark what they copy so clipboard tools skip it (Windows clipboard
+# history and cloud sync honour the same formats).
+function Test-PrivateClipboard {
+    $d = [System.Windows.Forms.Clipboard]::GetDataObject()
+    if (-not $d) { return $false }
+    foreach ($fmt in "ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore") {
+        if ($d.GetDataPresent($fmt)) { return $true }
+    }
+    foreach ($fmt in "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard") {
+        if ($d.GetDataPresent($fmt)) {
+            $v = $d.GetData($fmt)
+            if ($v -is [System.IO.MemoryStream]) {
+                $b = $v.ToArray()
+                if ($b.Length -ge 4 -and [BitConverter]::ToInt32($b, 0) -eq 0) { return $true }
+            }
+        }
+    }
+    return $false
+}
+
+# Replaces this script with the hub's copy when the hashes differ, then restarts.
+function Update-Self([string]$Want) {
+    if (-not $AutoUpdate -or -not $Want -or -not $AgentFile) { return }
+    if ((Get-Sha256Hex ([System.IO.File]::ReadAllBytes($AgentFile))) -eq $Want) { return }
+    $bytes = $Http.GetByteArrayAsync("$HubUrl/install/windows_agent.ps1").GetAwaiter().GetResult()
+    if ((Get-Sha256Hex $bytes) -ne $Want) { Write-Log "update skipped: the download didn't match the hub's hash"; return }
+    $text = [System.Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xFEFF)
+    $errors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$errors)
+    if ($errors) { Write-Log "update skipped: the new agent doesn't parse"; return }
+    [System.IO.File]::WriteAllBytes("$AgentFile.new", $bytes)
+    Copy-Item -Force -LiteralPath $AgentFile -Destination "$AgentFile.bak"
+    Move-Item -Force -LiteralPath "$AgentFile.new" -Destination $AgentFile
+    Write-Log "Updated from the hub; restarting"
+    $vbs = Join-Path $AppDir "launch-hidden.vbs"
+    if (Test-Path $vbs) {
+        Start-Process "wscript.exe" -ArgumentList "`"$vbs`""
+    } else {
+        Start-Process "powershell.exe" -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -STA -File `"$AgentFile`""
+    }
+    $script:Mutex.ReleaseMutex()
+    [Environment]::Exit(0)
+}
+
 function Apply-RemoteItem($Item) {
     if (-not $Item -or $Item.device -eq $Device) { return }
     if ($Item.sha256 -and $Item.sha256 -eq $script:LastSha) { return }
@@ -83,9 +155,9 @@ function Apply-RemoteItem($Item) {
     } else {
         $id = [Uri]::EscapeDataString([string]$Item.id)
         $fname = if ($Item.filename) { [string]$Item.filename } else { "clip-$id.bin" }
-        $dest = Join-Path $DownloadsDir $fname
         $bytes = $Http.GetByteArrayAsync("$HubUrl/api/files/$id").GetAwaiter().GetResult()
-        [System.IO.File]::WriteAllBytes($dest, $bytes)
+        $dest = Get-UniqueDest $fname $bytes
+        if (-not (Test-Path -LiteralPath $dest)) { [System.IO.File]::WriteAllBytes($dest, $bytes) }
 
         $setAsImage = $false
         if ($Item.kind -eq "image" -and ($Item.mime -like "image/*")) {
@@ -110,6 +182,7 @@ function Apply-RemoteItem($Item) {
 }
 
 function Sync-LocalClipboard {
+    if (Test-PrivateClipboard) { return }
     if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
         $count = 0
         foreach ($f in [System.Windows.Forms.Clipboard]::GetFileDropList()) {
@@ -138,7 +211,7 @@ function Sync-LocalClipboard {
         if ($bytes.Length -le 0 -or $bytes.Length -gt $MaxAutoBytes) { return }
         $sha = Get-Sha256Hex $bytes
         if ($sha -eq $script:LastSha) { return }
-        Push-ClipBinary $bytes "screenshot.png" "image/png" "image"
+        Push-ClipBinary $bytes (Get-ScreenshotName) "image/png" "image"
         $script:LastSha = $sha
     } elseif ([System.Windows.Forms.Clipboard]::ContainsText()) {
         $txt = [System.Windows.Forms.Clipboard]::GetText()
@@ -154,7 +227,7 @@ function Sync-LocalClipboard {
 # STA main thread handles both Windows Clipboard reads and writes cleanly.
 $IncomingQueue = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
 $SseScript = {
-    param($HubUrl, $Token, $Device, $Platform, $Queue, $LogPath)
+    param($HubUrl, $Token, $Device, $Platform, $Queue, $LogPath, $AgentVersion)
     Add-Type -AssemblyName System.Net.Http
     $backoff = 1
     while ($true) {
@@ -162,7 +235,7 @@ $SseScript = {
         $client.Timeout = [TimeSpan]::FromMilliseconds([System.Threading.Timeout]::Infinite)
         $client.DefaultRequestHeaders.Add("X-TailClip-Token", $Token)
         try {
-            $url = "$HubUrl/api/events?device=$([Uri]::EscapeDataString($Device))&platform=$Platform"
+            $url = "$HubUrl/api/events?device=$([Uri]::EscapeDataString($Device))&platform=$Platform&version=$AgentVersion"
             $resp = $client.GetAsync($url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
             $null = $resp.EnsureSuccessStatusCode()
             $stream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
@@ -174,8 +247,8 @@ $SseScript = {
                 if ([string]::IsNullOrEmpty($line)) { $ev = ""; continue }
                 if ($line.StartsWith(":")) { continue }
                 if ($line.StartsWith("event:")) { $ev = $line.Substring(6).Trim() }
-                elseif ($line.StartsWith("data:") -and $ev -eq "clip") {
-                    $Queue.Enqueue($line.Substring(5).Trim())
+                elseif ($line.StartsWith("data:") -and ($ev -eq "clip" -or $ev -eq "hello")) {
+                    $Queue.Enqueue("$ev`n" + $line.Substring(5).Trim())
                 }
             }
             # Hub closed the stream cleanly (e.g. restart): pause before reconnecting.
@@ -191,15 +264,21 @@ $SseScript = {
 }
 
 $ps = [PowerShell]::Create()
-$null = $ps.AddScript($SseScript).AddArgument($HubUrl).AddArgument($Token).AddArgument($Device).AddArgument($Platform).AddArgument($IncomingQueue).AddArgument($LogPath)
+$null = $ps.AddScript($SseScript).AddArgument($HubUrl).AddArgument($Token).AddArgument($Device).AddArgument($Platform).AddArgument($IncomingQueue).AddArgument($LogPath).AddArgument($AgentVersion)
 $null = $ps.BeginInvoke()
-Write-Log "Agent started: $Device -> $HubUrl"
+Write-Log "Agent $AgentVersion started: $Device -> $HubUrl"
 
 while ($true) {
     # 1. Drain any incoming remote clips first
-    $jsonMsg = $null
-    while ($IncomingQueue.TryDequeue([ref]$jsonMsg)) {
-        try { Apply-RemoteItem ($jsonMsg | ConvertFrom-Json) }
+    $msg = $null
+    while ($IncomingQueue.TryDequeue([ref]$msg)) {
+        $ev, $json = $msg -split "`n", 2
+        if ($ev -eq "hello") {
+            try { Update-Self ([string](($json | ConvertFrom-Json).agents.windows)) }
+            catch { Write-Log "update failed: $($_.Exception.Message)" }
+            continue
+        }
+        try { Apply-RemoteItem ($json | ConvertFrom-Json) }
         catch { Write-Log "apply remote failed: $($_.Exception.Message)" }
     }
 
