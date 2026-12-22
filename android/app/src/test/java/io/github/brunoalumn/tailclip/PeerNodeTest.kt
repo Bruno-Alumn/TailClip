@@ -236,6 +236,11 @@ class PeerNodeTest {
         }
     }
 
+    @Test fun `restarting listens again at once`() {
+        val (a, b) = pair()
+        repeat(100) { a.sleep(); a.wake(); assertTrue("restart $it", b.node.greet(a.addr)) }
+    }
+
     @Test fun `a phone is not its own peer`() {
         val (a, b) = pair()
         // Another TailClip that ran at this address before, known from back then.

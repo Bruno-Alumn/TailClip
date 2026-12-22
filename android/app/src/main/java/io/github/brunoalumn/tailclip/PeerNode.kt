@@ -116,7 +116,7 @@ class PeerNode(
             return
         }
         val s = try {
-            ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(ip, port), 16) }
+            open(ip)
         } catch (e: IOException) {
             Log.w(TAG, "can't listen on ${ip.hostAddress}: ${e.message}")
             return
@@ -142,6 +142,23 @@ class PeerNode(
                 }
             }
         }
+    }
+
+    /** Linux frees a port a moment after its socket was closed, so a restart may have to ask again. */
+    private fun open(ip: InetAddress): ServerSocket {
+        repeat(5) {
+            val s = ServerSocket()
+            try {
+                s.reuseAddress = true
+                s.bind(InetSocketAddress(ip, port), 16)
+                return s
+            } catch (e: IOException) {
+                s.close()
+                if (it == 4) throw e
+                Thread.sleep(50)
+            }
+        }
+        throw IOException("not reached")
     }
 
     @Synchronized
