@@ -22,11 +22,18 @@ all three.
   `/v1/blob`.
 - **Sizes:** a device sends text of at most 8,000,000 bytes (UTF-8), and accepts
   request bodies up to 16 MiB, enough for that text with every byte escaped. It
-  answers 413 above that. It checks the key before it reads a body.
+  answers 413 above that. It checks the key, then the declared length, before it
+  reads a body.
 - **Connections:** one request each; the answer carries `Connection: close`. A
   kept connection can die while a device sleeps, and the next clip would go into
   it. Send small answers in one piece with `TCP_NODELAY` on, or their end waits
-  a round trip for their start to be confirmed.
+  a round trip for their start to be confirmed. A connection on which nothing
+  moves for a while (15 s on computers) is closed.
+- **Only through Tailscale:** before a call to an address in 100.64.0.0/10, check
+  that the system would send it from this device's own Tailscale address (connect
+  a UDP socket and read its local address; that sends nothing). With Tailscale
+  off, the call would go out over whatever network there is, and answers aren't
+  authenticated. Never use a web proxy for a peer.
 
 ## Types
 
@@ -76,7 +83,8 @@ A device keeps exactly one clip, the newest.
   - Computers read `tailscale status --json` and try port 8788 on online
     devices of the same Tailscale user.
   - Everyone merges the `peers` list of every `Hello` (gossip).
-  - Android can't read Tailscale's status and relies on gossip and its invite.
+  - Android can't read Tailscale's status and relies on gossip and its invite. It
+    asks the inviting device at every catch-up until that has answered.
   - A round looks for peers that are away. A device that comes back says hello
     itself, so rounds only find what that missed: every 30 to 60 s while a peer
     went offline within the last hour (or none is known yet), otherwise every 5
@@ -91,7 +99,7 @@ A device keeps exactly one clip, the newest.
   that answers but turns a clip down is still online.
 - **Catching up:** `GET /v1/hello` to every known peer on start, after sleep,
   when the network or the Tailscale address changes, when the user opens the
-  app (computers), and when the screen turns on (phones).
+  app, and when the screen turns on (phones).
 - **Handing over:** the caller of `/v1/hello` compares the answer's `newest`
   with its own.
   - The peer's is newer: take it.

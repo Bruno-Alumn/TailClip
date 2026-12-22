@@ -884,7 +884,9 @@ function connect() {
     setOnline(false);
     // The browser retries a dropped connection by itself, but gives up for good when the
     // answer isn't an event stream (a proxy's error page, say). Then it's on us.
-    if (mine === es && es.readyState === EventSource.CLOSED) retryTimer = setTimeout(connect, 5000);
+    if (mine !== es || es.readyState !== EventSource.CLOSED) return;
+    api("/api/info").catch(() => {}); // the token may have changed: this shows the sign-in
+    retryTimer = setTimeout(connect, 5000);
   };
   // Sent on every (re)connect: reload so nothing that happened while away stays missing.
   es.addEventListener("hello", (e) => {

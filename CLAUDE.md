@@ -69,7 +69,8 @@ clone with `git config core.hooksPath .githooks`.
    static musl binaries for x86_64 and aarch64, writes `SHA256SUMS`, and
    publishes the release with that changelog section as its notes. Its bullet
    points are what hubs show when they offer the update. It also checks that
-   the Android app builds.
+   the Android app builds and runs the hub and engine tests first. Running it by
+   hand on a branch rehearses a release without publishing.
 3. With the tag checked out on the owner's Mac, run
    `scripts/release-android.sh`. It signs the APK with the key in
    `~/.config/tailclip-android/` (password in the Keychain), attaches

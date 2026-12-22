@@ -674,7 +674,7 @@ impl Node {
     /// Blocking HTTP call to another node.
     fn call(&self, addr: &str, path: &str, body: Option<&[u8]>) -> Result<ureq::http::Response<ureq::Body>, CallError> {
         use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
-        if !stays_inside(addr, sent_from) {
+        if !stays_inside(addr, &self.me().addr, sent_from) {
             return Err(CallError::Gone("Tailscale isn't carrying calls to it".into()));
         }
         let url = format!("http://{addr}{path}");
@@ -832,7 +832,8 @@ impl Node {
             all.into_iter().map(|p| p.info.addr.clone()).collect()
         };
         let _ = fs::create_dir_all(dir);
-        for addr in sources.into_iter().filter(|addr| stays_inside(addr, sent_from)) {
+        let me = self.me().addr;
+        for addr in sources.into_iter().filter(|addr| stays_inside(addr, &me, sent_from)) {
             let url = format!("http://{addr}/v1/blob/{}", clip.sha256);
             let res = self
                 .agent
@@ -1056,15 +1057,22 @@ fn in_tailscale_range(ip: std::net::IpAddr) -> bool {
     matches!(ip, std::net::IpAddr::V4(ip) if ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
 }
 
-/// Whether a call to `addr` stays inside Tailscale, given the address the system would send
-/// it from. With Tailscale off, or to a device that has left the tailnet, a call to a
-/// Tailscale address goes out over whatever network there is: whoever answers there would
-/// get the clip, and could answer with one. Inside Tailscale a call always leaves from this
-/// device's own Tailscale address, or the other side wouldn't take it.
-fn stays_inside(addr: &str, sent_from: impl FnOnce(std::net::SocketAddr) -> Option<std::net::IpAddr>) -> bool {
+/// Whether a call to `addr` stays inside Tailscale, given our own address there ("" if not
+/// known yet) and the one the system would send it from. With Tailscale off, or to a device
+/// that has left the tailnet, a call to a Tailscale address goes out over whatever network
+/// there is: whoever answers there would get the clip, and could answer with one. Inside
+/// Tailscale a call always leaves from this device's own Tailscale address.
+fn stays_inside(addr: &str, me: &str, sent_from: impl FnOnce(std::net::SocketAddr) -> Option<std::net::IpAddr>) -> bool {
     let Ok(to) = addr.parse::<std::net::SocketAddr>() else { return true };
-    // Tests talk on 127.0.0.1. Where nothing can be sent at all, nothing leaks either.
-    !in_tailscale_range(to.ip()) || sent_from(to).is_none_or(in_tailscale_range)
+    if !in_tailscale_range(to.ip()) {
+        return true; // Tests talk on 127.0.0.1.
+    }
+    // Where nothing can be sent at all, nothing leaks either.
+    let Some(from) = sent_from(to) else { return true };
+    match me.parse::<std::net::SocketAddr>() {
+        Ok(me) => from == me.ip(),
+        Err(_) => in_tailscale_range(from),
+    }
 }
 
 pub fn ct_eq(a: &str, b: &str) -> bool {
@@ -1741,19 +1749,25 @@ mod tests {
     #[test]
     fn nothing_is_sent_to_a_tailscale_address_over_another_network() {
         let from = |ip: [u8; 4]| move |_| Some(std::net::IpAddr::from(ip));
+        let (peer, me) = ("100.64.0.2:8788", "100.64.0.1:8788");
         // Tailscale is up: the call leaves from this device's Tailscale address.
-        assert!(stays_inside("100.64.0.2:8788", from([100, 64, 0, 1])));
-        assert!(stays_inside("100.127.255.254:8788", from([100, 100, 1, 1])));
-        // Tailscale is off, or the device left the tailnet: it would leave by Wi-Fi.
-        assert!(!stays_inside("100.64.0.2:8788", from([192, 168, 1, 20])));
-        assert!(!stays_inside("100.64.0.2:8788", from([10, 0, 0, 5])));
-        assert!(!stays_inside("100.64.0.2:8788", from([100, 128, 0, 1])), "just past Tailscale's range");
+        assert!(stays_inside(peer, me, from([100, 64, 0, 1])));
+        // Tailscale is off, or the device left the tailnet: it would leave by Wi-Fi, or by a
+        // mobile network, which can use the same range.
+        for other in [[192, 168, 1, 20], [10, 0, 0, 5], [100, 128, 0, 1], [100, 100, 1, 1]] {
+            assert!(!stays_inside(peer, me, from(other)), "{other:?}");
+        }
+        // Our own address isn't known yet: the range has to do.
+        assert!(stays_inside(peer, "", from([100, 64, 0, 1])));
+        assert!(!stays_inside(peer, "", from([192, 168, 1, 20])));
         // No network at all: the call fails by itself.
-        assert!(stays_inside("100.64.0.2:8788", |_| None));
+        assert!(stays_inside(peer, me, |_| None));
         // Tests on this computer, which never ask.
-        assert!(stays_inside("127.0.0.1:8788", |_| unreachable!()));
-        assert!(stays_inside("192.168.1.9:8788", |_| unreachable!()));
-        assert!(stays_inside("not an address", |_| unreachable!()));
+        assert!(stays_inside("127.0.0.1:8788", me, |_| unreachable!()));
+        assert!(stays_inside("192.168.1.9:8788", me, |_| unreachable!()));
+        assert!(stays_inside("not an address", me, |_| unreachable!()));
+        // The system's own answer, for an address that is always there.
+        assert_eq!(sent_from("127.0.0.1:9".parse().unwrap()), Some(std::net::IpAddr::from([127, 0, 0, 1])));
     }
 
     #[cfg(target_os = "linux")]

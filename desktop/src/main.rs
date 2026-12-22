@@ -507,6 +507,9 @@ impl App {
         let settings = self.settings.borrow();
         if !settings.paused {
             let _ = self.copied.send(CopiedHere { node, hub: self.hub.borrow().clone(), sync_files: settings.sync_files });
+        } else {
+            // The last clip isn't on the clipboard any more, so it counts as news again.
+            self.last_sha.lock().unwrap().clear();
         }
     }
 

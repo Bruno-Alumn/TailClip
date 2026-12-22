@@ -76,8 +76,9 @@ to the same account. Download the installers from the
 On a Mac, TailClip asks once for clipboard access; choose **Always Allow** so
 it can send what you copy. The Linux packages let other devices on your
 tailnet reach TailClip through firewalld or ufw, and nothing else. The Linux
-app needs a Wayland desktop with a system tray (KDE, GNOME with an AppIndicator
-extension, Hyprland or Sway with a bar that has one).
+app needs a Wayland desktop with a system tray (KDE, Hyprland or Sway with a bar
+that has one) that lets apps follow the clipboard through the data-control
+protocol, which GNOME doesn't offer.
 
 ### Updates
 

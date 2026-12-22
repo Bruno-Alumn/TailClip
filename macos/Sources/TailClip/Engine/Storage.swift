@@ -187,14 +187,15 @@ enum Tailnet {
         return Status(selfIP: v4(me), selfName: me["HostName"] as? String, online: online)
     }
 
-    /// Whether a call to `addr` stays inside Tailscale, given the address the system would send
-    /// it from. With Tailscale off, or to a device that has left the tailnet, a call to a
-    /// Tailscale address goes out over whatever network there is: whoever answers there would
-    /// get the clip, and could answer with one. Not knowing counts as yes.
-    static func staysInside(_ addr: String, sentFrom: (String) -> String? = sentFrom) -> Bool {
+    /// Whether a call to `addr` stays inside Tailscale, given this Mac's own address there and
+    /// the one the system would send it from. With Tailscale off, or to a device that has left
+    /// the tailnet, a call to a Tailscale address goes out over whatever network there is:
+    /// whoever answers there would get the clip, and could answer with one.
+    static func staysInside(_ addr: String, me: () -> String? = localIP, sentFrom: (String) -> String? = sentFrom) -> Bool {
         let to = String(addr.prefix { $0 != ":" })
+        // Where nothing can be sent at all, nothing leaks either.
         guard inRange(to), let from = sentFrom(to) else { return true }
-        return inRange(from)
+        return from == me()
     }
 
     /// Tailscale's addresses, 100.64.0.0/10.

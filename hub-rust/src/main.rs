@@ -1220,7 +1220,14 @@ async fn handle_post_clip(
     let mut hasher = Sha256::new();
     let mut total: usize = 0;
     let mut stream = body.into_data_stream();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        // A sender that dropped off the network would keep its half of a file here for good.
+        let next = tokio::time::timeout(Duration::from_secs(120), stream.next()).await;
+        let chunk = match next {
+            Ok(Some(chunk)) => chunk.map_err(|_| ()),
+            Ok(None) => break,
+            Err(_) => Err(()),
+        };
         match chunk {
             Ok(data) => {
                 total += data.len();

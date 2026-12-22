@@ -27,16 +27,19 @@ final class TailnetTests: XCTestCase {
     }
 
     func testNothingIsSentToATailscaleAddressOverAnotherNetwork() {
+        let peer = "100.64.0.2:8788", me = { Optional("100.64.0.1") }
         // Tailscale is up: the call leaves from this Mac's Tailscale address.
-        XCTAssertTrue(Tailnet.staysInside("100.64.0.2:8788") { _ in "100.127.0.1" })
-        // Tailscale is off, or the device left the tailnet: it would leave by Wi-Fi.
-        for wifi in ["192.168.1.20", "10.0.0.5", "100.128.0.1"] {
-            XCTAssertFalse(Tailnet.staysInside("100.64.0.2:8788") { _ in wifi }, wifi)
+        XCTAssertTrue(Tailnet.staysInside(peer, me: me) { _ in "100.64.0.1" })
+        // Tailscale is off, or the device left the tailnet: it would leave by Wi-Fi, or by a
+        // mobile network, which can use the same range.
+        for other in ["192.168.1.20", "10.0.0.5", "100.128.0.1", "100.100.1.1"] {
+            XCTAssertFalse(Tailnet.staysInside(peer, me: me) { _ in other }, other)
+            XCTAssertFalse(Tailnet.staysInside(peer, me: { nil }) { _ in other }, other)
         }
         // No network at all: the call fails by itself. Tests on this Mac never ask.
-        XCTAssertTrue(Tailnet.staysInside("100.64.0.2:8788") { _ in nil })
-        XCTAssertTrue(Tailnet.staysInside("127.0.0.1:8788") { _ in XCTFail("asked"); return nil })
-        XCTAssertTrue(Tailnet.staysInside("not an address") { _ in XCTFail("asked"); return nil })
+        XCTAssertTrue(Tailnet.staysInside(peer, me: me) { _ in nil })
+        XCTAssertTrue(Tailnet.staysInside("127.0.0.1:8788", me: me) { _ in XCTFail("asked"); return nil })
+        XCTAssertTrue(Tailnet.staysInside("not an address", me: me) { _ in XCTFail("asked"); return nil })
         // The system's own answer, for an address that is always there.
         XCTAssertEqual(Tailnet.sentFrom("127.0.0.1"), "127.0.0.1")
         XCTAssertNil(Tailnet.sentFrom("nonsense"))

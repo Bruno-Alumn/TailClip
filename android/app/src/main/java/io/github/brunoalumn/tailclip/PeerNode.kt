@@ -287,12 +287,14 @@ class PeerNode(
     // ------------------------------------------------------------------ talking to peers
 
     private fun open(addr: String, path: String, method: String = "GET"): HttpURLConnection {
-        if (!staysInside(addr)) throw IOException("Tailscale isn't carrying calls to $addr")
+        if (!staysInside(addr, { store.address()?.address })) throw IOException("Tailscale isn't carrying calls to $addr")
         // Straight to the device: a proxy set for the Wi-Fi network can't reach the tailnet.
         val c = URL("http://$addr$path").openConnection(Proxy.NO_PROXY) as HttpURLConnection
         c.requestMethod = method
         c.connectTimeout = 3_000
         c.readTimeout = 5_000
+        // A kept connection can lead to a device that has gone since; 0.4.1 computers keep them.
+        c.setRequestProperty("Connection", "close")
         c.setRequestProperty("X-TailClip-Key", token)
         c.setRequestProperty("X-TailClip-Peer", Base64.getUrlEncoder().withoutPadding().encodeToString(me().json().toString().toByteArray()))
         return c
@@ -499,16 +501,18 @@ class PeerNode(
         }
 
         /**
-         * Whether a call to `addr` stays inside Tailscale, given the address the phone would
-         * send it from. With Tailscale off, or to a device that has left the tailnet, a call to
-         * a Tailscale address goes out over whatever network there is: whoever answers there
-         * would get the clip, and could answer with one. Not knowing counts as yes.
+         * Whether a call to `addr` stays inside Tailscale, given the phone's own address there
+         * and the one it would send from. With Tailscale off, or to a device that has left the
+         * tailnet, a call to a Tailscale address goes out over whatever network there is:
+         * whoever answers there would get the clip, and could answer with one.
          */
-        fun staysInside(addr: String, sentFrom: (String) -> ByteArray? = ::sentFrom): Boolean {
+        fun staysInside(addr: String, me: () -> ByteArray?, sentFrom: (String) -> ByteArray? = ::sentFrom): Boolean {
             val to = addr.substringBefore(':')
             val b = to.split('.').map { it.toUByteOrNull()?.toByte() ?: return true }
             if (b.size != 4 || !inTailscaleRange(b.toByteArray())) return true
-            return inTailscaleRange(sentFrom(to) ?: return true)
+            // Where nothing can be sent at all, nothing leaks either.
+            val from = sentFrom(to) ?: return true
+            return me().contentEquals(from)
         }
 
         /** 100.64.0.0/10. A mobile carrier may hand out the same addresses. */

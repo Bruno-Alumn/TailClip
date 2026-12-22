@@ -25,7 +25,14 @@ final class AppModel {
     private(set) var update: (version: String, url: URL)?
     private(set) var checkingUpdate = false
     private(set) var updateNote: String?
-    var paused: Bool { didSet { UserDefaults.standard.set(paused, forKey: "paused"); watch() } }
+    var paused: Bool {
+        didSet {
+            UserDefaults.standard.set(paused, forKey: "paused")
+            // What gets copied while paused isn't seen, so the last clip may be gone from the clipboard.
+            if paused { lastSha = "" }
+            watch()
+        }
+    }
     var syncFiles: Bool { didSet { UserDefaults.standard.set(syncFiles, forKey: "syncFiles") } }
     var deviceName: String {
         didSet {

@@ -288,16 +288,20 @@ class PeerNodeTest {
 
     @Test fun `nothing is sent to a Tailscale address over another network`() {
         fun ip(s: String) = InetAddress.getByName(s).address
+        val peer = "100.64.0.2:8788"
+        val me = { ip("100.64.0.1") }
         // Tailscale is up: the call leaves from the phone's Tailscale address.
-        assertTrue(PeerNode.staysInside("100.64.0.2:8788") { ip("100.127.0.1") })
-        // Tailscale is off, or the device left the tailnet: it would leave by Wi-Fi.
-        for (wifi in listOf("192.168.1.20", "10.0.0.5", "100.128.0.1")) {
-            assertFalse(wifi, PeerNode.staysInside("100.64.0.2:8788") { ip(wifi) })
+        assertTrue(PeerNode.staysInside(peer, me) { ip("100.64.0.1") })
+        // Tailscale is off, or the device left the tailnet: it would leave by Wi-Fi, or by a
+        // mobile network, which can use the same range.
+        for (other in listOf("192.168.1.20", "10.0.0.5", "100.128.0.1", "100.100.1.1")) {
+            assertFalse(other, PeerNode.staysInside(peer, me) { ip(other) })
+            assertFalse(other, PeerNode.staysInside(peer, { null }) { ip(other) })
         }
         // No network at all: the call fails by itself. Tests on this computer never ask.
-        assertTrue(PeerNode.staysInside("100.64.0.2:8788") { null })
-        assertTrue(PeerNode.staysInside("127.0.0.1:8788") { throw AssertionError("asked") })
-        assertTrue(PeerNode.staysInside("not an address") { throw AssertionError("asked") })
+        assertTrue(PeerNode.staysInside(peer, me) { null })
+        assertTrue(PeerNode.staysInside("127.0.0.1:8788", me) { throw AssertionError("asked") })
+        assertTrue(PeerNode.staysInside("not an address", me) { throw AssertionError("asked") })
     }
 
     @Test fun `a device outside the group gets nothing`() {
