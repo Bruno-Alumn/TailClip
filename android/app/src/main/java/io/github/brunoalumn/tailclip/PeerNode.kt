@@ -22,6 +22,8 @@ import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -76,6 +78,7 @@ class PeerNode(
     private val token: String = requestToken(Base64.getUrlDecoder().decode(store.key.filter { it in KEY_CHARS }))
     private val pool = Executors.newCachedThreadPool()
     @Volatile private var server: ServerSocket? = null
+    private var accepting: Future<*>? = null
     @Volatile private var running = false
     private val lock = Any()
 
@@ -110,13 +113,13 @@ class PeerNode(
         val ip = store.address()
         val current = server
         if (current != null && !current.isClosed && current.inetAddress == ip) return
-        current?.close()
+        hangUp()
         if (ip == null) {
             Log.i(TAG, "no Tailscale address; not listening")
             return
         }
         val s = try {
-            open(ip)
+            ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(ip, port), 16) }
         } catch (e: IOException) {
             Log.w(TAG, "can't listen on ${ip.hostAddress}: ${e.message}")
             return
@@ -129,7 +132,7 @@ class PeerNode(
             if (others.size < peers.value.size) { peers.value = others; savePeers() }
         }
         Log.i(TAG, "listening on ${ip.hostAddress}:${s.localPort}")
-        pool.execute {
+        accepting = pool.submit {
             // Closing on the way out lets the next listen() start over.
             s.use {
                 while (running && !s.isClosed) {
@@ -144,28 +147,21 @@ class PeerNode(
         }
     }
 
-    /** Linux frees a port a moment after its socket was closed, so a restart may have to ask again. */
-    private fun open(ip: InetAddress): ServerSocket {
-        repeat(5) {
-            val s = ServerSocket()
-            try {
-                s.reuseAddress = true
-                s.bind(InetSocketAddress(ip, port), 16)
-                return s
-            } catch (e: IOException) {
-                s.close()
-                if (it == 4) throw e
-                Thread.sleep(50)
-            }
-        }
-        throw IOException("not reached")
-    }
-
     @Synchronized
     fun stop() {
         running = false
+        hangUp()
+    }
+
+    /**
+     * Stops listening. On Linux a closed socket keeps its port, and can still take a call, until
+     * the thread waiting on it has let go: wait for that, or listening again right away fails.
+     */
+    private fun hangUp() {
         server?.close()
         server = null
+        runCatching { accepting?.get(1, TimeUnit.SECONDS) }
+        accepting = null
     }
 
     private class Reply(val status: Int, val json: String = "{}", val file: File? = null, val mime: String = "application/json")

@@ -130,8 +130,8 @@ class PeerNodeTest {
         assertEquals(emptyList<JSONObject>(), a.applied)
         // From here on B is a peer like any other.
         b.sleep()
-        a.node.catchUp("screen on")
-        until("A noticed B left") { !a.sees(b) }
+        // Asked again until then: an answer to an earlier hello may still be on its way.
+        until("A noticed B left") { a.node.catchUp("screen on"); !a.sees(b) }
     }
 
     @Test fun `a device that just joined gets no old clip to paste`() {
