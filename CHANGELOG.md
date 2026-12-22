@@ -5,6 +5,8 @@ its GitHub release, and the hub shows its bullet points when it offers the updat
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
 ### Added
 - Android: images and files sync directly between the phone and your computers, both ways, without a hub. Until now that only worked for text.
 - Linux: a notification when an image or file arrives, like on the Mac.
@@ -20,6 +22,12 @@ its GitHub release, and the hub shows its bullet points when it offers the updat
 - Less work in the background: computers ask Tailscale who is online every 5 minutes instead of once or twice a minute, unless a device went missing within the last hour. Opening the app asks right away. On Linux that no longer starts a program.
 - Android: the app talks about your devices instead of a hub, and asks before leaving the group.
 - The Mac, Windows and Linux apps check for a new version every 6 hours while they run, not only when they start.
+- Devices call each other only through Tailscale, never through a web proxy or, with Tailscale off, over another network.
+- Mac: requests without the group's key are turned away before their contents are read, and idle connections are limited, so another device on the tailnet can't fill the Mac's memory or keep your devices out.
+- Mac: the clipboard isn't read until this Mac is in a group, so macOS doesn't ask about clipboard access before the welcome window has explained it.
+- Mac: the panel says "No devices online" when your devices are known but offline, and VoiceOver names the menu bar item.
+- Android: opening the app looks for your devices right away, and the app opens faster when the latest clip is a very long text.
+- Android: TalkBack reads each switch in Settings together with its name and description.
 
 ### Fixed
 - Text longer than about 2 MB reaches your other devices, up to 8 MB. Before, it was turned down and the device was shown as offline.
@@ -33,6 +41,32 @@ its GitHub release, and the hub shows its bullet points when it offers the updat
 - Linux: images and files kept for other devices are readable only by your user.
 - Linux: **Leave group** asks first. It used to remove the group key at the first click.
 - File names from other devices are cleaned before saving.
+- Mac: a malformed request from a device on your tailnet could close the app, without the group's key. It is turned down now.
+- Mac: **Copy Invite** no longer sends the invite to your other devices and a paired hub as if you had copied it.
+- Mac, Windows and Linux: while a new image or file hasn't arrived, the panel no longer shows the previous one in its place, and **Copy File** waits until the file is there.
+- Mac: with **Sync images and files** off, there is no "Too large to download automatically" notification for every image or file.
+- Mac: "Tailscale isn’t installed" goes away once Tailscale is installed, without restarting TailClip.
+- Mac: leaving the group also forgets a paired hub.
+- Windows and Linux: devices reach each other even when `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` is set.
+- Windows and Linux: started while Tailscale is off, the app receives clips once Tailscale is on. It used to stop trying after 30 seconds and then only sent.
+- Windows and Linux: a connection from a device that fell asleep partway is closed after 15 seconds instead of staying open.
+- Windows and Linux: **Stop using the hub** stops at once. Text from the hub kept arriving until TailClip was restarted.
+- Windows and Linux: the switches in Settings follow what you change elsewhere, such as pausing from the tray, and the sections stay together in a tall window.
+- Windows: pictures with transparency or in shades of grey from another device paste correctly, and text is written as patiently as pictures when another program holds the clipboard.
+- Linux: on Sway the panel stays a small floating window every time it opens. From the second opening it was tiled across the screen.
+- Linux: the tray icon appears when the bar starts after TailClip, as it can at login. Before, TailClip opened Settings and never showed an icon.
+- Linux: TailClip starts at once on a desktop whose portal is slow or broken. It used to sync nothing until the portal gave up.
+- Linux: a picture from another device can be pasted by tools that take the first format on the clipboard, such as a plain `wl-paste`. Half the time they got nothing.
+- Linux: the app no longer closes when the terminal it was started from is closed.
+- Android: a phone that joined while the inviting computer was asleep or out of reach finds it once it's back. Before, it stayed on "Can't reach your devices" until the app was restarted.
+- Android: turning the phone no longer clears what you typed or closes Settings, and no longer sends something twice when it happens during a share.
+- Android: after notifications were refused twice, **Allow** opens Android's notification settings instead of doing nothing.
+- Android: an invite pasted with a space or line break inside is accepted, and a phone that joined with one on 0.4.1 keeps working after the update.
+- Hub: files with accented or non-Latin names download again, `.json` files are sent as files, and very long names keep their extension.
+- Hub: a file that is still uploading when something else is copied is no longer lost, and one that couldn't be written completely is refused instead of stored cut short.
+- Hub: started before Tailscale is connected, it begins listening on its own once Tailscale is up.
+- Hub: `tailclip update` tries again after a failed update, and two update requests at once can't overwrite the copy that `--rollback` restores.
+- Web app: it says when the hub can't be reached, reconnects by itself, catches up when you return to it on a phone, and says so when Copy, Delete or Clear history didn't work.
 
 ## [0.4.1] - 2026-12-18
 
