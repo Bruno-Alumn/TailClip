@@ -20,9 +20,8 @@ pub use other::*;
 mod win {
     use super::Copied;
     use clipboard_win::{formats, get_clipboard, raw, register_format, set_clipboard, Clipboard, Setter};
-    use std::cell::Cell;
     use std::path::{Path, PathBuf};
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::DataExchange::AddClipboardFormatListener;
@@ -33,14 +32,14 @@ mod win {
 
     static ON_CHANGE: OnceLock<fn()> = OnceLock::new();
 
-    thread_local! {
-        /// Our own writes come back as change notifications; ignore those.
-        static IGNORE_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
-    }
+    /// Our own writes, from any thread, come back as change notifications; ignore those.
+    static IGNORE_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+    /// How often to try, 5 ms apart, while another app has the clipboard open.
+    const TRIES: usize = 60;
 
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         if msg == WM_CLIPBOARDUPDATE {
-            let ours = IGNORE_UNTIL.with(|c| c.get().is_some_and(|t| Instant::now() < t));
+            let ours = IGNORE_UNTIL.lock().is_ok_and(|t| t.is_some_and(|t| Instant::now() < t));
             if !ours {
                 if let Some(f) = ON_CHANGE.get() {
                     f();
@@ -66,7 +65,9 @@ mod win {
     }
 
     fn mark_own_write() {
-        IGNORE_UNTIL.with(|c| c.set(Some(Instant::now() + Duration::from_millis(400))));
+        if let Ok(mut t) = IGNORE_UNTIL.lock() {
+            *t = Some(Instant::now() + Duration::from_millis(400));
+        }
     }
 
     fn format_present(name: &str) -> bool {
@@ -91,8 +92,9 @@ mod win {
         false
     }
 
+    /// What was copied. Waits for the app it came from, so not for the UI thread.
     pub fn read() -> Option<Copied> {
-        let _clip = Clipboard::new_attempts(10).ok()?;
+        let _clip = Clipboard::new_attempts(TRIES).ok()?;
         if is_private() {
             return None;
         }
@@ -126,29 +128,36 @@ mod win {
         let _ = set_clipboard(formats::Unicode, text);
     }
 
-    /// Puts an image on the clipboard as a bitmap (what most apps paste) plus PNG (keeps transparency).
-    pub fn write_image(png_path: &Path) {
-        let Ok(png) = std::fs::read(png_path) else { return };
-        let Ok(img) = image::load_from_memory(&png) else { return };
+    /// An image ready for the clipboard. Converting a large one takes a moment.
+    pub struct Picture {
+        png: Vec<u8>,
+        bmp: Vec<u8>,
+    }
+
+    pub fn picture(png_path: &Path) -> Option<Picture> {
+        let png = std::fs::read(png_path).ok()?;
         let mut bmp = std::io::Cursor::new(Vec::new());
-        if img.write_to(&mut bmp, image::ImageFormat::Bmp).is_err() {
-            return;
-        }
-        mark_own_write();
-        if let Ok(_clip) = Clipboard::new_attempts(10) {
+        image::load_from_memory(&png).ok()?.write_to(&mut bmp, image::ImageFormat::Bmp).ok()?;
+        Some(Picture { png, bmp: bmp.into_inner() })
+    }
+
+    /// Puts an image on the clipboard as a bitmap (what most apps paste) plus PNG (keeps transparency).
+    pub fn write_picture(p: Picture) {
+        if let Ok(_clip) = Clipboard::new_attempts(TRIES) {
+            mark_own_write();
             let _ = raw::empty();
-            let _ = formats::Bitmap.write_clipboard(&bmp.into_inner());
+            let _ = formats::Bitmap.write_clipboard(&p.bmp);
             if let Some(f) = register_format("PNG") {
-                let _ = raw::set_without_clear(f.get(), &png);
+                let _ = raw::set_without_clear(f.get(), &p.png);
             }
         }
     }
 
     /// Puts a file on the clipboard so Explorer pastes the file itself.
     pub fn write_file(path: &Path) {
-        mark_own_write();
         let p = path.to_string_lossy().to_string();
-        if let Ok(_clip) = Clipboard::new_attempts(10) {
+        if let Ok(_clip) = Clipboard::new_attempts(TRIES) {
+            mark_own_write();
             let _ = raw::empty();
             let files = [p.as_str()];
             let _ = formats::FileList.write_clipboard(&files[..]);
@@ -161,36 +170,32 @@ mod other {
     //! Wayland: a data-control listener tells us when the selection changes (event-driven,
     //! no polling, no wl-paste processes); wl-clipboard-rs reads and serves contents.
     use super::Copied;
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
     use std::io::Read;
+    use std::os::fd::AsFd;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use wayland_client::backend::ObjectId;
     use wayland_client::globals::{registry_queue_init, GlobalListContents};
     use wayland_client::protocol::{wl_registry, wl_seat};
     use wayland_client::{event_created_child, Connection, Dispatch, Proxy, QueueHandle};
     use wayland_protocols_wlr::data_control::v1::client::{
         zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
         zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
-        zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
+        zwlr_data_control_offer_v1::{self, ZwlrDataControlOfferV1},
     };
     use wl_clipboard_rs::copy::{self, MimeSource, MimeType as CopyMime, Source};
     use wl_clipboard_rs::paste::{self, ClipboardType, MimeType, Seat};
 
-    /// Our own writes come back as selection changes; ignore them until this time (ms).
-    static IGNORE_UNTIL: AtomicU64 = AtomicU64::new(0);
-
-    fn now_ms() -> u64 {
-        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-    }
-
-    fn mark_own_write() {
-        IGNORE_UNTIL.store(now_ms() + 400, Ordering::SeqCst);
-    }
+    /// Offered along with everything TailClip puts on the clipboard, to tell it from what
+    /// other apps copy.
+    const OURS: &str = "application/x-tailclip";
 
     struct Watch {
         on_change: fn(),
         first: bool,
         current: Option<ZwlrDataControlOfferV1>,
+        /// The last offer that came from TailClip itself.
+        ours: Option<ObjectId>,
         finished: bool,
     }
 
@@ -204,7 +209,11 @@ mod other {
         fn event(_: &mut Self, _: &ZwlrDataControlManagerV1, _: <ZwlrDataControlManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
     }
     impl Dispatch<ZwlrDataControlOfferV1, ()> for Watch {
-        fn event(_: &mut Self, _: &ZwlrDataControlOfferV1, _: <ZwlrDataControlOfferV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(st: &mut Self, offer: &ZwlrDataControlOfferV1, ev: zwlr_data_control_offer_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            if matches!(ev, zwlr_data_control_offer_v1::Event::Offer { mime_type } if mime_type == OURS) {
+                st.ours = Some(offer.id());
+            }
+        }
     }
     impl Dispatch<ZwlrDataControlDeviceV1, ()> for Watch {
         fn event(st: &mut Self, _: &ZwlrDataControlDeviceV1, ev: zwlr_data_control_device_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
@@ -218,7 +227,7 @@ mod other {
                     if std::mem::replace(&mut st.first, false) {
                         return;
                     }
-                    if st.current.is_some() && now_ms() >= IGNORE_UNTIL.load(Ordering::SeqCst) {
+                    if st.current.as_ref().is_some_and(|o| st.ours != Some(o.id())) {
                         let f = st.on_change;
                         let _ = slint::invoke_from_event_loop(f);
                     }
@@ -240,7 +249,7 @@ mod other {
         let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=7, ()).map_err(|e| e.to_string())?;
         let mgr: ZwlrDataControlManagerV1 = globals.bind(&qh, 1..=2, ()).map_err(|_| "the compositor doesn't offer data-control".to_string())?;
         let _device = mgr.get_data_device(&seat, &qh, ());
-        let mut st = Watch { on_change, first: true, current: None, finished: false };
+        let mut st = Watch { on_change, first: true, current: None, ours: None, finished: false };
         while !st.finished {
             queue.blocking_dispatch(&mut st).map_err(|e| e.to_string())?;
         }
@@ -258,11 +267,28 @@ mod other {
         });
     }
 
-    fn get(mime: &str) -> Option<Vec<u8>> {
-        let (mut pipe, _) = paste::get_contents(ClipboardType::Regular, Seat::Unspecified, MimeType::Specific(mime)).ok()?;
+    fn get(mime: MimeType) -> Option<Vec<u8>> {
+        let (pipe, _) = paste::get_contents(ClipboardType::Regular, Seat::Unspecified, mime).ok()?;
+        read_all(pipe, Timespec { tv_sec: 10, tv_nsec: 0 })
+    }
+
+    /// Reads what another app sends, giving up once nothing has come for as long as `patience`:
+    /// an app that hangs would keep every later copy waiting.
+    fn read_all(mut pipe: impl Read + AsFd, patience: Timespec) -> Option<Vec<u8>> {
         let mut out = Vec::new();
-        pipe.read_to_end(&mut out).ok()?;
-        Some(out)
+        let mut buf = vec![0; 1 << 16];
+        loop {
+            match poll(&mut [PollFd::new(&pipe, PollFlags::IN)], Some(&patience)) {
+                Ok(0) => return None,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return None,
+                Ok(_) => {}
+            }
+            match pipe.read(&mut buf).ok()? {
+                0 => return Some(out),
+                n => out.extend_from_slice(&buf[..n]),
+            }
+        }
     }
 
     fn decode_uri(s: &str) -> String {
@@ -270,8 +296,8 @@ mod other {
         let mut out = Vec::with_capacity(b.len());
         let mut i = 0;
         while i < b.len() {
-            if b[i] == b'%' && i + 2 < b.len() {
-                if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            if b[i] == b'%' {
+                if let Some(v) = s.get(i + 1..i + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
                     out.push(v);
                     i += 3;
                     continue;
@@ -292,14 +318,15 @@ mod other {
             .collect()
     }
 
+    /// What was copied. Waits for the app it came from, so not for the UI thread.
     pub fn read() -> Option<Copied> {
         let types = paste::get_mime_types(ClipboardType::Regular, Seat::Unspecified).ok()?;
         // Password managers (KeePassXC, KDE apps) mark secrets so clipboard tools skip them.
-        if types.contains("x-kde-passwordManagerHint") && get("x-kde-passwordManagerHint").is_none_or(|v| v.starts_with(b"secret")) {
+        if types.contains("x-kde-passwordManagerHint") && get(MimeType::Specific("x-kde-passwordManagerHint")).is_none_or(|v| v.starts_with(b"secret")) {
             return None;
         }
         if types.contains("text/uri-list") {
-            if let Some(raw) = get("text/uri-list") {
+            if let Some(raw) = get(MimeType::Specific("text/uri-list")) {
                 let files: Vec<PathBuf> = String::from_utf8_lossy(&raw)
                     .lines()
                     .filter_map(|l| l.trim().strip_prefix("file://"))
@@ -312,16 +339,14 @@ mod other {
             }
         }
         if types.contains("image/png") {
-            return get("image/png").map(Copied::Image);
+            return get(MimeType::Specific("image/png")).map(Copied::Image);
         }
-        let (mut pipe, _) = paste::get_contents(ClipboardType::Regular, Seat::Unspecified, MimeType::Text).ok()?;
-        let mut text = String::new();
-        pipe.read_to_string(&mut text).ok()?;
+        let text = String::from_utf8(get(MimeType::Text)?).ok()?;
         (!text.is_empty()).then_some(Copied::Text(text))
     }
 
-    fn set(sources: Vec<MimeSource>) {
-        mark_own_write();
+    fn set(mut sources: Vec<MimeSource>) {
+        sources.push(MimeSource { source: Source::Bytes([].into()), mime_type: CopyMime::Specific(OURS.into()) });
         // Served from a background thread until another app takes the clipboard.
         if let Err(e) = copy::Options::new().copy_multi(sources) {
             eprintln!("TailClip: couldn't set the clipboard: {e}");
@@ -332,9 +357,15 @@ mod other {
         set(vec![MimeSource { source: Source::Bytes(text.as_bytes().into()), mime_type: CopyMime::Text }]);
     }
 
-    pub fn write_image(png: &Path) {
-        let Ok(data) = std::fs::read(png) else { return };
-        set(vec![MimeSource { source: Source::Bytes(data.into()), mime_type: CopyMime::Specific("image/png".into()) }]);
+    /// The bytes of an image, ready for the clipboard.
+    pub struct Picture(Vec<u8>);
+
+    pub fn picture(png: &Path) -> Option<Picture> {
+        std::fs::read(png).ok().map(Picture)
+    }
+
+    pub fn write_picture(p: Picture) {
+        set(vec![MimeSource { source: Source::Bytes(p.0.into()), mime_type: CopyMime::Specific("image/png".into()) }]);
     }
 
     /// File managers paste the file itself: uri-list for most, the GNOME format for Nautilus.
@@ -344,5 +375,37 @@ mod other {
             MimeSource { source: Source::Bytes(format!("{uri}\r\n").into_bytes().into()), mime_type: CopyMime::Specific("text/uri-list".into()) },
             MimeSource { source: Source::Bytes(format!("copy\n{uri}").into_bytes().into()), mime_type: CopyMime::Specific("x-special/gnome-copied-files".into()) },
         ]);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::Write;
+
+        #[test]
+        fn an_app_that_hangs_is_given_up_on() {
+            let short = Timespec { tv_sec: 0, tv_nsec: 50_000_000 };
+            let (from_app, mut app) = std::io::pipe().unwrap();
+            app.write_all(b"half of it").unwrap();
+            assert_eq!(read_all(from_app, short), None);
+
+            let (from_app, mut app) = std::io::pipe().unwrap();
+            let all = vec![7; 300_000];
+            let sent = all.clone();
+            let writes = std::thread::spawn(move || app.write_all(&sent).unwrap());
+            assert_eq!(read_all(from_app, short), Some(all));
+            writes.join().unwrap();
+        }
+
+        #[test]
+        fn file_links_become_paths_and_back() {
+            for path in ["/home/me/Müller 100%.pdf", "/tmp/請求書 #1?.txt"] {
+                assert_eq!(decode_uri(&encode_path(path)), path);
+            }
+            // Not every app encodes what it should.
+            for odd in ["/tmp/50%", "/tmp/%4", "/tmp/%€", "/tmp/%zz"] {
+                assert_eq!(decode_uri(odd), odd);
+            }
+        }
     }
 }

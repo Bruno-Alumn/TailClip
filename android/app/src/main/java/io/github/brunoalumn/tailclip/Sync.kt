@@ -28,6 +28,7 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import org.json.JSONObject
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URLEncoder
 import kotlin.concurrent.thread
@@ -95,17 +96,21 @@ object Incoming {
     private const val AUTO_DOWNLOAD_MAX = 150L * 1024 * 1024
     private val main = Handler(Looper.getMainLooper())
 
-    /** Files saved from the hub this session, so opening one again doesn't download a copy. */
+    /** Files saved this session, so opening one again doesn't download a copy. */
     val saved = java.util.concurrent.ConcurrentHashMap<String, Uri>()
 
     fun isMine(prefs: Prefs, clip: Clip) = clip.platform == PLATFORM && clip.device == prefs.deviceName
 
-    fun apply(ctx: Context, prefs: Prefs, hub: Hub, clip: Clip) {
-        if (isMine(prefs, clip) || clip.sha256.isEmpty() || clip.sha256 == prefs.lastSha) return
-        prefs.lastSha = clip.sha256
+    fun apply(ctx: Context, prefs: Prefs, clip: Clip, source: ClipSource) {
+        if (isMine(prefs, clip) || clip.sha256.isEmpty()) return
+        // The hub and a peer can bring the same clip at the same moment.
+        synchronized(this) {
+            if (clip.sha256 == prefs.lastSha) return
+            prefs.lastSha = clip.sha256
+        }
         if (clip.isText) {
             val text = clip.text ?: return
-            if (prefs.autoCopy) setClipboard(ctx, ClipData.newPlainText("TailClip", text))
+            if (prefs.autoCopy) main.post { setClipboard(ctx, ClipData.newPlainText("TailClip", text)) }
             return
         }
         val unmetered = !ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
@@ -119,7 +124,7 @@ object Incoming {
             return
         }
         val uri = try {
-            saveToDownloads(ctx, hub, clip)
+            saveToDownloads(ctx, clip, source)
         } catch (e: Exception) {
             Log.w(TAG, "download failed: ${e.message}")
             return
@@ -130,32 +135,40 @@ object Incoming {
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
             PendingIntent.FLAG_IMMUTABLE,
         )
-        if (clip.isImage) {
+        // An image that took a while must not replace something newer on the clipboard.
+        if (clip.isImage && clip.sha256 == prefs.lastSha) {
             prefs.lastReceivedUri = uri.toString()
-            setClipboard(ctx, ClipData.newUri(ctx.contentResolver, name, uri))
+            main.post { setClipboard(ctx, ClipData.newUri(ctx.contentResolver, name, uri)) }
             Notifications.received(ctx, clip.id.hashCode(), ctx.getString(R.string.notif_image, clip.device), ctx.getString(R.string.notif_image_text), open)
         } else {
             Notifications.received(ctx, clip.id.hashCode(), ctx.getString(R.string.notif_file, name, clip.device), ctx.getString(R.string.notif_file_text), open)
         }
     }
 
-    private fun setClipboard(ctx: Context, data: ClipData) {
-        main.post { ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(data) }
+    /** Android refuses clipboard text of about half a million characters and up, by throwing. */
+    fun setClipboard(ctx: Context, data: ClipData): Boolean = try {
+        ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(data)
+        true
+    } catch (e: RuntimeException) {
+        Log.w(TAG, "the clipboard refused a clip: ${e.message}")
+        false
     }
 
     /** Saves into Download/TailClip. Android renames it ("name (1).pdf") if the name is taken. */
-    fun saveToDownloads(ctx: Context, hub: Hub, clip: Clip): Uri {
-        saved[clip.id]?.let { return it }
+    fun saveToDownloads(ctx: Context, clip: Clip, source: ClipSource): Uri =
+        saved[clip.id] ?: source.read(clip).use { save(ctx, clip, it) }
+
+    private fun save(ctx: Context, clip: Clip, data: InputStream): Uri {
         val cr = ctx.contentResolver
         val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, clip.filename ?: "clip-${clip.id}")
+            put(MediaStore.Downloads.DISPLAY_NAME, clip.filename?.let(PeerNode::safeFileName) ?: "clip-${clip.id}")
             put(MediaStore.Downloads.MIME_TYPE, clip.mime ?: "application/octet-stream")
             put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/TailClip")
             put(MediaStore.Downloads.IS_PENDING, 1)
         }
         val uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: error("couldn't create the file")
         try {
-            cr.openOutputStream(uri)!!.use { hub.download(clip, it) }
+            cr.openOutputStream(uri)!!.use { data.copyTo(it) }
         } catch (e: Exception) {
             cr.delete(uri, null, null)
             throw e
@@ -176,6 +189,7 @@ class SyncService : Service() {
     private var worker: Thread? = null
     @Volatile private var conn: HttpURLConnection? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var shownStatus = ""
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -297,13 +311,13 @@ class SyncService : Service() {
                     }
                     updateNotification()
                     // Catch up on what arrived while this phone was offline.
-                    o.optJSONObject("latest")?.let { Incoming.apply(this, prefs, hub, Clip.from(it)) }
+                    o.optJSONObject("latest")?.let { Incoming.apply(this, prefs, Clip.from(it), hub) }
                     refreshHistory(hub)
                 }
                 "clip" -> {
                     val clip = Clip.from(JSONObject(data))
                     SyncState.status.update { s -> s.copy(items = (listOf(clip) + s.items.filter { it.id != clip.id }).take(50)) }
-                    Incoming.apply(this, prefs, hub, clip)
+                    Incoming.apply(this, prefs, clip, hub)
                 }
                 "peers" -> {
                     SyncState.status.update { it.copy(peers = parsePeers(org.json.JSONArray(data))) }
@@ -336,18 +350,26 @@ class SyncService : Service() {
 
     private fun updateNotification() {
         if (!running) return
-        getSystemService(NotificationManager::class.java).notify(Notifications.STATUS_ID, statusNotification(SyncState.status.value))
+        // Every clip and hello leads here, and the text is nearly always the same.
+        val status = SyncState.status.value
+        if (statusText(status) == shownStatus) return
+        getSystemService(NotificationManager::class.java).notify(Notifications.STATUS_ID, statusNotification(status))
     }
 
-    private fun statusNotification(s: SyncStatus): Notification {
+    private fun statusText(s: SyncStatus): String {
         val others = s.peers.count { !(it.platform == PLATFORM && it.device == Prefs(this).deviceName) }
-        val text = when (s.conn) {
+        return when (s.conn) {
             Conn.Connected -> if (others == 0) getString(R.string.status_connected_alone)
                 else resources.getQuantityString(R.plurals.status_connected, others, others)
             Conn.Unauthorized -> getString(R.string.status_unauthorized)
             Conn.Offline -> getString(R.string.status_offline)
             else -> getString(R.string.status_connecting)
         }
+    }
+
+    private fun statusNotification(s: SyncStatus): Notification {
+        val text = statusText(s)
+        shownStatus = text
         return NotificationCompat.Builder(this, Notifications.STATUS)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(text)

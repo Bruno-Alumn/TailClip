@@ -1,0 +1,527 @@
+package io.github.brunoalumn.tailclip
+
+import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URL
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Executors
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+private const val TAG = "TailClipP2P"
+
+/** What the peer node needs from the phone. The app backs it with Prefs, tests with memory. */
+interface PeerStore {
+    /** The group key, base64url. */
+    val key: String
+    val id: String
+    val name: String
+    var clock: Long
+    var newest: String?
+    var peers: String?
+
+    /** Where the images and files this phone can hand out are kept, named by their SHA-256. */
+    val blobDir: File
+
+    /** This phone's address on the tailnet, or null while Tailscale is off. */
+    fun address(): InetAddress?
+}
+
+/**
+ * The phone's node in the peer group (docs/design/protocol.md): syncs with other devices
+ * directly. The phone can't ask Tailscale who is online, so it learns peers from the
+ * device it joined through and from gossip. No Android UI or clipboard in here.
+ */
+class PeerNode(
+    private val store: PeerStore,
+    private val port: Int = PORT,
+    private val requestTimeoutMs: Int = 5_000,
+    /** A clip from another device that is news here. Called off the main thread. */
+    private val onClip: (JSONObject) -> Unit = {},
+    private val onChange: () -> Unit = {},
+) {
+    data class PeerInfo(val id: String, val name: String, val platform: String, val addr: String, val version: String = "") {
+        fun json(): JSONObject = JSONObject().put("id", id).put("name", name).put("platform", platform).put("addr", addr).put("version", version)
+
+        companion object {
+            fun from(o: JSONObject) = PeerInfo(o.optString("id"), o.optString("name"), o.optString("platform"), o.optString("addr"), o.optString("version"))
+        }
+    }
+
+    data class Peer(val info: PeerInfo, val online: Boolean)
+
+    class TooLarge : IOException("larger than $MAX_FILE bytes")
+
+    private val token: String = requestToken(Base64.getUrlDecoder().decode(store.key))
+    private val pool = Executors.newCachedThreadPool()
+    @Volatile private var server: ServerSocket? = null
+    @Volatile private var running = false
+    private val lock = Any()
+
+    val peers = MutableStateFlow<Map<String, Peer>>(emptyMap())
+    private var clock: Long = store.clock
+    private var newestClip: JSONObject? = store.newest?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+    init {
+        val saved = runCatching { JSONArray(store.peers ?: "[]") }.getOrDefault(JSONArray())
+        peers.value = (0 until saved.length()).map { PeerInfo.from(saved.getJSONObject(it)) }.associate { it.id to Peer(it, false) }
+        store.blobDir.mkdirs()
+        // Left over from downloads that were cut short.
+        store.blobDir.listFiles { f -> f.name.endsWith(".part") }?.forEach { it.delete() }
+    }
+
+    val newest: JSONObject? get() = synchronized(lock) { newestClip }
+
+    fun me(): PeerInfo {
+        // The address we listen on, if we do: every request asks, and looking it up is slow.
+        val s = server?.takeIf { !it.isClosed }
+        val ip = s?.inetAddress ?: store.address()
+        return PeerInfo(store.id, store.name, PLATFORM, ip?.let { "${it.hostAddress}:${s?.localPort ?: port}" } ?: "", BuildConfig.VERSION_NAME)
+    }
+
+    // ------------------------------------------------------------------ listening
+
+    /** Starts (or restarts) listening on this phone's Tailscale address, if Tailscale is on. */
+    @Synchronized
+    fun listen() {
+        running = true
+        val ip = store.address()
+        val current = server
+        if (current != null && !current.isClosed && current.inetAddress == ip) return
+        current?.close()
+        if (ip == null) {
+            Log.i(TAG, "no Tailscale address; not listening")
+            return
+        }
+        val s = try {
+            ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(ip, port), 16) }
+        } catch (e: IOException) {
+            Log.w(TAG, "can't listen on ${ip.hostAddress}: ${e.message}")
+            return
+        }
+        server = s
+        // Whatever once ran at our own address under another identity is no peer.
+        val here = me().addr
+        synchronized(lock) {
+            val others = peers.value.filterValues { it.info.addr != here }
+            if (others.size < peers.value.size) { peers.value = others; savePeers() }
+        }
+        Log.i(TAG, "listening on ${ip.hostAddress}:${s.localPort}")
+        pool.execute {
+            // Closing on the way out lets the next listen() start over.
+            s.use {
+                while (running && !s.isClosed) {
+                    val c = try { s.accept() } catch (_: IOException) { break }
+                    pool.execute {
+                        // A device can go silent, hang up or send nonsense at any point. That
+                        // ends its connection; an exception escaping here would end the app.
+                        try { c.use(::handle) } catch (e: Exception) { Log.i(TAG, "dropped a connection: ${e.javaClass.simpleName}") }
+                    }
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    fun stop() {
+        running = false
+        server?.close()
+        server = null
+    }
+
+    private class Reply(val status: Int, val json: String = "{}", val file: File? = null, val mime: String = "application/json")
+
+    private fun handle(s: Socket) {
+        s.soTimeout = requestTimeoutMs
+        val input = BufferedInputStream(s.getInputStream())
+        val request = (readLine(input) ?: return).split(" ")
+        val headers = HashMap<String, String>()
+        while (true) {
+            val line = readLine(input) ?: return
+            if (line.isEmpty()) break
+            if (headers.size >= 100) return
+            val i = line.indexOf(':')
+            if (i > 0) headers[line.substring(0, i).trim().lowercase()] = line.substring(i + 1).trim()
+        }
+        val length = headers["content-length"]?.toLongOrNull() ?: 0
+        val reply = when {
+            // Before reading the body, so only the group can make the phone hold one.
+            !constantTimeEquals(headers["x-tailclip-key"] ?: "", token) -> Reply(401)
+            length !in 0..MAX_BODY -> Reply(413)
+            else -> {
+                val body = ByteArray(length.toInt())
+                var read = 0
+                while (read < body.size) {
+                    val n = input.read(body, read, body.size - read)
+                    if (n < 0) return
+                    read += n
+                }
+                headers["x-tailclip-peer"]?.let { learnCaller(it, s.inetAddress) }
+                answer(request.getOrElse(0) { "" }, request.getOrElse(1) { "" }.substringBefore('?'), body)
+            }
+        }
+        send(s, reply)
+    }
+
+    private fun learnCaller(header: String, from: InetAddress) {
+        val info = runCatching { PeerInfo.from(JSONObject(String(Base64.getUrlDecoder().decode(header)))) }.getOrNull() ?: return
+        // Trust the address the request came from over the one it claims.
+        learn(if (from.isLoopbackAddress) info else info.copy(addr = "${from.hostAddress}:$PORT"), seen = true)
+    }
+
+    private fun answer(method: String, path: String, body: ByteArray): Reply = when {
+        method == "GET" && path == "/v1/hello" -> Reply(200, hello().toString())
+        method == "GET" && path == "/v1/newest" -> Reply(200, newest?.toString() ?: "null")
+        method == "GET" && path.startsWith("/v1/blob/") -> {
+            val sha = path.removePrefix("/v1/blob/")
+            val mime = newest?.takeIf { it.optString("sha256") == sha }?.optStringOrNull("mime")
+            blob(sha)?.let { Reply(200, file = it, mime = mime?.filter { c -> c in ' '..'~' } ?: "application/octet-stream") } ?: Reply(404)
+        }
+        method == "POST" && path == "/v1/clip" -> {
+            val clip = runCatching { JSONObject(String(body, Charsets.UTF_8)) }.getOrNull()
+            if (clip == null || clip.optString("id").isEmpty()) Reply(400) else {
+                val accepted = accept(clip, "received")
+                Reply(200, JSONObject().put("accepted", accepted).put("newest", if (accepted) JSONObject.NULL else newest ?: JSONObject.NULL).toString())
+            }
+        }
+        else -> Reply(404)
+    }
+
+    private fun send(s: Socket, r: Reply) {
+        val reason = mapOf(200 to "OK", 400 to "Bad Request", 401 to "Unauthorized", 404 to "Not Found", 413 to "Content Too Large")[r.status]
+        val json = r.json.toByteArray()
+        val length = r.file?.length() ?: json.size.toLong()
+        val out = s.getOutputStream()
+        val head = "HTTP/1.1 ${r.status} $reason\r\nContent-Type: ${r.mime}\r\nContent-Length: $length\r\nConnection: close\r\n\r\n".toByteArray()
+        // In two parts, or without this, the second would wait for the other side to confirm the first.
+        s.tcpNoDelay = true
+        if (r.file != null) { out.write(head); r.file.inputStream().use { it.copyTo(out, 64 * 1024) } } else out.write(head + json)
+        out.flush()
+    }
+
+    private fun hello(): JSONObject = synchronized(lock) {
+        JSONObject().put("me", me().json()).put("clock", clock).put("newest", newestClip ?: JSONObject.NULL)
+            .put("peers", JSONArray(peers.value.values.map { it.info.json() }))
+    }
+
+    // ------------------------------------------------------------------ state
+
+    /** Takes a clip if it's newer than ours, and tells the app about it. */
+    fun accept(clip: JSONObject, how: String): Boolean {
+        val firstEver: Boolean
+        synchronized(lock) {
+            clock = maxOf(clock, clip.optLong("stamp"))
+            store.clock = clock
+            if (!isNewer(clip, newestClip)) return false
+            firstEver = newestClip == null
+            newestClip = clip
+            store.newest = clip.toString()
+        }
+        // The clipboard first: someone may be waiting to paste. The screen can follow.
+        // Just joined: what we caught up on is the starting point, not news to paste.
+        if (!(firstEver && how.startsWith("caught up")) && clip.optString("origin") != store.id) onClip(clip)
+        Log.i(TAG, "$how: ${clip.optString("kind")} from ${clip.optString("origin_name")} (t=${clip.optLong("stamp")})")
+        onChange()
+        return true
+    }
+
+    private fun learn(info: PeerInfo, seen: Boolean) {
+        if (info.id.isEmpty() || info.id == store.id) return
+        if (info.addr.isNotEmpty() && info.addr == me().addr) return
+        val old: Peer?
+        val merged: Peer
+        synchronized(lock) {
+            // One address is one device: a device seen at an address replaces older identities there.
+            if (seen && info.addr.isNotEmpty()) {
+                peers.value = peers.value.filter { (id, p) -> id == info.id || p.info.addr != info.addr }
+            } else if (info.addr.isNotEmpty() && peers.value[info.id] == null && peers.value.values.any { it.info.addr == info.addr }) {
+                return
+            }
+            old = peers.value[info.id]
+            merged = Peer(
+                info.copy(addr = info.addr.ifEmpty { old?.info?.addr ?: "" }, version = info.version.ifEmpty { old?.info?.version ?: "" }),
+                online = seen || (old?.online ?: false),
+            )
+            if (old == merged) return
+            peers.value = peers.value + (info.id to merged)
+            savePeers()
+        }
+        if (old == null && seen) Log.i(TAG, "found ${info.name} (${info.platform}) at ${info.addr}")
+        onChange()
+    }
+
+    private fun savePeers() {
+        store.peers = JSONArray(peers.value.values.map { it.info.json() }).toString()
+    }
+
+    private fun markOffline(id: String) {
+        synchronized(lock) {
+            val p = peers.value[id]?.takeIf { it.online } ?: return
+            peers.value = peers.value + (id to p.copy(online = false))
+        }
+        onChange()
+    }
+
+    // ------------------------------------------------------------------ talking to peers
+
+    private fun open(addr: String, path: String, method: String = "GET"): HttpURLConnection {
+        val c = URL("http://$addr$path").openConnection() as HttpURLConnection
+        c.requestMethod = method
+        c.connectTimeout = 3_000
+        c.readTimeout = 5_000
+        c.setRequestProperty("X-TailClip-Key", token)
+        c.setRequestProperty("X-TailClip-Peer", Base64.getUrlEncoder().withoutPadding().encodeToString(me().json().toString().toByteArray()))
+        return c
+    }
+
+    /**
+     * Says hello to a peer: learns it and the peers it knows, and whichever of the two has
+     * the older clip gets the newer one.
+     */
+    fun greet(addr: String): Boolean = try {
+        val c = open(addr, "/v1/hello")
+        if (c.responseCode != 200) { c.disconnect(); false } else {
+            val h = JSONObject(c.inputStream.use { it.readBytes().toString(Charsets.UTF_8) })
+            val info = PeerInfo.from(h.getJSONObject("me")).let { if (it.addr.isEmpty()) it.copy(addr = addr) else it }
+            learn(info, seen = true)
+            h.optJSONArray("peers")?.let { a -> for (i in 0 until a.length()) learn(PeerInfo.from(a.getJSONObject(i)), seen = false) }
+            val theirs = h.optJSONObject("newest")
+            theirs?.let { accept(it, "caught up from ${info.name}") }
+            synchronized(lock) { clock = maxOf(clock, h.optLong("clock")); store.clock = clock }
+            // It was away when we sent our newest clip. A device without any clip has only just
+            // joined: it takes its first one as a starting point, from its own hello.
+            val mine = newest
+            if (theirs != null && mine != null && isNewer(mine, theirs)) push(info, mine.toString().toByteArray())
+            true
+        }
+    } catch (e: Exception) {
+        // Unreachable, or an answer that isn't TailClip's.
+        false
+    }
+
+    fun greetAsync(addr: String) = pool.execute { greet(addr) }
+
+    /** Asks every known peer for news: on start, when the network returns, when the screen turns on. */
+    fun catchUp(reason: String) {
+        onChange()
+        val all = peers.value.values.map { it.info }.filter { it.addr.isNotEmpty() }
+        Log.i(TAG, "catching up ($reason) with ${all.size} peers")
+        for (p in all) pool.execute { if (!greet(p.addr)) markOffline(p.id) }
+    }
+
+    /** Sends a clip to one peer. True if it's there now. */
+    private fun push(p: PeerInfo, body: ByteArray): Boolean = try {
+        val started = System.currentTimeMillis()
+        val c = open(p.addr, "/v1/clip", "POST")
+        c.doOutput = true
+        c.setFixedLengthStreamingMode(body.size)
+        c.setRequestProperty("Content-Type", "application/json")
+        c.outputStream.use { it.write(body) }
+        when (val code = c.responseCode) {
+            200 -> {
+                val reply = JSONObject(c.inputStream.use { it.readBytes().toString(Charsets.UTF_8) })
+                Log.i(TAG, "sent to ${p.name} in ${System.currentTimeMillis() - started} ms")
+                learn(p.copy(version = ""), seen = true)
+                reply.optJSONObject("newest")?.let { accept(it, "${p.name} had newer") }
+                true
+            }
+            else -> {
+                Log.i(TAG, "${p.name} turned the clip down ($code)")
+                c.disconnect()
+                if (code == 401) markOffline(p.id)
+                false
+            }
+        }
+    } catch (e: Exception) {
+        Log.i(TAG, "couldn't reach ${p.name}: ${e.javaClass.simpleName}")
+        markOffline(p.id)
+        false
+    }
+
+    /**
+     * Makes a clip of something from this phone and sends it to every peer. Returns true as
+     * soon as one has it, while the others still get theirs, or false once nobody took it.
+     */
+    private fun share(sha: String, size: Long, fill: JSONObject.() -> Unit): Boolean {
+        val clip = synchronized(lock) {
+            clock = maxOf(System.currentTimeMillis(), clock + 1)
+            store.clock = clock
+            JSONObject().put("id", UUID.randomUUID().toString().replace("-", "")).put("origin", store.id)
+                .put("origin_name", store.name).put("stamp", clock).put("size", size).put("sha256", sha)
+                .put("created_at", java.time.Instant.now().toString()).apply(fill)
+                .also { newestClip = it; store.newest = it.toString() }
+        }
+        onChange()
+        val body = clip.toString().toByteArray()
+        val pushes = ExecutorCompletionService<Boolean>(pool)
+        val sent = peers.value.values.map { it.info }.filter { it.addr.isNotEmpty() }.onEach { p -> pushes.submit { push(p, body) } }
+        return sent.any { runCatching { pushes.take().get() }.getOrDefault(false) }
+    }
+
+    /** Sends text to every peer. Blocking; returns whether a device has it. */
+    fun sendText(text: String): Boolean {
+        val bytes = text.toByteArray()
+        if (bytes.size > MAX_TEXT) throw TooLarge()
+        return share(sha256Hex(bytes), bytes.size.toLong()) { put("kind", "text").put("text", text) }
+    }
+
+    /** Keeps a copy of an image or file for peers to fetch, and announces it. Blocking; returns its SHA-256 and whether a device knows. */
+    fun sendFile(input: InputStream, name: String, mime: String): Pair<String, Boolean> {
+        val (file, sha) = store(input, MAX_FILE) ?: throw TooLarge()
+        val kind = if (mime.startsWith("image/")) "image" else "file"
+        return sha to share(sha, file.length()) { put("kind", kind).put("name", name).put("mime", mime) }
+    }
+
+    // ------------------------------------------------------------------ images and files
+
+    /** An image or file this phone holds, by SHA-256. */
+    fun blob(sha: String): File? = if (SHA256.matches(sha)) File(store.blobDir, sha).takeIf { it.isFile } else null
+
+    /** Copies a stream into the blob folder. Null if it's longer than `limit`, or isn't `expected`. */
+    private fun store(input: InputStream, limit: Long, expected: String? = null): Pair<File, String>? {
+        store.blobDir.mkdirs()
+        val part = File.createTempFile("blob", ".part", store.blobDir)
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            var size = 0L
+            part.outputStream().use { out ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    size += n
+                    if (size > limit) return null
+                    digest.update(buf, 0, n)
+                    out.write(buf, 0, n)
+                }
+            }
+            val sha = hex(digest.digest())
+            if (expected != null && sha != expected) return null
+            val file = File(store.blobDir, sha)
+            if (!part.renameTo(file)) throw IOException("couldn't keep the file")
+            file.setLastModified(System.currentTimeMillis())
+            // The newest few stay for devices that haven't fetched them yet, and so does all of
+            // an album being shared right now.
+            val recent = System.currentTimeMillis() - KEEP_ALL_MS
+            store.blobDir.listFiles { f -> f != file && !f.name.endsWith(".part") }.orEmpty()
+                .sortedByDescending { it.lastModified() }.drop(KEEP_BLOBS - 1).filter { it.lastModified() < recent }.forEach { it.delete() }
+            return file to sha
+        } finally {
+            part.delete()
+        }
+    }
+
+    /** Fetches an announced image or file: from its origin first, then from anyone who has it. */
+    fun fetchBlob(clip: JSONObject): File? {
+        val sha = clip.optString("sha256")
+        if (!SHA256.matches(sha)) return null
+        blob(sha)?.let { return it }
+        val sources = peers.value.values.filter { it.info.addr.isNotEmpty() }
+            .sortedWith(compareBy({ it.info.id != clip.optString("origin") }, { !it.online }))
+        for (p in sources) {
+            try {
+                val c = open(p.info.addr, "/v1/blob/$sha")
+                c.readTimeout = 30_000
+                if (c.responseCode != 200) { c.disconnect(); continue }
+                c.inputStream.use { store(it, clip.optLong("size"), sha) }?.let { return it.first }
+            } catch (e: IOException) {
+                Log.i(TAG, "couldn't get the file from ${p.info.name}: ${e.javaClass.simpleName}")
+            }
+        }
+        return null
+    }
+
+    /**
+     * Fetches an announced image or file, trying again after each of `waitsMs`: the device
+     * that has it may be asleep or still reconnecting. Stops once a newer clip arrives.
+     */
+    fun fetchBlob(clip: JSONObject, waitsMs: List<Long>): File? {
+        fetchBlob(clip)?.let { return it }
+        for (wait in waitsMs) {
+            Thread.sleep(wait)
+            if (!running || newest?.optString("id") != clip.optString("id")) return null
+            fetchBlob(clip)?.let { return it }
+        }
+        return null
+    }
+
+    companion object {
+        const val PORT = 8788
+
+        /** The longest text a device sends, in UTF-8 bytes. */
+        const val MAX_TEXT = 8_000_000
+        private const val MAX_BODY = 16L * 1024 * 1024
+        const val MAX_FILE = 150_000_000L
+
+        /** Fewer than on a computer: storage on a phone is tighter. */
+        private const val KEEP_BLOBS = 5
+        private const val KEEP_ALL_MS = 15 * 60_000L
+        private val SHA256 = Regex("[0-9a-f]{64}")
+
+        /** `tailclip://join?k=<group key>&p=<ip:port>`, shown under Add a Device on a computer. */
+        fun parseInvite(raw: String): Pair<String, String?>? {
+            val q = raw.trim().takeIf { it.startsWith("tailclip://join?") }?.substringAfter('?') ?: return null
+            val parts = q.split('&').mapNotNull { it.split('=', limit = 2).takeIf { p -> p.size == 2 } }.associate { it[0] to it[1] }
+            val k = parts["k"]?.takeIf { runCatching { Base64.getUrlDecoder().decode(it).size == 32 }.getOrDefault(false) } ?: return null
+            return k to parts["p"]?.takeIf { it.isNotEmpty() }
+        }
+
+        /** Newer means a later stamp; ties go to the higher origin ID. */
+        fun isNewer(c: JSONObject, than: JSONObject?): Boolean {
+            if (than == null) return true
+            val a = c.optLong("stamp"); val b = than.optLong("stamp")
+            return if (a != b) a > b else c.optString("origin") > than.optString("origin")
+        }
+
+        /** A file name from another device, made safe to save under: its last path component, at most 200 bytes. */
+        fun safeFileName(name: String): String {
+            var s = name.substringAfterLast('/').map { if (it.isISOControl()) '_' else it }.joinToString("")
+            if (s.toByteArray().size > 200) {
+                val ext = s.substringAfterLast('.', "").let { if (it.isEmpty() || it.toByteArray().size > 20) "" else ".$it" }
+                s = s.removeSuffix(ext)
+                while (s.toByteArray().size > 200 - ext.toByteArray().size) s = s.dropLast(if (s.last().isLowSurrogate()) 2 else 1)
+                s += ext
+            }
+            return if (s in listOf("", ".", "..")) "clip" else s
+        }
+
+        /** What goes in `X-TailClip-Key`; derived, so the key itself never travels. */
+        fun requestToken(key: ByteArray): String {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(key, "HmacSHA256"))
+            return hex(mac.doFinal("tailclip-p2p-v1 request".toByteArray()))
+        }
+
+        fun sha256Hex(data: ByteArray): String = hex(MessageDigest.getInstance("SHA-256").digest(data))
+
+        private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
+
+        private fun constantTimeEquals(a: String, b: String) = MessageDigest.isEqual(a.toByteArray(), b.toByteArray())
+
+        private fun readLine(input: BufferedInputStream): String? {
+            val buf = ByteArrayOutputStream()
+            while (true) {
+                val b = input.read()
+                if (b < 0) return null
+                if (b == '\n'.code) return buf.toString("ISO-8859-1").trimEnd('\r')
+                buf.write(b)
+                if (buf.size() > 8192) return null
+            }
+        }
+    }
+}

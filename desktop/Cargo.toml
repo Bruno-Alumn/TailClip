@@ -33,6 +33,7 @@ winreg = "0.56"
 wl-clipboard-rs = "0.9"
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+rustix = { version = "1", features = ["event"] }
 # Tray icon over D-Bus (StatusNotifierItem), no GTK.
 ksni = "0.3"
 # Already used by ksni; reads the desktop's dark or light mode from the XDG portal.

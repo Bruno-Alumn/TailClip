@@ -50,6 +50,12 @@ pub fn blob_dir() -> PathBuf {
             .join("blobs")
     };
     let _ = std::fs::create_dir_all(&d);
+    // Copies of what's on the clipboard are nobody else's business on a shared computer.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
+    }
     d
 }
 
@@ -62,8 +68,9 @@ pub fn downloads_dir() -> PathBuf {
 
 /// A path in Downloads/TailClip that doesn't overwrite a different file of the same name.
 pub fn unique_download(name: &str, sha: &str) -> (PathBuf, bool) {
-    use sha2_shim::sha256_file;
     let dir = downloads_dir();
+    // Another device chose the name; it must not lead out of this folder.
+    let name = &tailclip_core::safe_file_name(name);
     let p = std::path::Path::new(name);
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file").to_string();
     let ext = p.extension().and_then(|s| s.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
@@ -73,19 +80,11 @@ pub fn unique_download(name: &str, sha: &str) -> (PathBuf, bool) {
         if !cand.exists() {
             return (cand, false);
         }
-        if sha256_file(&cand).as_deref() == Some(sha) {
+        if tailclip_core::sha256_file(&cand).is_ok_and(|(s, _)| s == sha) {
             return (cand, true);
         }
     }
     (dir.join(format!("{}-{name}", chrono::Utc::now().timestamp_millis())), false)
-}
-
-pub mod sha2_shim {
-    /// SHA-256 of a file, through the core's hashing (it already depends on sha2).
-    pub fn sha256_file(p: &std::path::Path) -> Option<String> {
-        let data = std::fs::read(p).ok()?;
-        Some(tailclip_core::sha256_hex(&data))
-    }
 }
 
 impl Settings {
@@ -104,7 +103,8 @@ impl Settings {
 
     pub fn save(&self) {
         if let Ok(b) = serde_json::to_vec_pretty(self) {
-            let _ = std::fs::write(Self::file(), b);
+            // Can hold the hub's token, so not for other users to read.
+            let _ = tailclip_core::private_write(&Self::file(), &b);
         }
     }
 }

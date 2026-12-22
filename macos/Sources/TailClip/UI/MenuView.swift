@@ -24,6 +24,7 @@ struct MenuView: View {
             actions.padding(.vertical, 6)
         }
         .frame(width: 320)
+        .onAppear { model.node?.lookNow() }
     }
 
     // MARK: header
@@ -106,7 +107,8 @@ struct MenuView: View {
                     Text("\(c.originName) · \(relativeTime(c.created))").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 if c.isText {
-                    Text(c.text ?? "").font(.system(size: 12.5)).lineLimit(6).textSelection(.enabled)
+                    // Laying out megabytes of text to show six lines would freeze the app.
+                    Text((c.text ?? "").prefix(1000)).font(.system(size: 12.5)).lineLimit(6).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     HStack(spacing: 10) {
@@ -139,8 +141,8 @@ struct MenuView: View {
     }
 
     @ViewBuilder private func thumb(_ c: Clip) -> some View {
-        if c.isImage, let f = model.newestFile, let img = NSImage(contentsOf: f) {
-            Image(nsImage: img).resizable().aspectRatio(contentMode: .fill)
+        if c.isImage, let f = model.newestFile {
+            Thumbnail(file: f)
         } else {
             ZStack {
                 Color.primary.opacity(0.06)

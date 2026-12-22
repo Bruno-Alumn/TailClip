@@ -7,46 +7,60 @@ final class Node {
     struct PeerState: Equatable {
         var info: PeerInfo
         var online: Bool
-        var lastFail: Date?
+        /// When it stopped answering, if it did since we started.
+        var lost: Date?
     }
 
     let key: GroupKey
     private let token: String
+    private let dir: URL
+    private var blobDir: URL { dir.appendingPathComponent("blobs", isDirectory: true) }
     private let q = DispatchQueue(label: "tailclip.node")
-    private let server = HTTPServer()
+    /// Writes what was copied here to disk, while the clip is on its way already.
+    private let disk = DispatchQueue(label: "tailclip.disk", qos: .utility)
+    /// Held while writing state.json, so an older state never lands on top of a newer one.
+    private let saving = NSLock()
+    let server = HTTPServer()
     private let session: URLSession
     private var monitor: NWPathMonitor?
     private var timer: DispatchSourceTimer?
+    private var networkChange: DispatchWorkItem?
+    var lastLook = Date.distantPast
 
     private(set) var me: PeerInfo
     private var clock: UInt64
     private var newestClip: Clip?
     private var peerMap: [String: PeerState] = [:]
     private var notTailClip: [String: Date] = [:]
-    /// Images and files this Mac can hand out, by SHA-256.
-    private var blobs: [String: URL] = [:]
+    /// Images and files this Mac can hand out, newest last.
+    private var blobs: [Storage.Blob] = []
     var hubURL: String? { didSet { save() } }
 
     /// Called on the main queue.
     var onReceived: (Clip) -> Void = { _ in }
     var onChange: () -> Void = {}
 
-    init(key: GroupKey, name: String) {
+    /// `dir` holds the node's state and the images and files it hands out.
+    init(key: GroupKey, name: String, dir: URL = Storage.supportDir) {
         self.key = key
+        self.dir = dir
         token = key.requestToken
-        let saved = Storage.loadState()
+        try? FileManager.default.createDirectory(at: dir.appendingPathComponent("blobs"), withIntermediateDirectories: true)
+        let saved = Storage.loadState(from: dir)
         me = PeerInfo(id: saved?.id ?? UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
                       name: name, platform: platformName, version: appVersion)
         clock = saved?.clock ?? 0
         newestClip = saved?.newest
         hubURL = saved?.hubURL
         for p in saved?.peers ?? [] { peerMap[p.id] = PeerState(info: p, online: false) }
+        blobs = (saved?.blobs ?? []).filter { FileManager.default.fileExists(atPath: $0.path) }
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 3
         cfg.timeoutIntervalForResource = 600
         cfg.waitsForConnectivity = false
         session = URLSession(configuration: cfg)
         server.handler = { [weak self] r in self?.handle(r) ?? .notFound }
+        Storage.pruneBlobs(in: blobDir, newest: newestClip?.sha256)
         save()
     }
 
@@ -62,46 +76,96 @@ final class Node {
     // MARK: lifecycle
 
     func start() {
-        rebind()
-        Task.detached { await self.discover() }
-        // Rebind and look around whenever the network (or Tailscale) changes.
+        askEveryone()
+        // Ask again whenever the network (or Tailscale) changes. That takes several steps, and
+        // the first call only says how things are now.
         let m = NWPathMonitor()
+        var first = true
         m.pathUpdateHandler = { [weak self] _ in
-            self?.q.asyncAfter(deadline: .now() + 1.5) {
-                self?.rebind()
-                Task.detached { await self?.discover(); await self?.catchUp() }
-            }
+            guard let self, !first else { first = false; return }
+            networkChange?.cancel()
+            let change = DispatchWorkItem { [weak self] in self?.askEveryone() }
+            networkChange = change
+            q.asyncAfter(deadline: .now() + 1.5, execute: change)
         }
         m.start(queue: q)
         monitor = m
-        // Tailscale gives no change notifications to apps; a slow round finds devices that just came online.
+        // A device that comes or returns says hello itself; a slow round finds what that missed.
         let t = DispatchSource.makeTimerSource(queue: q)
         t.schedule(deadline: .now() + 60, repeating: 60, leeway: .seconds(15))
-        t.setEventHandler { [weak self] in Task.detached { await self?.discover() } }
+        t.setEventHandler { [weak self] in
+            guard let self, isRoundDue(at: Date()) else { return }
+            lastLook = Date()
+            Task.detached { await self.discover() }
+        }
         t.resume()
         timer = t
+    }
+
+    /// Each round starts Tailscale's command line tool, so they are rare unless there is someone
+    /// to look for: a device that went missing within the last hour, or the first one.
+    func isRoundDue(at now: Date) -> Bool {
+        let looking = peerMap.isEmpty || peerMap.values.contains { p in !p.online && p.lost.map { now.timeIntervalSince($0) < 3600 } ?? false }
+        return looking || now.timeIntervalSince(lastLook) >= 300 - 15
+    }
+
+    /// Asks every device for news: on start, after sleep or a network change, and when the user
+    /// opens the panel. What we last heard about who is online means nothing then.
+    func askEveryone() {
+        rebind()
+        q.async { self.lastLook = Date() }
+        Task.detached {
+            await self.catchUp()
+            await self.discover()
+        }
+    }
+
+    /// For someone who opens the app to see who is there.
+    func lookNow() {
+        if q.sync(execute: { Date().timeIntervalSince(lastLook) > 5 }) { askEveryone() }
+    }
+
+    /// Listens on 127.0.0.1 and looks for nobody (tests).
+    func startLocal(port: UInt16 = 0) async {
+        server.listen(on: "127.0.0.1", port: port)
+        while (server.port ?? 0) == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+        q.sync { setAddress("127.0.0.1:\(server.port!)") }
     }
 
     func stop() {
         timer?.cancel()
         monitor?.cancel()
         server.stop()
+        disk.sync {}
     }
 
     private func rebind() {
         if let ip = Tailnet.localIP() {
             server.listen(on: ip)
-            q.async { self.me.addr = "\(ip):\(peerPort)" }
+            q.async { self.setAddress("\(ip):\(peerPort)") }
         } else {
             server.stop()
-            q.async { self.me.addr = "" }
+            q.async { self.setAddress("") }
         }
         changed()
     }
 
+    /// Whatever once ran at our own address under another identity is no peer.
+    private func setAddress(_ addr: String) {
+        me.addr = addr
+        let others = peerMap.filter { addr.isEmpty || $0.value.info.addr != addr }
+        if others.count < peerMap.count {
+            peerMap = others
+            disk.async { self.save() }
+            changed()
+        }
+    }
+
     private func save() {
-        let s = q.sync { Storage.Saved(id: me.id, clock: clock, newest: newestClip, peers: peerMap.values.map(\.info), hubURL: hubURL) }
-        Storage.saveState(s)
+        saving.withLock {
+            let s = q.sync { Storage.Saved(id: me.id, clock: clock, newest: newestClip, peers: peerMap.values.map(\.info), hubURL: hubURL, blobs: blobs) }
+            Storage.saveState(s, to: dir)
+        }
     }
 
     private func changed() { DispatchQueue.main.async { self.onChange() } }
@@ -124,7 +188,8 @@ final class Node {
             return .json(PushReply(accepted: accepted, newest: accepted ? nil : newest))
         case ("GET", _) where path.hasPrefix("/v1/blob/"):
             let sha = String(path.dropFirst("/v1/blob/".count))
-            guard let url = q.sync(execute: { blobs[sha] }), let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return .notFound }
+            guard let blob = q.sync(execute: { blobs.last { $0.sha == sha } }),
+                  let data = try? Data(contentsOf: URL(fileURLWithPath: blob.path), options: .mappedIfSafe) else { return .notFound }
             let mime = q.sync { newestClip?.sha256 == sha ? newestClip?.mime : nil } ?? "application/octet-stream"
             return HTTPServer.Response(status: 200, contentType: mime, body: data)
         default: return .notFound
@@ -150,10 +215,11 @@ final class Node {
             return (true, first)
         }
         guard isNew else { return false }
-        Log.info("\(how): \(clip.kind) from \(clip.originName)")
-        save()
+        // The clipboard first: someone may be waiting to paste. The log and disk can follow.
         let apply = !(firstEver && how.hasPrefix("caught up"))
         DispatchQueue.main.async { if apply { self.onReceived(clip) }; self.onChange() }
+        Log.info("\(how): \(clip.kind) from \(clip.originName)")
+        save()
         return true
     }
 
@@ -169,7 +235,7 @@ final class Node {
                 return false
             }
             let old = peerMap[info.id]
-            var merged = PeerState(info: info, online: seen || (old?.online ?? false), lastFail: old?.lastFail)
+            var merged = PeerState(info: info, online: seen || (old?.online ?? false), lost: old?.lost)
             if merged.info.addr.isEmpty { merged.info.addr = old?.info.addr ?? "" }
             if merged.info.version.isEmpty { merged.info.version = old?.info.version ?? "" }
             if old == merged { return false }
@@ -181,24 +247,29 @@ final class Node {
     }
 
     private func markOffline(_ id: String) {
-        q.sync {
-            if peerMap[id]?.online == true { Log.info("lost \(peerMap[id]!.info.name)") }
+        let lost: Bool = q.sync {
+            guard let p = peerMap[id] else { return false }
+            guard p.online else { return false }
             peerMap[id]?.online = false
-            peerMap[id]?.lastFail = Date()
+            peerMap[id]?.lost = Date()
+            Log.info("lost \(p.info.name)")
+            return true
         }
-        changed()
+        if lost { changed() }
     }
 
     func forgetAll() {
-        q.sync { peerMap = [:]; newestClip = nil; clock = 0; blobs = [:] }
+        q.sync { peerMap = [:]; newestClip = nil; clock = 0; blobs = [] }
         save()
         changed()
     }
 
     // MARK: talking to peers
 
-    private func request(_ addr: String, _ path: String, method: String = "GET", body: Data? = nil, timeout: TimeInterval = 3) -> URLRequest {
-        var r = URLRequest(url: URL(string: "http://\(addr)\(path)")!, timeoutInterval: timeout)
+    private func request(_ addr: String, _ path: String, method: String = "GET", body: Data? = nil, timeout: TimeInterval = 3) throws -> URLRequest {
+        // Addresses come from other devices; one that isn't an address must not take the app down.
+        guard let url = URL(string: "http://\(addr)\(path)") else { throw URLError(.badURL) }
+        var r = URLRequest(url: url, timeoutInterval: timeout)
         r.httpMethod = method
         r.setValue(token, forHTTPHeaderField: "X-TailClip-Key")
         r.setValue((try? jsonEncoder.encode(q.sync { me }))?.base64urlNoPad, forHTTPHeaderField: "X-TailClip-Peer")
@@ -206,7 +277,8 @@ final class Node {
         return r
     }
 
-    /// Says hello: learns the peer and those it knows, and catches up if it has something newer.
+    /// Says hello: learns the peer and those it knows, and whichever of the two has the
+    /// older clip gets the newer one.
     @discardableResult
     func greet(_ addr: String) async -> Bool {
         guard let (data, resp) = try? await session.data(for: request(addr, "/v1/hello")),
@@ -218,19 +290,24 @@ final class Node {
         for p in h.peers { learn(p, seen: false) }
         q.sync { clock = max(clock, h.clock) }
         if let c = h.newest { accept(c, how: "caught up from \(info.name)") }
+        // It was away when we sent our newest clip. A device without any clip has only just
+        // joined: it takes its first one as a starting point, from its own hello.
+        if let theirs = h.newest, let mine = newest, mine.isNewer(than: theirs), let json = try? jsonEncoder.encode(mine) { await push(json, to: info) }
         return true
     }
 
     /// One discovery round: greet online Tailscale devices we haven't heard from.
     func discover() async {
-        guard let net = Tailnet.status() else { await catchUp(); return }
+        guard let net = Tailnet.status() else { await catchUp(onlyMissing: true); return }
         let online = Set(net.online.map(\.0))
         let (candidates, gone): ([String], [String]) = q.sync {
             var c: [String] = []
             for ip in online {
                 let addr = "\(ip):\(peerPort)"
-                if peerMap.values.contains(where: { $0.online && $0.info.addr == addr }) { continue }
-                if let t = notTailClip[addr], Date().timeIntervalSince(t) < 300 { continue }
+                // A device of ours that was away is tried every round; others only now and then.
+                if let p = peerMap.values.first(where: { $0.info.addr == addr }) {
+                    if p.online { continue }
+                } else if let t = notTailClip[addr], Date().timeIntervalSince(t) < 300 { continue }
                 c.append(addr)
             }
             // Phones don't show as online to `tailscale status` reliably; they're only dropped when a push fails.
@@ -249,9 +326,9 @@ final class Node {
         }
     }
 
-    /// Asks every known peer for news.
-    func catchUp() async {
-        let all = q.sync { peerMap.values.filter { !$0.info.addr.isEmpty } }
+    /// Asks every known peer for news, or just those that were away.
+    func catchUp(onlyMissing: Bool = false) async {
+        let all = q.sync { peerMap.values.filter { !$0.info.addr.isEmpty && !(onlyMissing && $0.online) } }
         await withTaskGroup(of: Void.self) { g in
             for p in all { g.addTask { if !(await self.greet(p.info.addr)) { self.markOffline(p.info.id) } } }
         }
@@ -259,20 +336,26 @@ final class Node {
 
     // MARK: sharing
 
-    /// Makes a clip from something copied on this Mac and pushes it to every peer.
+    /// What identifies the contents of a clip. Working it out takes a moment for a large one.
+    struct Contents {
+        let sha: String
+        let size: UInt64
+
+        init(_ d: Data) { sha = d.sha256Hex; size = UInt64(d.count) }
+        init(_ text: String) { self.init(Data(text.utf8)) }
+        init?(_ file: URL) {
+            guard let d = try? Data(contentsOf: file, options: .mappedIfSafe) else { return nil }
+            self.init(d)
+        }
+    }
+
+    /// Makes a clip from something copied on this Mac and pushes it to every peer. Quick if
+    /// `contents` is known already.
     @discardableResult
-    func share(kind: String, text: String? = nil, file: URL? = nil, name: String? = nil, mime: String? = nil) -> Clip? {
-        var size: UInt64 = 0
-        var sha = ""
-        if let text {
-            let d = Data(text.utf8)
-            size = UInt64(d.count)
-            sha = d.sha256Hex
-        } else if let file, let d = try? Data(contentsOf: file, options: .mappedIfSafe) {
-            size = UInt64(d.count)
-            sha = d.sha256Hex
-            q.sync { blobs[sha] = file; trimBlobs() }
-        } else { return nil }
+    func share(kind: String, text: String? = nil, file: URL? = nil, name: String? = nil, mime: String? = nil, contents: Contents? = nil) -> Clip? {
+        guard let contents = contents ?? text.map(Contents.init) ?? file.flatMap(Contents.init) else { return nil }
+        let (sha, size) = (contents.sha, contents.size)
+        if let file { keepBlob(sha, file) }
         let clip: Clip = q.sync {
             clock = tick(clock)
             let c = Clip(id: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), origin: me.id, originName: me.name,
@@ -280,44 +363,50 @@ final class Node {
             newestClip = c
             return c
         }
-        save()
         changed()
         Task.detached { await self.push(clip) }
+        disk.async { self.save() }
         return clip
     }
 
     private func push(_ clip: Clip) async {
         let targets = q.sync { peerMap.values.filter { !$0.info.addr.isEmpty }.map(\.info) }
-        let body = try? jsonEncoder.encode(clip)
+        guard !targets.isEmpty, let json = try? jsonEncoder.encode(clip) else { return }
         await withTaskGroup(of: Void.self) { g in
-            for p in targets {
-                g.addTask {
-                    let started = Date()
-                    guard let (data, resp) = try? await self.session.data(for: self.request(p.addr, "/v1/clip", method: "POST", body: body)),
-                          (resp as? HTTPURLResponse)?.statusCode == 200 else {
-                        self.markOffline(p.id)
-                        return
-                    }
-                    self.learn(p, seen: true)
-                    Log.info("sent to \(p.name) in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
-                    if let reply = try? JSONDecoder().decode(PushReply.self, from: data), let newer = reply.newest {
-                        self.accept(newer, how: "\(p.name) had newer")
-                    }
-                }
+            for p in targets { g.addTask { await self.push(json, to: p) } }
+        }
+    }
+
+    private func push(_ clip: Data, to p: PeerInfo) async {
+        let started = Date()
+        guard let (data, resp) = try? await session.data(for: request(p.addr, "/v1/clip", method: "POST", body: clip)) else {
+            markOffline(p.id)
+            return
+        }
+        switch (resp as? HTTPURLResponse)?.statusCode {
+        case 200:
+            learn(PeerInfo(id: p.id, name: p.name, platform: p.platform, addr: p.addr), seen: true)
+            Log.info("sent to \(p.name) in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+            if let reply = try? JSONDecoder().decode(PushReply.self, from: data), let newer = reply.newest {
+                accept(newer, how: "\(p.name) had newer")
             }
+        case 401: markOffline(p.id)  // not in this group any more
+        case let status: Log.info("\(p.name) turned the clip down (\(status ?? 0))")
         }
     }
 
     /// Fetches an image or file announced by a clip, from its origin first, then anyone.
     func fetchBlob(_ clip: Clip) async -> URL? {
-        let dest = Storage.blobDir.appendingPathComponent(clip.sha256)
+        guard isSha256(clip.sha256) else { return nil }
+        let dest = blobDir.appendingPathComponent(clip.sha256)
         if let d = try? Data(contentsOf: dest, options: .mappedIfSafe), d.sha256Hex == clip.sha256 {
-            q.sync { blobs[clip.sha256] = dest }
+            keepBlob(clip.sha256, dest)
             return dest
         }
         let sources = q.sync { () -> [String] in
             let all = peerMap.values.filter { !$0.info.addr.isEmpty }
-            return (all.filter { $0.info.id == clip.origin } + all.filter { $0.info.id != clip.origin }).map(\.info.addr)
+            let origin = all.filter { $0.info.id == clip.origin }, others = all.filter { $0.info.id != clip.origin }
+            return (origin + others.filter(\.online) + others.filter { !$0.online }).map(\.info.addr)
         }
         for addr in sources {
             guard let (tmp, resp) = try? await session.download(for: request(addr, "/v1/blob/\(clip.sha256)", timeout: 30)),
@@ -325,25 +414,33 @@ final class Node {
                   let d = try? Data(contentsOf: tmp, options: .mappedIfSafe), d.sha256Hex == clip.sha256 else { continue }
             try? FileManager.default.removeItem(at: dest)
             try? FileManager.default.moveItem(at: tmp, to: dest)
-            q.sync { blobs[clip.sha256] = dest; trimBlobs() }
+            keepBlob(clip.sha256, dest)
+            save()
             return dest
         }
         return nil
     }
 
-    /// Keeps the 20 most recent blobs servable; older ones are deleted from the cache.
-    private func trimBlobs() {
-        guard blobs.count > 20 else { return }
-        let dir = Storage.blobDir.path
-        let sorted = blobs.sorted {
-            let a = (try? FileManager.default.attributesOfItem(atPath: $0.value.path)[.modificationDate] as? Date) ?? .distantPast
-            let b = (try? FileManager.default.attributesOfItem(atPath: $1.value.path)[.modificationDate] as? Date) ?? .distantPast
-            return a > b
+    /// Fetches an announced image or file, trying again after each of `waits` (seconds): the
+    /// device that has it may be asleep or still reconnecting. Stops once a newer clip arrives.
+    func fetchBlob(_ clip: Clip, retryingAfter waits: [TimeInterval]) async -> URL? {
+        if let url = await fetchBlob(clip) { return url }
+        for wait in waits {
+            try? await Task.sleep(for: .seconds(wait))
+            guard newest?.id == clip.id else { return nil }
+            if let url = await fetchBlob(clip) { return url }
         }
-        for (sha, url) in sorted.dropFirst(20) {
-            blobs[sha] = nil
-            if url.path.hasPrefix(dir) { try? FileManager.default.removeItem(at: url) }
+        return nil
+    }
+
+    /// Makes an image or file available to other devices, in place of the oldest one.
+    private func keepBlob(_ sha: String, _ file: URL) {
+        q.sync {
+            blobs.removeAll { $0.sha == sha }
+            blobs.append(Storage.Blob(sha: sha, path: file.path))
+            blobs = blobs.suffix(Storage.keepBlobs)
         }
+        disk.async { Storage.pruneBlobs(in: self.blobDir, newest: sha) }
     }
 }
 

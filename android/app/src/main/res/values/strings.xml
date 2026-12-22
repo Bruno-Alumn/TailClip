@@ -6,7 +6,7 @@
 
     <!-- Notifications -->
     <string name="channel_status">Connection</string>
-    <string name="channel_status_desc">The quiet notification Android requires while TailClip stays connected to your hub.</string>
+    <string name="channel_status_desc">The quiet notification Android requires while TailClip stays connected to your devices.</string>
     <string name="channel_received">Received files</string>
     <string name="channel_received_desc">Images and files that arrive from your other devices.</string>
     <plurals name="status_connected">
@@ -14,8 +14,8 @@
         <item quantity="other">Connected to %d other devices</item>
     </plurals>
     <string name="status_connected_alone">Connected to your hub</string>
-    <string name="status_connecting">Connecting to your hub…</string>
-    <string name="status_offline">Can’t reach your hub. Is Tailscale on?</string>
+    <string name="status_connecting">Looking for your devices…</string>
+    <string name="status_offline">Can’t reach your devices. Is Tailscale on?</string>
     <string name="status_unauthorized">Pair this phone again to keep syncing</string>
     <string name="notif_image">Image from %s</string>
     <string name="notif_image_text">It’s on your clipboard and in Download/TailClip.</string>
@@ -25,12 +25,12 @@
     <string name="notif_file_waiting_text">Large file on mobile data. Open TailClip to download it.</string>
 
     <!-- Pairing -->
-    <string name="pair_title">Pair with your hub</string>
-    <string name="pair_body">On a computer, open TailClip in the browser, choose Devices, then Phone, and select Show token. Scan the QR code that appears.</string>
+    <string name="pair_title">Connect your devices</string>
+    <string name="pair_body">On a computer, open TailClip and choose Add a Device. Scan the code it shows.</string>
     <string name="pair_tailscale">Tailscale needs to be on, on this phone too.</string>
     <string name="pair_scan">Scan QR code</string>
     <string name="pair_paste">Paste</string>
-    <string name="pair_link_label">Or paste the pairing link</string>
+    <string name="pair_link_label">Or paste the invite</string>
     <string name="pair_connect">Pair</string>
     <string name="pair_checking">Checking the hub…</string>
     <string name="pair_not_a_link">That isn’t a TailClip pairing code. Scan the QR code another of your devices shows.</string>
@@ -59,10 +59,11 @@
     <string name="copy">Copy</string>
     <string name="save">Save</string>
     <string name="copied">Copied</string>
+    <string name="copy_too_long">That text is too long for Android’s clipboard</string>
     <string name="saved_to_downloads">Saved to Download/TailClip</string>
     <string name="empty_title">Nothing here yet</string>
     <string name="empty_body">Copy something on another device and it shows up here, already on this phone’s clipboard.</string>
-    <string name="empty_offline_title">Can’t reach your hub</string>
+    <string name="empty_offline_title">Can’t reach your devices</string>
     <string name="empty_offline_body">Check that Tailscale is on. TailClip reconnects by itself.</string>
     <string name="unauth_title">This phone was signed out</string>
     <string name="unauth_body">The hub’s token changed. Pair again with the new QR code to keep syncing.</string>
@@ -86,12 +87,13 @@
     <string name="clipboard_already_synced">That came from your other devices, so they already have it</string>
     <string name="clipboard_sensitive">That looks like a password, so it stays on this phone</string>
     <string name="nothing_to_send">Nothing to send</string>
-    <string name="err_not_paired">Open TailClip and pair it with your hub first</string>
+    <string name="err_not_paired">Open TailClip and connect it to your devices first</string>
     <string name="err_unauthorized">The hub signed this phone out. Open TailClip to pair again.</string>
     <string name="err_too_large">That file is larger than the hub accepts</string>
-    <string name="err_no_peers">None of your other devices could be reached. Is Tailscale on?</string>
-    <string name="err_p2p_files">Sending files to a peer group isn’t in this preview yet</string>
-    <string name="err_offline">Couldn’t reach your hub. Is Tailscale on?</string>
+    <string name="err_no_peers">None of your devices answered. They’ll get this once they’re back. Is Tailscale on?</string>
+    <string name="err_too_large_peers">Files over 150 MB can’t be sent</string>
+    <string name="err_text_too_long">That text is too long to send. Share it as a file instead.</string>
+    <string name="err_offline">Couldn’t reach your devices. Is Tailscale on?</string>
 
     <!-- Settings -->
     <string name="set_this_phone">This phone</string>
@@ -108,22 +110,24 @@
     <string name="set_tile">Quick Settings tile</string>
     <string name="set_tile_help">Send what you copied with one tap from the notification shade.</string>
     <string name="add">Add</string>
-    <string name="set_p2p">Peer to peer (preview)</string>
-    <string name="p2p_title">Peer group</string>
-    <string name="p2p_help">Sync directly with your other devices, no hub. Scan the code from tailclipd invite-qr.</string>
+    <string name="set_p2p">Your devices</string>
+    <string name="p2p_title">Device group</string>
+    <string name="p2p_help">Sync directly with your other devices. Scan the code under Add a Device on a computer.</string>
     <string name="p2p_join">Join</string>
     <string name="p2p_leave">Leave</string>
-    <string name="p2p_bad_invite">That isn’t a TailClip peer invite.</string>
-    <string name="p2p_no_tailscale">Tailscale is off, so peers can’t reach this phone.</string>
+    <string name="p2p_leave_title">Leave your TailClip group?</string>
+    <string name="p2p_leave_body">This phone stops syncing. To join again, scan the code under Add a Device on a computer.</string>
+    <string name="p2p_bad_invite">That isn’t a TailClip invite.</string>
+    <string name="p2p_no_tailscale">Tailscale is off, so they can’t reach this phone.</string>
     <plurals name="p2p_peers">
-        <item quantity="one">%1$d of %2$d peers reachable.</item>
-        <item quantity="other">%1$d of %2$d peers reachable.</item>
+        <item quantity="one">%1$d of %2$d devices reachable.</item>
+        <item quantity="other">%1$d of %2$d devices reachable.</item>
     </plurals>
     <string name="set_hub">Hub</string>
-    <string name="set_hub_help">The computer this phone syncs through.</string>
+    <string name="set_hub_help">Connects this phone to devices still on TailClip 0.3 or earlier.</string>
     <string name="set_unpair">Unpair</string>
     <string name="set_no_hub">No hub</string>
-    <string name="set_no_hub_help">Pair with your hub to keep syncing with your computers until their new apps are ready.</string>
+    <string name="set_no_hub_help">Only needed for devices still on TailClip 0.3 or earlier.</string>
     <string name="set_hub_paired">Paired with your hub.</string>
     <string name="pair_scan_short">Scan</string>
     <string name="set_about">About</string>

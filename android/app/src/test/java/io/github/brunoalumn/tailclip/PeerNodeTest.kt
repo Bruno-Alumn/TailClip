@@ -1,0 +1,297 @@
+package io.github.brunoalumn.tailclip
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.io.File
+import java.net.InetAddress
+import java.net.Socket
+import java.nio.file.Files
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.concurrent.thread
+
+/** A device on 127.0.0.1 that remembers its state in memory, as Prefs does on a phone. */
+class TestDevice(override val key: String, override val name: String) : PeerStore {
+    override val id = name.lowercase()
+    override var clock = 0L
+    override var newest: String? = null
+    override var peers: String? = null
+    val dir: File = Files.createTempDirectory("tailclip-test").toFile()
+    override val blobDir = File(dir, "blobs")
+    override fun address(): InetAddress? = InetAddress.getByName("127.0.0.1")
+
+    /** What the app was told to put on the clipboard or save. */
+    val applied = CopyOnWriteArrayList<JSONObject>()
+    private var port = 0
+    lateinit var node: PeerNode
+
+    init { wake() }
+
+    val addr get() = node.me().addr
+    val text get() = node.newest?.optString("text")
+
+    /** Starts the node, or starts it again from what was saved, at the same address. */
+    fun wake(): TestDevice {
+        node = PeerNode(this, port, requestTimeoutMs = 500, onClip = { applied += it })
+        node.listen()
+        port = addr.substringAfterLast(':').toInt()
+        return this
+    }
+
+    fun sleep() = node.stop()
+    fun sees(other: TestDevice) = node.peers.value[other.id]?.online == true
+}
+
+fun newKey(): String = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also { SecureRandom().nextBytes(it) })
+
+fun until(what: String, done: () -> Boolean) {
+    repeat(200) { if (done()) return; Thread.sleep(50) }
+    throw AssertionError("never happened: $what")
+}
+
+class PeerNodeTest {
+    private val key = newKey()
+    private val devices = mutableListOf<TestDevice>()
+    private val escaped = CopyOnWriteArrayList<Throwable>()
+
+    private fun device(name: String, key: String = this.key) = TestDevice(key, name).also { devices += it }
+
+    /** Two devices that know each other and already share a clip. */
+    private fun pair(): Pair<TestDevice, TestDevice> {
+        val a = device("A"); val b = device("B")
+        assertTrue(a.node.greet(b.addr))
+        assertTrue(a.node.sendText("first"))
+        assertEquals("first", b.text)
+        return a to b
+    }
+
+    // On a phone, an exception that escapes any thread ends the app.
+    @Before fun watch() = Thread.setDefaultUncaughtExceptionHandler { _, e -> escaped += e }
+
+    @After fun cleanUp() {
+        devices.forEach { it.sleep(); it.dir.deleteRecursively() }
+        assertEquals(emptyList<Throwable>(), escaped)
+    }
+
+    @Test fun `the request token matches the other engines`() {
+        // The same vector is in core/src/lib.rs and macos/Tests/TailClipTests/ProtocolTests.swift.
+        val token = PeerNode.requestToken(ByteArray(32) { it.toByte() })
+        assertEquals("641d4c068f0248a04b8c7afd2fff0447a06cd9304daebc8b8cbd9b011a964b90", token)
+    }
+
+    @Test fun `a clip missed while asleep is handed over on the next hello`() {
+        val (a, b) = pair()
+        b.sleep()
+        assertFalse(a.node.sendText("while B was asleep"))
+        assertFalse(a.sees(b))
+        b.wake()
+        assertEquals("first", b.text)
+        a.node.greet(b.addr)
+        assertEquals("while B was asleep", b.text)
+        assertEquals("while B was asleep", b.applied.last().getString("text"))
+    }
+
+    @Test fun `a device that wakes asks everyone it knows`() {
+        val (a, b) = pair()
+        b.sleep()
+        a.node.sendText("while B was asleep")
+        b.wake()
+        b.node.catchUp("test")
+        until("B caught up") { b.text == "while B was asleep" && b.sees(a) }
+        a.sleep()
+        b.node.catchUp("test")
+        until("B noticed A left") { !b.sees(a) }
+    }
+
+    @Test fun `a device that just joined gets no old clip to paste`() {
+        val (a, _) = pair()
+        val c = device("C")
+        a.node.greet(c.addr)
+        assertNull(c.node.newest)
+        c.node.greet(a.addr)
+        assertEquals("first", c.text)
+        assertEquals(emptyList<JSONObject>(), c.applied)
+    }
+
+    @Test fun `long text arrives and too long is refused before sending`() {
+        val (a, b) = pair()
+        // Every byte becomes two in JSON: the longest text that must still fit.
+        assertTrue(a.node.sendText("\n".repeat(PeerNode.MAX_TEXT)))
+        assertEquals(PeerNode.MAX_TEXT, b.text?.length)
+        val refused = runCatching { a.node.sendText("é".repeat(PeerNode.MAX_TEXT / 2 + 1)) }
+        assertTrue(refused.exceptionOrNull() is PeerNode.TooLarge)
+        assertTrue(a.sees(b))
+    }
+
+    @Test fun `files survive a restart and come from whoever has them`() {
+        val (a, b) = pair()
+        val data = ByteArray(3_000_000) { (it % 251).toByte() }
+        val (sha, reached) = a.node.sendFile(data.inputStream(), "photo.jpg", "image/jpeg")
+        assertTrue(reached)
+        val clip = b.applied.last()
+        assertEquals("image", clip.getString("kind"))
+        assertEquals("photo.jpg", clip.getString("name"))
+        assertEquals(data.size.toLong(), clip.getLong("size"))
+        assertEquals(sha, clip.getString("sha256"))
+
+        // The sender restarts before anyone fetched the file.
+        a.sleep(); a.wake()
+        assertArrayEquals(data, b.node.fetchBlob(clip)?.readBytes())
+
+        // The origin goes away; a device that only knows B still gets the file.
+        a.sleep()
+        val c = device("C")
+        c.node.greet(b.addr)
+        assertArrayEquals(data, c.node.fetchBlob(clip)?.readBytes())
+    }
+
+    @Test fun `a file is fetched once its device is back`() {
+        val (a, b) = pair()
+        a.node.sendFile("hello".byteInputStream(), "report.pdf", "application/pdf")
+        val clip = b.applied.last()
+        a.sleep()
+        var got: File? = null
+        val fetch = thread { got = b.node.fetchBlob(clip, List(20) { 300L }) }
+        Thread.sleep(400)
+        assertTrue(fetch.isAlive)
+        a.wake()
+        fetch.join(10_000)
+        assertEquals("hello", got?.readText())
+
+        // A newer clip ends the wait for an older file.
+        a.node.sendFile("old".byteInputStream(), "old.pdf", "application/pdf")
+        val old = b.applied.last()
+        a.sleep()
+        b.node.sendText("newer")
+        val started = System.currentTimeMillis()
+        assertNull(b.node.fetchBlob(old, listOf(10L, 60_000L)))
+        assertTrue(System.currentTimeMillis() - started < 30_000)
+    }
+
+    @Test fun `wrong bytes and hashes that aren't one are never kept`() {
+        val (a, b) = pair()
+        a.node.sendFile("hello".byteInputStream(), "report.pdf", "application/pdf")
+        val clip = b.applied.last()
+        val before = b.dir.walk().toList()
+        assertNull(b.node.fetchBlob(JSONObject(clip.toString()).put("sha256", "../../escaped")))
+        assertNull(b.node.fetchBlob(JSONObject(clip.toString()).put("size", 4)))
+        a.node.blob(clip.getString("sha256"))!!.writeText("jello")
+        assertNull(b.node.fetchBlob(clip))
+        assertEquals(before, b.dir.walk().toList())
+        assertNull(a.node.blob("../state"))
+    }
+
+    @Test fun `old files are cleared out but not an album being shared`() {
+        val (a, _) = pair()
+        fun kept() = a.blobDir.listFiles()!!.size
+        repeat(8) { a.node.sendFile("photo $it".byteInputStream(), "$it.jpg", "image/jpeg") }
+        assertEquals(8, kept())
+        a.blobDir.listFiles()!!.forEach { it.setLastModified(System.currentTimeMillis() - 3_600_000) }
+        a.node.sendFile("another".byteInputStream(), "x.jpg", "image/jpeg")
+        assertEquals(5, kept())
+    }
+
+    @Test fun `sending is done once one device has it, whoever else is slow`() {
+        val (a, b) = pair()
+        // It takes the connection and never answers, like a computer that just went to sleep.
+        java.net.ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { silent ->
+            val c = PeerNode.PeerInfo("c", "C", "linux", "127.0.0.1:${silent.localPort}")
+            b.peers = JSONArray(listOf(a.node.me().json(), c.json())).toString()
+            b.sleep(); b.wake()
+            val started = System.nanoTime()
+            assertTrue(b.node.sendText("quick"))
+            assertTrue((System.nanoTime() - started) / 1_000_000 < 2_000)
+            assertEquals("quick", a.text)
+        }
+    }
+
+    @Test fun `a phone is not its own peer`() {
+        val (a, b) = pair()
+        // Another TailClip that ran at this address before, known from back then.
+        val old = PeerNode.PeerInfo("old", "Old", "android", a.addr)
+        a.peers = JSONArray(listOf(b.node.me().json(), old.json())).toString()
+        a.sleep(); a.wake()
+        assertEquals(setOf("b"), a.node.peers.value.keys)
+        assertFalse(a.peers!!.contains("old"))
+    }
+
+    @Test fun `a device outside the group gets nothing`() {
+        val (a, _) = pair()
+        val stranger = device("Stranger", newKey())
+        assertFalse(stranger.node.greet(a.addr))
+        assertNull(stranger.node.newest)
+        assertNull(a.node.peers.value[stranger.id])
+    }
+
+    @Test fun `broken connections don't take the app down`() {
+        val (a, b) = pair()
+        val port = a.addr.substringAfterLast(':').toInt()
+        val token = PeerNode.requestToken(Base64.getUrlDecoder().decode(key))
+        /** The status line a raw request gets, or null if the connection is just closed. */
+        fun raw(request: String): String? = Socket("127.0.0.1", port).use { s ->
+            s.soTimeout = 5_000
+            s.getOutputStream().write(request.toByteArray())
+            runCatching { s.getInputStream().bufferedReader().readLine() }.getOrNull()
+        }
+        Socket("127.0.0.1", port).use { it.setSoLinger(true, 0) }
+        assertNull(raw(""))
+        assertNull(raw("\u0000\u0001nonsense"))
+        assertNull(raw("GET /v1/hello HTTP/1.1\r\n" + (0..200).joinToString("") { "X-$it: x\r\n" } + "\r\n"))
+        assertEquals("HTTP/1.1 401 Unauthorized", raw("POST /v1/clip HTTP/1.1\r\nContent-Length: 2000000000\r\n\r\n"))
+        val auth = "X-TailClip-Key: $token\r\nX-TailClip-Peer: %%%\r\n"
+        assertEquals("HTTP/1.1 413 Content Too Large", raw("POST /v1/clip HTTP/1.1\r\n${auth}Content-Length: 2000000000\r\n\r\n"))
+        assertEquals("HTTP/1.1 413 Content Too Large", raw("POST /v1/clip HTTP/1.1\r\n${auth}Content-Length: -5\r\n\r\n"))
+        assertNull(raw("POST /v1/clip HTTP/1.1\r\n${auth}Content-Length: 50\r\n\r\n{\"id\":"))
+        assertEquals("HTTP/1.1 400 Bad Request", raw("POST /v1/clip HTTP/1.1\r\n${auth}Content-Length: 6\r\n\r\n{\"id\":"))
+        assertEquals("HTTP/1.1 404 Not Found", raw("GET /v1/blob/../../state HTTP/1.1\r\n$auth\r\n"))
+        assertEquals("first", a.text)
+        assertTrue(b.node.sendText("still there"))
+        assertEquals("still there", a.text)
+    }
+
+    @Test fun `the same node can listen again after its socket closed`() {
+        val (a, b) = pair()
+        a.sleep(); a.wake()
+        a.sleep()
+        assertFalse(b.node.greet(a.addr))
+        a.node.listen()
+        assertTrue(b.node.greet(a.addr))
+    }
+
+    @Test fun `a peer keeps the version it told us`() {
+        val (a, b) = pair()
+        assertEquals(BuildConfig.VERSION_NAME, a.node.peers.value[b.id]?.info?.version)
+        a.node.sendText("again")
+        assertEquals(BuildConfig.VERSION_NAME, a.node.peers.value[b.id]?.info?.version)
+    }
+
+    @Test fun `file names from other devices are safe`() {
+        assertEquals("report.pdf", PeerNode.safeFileName("report.pdf"))
+        assertEquals("authorized_keys", PeerNode.safeFileName("../../.ssh/authorized_keys"))
+        assertEquals("Müller – 請求書.pdf", PeerNode.safeFileName("Müller – 請求書.pdf"))
+        assertEquals("a_b", PeerNode.safeFileName("a\u0000b"))
+        for (bad in listOf("", ".", "..", "a/", "a/..")) assertEquals("clip", PeerNode.safeFileName(bad))
+        for (c in listOf("é", "🙂")) {
+            val long = PeerNode.safeFileName(c.repeat(300) + ".pdf")
+            assertTrue(long.endsWith("$c.pdf"))
+            assertTrue(long.toByteArray().size in 190..200)
+        }
+    }
+
+    @Test fun `invites are checked`() {
+        assertEquals(key to "127.0.0.1:8788", PeerNode.parseInvite(" tailclip://join?k=$key&p=127.0.0.1:8788\n"))
+        assertNotNull(PeerNode.parseInvite("tailclip://join?k=$key"))
+        assertNull(PeerNode.parseInvite("tailclip://join?k=short"))
+        assertNull(PeerNode.parseInvite("https://example.com/?k=$key"))
+    }
+}

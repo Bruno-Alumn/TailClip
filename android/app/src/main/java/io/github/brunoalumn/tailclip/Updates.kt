@@ -68,20 +68,29 @@ fun compareVersions(a: String, b: String): Int {
     return 0
 }
 
-/** Small thumbnails of image clips, fetched from the hub and kept in memory. */
+/** Small thumbnails of image clips, from the hub or a file a peer sent, kept in memory. */
 object Thumbs {
     private val cache = LruCache<String, Bitmap>(40)
 
     fun cached(id: String): Bitmap? = cache.get(id)
 
-    fun load(hub: Hub, clip: Clip, sizePx: Int): Bitmap? {
+    fun load(ctx: Context, clip: Clip, sizePx: Int): Bitmap? {
         cache.get(clip.id)?.let { return it }
+        val hub = Prefs(ctx).hub()
+        if (hub == null) {
+            val path = P2P.node?.blob(clip.sha256)?.path ?: return null
+            return decode(clip, sizePx) { BitmapFactory.decodeFile(path, it) }
+        }
         val bytes = try { hub.fileBytes(clip) } catch (_: Exception) { return null }
+        return decode(clip, sizePx) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) }
+    }
+
+    private fun decode(clip: Clip, sizePx: Int, read: (BitmapFactory.Options) -> Bitmap?): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        read(bounds)
         var sample = 1
         while (bounds.outWidth / (sample * 2) >= sizePx && bounds.outHeight / (sample * 2) >= sizePx) sample *= 2
-        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
+        val bmp = read(BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
         cache.put(clip.id, bmp)
         return bmp
     }

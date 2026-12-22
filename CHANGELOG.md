@@ -3,6 +3,37 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [Unreleased]
+
+### Added
+- Android: images and files sync directly between the phone and your computers, both ways, without a hub. Until now that only worked for text.
+- Linux: a notification when an image or file arrives, like on the Mac.
+
+### Changed
+- A device that was asleep or offline gets the newest clip as soon as it, or any other device, notices it's back. Before, it could miss a clip until the next one was copied.
+- An image or file whose device is briefly unreachable is fetched once that device is back, and from any other device that already has it. Devices still have recent files to hand out after a restart.
+- Copies arrive faster. A Mac in use notices a copy within about a fifth of a second, where it took up to two thirds, and sends long text without waiting for the disk. Windows and Linux send a tenth of a second sooner. While nobody is at the Mac, it looks for copies once a second.
+- A hub that is slow or off no longer holds up pasting an image or file.
+- Windows and Linux: after the network drops or changes, the app catches up with the other devices within seconds of being back.
+- Mac: the panel opens at once when the latest clip is a very long text or a large screenshot. Several MB of text used to freeze it for seconds.
+- Windows and Linux: reading a large copy no longer freezes the app's windows, and closed windows are no longer kept up to date in the background.
+- Less work in the background: computers ask Tailscale who is online every 5 minutes instead of once or twice a minute, unless a device went missing within the last hour. Opening the app asks right away. On Linux that no longer starts a program.
+- Android: the app talks about your devices instead of a hub, and asks before leaving the group.
+- The Mac, Windows and Linux apps check for a new version every 6 hours while they run, not only when they start.
+
+### Fixed
+- Text longer than about 2 MB reaches your other devices, up to 8 MB. Before, it was turned down and the device was shown as offline.
+- Android: a connection that broke off or sent something unexpected no longer closes the app, and neither does very long text.
+- Android: the keyboard no longer covers the field for pasting an invite.
+- Mac: large files no longer break off after 15 seconds on a slow connection.
+- Windows and Linux: a JPEG from another device is pasted as a file instead of as a broken picture, and a file that arrives late no longer replaces something you copied since.
+- A device that had been set up before could list itself as another device that never comes online, and tried to reach it with every copy. Such entries are removed.
+- Linux: something you copy within half a second of receiving a clip is sent as well. It could be mistaken for the clip that had just arrived.
+- Linux: an app that stops responding while you copy from it no longer freezes TailClip, and a malformed file link on the clipboard no longer closes it.
+- Linux: images and files kept for other devices are readable only by your user.
+- Linux: **Leave group** asks first. It used to remove the group key at the first click.
+- File names from other devices are cleaned before saving.
+
 ## [0.4.1] - 2026-12-18
 
 ### Changed

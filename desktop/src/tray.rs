@@ -3,7 +3,7 @@
 //! system's dark or light mode, like a Mac menu bar icon. Clicking it opens the same
 //! panel (placed under the pointer on Hyprland); right-clicking shows a short menu.
 
-use crate::{on_ui, App};
+use crate::{on_ui, App, InTray};
 #[cfg(not(windows))]
 use slint::ComponentHandle;
 
@@ -56,27 +56,30 @@ impl App {
         })));
     }
 
-    pub fn update_tray(&self, status: String, _paused: bool, _latest: Option<String>, _fix: Option<(String, String)>) {
+    pub fn update_tray(&self, now: &InTray) {
         if let Some(t) = self.tray.borrow().as_ref() {
-            let _ = t.set_tooltip(Some(format!("TailClip · {status}")));
+            let _ = t.set_tooltip(Some(format!("TailClip · {}", now.status)));
         }
     }
 }
 
 #[cfg(not(windows))]
 pub struct LinuxTray {
-    status: String,
-    paused: bool,
-    latest: Option<String>,
-    /// A problem the user can fix from the menu: (what's wrong, the action).
-    fix: Option<(String, String)>,
+    now: InTray,
     dark: bool,
+}
+
+/// The glyph for a dark or light desktop. The tray asks for it on every update.
+#[cfg(not(windows))]
+fn glyph(dark: bool) -> Vec<ksni::Icon> {
+    static MADE: [std::sync::OnceLock<Vec<ksni::Icon>>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    MADE[usize::from(dark)].get_or_init(|| draw_glyph(dark)).clone()
 }
 
 /// The white glyph, or black for light mode, as StatusNotifierItem pixmaps (ARGB32,
 /// network byte order) at 32 and 64 px.
 #[cfg(not(windows))]
-fn glyph(dark: bool) -> Vec<ksni::Icon> {
+fn draw_glyph(dark: bool) -> Vec<ksni::Icon> {
     [&include_bytes!("../assets/tray-mono-32.png")[..], &include_bytes!("../assets/tray-mono-64.png")[..]]
         .iter()
         .map(|png| {
@@ -141,24 +144,24 @@ impl ksni::Tray for LinuxTray {
         glyph(self.dark)
     }
     fn tool_tip(&self) -> ksni::ToolTip {
-        ksni::ToolTip { title: "TailClip".into(), description: self.status.clone(), ..Default::default() }
+        ksni::ToolTip { title: "TailClip".into(), description: self.now.status.clone(), ..Default::default() }
     }
     fn activate(&mut self, _x: i32, _y: i32) {
         on_ui(|a| a.toggle_flyout_here());
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
-        let mut items: Vec<MenuItem<Self>> = vec![StandardItem { label: menu_label(&self.status), enabled: false, ..Default::default() }.into()];
-        if let Some((problem, action)) = &self.fix {
+        let mut items: Vec<MenuItem<Self>> = vec![StandardItem { label: menu_label(&self.now.status), enabled: false, ..Default::default() }.into()];
+        if let Some((problem, action)) = &self.now.fix {
             items.push(StandardItem { label: menu_label(problem), enabled: false, ..Default::default() }.into());
             items.push(StandardItem { label: action.clone(), activate: Box::new(|_| on_ui(|a| a.notice_clicked())), ..Default::default() }.into());
         }
         items.push(MenuItem::Separator);
-        if let Some(l) = &self.latest {
+        if let Some(l) = &self.now.latest {
             items.push(StandardItem { label: format!("Copy “{}”", menu_label(l)), activate: Box::new(|_| on_ui(|a| a.copy_clip())), ..Default::default() }.into());
             items.push(MenuItem::Separator);
         }
-        items.push(CheckmarkItem { label: "Pause syncing".into(), checked: self.paused, activate: Box::new(|_| on_ui(|a| a.toggle_pause())), ..Default::default() }.into());
+        items.push(CheckmarkItem { label: "Pause syncing".into(), checked: self.now.paused, activate: Box::new(|_| on_ui(|a| a.toggle_pause())), ..Default::default() }.into());
         items.push(StandardItem { label: "Add a device…".into(), activate: Box::new(|_| on_ui(|a| a.open_settings(1))), ..Default::default() }.into());
         items.push(StandardItem { label: "Settings…".into(), activate: Box::new(|_| on_ui(|a| a.open_settings(0))), ..Default::default() }.into());
         items.push(MenuItem::Separator);
@@ -171,7 +174,7 @@ impl ksni::Tray for LinuxTray {
 impl App {
     pub fn make_tray(&self) {
         use ksni::TrayMethods;
-        let tray = LinuxTray { status: "Starting…".into(), paused: false, latest: None, fix: None, dark: prefers_dark() };
+        let tray = LinuxTray { now: InTray { status: "Starting…".into(), paused: false, latest: None, fix: None }, dark: prefers_dark() };
         match self.rt.block_on(tray.spawn()) {
             Ok(h) => {
                 let handle = h.clone();
@@ -192,16 +195,8 @@ impl App {
         }
     }
 
-    pub fn update_tray(&self, status: String, paused: bool, latest: Option<String>, fix: Option<(String, String)>) {
-        let Some(h) = self.tray.borrow().clone() else { return };
-        self.rt.spawn(async move {
-            h.update(move |t| {
-                t.status = status;
-                t.paused = paused;
-                t.latest = latest;
-                t.fix = fix;
-            })
-            .await;
-        });
+    pub fn update_tray(&self, now: &InTray) {
+        let (Some(h), now) = (self.tray.borrow().clone(), now.clone()) else { return };
+        self.rt.spawn(async move { h.update(move |t| t.now = now).await });
     }
 }

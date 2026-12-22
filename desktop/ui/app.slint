@@ -246,6 +246,8 @@ export component SettingsWindow inherits Window {
     preferred-height: 600px;
     min-width: 460px;
     min-height: 480px;
+    /// "Leave group…" was clicked and waits for a second click.
+    property <bool> leaving: false;
     background: Palette.background;
     default-font-size: 13px;
 
@@ -296,7 +298,7 @@ export component SettingsWindow inherits Window {
                         }
                         Row {
                             label: "Sync images and files";
-                            hint: "Files up to 150 MB arrive in Downloads\\TailClip and on the clipboard. Text always syncs.";
+                            hint: "Files up to 150 MB arrive on the clipboard and in the TailClip folder in Downloads. Text always syncs.";
                             Switch { checked: AppState.sync-files; toggled => { AppState.set-sync-files(self.checked); } }
                         }
                     }
@@ -362,9 +364,19 @@ export component SettingsWindow inherits Window {
                         }
                         if AppState.hub-error != "": Text { text: AppState.hub-error; color: #d13438; wrap: word-wrap; }
                     }
-                    HorizontalLayout {
+                    if !root.leaving: HorizontalLayout {
                         alignment: start;
-                        Button { text: "Leave group…"; clicked => { AppState.leave-group(); } }
+                        Button { text: "Leave group…"; clicked => { root.leaving = true; } }
+                    }
+                    if root.leaving: Section {
+                        title: "Leave your TailClip group?";
+                        Text { text: "This computer stops syncing and TailClip closes. To join again, you need an invite from one of your devices."; wrap: word-wrap; color: Palette.foreground; }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            Button { text: "Leave group"; clicked => { AppState.leave-group(); } }
+                            Button { text: "Cancel"; clicked => { root.leaving = false; } }
+                        }
                     }
                 }
             }

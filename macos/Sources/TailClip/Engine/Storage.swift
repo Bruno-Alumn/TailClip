@@ -61,31 +61,67 @@ enum Storage {
         var newest: Clip?
         var peers: [PeerInfo]
         var hubURL: String?
+        /// Images and files this Mac can hand out, newest last.
+        var blobs: [Blob]?
     }
 
-    static var stateFile: URL { supportDir.appendingPathComponent("state.json") }
+    struct Blob: Codable {
+        var sha: String
+        var path: String
+    }
 
-    static func loadState() -> Saved? {
-        guard let d = try? Data(contentsOf: stateFile) else { return nil }
+    static func loadState(from dir: URL) -> Saved? {
+        guard let d = try? Data(contentsOf: dir.appendingPathComponent("state.json")) else { return nil }
         return try? JSONDecoder().decode(Saved.self, from: d)
     }
 
-    static func saveState(_ s: Saved) {
+    static func saveState(_ s: Saved, to dir: URL) {
         guard let d = try? jsonEncoder.encode(s) else { return }
-        try? d.write(to: stateFile, options: [.atomic])
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateFile.path)
+        let file = dir.appendingPathComponent("state.json")
+        try? d.write(to: file, options: [.atomic])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
+
+    /// How many images and files this Mac keeps for others to fetch.
+    static let keepBlobs = 20
+
+    /// Deletes all but the most recent files from a blob folder. The one named by `newest` stays.
+    static func pruneBlobs(in dir: URL, newest: String?) {
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        let dated = files.filter { $0.lastPathComponent != newest }.map { u in
+            (u, (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
+        }
+        for (u, _) in dated.sorted(by: { $0.1 > $1.1 }).dropFirst(keepBlobs - (newest == nil ? 0 : 1)) {
+            try? FileManager.default.removeItem(at: u)
+        }
+    }
+
+    /// A file name from another device, made safe to save under: its last path component,
+    /// short enough for the disk.
+    static func safeFileName(_ name: String) -> String {
+        var s = String(name.split(separator: "/", omittingEmptySubsequences: false).last ?? "")
+        s = String(String.UnicodeScalarView(s.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? "_" : $0 }))
+        if s.utf8.count > 200 {
+            let ext = (s as NSString).pathExtension
+            let tail = ext.isEmpty || ext.utf8.count > 20 ? "" : ".\(ext)"
+            while s.utf8.count > 200 - tail.utf8.count { s.removeLast() }
+            s += tail
+        }
+        return ["", ".", ".."].contains(s) ? "clip" : s
     }
 
     /// A path in ~/Downloads/TailClip that doesn't overwrite a different file of the same
     /// name ("a.pdf", "a (2).pdf", ...). A file with the same bytes is reused.
     static func uniqueDownload(name: String, sha: String) -> (URL, exists: Bool) {
+        // Another device chose the name; it must not lead out of this folder.
+        let name = safeFileName(name)
         let base = (name as NSString).deletingPathExtension
         let ext = (name as NSString).pathExtension
         for n in 1..<1000 {
             let file = n == 1 ? name : (ext.isEmpty ? "\(base) (\(n))" : "\(base) (\(n)).\(ext)")
             let url = downloadsDir.appendingPathComponent(file)
             guard FileManager.default.fileExists(atPath: url.path) else { return (url, false) }
-            if let d = try? Data(contentsOf: url, options: .mappedIfSafe), d.sha256Hex == sha { return (url, true) }
+            if Node.Contents(url)?.sha == sha { return (url, true) }
         }
         return (downloadsDir.appendingPathComponent("\(UUID().uuidString)-\(name)"), false)
     }

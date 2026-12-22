@@ -11,11 +11,11 @@ mod settings;
 mod tray;
 
 use settings::Settings;
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tailclip_core::{self as core, Clip, Event, GroupKey, Node};
 
@@ -24,9 +24,14 @@ slint::include_modules!();
 pub const VERSION: &str = env!("TAILCLIP_VERSION");
 pub const PLATFORM: &str = if cfg!(windows) { "windows" } else { "linux" };
 const REPO: &str = "Bruno-Alumn/TailClip";
+/// Apps can write one copy in several steps. It's read once nothing has changed for this long.
+const SETTLE: Duration = Duration::from_millis(50);
+/// How often to look for devices that are away. Asking Tailscale starts a program on Windows.
+const LOOK_EVERY: Duration = Duration::from_secs(if cfg!(windows) { 60 } else { 30 });
 
 thread_local! {
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+    static SETTLING: slint::Timer = slint::Timer::default();
 }
 
 fn with_app(f: impl FnOnce(&Rc<App>)) {
@@ -51,14 +56,39 @@ struct App {
     node: RefCell<Option<Arc<Node>>>,
     settings: RefCell<Settings>,
     /// SHA-256 of the last clip put on (or taken from) this clipboard, so nothing echoes.
-    last_sha: RefCell<String>,
+    /// Held while writing to the clipboard, so an older clip never lands on a newer one.
+    last_sha: Arc<Mutex<String>>,
+    /// To the thread that reads what was copied here.
+    copied: mpsc::Sender<CopiedHere>,
     newest_file: RefCell<Option<PathBuf>>,
     hub: RefCell<Option<hub::Hub>>,
     hub_ok: Cell<bool>,
     update_url: RefCell<Option<String>>,
+    /// The newest image's thumbnail and the invite's QR code, by what they show: the panel
+    /// refreshes every 30 s, and decoding a screenshot that often is real work.
+    thumb: RefCell<Option<(PathBuf, Option<slint::Image>)>>,
+    qr: RefCell<Option<(String, Option<slint::Image>)>>,
     flyout_hidden_at: Cell<Option<Instant>>,
     /// The panel has had focus since it was shown: only then does losing it close the panel.
     flyout_focused: Cell<bool>,
+    in_tray: RefCell<Option<InTray>>,
+}
+
+/// What the tray icon's tooltip and menu say.
+#[derive(Clone, PartialEq)]
+struct InTray {
+    status: String,
+    paused: bool,
+    latest: Option<String>,
+    /// A problem the user can fix from the menu: (what's wrong, the action).
+    fix: Option<(String, String)>,
+}
+
+/// Something was copied on this computer, and where to send it.
+struct CopiedHere {
+    node: Arc<Node>,
+    hub: Option<hub::Hub>,
+    sync_files: bool,
 }
 
 fn main() {
@@ -66,6 +96,15 @@ fn main() {
         return;
     }
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("no async runtime");
+    let last_sha = Arc::new(Mutex::new(String::new()));
+    let (copied, copies) = mpsc::channel::<CopiedHere>();
+    let last = Arc::clone(&last_sha);
+    std::thread::spawn(move || {
+        while let Ok(c) = copies.recv() {
+            // Only what is on the clipboard now counts, however many changes led to it.
+            share_copy(copies.try_iter().last().unwrap_or(c), &last);
+        }
+    });
     let app = Rc::new(App {
         rt,
         flyout: Flyout::new().expect("flyout"),
@@ -75,13 +114,17 @@ fn main() {
         firewall_blocked: Cell::new(false),
         node: RefCell::new(None),
         settings: RefCell::new(Settings::load()),
-        last_sha: RefCell::new(String::new()),
+        last_sha,
+        copied,
         newest_file: RefCell::new(None),
         hub: RefCell::new(None),
         hub_ok: Cell::new(false),
         update_url: RefCell::new(None),
+        thumb: RefCell::new(None),
+        qr: RefCell::new(None),
         flyout_hidden_at: Cell::new(None),
         flyout_focused: Cell::new(false),
+        in_tray: RefCell::new(None),
     });
     APP.with(|a| *a.borrow_mut() = Some(Rc::clone(&app)));
     // Wayland compositors and docks match windows to the app (and its icon) by this ID.
@@ -98,10 +141,7 @@ fn main() {
     app.wire(&app.welcome.global::<AppState>());
     app.watch_flyout_focus();
     app.make_tray();
-    clip::watch(|| {
-        // Apps often write a copy in several steps; read once it has settled.
-        slint::Timer::single_shot(Duration::from_millis(150), || with_app(|a| a.on_local_copy()));
-    });
+    clip::watch(|| SETTLING.with(|t| t.start(slint::TimerMode::SingleShot, SETTLE, || with_app(|a| a.on_local_copy()))));
 
     // `TailClip --join <invite>`: joins without the welcome window (scripts and testing).
     let args: Vec<String> = std::env::args().collect();
@@ -118,11 +158,17 @@ fn main() {
         set_login_item(true);
     }
     app.refresh();
-    app.check_updates(false);
+    core::prune_blobs(&settings::blob_dir(), app.node.borrow().as_ref().and_then(|n| n.newest()).map(|c| c.sha256).as_deref());
 
-    // Keeps "2 min ago" honest.
+    // Keeps "2 min ago" honest, and looks for an update when the last look was 6 hours ago.
     let timer = slint::Timer::default();
-    timer.start(slint::TimerMode::Repeated, Duration::from_secs(30), || with_app(|a| a.refresh()));
+    app.check_updates(false);
+    timer.start(slint::TimerMode::Repeated, Duration::from_secs(30), || {
+        with_app(|a| {
+            a.refresh();
+            a.check_updates(false);
+        })
+    });
 
     let _ = slint::run_event_loop_until_quit();
 }
@@ -171,7 +217,7 @@ impl App {
         if self.flyout_hidden_at.get().is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
             return;
         }
-        self.refresh();
+        self.before_showing();
         self.flyout_focused.set(false);
         if let Err(e) = self.flyout.show() {
             eprintln!("TailClip: couldn't open the panel: {e}");
@@ -192,7 +238,7 @@ impl App {
         if self.flyout_hidden_at.get().is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
             return;
         }
-        self.refresh();
+        self.before_showing();
         let _ = self.flyout.show();
         let size = self.flyout.window().size();
         let (w, h) = (size.width as f64, size.height as f64);
@@ -225,13 +271,28 @@ impl App {
     fn open_settings(&self, tab: i32) {
         let _ = self.flyout.hide();
         self.each(|g| g.set_settings_tab(tab));
-        self.refresh();
+        self.before_showing();
         let _ = self.settings_win.show();
     }
 
     // ------------------------------------------------------------------ state shown in the UI
 
+    /// Shows the current state in the tray and in the windows that are open.
     fn refresh(&self) {
+        let open = [self.flyout.window(), self.settings_win.window(), self.welcome.window()].iter().any(|w| w.is_visible());
+        self.show_state(open);
+    }
+
+    /// Fills the windows, which aren't kept up to date while closed, and asks the other
+    /// devices who is there now.
+    fn before_showing(&self) {
+        self.show_state(true);
+        if let Some(n) = self.node.borrow().as_ref() {
+            n.look_now();
+        }
+    }
+
+    fn show_state(&self, windows: bool) {
         let node = self.node.borrow().clone();
         let settings = self.settings.borrow().clone();
         let me = node.as_ref().map(|n| n.me());
@@ -257,15 +318,6 @@ impl App {
                 n => format!("{n} devices"),
             }
         };
-        let rows: Vec<PeerRow> = peers
-            .iter()
-            .map(|p| PeerRow {
-                name: p.info.name.clone().into(),
-                kind: platform_label(&p.info.platform).into(),
-                detail: p.info.version.clone().into(),
-                online: p.online,
-            })
-            .collect();
         let (notice_title, notice_text, notice_action) = if node.is_some() && !listening {
             ("Tailscale is off", "Turn it on and TailClip reconnects by itself.", if cfg!(windows) { "Open Tailscale" } else { "" })
         } else if self.firewall_blocked.get() {
@@ -275,14 +327,37 @@ impl App {
         } else {
             ("", "", "")
         };
+        let in_tray = InTray {
+            status: if settings.paused { "Paused".into() } else { status.clone() },
+            paused: settings.paused,
+            latest: newest.as_ref().map(one_line),
+            fix: (!notice_action.is_empty()).then(|| (notice_title.to_string(), notice_action.to_string())),
+        };
+        if self.in_tray.borrow().as_ref() != Some(&in_tray) {
+            self.update_tray(&in_tray);
+            *self.in_tray.borrow_mut() = Some(in_tray);
+        }
+        if !windows {
+            return;
+        }
+
+        let rows: Vec<PeerRow> = peers
+            .iter()
+            .map(|p| PeerRow {
+                name: p.info.name.clone().into(),
+                kind: platform_label(&p.info.platform).into(),
+                detail: p.info.version.clone().into(),
+                online: p.online,
+            })
+            .collect();
         let newest_file = self.newest_file.borrow().clone();
         let thumb = newest
             .as_ref()
             .filter(|c| c.kind == "image")
             .and(newest_file.as_ref())
-            .and_then(|p| thumbnail(p));
+            .and_then(|p| cached(&self.thumb, p, |p| thumbnail(p)));
         let invite = node.as_ref().map(|n| core::invite_link(&n.key, &n.me().addr));
-        let qr = invite.as_deref().and_then(qr_image);
+        let qr = invite.as_ref().and_then(|i| cached(&self.qr, i, |i| qr_image(i)));
         let hub_status = self
             .hub
             .borrow()
@@ -290,6 +365,8 @@ impl App {
             .map(|h| format!("{} · {}", h.base.trim_start_matches("http://"), if self.hub_ok.get() { "connected" } else { "connecting" }))
             .unwrap_or_default();
         let name = me.as_ref().map(|m| m.name.clone()).or(settings.name.clone()).unwrap_or_default();
+        let clip_text: SharedString = newest.as_ref().and_then(|c| c.text.as_deref()).unwrap_or_default().chars().take(600).collect::<String>().into();
+        let at_login = login_item_enabled();
 
         self.each(|g| {
             g.set_status_text(status.clone().into());
@@ -299,7 +376,7 @@ impl App {
             g.set_has_clip(newest.is_some());
             if let Some(c) = &newest {
                 g.set_clip_is_text(c.kind == "text");
-                g.set_clip_text(c.text.clone().unwrap_or_default().chars().take(600).collect::<String>().into());
+                g.set_clip_text(clip_text.clone());
                 g.set_clip_name(c.name.clone().unwrap_or_default().into());
                 g.set_clip_meta(format!("{} · {}", c.origin_name, relative_time(&c.created_at)).into());
                 g.set_clip_has_file(newest_file.is_some());
@@ -313,7 +390,7 @@ impl App {
             g.set_notice_action(notice_action.into());
             g.set_peers(ModelRc::new(VecModel::from(rows.clone())));
             g.set_device_name(name.clone().into());
-            g.set_open_at_login(login_item_enabled());
+            g.set_open_at_login(at_login);
             g.set_sync_files(settings.sync_files);
             if let Some(q) = &qr {
                 g.set_invite_qr(q.clone());
@@ -322,12 +399,6 @@ impl App {
             g.set_version(VERSION.into());
             g.set_update_available(self.update_url.borrow().is_some());
         });
-        let latest = newest.as_ref().map(|c| match &c.text {
-            Some(t) => t.split_whitespace().collect::<Vec<_>>().join(" "),
-            None => c.name.clone().unwrap_or_default(),
-        });
-        let fix = (notice_action != "" && notice_title != "").then(|| (notice_title.to_string(), notice_action.to_string()));
-        self.update_tray(if settings.paused { "Paused".into() } else { status }, settings.paused, latest, fix);
     }
 
     // ------------------------------------------------------------------ group
@@ -337,15 +408,16 @@ impl App {
         let node = Node::open(key, name);
         node.set_version(VERSION);
         let mut events = node.events.subscribe();
+        let n = Arc::clone(&node);
         self.rt.spawn(async move {
-            while let Ok(e) = events.recv().await {
+            while let Some(e) = n.next_event(&mut events).await {
                 on_ui(move |a| match e {
                     Event::Received(c) => a.on_received(c),
                     Event::PeersChanged => a.refresh(),
                 });
             }
         });
-        self.rt.spawn(core::server::run(Arc::clone(&node), Duration::from_secs(30), false));
+        self.rt.spawn(core::server::run(Arc::clone(&node), LOOK_EVERY, false));
         *self.node.borrow_mut() = Some(node);
         self.rt.spawn_blocking(|| {
             let blocked = firewall_blocked();
@@ -391,9 +463,6 @@ impl App {
     }
 
     fn leave_group(&self) {
-        if !confirm("Leave your TailClip group?", "This computer stops syncing. To join again, you need an invite from one of your devices.") {
-            return;
-        }
         let _ = std::fs::remove_file(core::config_dir().join("group.key"));
         let _ = std::fs::remove_file(core::config_dir().join("state.json"));
         // The node keeps running until restart; quitting is the clean way out.
@@ -416,7 +485,10 @@ impl App {
     fn copy_invite(&self) {
         if let Some(n) = self.node.borrow().as_ref() {
             // Written as our own clipboard change, so it isn't synced to other devices.
-            clip::write_text(&core::invite_link(&n.key, &n.me().addr));
+            let invite = core::invite_link(&n.key, &n.me().addr);
+            let mut last = self.last_sha.lock().unwrap();
+            *last = core::sha256_hex(invite.as_bytes());
+            clip::write_text(&invite);
             self.each(|g| g.set_invite_copied(true));
         }
     }
@@ -425,112 +497,69 @@ impl App {
 
     fn on_local_copy(&self) {
         let Some(node) = self.node.borrow().clone() else { return };
-        let settings = self.settings.borrow().clone();
-        if settings.paused {
-            return;
+        let settings = self.settings.borrow();
+        if !settings.paused {
+            let _ = self.copied.send(CopiedHere { node, hub: self.hub.borrow().clone(), sync_files: settings.sync_files });
         }
-        let Some(copied) = clip::read() else { return };
-        let hub = self.hub.borrow().clone();
-        match copied {
-            clip::Copied::Text(t) => {
-                let sha = core::sha256_hex(t.as_bytes());
-                if *self.last_sha.borrow() == sha {
-                    return;
-                }
-                *self.last_sha.borrow_mut() = sha;
-                let c = node.new_text_clip(t.clone());
-                self.rt.spawn_blocking(move || {
-                    node.push_all(&c);
-                    if let Some(h) = hub {
-                        h.send_text(&t);
-                    }
-                });
-            }
-            clip::Copied::Image(png) => {
-                if !settings.sync_files {
-                    return;
-                }
-                let sha = core::sha256_hex(&png);
-                if *self.last_sha.borrow() == sha {
-                    return;
-                }
-                *self.last_sha.borrow_mut() = sha.clone();
-                let path = settings::blob_dir().join(&sha);
-                if std::fs::write(&path, &png).is_err() {
-                    return;
-                }
-                let name = chrono::Local::now().format("Screenshot %Y-%m-%d at %H.%M.%S.png").to_string();
-                *self.newest_file.borrow_mut() = Some(path.clone());
-                self.share_file(node, hub, "image", path, name, "image/png".into());
-            }
-            clip::Copied::Files(files) => {
-                if !settings.sync_files {
-                    return;
-                }
-                let Some(f) = files.into_iter().find(|f| f.metadata().map(|m| m.is_file() && m.len() > 0 && m.len() <= 150_000_000).unwrap_or(false)) else { return };
-                let Some(sha) = settings::sha2_shim::sha256_file(&f) else { return };
-                if *self.last_sha.borrow() == sha {
-                    return;
-                }
-                *self.last_sha.borrow_mut() = sha;
-                let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
-                let mime = mime_for(&name);
-                let kind = if mime.starts_with("image/") { "image" } else { "file" };
-                *self.newest_file.borrow_mut() = Some(f.clone());
-                self.share_file(node, hub, kind, f, name, mime);
-            }
-        }
-        self.refresh();
-    }
-
-    fn share_file(&self, node: Arc<Node>, hub: Option<hub::Hub>, kind: &'static str, path: PathBuf, name: String, mime: String) {
-        self.rt.spawn_blocking(move || {
-            if let Ok(c) = node.new_file_clip(kind, &path, name.clone(), mime.clone()) {
-                node.push_all(&c);
-            }
-            if let Some(h) = hub {
-                h.send_file(&path, &name, &mime, kind);
-            }
-        });
     }
 
     // ------------------------------------------------------------------ everywhere → here
 
     fn on_received(&self, c: Clip) {
+        self.apply(c);
         self.refresh();
+    }
+
+    fn apply(&self, c: Clip) {
         let Some(node) = self.node.borrow().clone() else { return };
         let settings = self.settings.borrow().clone();
-        if c.origin == node.me().id || *self.last_sha.borrow() == c.sha256 || settings.paused {
+        if c.origin == node.me().id || settings.paused {
             return;
         }
-        *self.last_sha.borrow_mut() = c.sha256.clone();
         let hub = self.hub.borrow().clone();
+        {
+            let mut last = self.last_sha.lock().unwrap();
+            // Known already, or overtaken by something copied here since.
+            if *last == c.sha256 || node.newest().is_some_and(|n| n.id != c.id) {
+                return;
+            }
+            last.clone_from(&c.sha256);
+            if c.kind == "text" {
+                clip::write_text(c.text.as_deref().unwrap_or_default());
+            }
+        }
         if c.kind == "text" {
-            let text = c.text.clone().unwrap_or_default();
-            clip::write_text(&text);
             if let Some(h) = hub {
-                self.rt.spawn_blocking(move || h.send_text(&text));
+                self.rt.spawn_blocking(move || h.send_text(c.text.as_deref().unwrap_or_default()));
             }
             return;
         }
         if !settings.sync_files || c.size > 150_000_000 {
             return;
         }
-        self.rt.spawn_blocking(move || {
-            let Some(blob) = node.fetch_blob(&c, &settings::blob_dir()) else { return };
-            let name = c.name.clone().unwrap_or_else(|| "clip".into());
-            let (dest, exists) = settings::unique_download(&name, &c.sha256);
-            if !exists && std::fs::copy(&blob, &dest).is_err() {
-                return;
-            }
-            if let Some(h) = hub {
-                h.send_file(&dest, &name, c.mime.as_deref().unwrap_or("application/octet-stream"), &c.kind);
-            }
-            let is_png = c.kind == "image" && (c.mime.as_deref() == Some("image/png") || name.to_lowercase().ends_with(".png"));
-            on_ui(move |a| {
-                *a.newest_file.borrow_mut() = Some(dest.clone());
-                if is_png { clip::write_image(&dest) } else { clip::write_file(&dest) }
-                a.refresh();
+        let last_sha = Arc::clone(&self.last_sha);
+        self.rt.spawn(async move {
+            // The device that has it may have gone to sleep right after the copy.
+            let waits = [5, 15, 60, 300, 900].map(Duration::from_secs);
+            let Some(blob) = node.fetch_blob_retrying(&c, &settings::blob_dir(), &waits).await else { return };
+            tokio::task::spawn_blocking(move || {
+                let name = c.name.clone().unwrap_or_else(|| "clip".into());
+                let (dest, exists) = settings::unique_download(&name, &c.sha256);
+                if !exists && std::fs::copy(&blob, &dest).is_err() {
+                    return;
+                }
+                if put_file(&dest, is_png(&c), &c.sha256, &last_sha) {
+                    let (c, dest) = (c.clone(), dest.clone());
+                    on_ui(move |a| {
+                        *a.newest_file.borrow_mut() = Some(dest);
+                        notify_received(&c);
+                        a.refresh();
+                    });
+                }
+                // Last: a hub that is slow or off mustn't hold up the paste.
+                if let Some(h) = hub {
+                    h.send_file(&dest, &name, c.mime.as_deref().unwrap_or("application/octet-stream"), &c.kind);
+                }
             });
         });
     }
@@ -538,28 +567,38 @@ impl App {
     fn on_hub_item(&self, item: hub::Item) {
         let Some(node) = self.node.borrow().clone() else { return };
         let settings = self.settings.borrow().clone();
-        if item.device == node.me().name || *self.last_sha.borrow() == item.sha256 || settings.paused {
+        if item.device == node.me().name || settings.paused {
             return;
         }
         // A peer's clip already went to the whole group directly; apply its hub copy here
         // (in case the direct push didn't get through) but don't send it on again.
         let from_peer = node.state.lock().unwrap().peers.values().any(|p| p.info.name == item.device);
-        *self.last_sha.borrow_mut() = item.sha256.clone();
-        // Carry it into the peer group too, so new apps get what hub-only devices copy.
-        if item.kind == "text" {
-            let text = item.text.clone().unwrap_or_default();
-            clip::write_text(&text);
-            if !from_peer {
-                let c = node.new_text_clip(text);
-                self.rt.spawn_blocking(move || node.push_all(&c));
+        let text = (item.kind == "text").then(|| item.text.clone().unwrap_or_default());
+        {
+            let mut last = self.last_sha.lock().unwrap();
+            if *last == item.sha256 {
+                return;
             }
-            self.refresh();
+            last.clone_from(&item.sha256);
+            if let Some(t) = &text {
+                clip::write_text(t);
+            }
+        }
+        // Carry it into the peer group too, so new apps get what hub-only devices copy.
+        if let Some(text) = text {
+            self.rt.spawn_blocking(move || {
+                if !from_peer {
+                    node.push_all(&node.new_text_clip(text));
+                }
+                on_ui(|a| a.refresh());
+            });
             return;
         }
         if !settings.sync_files {
             return;
         }
         let Some(h) = self.hub.borrow().clone() else { return };
+        let last_sha = Arc::clone(&self.last_sha);
         self.rt.spawn_blocking(move || {
             let name = item.filename.clone().unwrap_or_else(|| "clip".into());
             let (dest, exists) = settings::unique_download(&name, &item.sha256);
@@ -568,16 +607,18 @@ impl App {
             }
             let mime = item.mime.clone().unwrap_or_else(|| "application/octet-stream".into());
             let kind = if item.kind == "image" { "image" } else { "file" };
+            if put_file(&dest, kind == "image" && mime == "image/png", &item.sha256, &last_sha) {
+                let dest = dest.clone();
+                on_ui(move |a| {
+                    *a.newest_file.borrow_mut() = Some(dest);
+                    a.refresh();
+                });
+            }
             if !from_peer {
-                if let Ok(c) = node.new_file_clip(kind, &dest, name, mime.clone()) {
+                if let Ok(c) = node.new_file_clip(kind, &dest, name, mime) {
                     node.push_all(&c);
                 }
             }
-            on_ui(move |a| {
-                *a.newest_file.borrow_mut() = Some(dest.clone());
-                if kind == "image" && mime == "image/png" { clip::write_image(&dest) } else { clip::write_file(&dest) }
-                a.refresh();
-            });
         });
     }
 
@@ -622,14 +663,15 @@ impl App {
 
     fn copy_clip(&self) {
         let Some(node) = self.node.borrow().clone() else { return };
-        let Some(c) = node.state.lock().unwrap().newest.clone() else { return };
-        *self.last_sha.borrow_mut() = c.sha256.clone();
+        let Some(c) = node.newest() else { return };
+        let _ = self.flyout.hide();
+        self.last_sha.lock().unwrap().clone_from(&c.sha256);
         if c.kind == "text" {
             clip::write_text(&c.text.unwrap_or_default());
-        } else if let Some(f) = self.newest_file.borrow().as_ref() {
-            if c.kind == "image" { clip::write_image(f) } else { clip::write_file(f) }
+        } else if let Some(f) = self.newest_file.borrow().clone() {
+            let last_sha = Arc::clone(&self.last_sha);
+            self.rt.spawn_blocking(move || put_file(&f, is_png(&c), &c.sha256, &last_sha));
         }
-        let _ = self.flyout.hide();
     }
 
     fn show_file(&self) {
@@ -674,7 +716,10 @@ impl App {
 
     fn check_updates(&self, by_user: bool) {
         if let Some(url) = self.update_url.borrow().clone() {
-            let _ = open::that(url);
+            // Known already. The user's click opens it; the timer has nothing to add.
+            if by_user {
+                let _ = open::that(url);
+            }
             return;
         }
         let now = chrono::Utc::now().timestamp();
@@ -700,7 +745,96 @@ impl App {
     }
 }
 
+// ---------------------------------------------------------------------- clipboard work, off the UI thread
+
+/// Reads what was copied on this computer and sends it everywhere.
+fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
+    // Held until this copy is the newest clip, so what arrives in between is judged against it.
+    // None if it's nothing new: what we put there ourselves, or the same thing copied again.
+    let is_news = |sha: &str| {
+        let mut last = last_sha.lock().unwrap();
+        (*last != sha).then(|| {
+            *last = sha.to_string();
+            last
+        })
+    };
+    let file = |path: PathBuf, kind: &str, name: String, mime: String, sha: String, size: u64| {
+        (to.node.new_hashed_file_clip(kind, &path, name, mime, sha, size), Some(path))
+    };
+    let (clip, path) = match clip::read() {
+        Some(clip::Copied::Text(t)) => {
+            if t.len() > core::MAX_TEXT {
+                return;
+            }
+            let Some(_last) = is_news(&core::sha256_hex(t.as_bytes())) else { return };
+            (to.node.new_text_clip(t), None)
+        }
+        Some(clip::Copied::Image(png)) if to.sync_files => {
+            let sha = core::sha256_hex(&png);
+            let Some(_last) = is_news(&sha) else { return };
+            let path = settings::blob_dir().join(&sha);
+            if std::fs::write(&path, &png).is_err() {
+                return;
+            }
+            core::prune_blobs(&settings::blob_dir(), Some(&sha));
+            let name = chrono::Local::now().format("Screenshot %Y-%m-%d at %H.%M.%S.png").to_string();
+            file(path, "image", name, "image/png".into(), sha, png.len() as u64)
+        }
+        Some(clip::Copied::Files(files)) if to.sync_files => {
+            let Some(f) = files.into_iter().find(|f| f.metadata().is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= 150_000_000)) else { return };
+            let Ok((sha, size)) = core::sha256_file(&f) else { return };
+            let Some(_last) = is_news(&sha) else { return };
+            let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+            let mime = mime_for(&name);
+            let kind = if mime.starts_with("image/") { "image" } else { "file" };
+            file(f, kind, name, mime, sha, size)
+        }
+        _ => return,
+    };
+    // At the same time, so a hub or a device that doesn't answer holds up nobody else.
+    if let Some(h) = to.hub {
+        let (c, path) = (clip.clone(), path.clone());
+        std::thread::spawn(move || match (c.text, path) {
+            (Some(t), _) => h.send_text(&t),
+            (None, Some(p)) => h.send_file(&p, &c.name.unwrap_or_default(), &c.mime.unwrap_or_default(), &c.kind),
+            _ => {}
+        });
+    }
+    let node = to.node;
+    std::thread::spawn(move || node.push_all(&clip));
+    on_ui(move |a| {
+        if path.is_some() {
+            *a.newest_file.borrow_mut() = path;
+        }
+        a.refresh();
+    });
+}
+
+/// Puts a file from another device on the clipboard, unless something newer was copied
+/// while it was on its way. Returns whether it did.
+fn put_file(path: &std::path::Path, as_picture: bool, sha: &str, last_sha: &Mutex<String>) -> bool {
+    let picture = as_picture.then(|| clip::picture(path)).flatten();
+    let last = last_sha.lock().unwrap();
+    if *last != sha {
+        return false;
+    }
+    match picture {
+        Some(p) => clip::write_picture(p),
+        None => clip::write_file(path),
+    }
+    true
+}
+
 // ---------------------------------------------------------------------- helpers
+
+/// The start of a clip on one line, for the tray menu.
+fn one_line(c: &Clip) -> String {
+    let start: String = match &c.text {
+        Some(t) => t.trim_start().chars().take(200).collect(),
+        None => return c.name.clone().unwrap_or_default(),
+    };
+    start.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 fn platform_label(p: &str) -> &'static str {
     match p {
@@ -739,11 +873,31 @@ fn mime_for(name: &str) -> String {
 }
 
 fn hostname() -> String {
-    std::env::var(if cfg!(windows) { "COMPUTERNAME" } else { "HOSTNAME" }).unwrap_or_else(|_| "Computer".into())
+    // Shells know $HOSTNAME but rarely export it, so ask Linux itself.
+    let name = if cfg!(windows) { std::env::var("COMPUTERNAME").ok() } else { std::fs::read_to_string("/proc/sys/kernel/hostname").ok() };
+    name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Computer".into())
+}
+
+/// Whether a clip can go on the clipboard as a picture; other image types go as a file.
+fn is_png(c: &Clip) -> bool {
+    c.kind == "image" && (c.mime.as_deref() == Some("image/png") || c.name.as_deref().is_some_and(|n| n.to_lowercase().ends_with(".png")))
+}
+
+/// The value made for `key`, made again only when the key changes.
+fn cached<K: PartialEq + Clone, V: Clone>(slot: &RefCell<Option<(K, V)>>, key: &K, make: impl FnOnce(&K) -> V) -> V {
+    if let Some((k, v)) = slot.borrow().as_ref() {
+        if k == key {
+            return v.clone();
+        }
+    }
+    let v = make(key);
+    *slot.borrow_mut() = Some((key.clone(), v.clone()));
+    v
 }
 
 fn thumbnail(path: &std::path::Path) -> Option<slint::Image> {
-    let img = image::open(path).ok()?.thumbnail(88, 88).to_rgba8();
+    // Screenshots copied here are stored under their hash, so the name says nothing.
+    let img = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?.thumbnail(88, 88).to_rgba8();
     let (w, h) = img.dimensions();
     let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(img.as_raw(), w, h);
     Some(slint::Image::from_rgba8(buf))
@@ -843,6 +997,7 @@ fn single_instance() -> bool {
     true
 }
 
+#[cfg(not(windows))]
 const FIREWALL_RULE: &str = r#"rule family="ipv4" source address="100.64.0.0/10" port port="8788" protocol="tcp" accept"#;
 
 /// Whether firewalld is running and doesn't let Tailscale devices reach TailClip's port.
@@ -954,18 +1109,34 @@ fn set_login_item(on: bool) {
     }
 }
 
-#[cfg(windows)]
-fn confirm(title: &str, text: &str) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDOK, MB_ICONWARNING, MB_OKCANCEL};
-    let t: Vec<u16> = format!("{title}\0").encode_utf16().collect();
-    let b: Vec<u16> = format!("{text}\0").encode_utf16().collect();
-    unsafe { MessageBoxW(std::ptr::null_mut(), b.as_ptr(), t.as_ptr(), MB_OKCANCEL | MB_ICONWARNING) == IDOK }
+/// Says that an image or file has arrived, as the desktop's own notification.
+#[cfg(not(windows))]
+fn notify_received(c: &Clip) {
+    let name = c.name.as_deref().map(core::safe_file_name).unwrap_or_default();
+    let (title, body) = if is_png(c) {
+        (format!("Image from {}", c.origin_name), "It’s on your clipboard, ready to paste.")
+    } else {
+        (format!("{name} from {}", c.origin_name), "Saved to Downloads/TailClip and ready to paste.")
+    };
+    std::thread::spawn(move || {
+        let hints = std::collections::HashMap::<&str, zbus::zvariant::Value>::new();
+        let sent = zbus::blocking::Connection::session().and_then(|bus| {
+            bus.call_method(
+                Some("org.freedesktop.Notifications"),
+                "/org/freedesktop/Notifications",
+                Some("org.freedesktop.Notifications"),
+                "Notify",
+                &("TailClip", 0u32, "tailclip", title.as_str(), body, Vec::<&str>::new(), hints, -1i32),
+            )
+        });
+        if let Err(e) = sent {
+            eprintln!("TailClip: no notification: {e}");
+        }
+    });
 }
 
-#[cfg(not(windows))]
-fn confirm(_title: &str, _text: &str) -> bool {
-    true
-}
+#[cfg(windows)]
+fn notify_received(_: &Clip) {}
 
 fn reveal(path: &std::path::Path) {
     if cfg!(windows) {
@@ -975,5 +1146,48 @@ fn reveal(path: &std::path::Path) {
     }
 }
 
-#[allow(dead_code)]
-fn unused(_: &dyn Model<Data = PeerRow>) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clip(kind: &str, name: &str, mime: &str) -> Clip {
+        Clip {
+            id: String::new(),
+            origin: String::new(),
+            origin_name: String::new(),
+            stamp: 1,
+            kind: kind.into(),
+            text: None,
+            name: Some(name.into()),
+            mime: Some(mime.into()),
+            size: 1,
+            sha256: String::new(),
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_png_goes_on_the_clipboard_as_a_picture() {
+        assert!(is_png(&clip("image", "Screenshot", "image/png")));
+        assert!(is_png(&clip("image", "SHOT.PNG", "application/octet-stream")));
+        assert!(!is_png(&clip("image", "photo.jpg", "image/jpeg")));
+        assert!(!is_png(&clip("file", "photo.png", "image/png")));
+    }
+
+    #[test]
+    fn a_screenshot_stored_under_its_hash_has_a_thumbnail() {
+        let path = std::env::temp_dir().join(format!("tailclip-thumb-{}", std::process::id()));
+        std::fs::write(&path, include_bytes!("../assets/tray-32.png")).unwrap();
+        let thumb = thumbnail(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(thumb.is_some());
+    }
+
+    #[test]
+    fn a_cached_value_is_made_once_per_key() {
+        let (slot, made) = (RefCell::new(None), Cell::new(0));
+        let get = |k: &str| cached(&slot, &k.to_string(), |k| { made.set(made.get() + 1); k.len() });
+        assert_eq!((get("a"), get("a"), get("bb"), get("bb")), (1, 1, 2, 2));
+        assert_eq!(made.get(), 2);
+    }
+}

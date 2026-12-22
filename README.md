@@ -9,7 +9,7 @@
 Text, images and files you copy show up on your other computers and your phone, over your own Tailscale network.
 
 <a href="https://github.com/Bruno-Alumn/TailClip/releases/latest"><img src="https://img.shields.io/github/v/release/Bruno-Alumn/TailClip?style=flat-square&color=0b2a8a&label=release" alt="Latest release"></a>
-<img src="https://img.shields.io/badge/macOS-12%2B-1f2937?style=flat-square&logo=apple&logoColor=white" alt="macOS 12 or later">
+<img src="https://img.shields.io/badge/macOS-15.4%2B-1f2937?style=flat-square&logo=apple&logoColor=white" alt="macOS 15.4 or later">
 <img src="https://img.shields.io/badge/Windows-10_%7C_11-1f2937?style=flat-square&logo=windows&logoColor=white" alt="Windows 10 or 11">
 <img src="https://img.shields.io/badge/Linux-Wayland-1f2937?style=flat-square&logo=linux&logoColor=white" alt="Linux with Wayland">
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-All_rights_reserved-6b7280?style=flat-square" alt="All rights reserved"></a>
@@ -36,16 +36,16 @@ server to keep running.
 **Copy on one device, paste on another**
 
 - Text, screenshots and copied images reach your other devices' clipboards in a second or two.
-- Copy files in Finder, Explorer or your Linux file manager and paste the real files on another computer: up to 5 at a time, 150 MB each.
+- Copy a file in Finder, Explorer or your Linux file manager and paste the real file on another computer, up to 150 MB. If you copy several at once, the first one is sent.
 - Every file you receive is also saved in `Downloads/TailClip`.
-- On a Mac or Linux desktop, a notification tells you when an image or file is ready to paste.
+- On a Mac, a Linux desktop or an Android phone, a notification tells you when an image or file has arrived.
 - On Android, the TailClip app puts text from your computers on the phone's clipboard while it sits in the background, saves images and files to `Download/TailClip`, and adds **TailClip** to the share menu and a **Send clipboard** tile to Quick Settings.
 
 **On your own devices**
 
 - Runs entirely on your machines over Tailscale. No third-party server sees what you copy.
 - Passwords you copy from 1Password, KeePassXC and other password managers that mark them stay on the device you copied them on.
-- No hub or server: devices sync directly, and any device that comes back online catches up from the others.
+- No hub or server: devices sync directly, and any device that comes back online catches up with the newest clip from the others.
 - Light on your computer: about 25 MB of memory and close to no CPU while idle. The apps react to clipboard changes instead of checking constantly.
 
 **Set up once**
@@ -126,7 +126,7 @@ replaced.
 | Action | What it does |
 |:--|:--|
 | <kbd>⌘</kbd><kbd>C</kbd> or <kbd>Ctrl</kbd><kbd>C</kbd> | Sends what you copied to every other device |
-| Copy files in Finder or Explorer | Uploads them and puts them on the other computers' clipboards as files |
+| Copy a file in Finder or Explorer | Puts the file itself on the other computers' clipboards |
 | **Share** › **TailClip** on Android | Sends a photo, link, text or file from any app |
 | **Send clipboard** tile on Android | Sends the phone's clipboard to your other devices |
 | **Pause Syncing** | Stops sending and receiving until you turn it back on |
@@ -192,9 +192,10 @@ to stay on too. When the phone reconnects, it catches up with the newest clip.
 
 <br>
 
-Agents send copied files up to 150 MB each, and the hub accepts uploads up to
-250 MB. Raise the hub's limit with `TAILCLIP_MAX_UPLOAD_MB`, or send bigger
-files another way.
+The apps send files up to 150 MB. On mobile data, the Android app waits with
+files over 25 MB until you tap them or turn on **Download large files on mobile
+data**. If the device that has the file went offline, the others keep trying to
+fetch it for about 20 minutes, as long as you don't copy something newer.
 </details>
 
 ## Privacy

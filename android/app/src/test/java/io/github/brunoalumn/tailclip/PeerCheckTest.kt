@@ -1,0 +1,69 @@
+package io.github.brunoalumn.tailclip
+
+import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Base64
+
+/**
+ * Android's engine against a running `tailclipd` (the Rust engine). scripts/protocol-check.sh
+ * starts the daemon and sets the environment; without it, this is skipped.
+ */
+class PeerCheckTest {
+    private val daemon = System.getenv("TAILCLIP_CHECK_PEER").orEmpty()
+    private val key = System.getenv("TAILCLIP_CHECK_KEY").orEmpty()
+
+    private fun ask(path: String, body: JSONObject? = null): ByteArray? {
+        val c = URL("http://$daemon$path").openConnection() as HttpURLConnection
+        c.setRequestProperty("X-TailClip-Key", PeerNode.requestToken(Base64.getUrlDecoder().decode(key)))
+        if (body != null) {
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json")
+            c.outputStream.use { it.write(body.toString().toByteArray()) }
+        }
+        return if (c.responseCode == 200) c.inputStream.use { it.readBytes() } else null
+    }
+
+    @Test fun `text, files and a missed clip go both ways`() {
+        assumeTrue("run scripts/protocol-check.sh", daemon.isNotEmpty() && key.isNotEmpty())
+        val phone = TestDevice(key, "Kotlin")
+        try {
+            assertTrue(phone.node.greet(daemon))
+
+            // Android → Rust: text, then a file it fetches by itself.
+            assertTrue(phone.node.sendText("from Kotlin, ünïcode ✓"))
+            assertEquals("from Kotlin, ünïcode ✓", JSONObject(String(ask("/v1/newest")!!)).getString("text"))
+            val data = ByteArray(2_000_000) { (it % 253).toByte() }
+            val (sha, reached) = phone.node.sendFile(data.inputStream(), "from kotlin.bin", "application/octet-stream")
+            assertTrue(reached)
+            until("the daemon has the file") { ask("/v1/blob/$sha")?.contentEquals(data) == true }
+
+            // Rust → Android.
+            ask("/local/send", JSONObject().put("text", "from Rust, ünïcode ✓"))
+            until("the phone has the text") { phone.text == "from Rust, ünïcode ✓" }
+            assertEquals("from Rust, ünïcode ✓", phone.applied.last().getString("text"))
+            val theirs = File(phone.dir, "from rust.png").apply { writeBytes(data.copyOfRange(1, data.size)) }
+            ask("/local/send", JSONObject().put("path", theirs.path))
+            until("the phone has the image clip") { phone.node.newest?.optString("name") == "from rust.png" }
+            assertEquals("image", phone.node.newest!!.getString("kind"))
+            assertArrayEquals(theirs.readBytes(), phone.node.fetchBlob(phone.node.newest!!)?.readBytes())
+
+            // What the phone missed while asleep comes to it, without the phone asking.
+            phone.sleep()
+            ask("/local/send", JSONObject().put("text", "while the phone slept"))
+            assertNotEquals("while the phone slept", phone.text)
+            phone.wake()
+            until("the missed clip") { phone.text == "while the phone slept" }
+        } finally {
+            phone.sleep()
+            phone.dir.deleteRecursively()
+        }
+    }
+}

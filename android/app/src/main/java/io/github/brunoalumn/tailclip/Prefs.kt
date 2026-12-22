@@ -54,7 +54,7 @@ class Prefs(context: Context) {
         get() = sp.getLong("last_update_check", 0)
         set(v) = sp.edit().putLong("last_update_check", v).apply()
 
-    // Peer-to-peer preview (see P2P.kt). The group key is as secret as the hub token.
+    // The peer group (see P2P.kt). The group key is as secret as the hub token.
     var p2pKey: String?
         get() = sp.getString("p2p_key", null)
         set(v) = sp.edit().putString("p2p_key", v).apply()
@@ -85,9 +85,9 @@ class Prefs(context: Context) {
         return Hub(url, tok, deviceName)
     }
 
-    fun unpair() {
+    /** Forgets the hub. The phone stays in its peer group. */
+    fun unpairHub() {
         sp.edit().remove("hub_url").remove("token").remove("last_sha").apply()
-        leaveP2P()
     }
 
     private fun defaultDeviceName(): String =

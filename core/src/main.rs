@@ -1,4 +1,4 @@
-//! tailclipd: a headless TailClip 1.0 node, for trying peer-to-peer sync before the apps.
+//! tailclipd: a headless TailClip node, for testing the apps and scripts/protocol-check.sh.
 //!
 //!   tailclipd init            create a group key on the first device and print the invite
 //!   tailclipd join <link>     join with an invite from another device
@@ -6,6 +6,7 @@
 //!   tailclipd invite-qr <svg> write the invite as a QR code image
 //!   tailclipd run             run the node (finds peers, receives and serves clips)
 //!   tailclipd send <text>     copy text "on this device" and push it to every peer
+//!   tailclipd send-file <path>  the same with an image or file
 //!   tailclipd status          show peers and the newest clip
 
 use std::sync::Arc;
@@ -80,9 +81,14 @@ fn main() {
             save_key(&key).expect("can't save the group key");
             println!("Joined. Peer to start from: {}", peer.unwrap_or_else(|| "(none, discovery finds them)".into()));
         }
-        Some("send") => {
-            let text = args[2..].join(" ");
-            let r = local("/local/send", Some(serde_json::json!({ "text": text })));
+        Some(cmd @ ("send" | "send-file")) => {
+            let rest = args[2..].join(" ");
+            let body = if cmd == "send" {
+                serde_json::json!({ "text": rest })
+            } else {
+                serde_json::json!({ "path": std::path::absolute(&rest).expect("not a path") })
+            };
+            let r = local("/local/send", Some(body));
             for p in r["results"].as_array().into_iter().flatten() {
                 if p["ok"].as_bool() == Some(true) {
                     let kept = if p["accepted"].as_bool() == Some(false) { "  (it already had a newer clip)" } else { "" };
@@ -118,7 +124,7 @@ fn main() {
         }
         Some("run") => run(),
         _ => {
-            eprintln!("usage: tailclipd init | join <link> | invite | run | send <text> | status");
+            eprintln!("usage: tailclipd init | join <link> | invite | run | send <text> | send-file <path> | status");
             std::process::exit(2)
         }
     }
@@ -137,11 +143,17 @@ async fn run() {
     log(format!("{} ({}) starting, {}", node.me().name, platform(), if ip.is_some() { "Tailscale is up" } else { "no Tailscale address" }));
 
     let mut events = node.events.subscribe();
+    let n = Arc::clone(&node);
     tokio::spawn(async move {
-        while let Ok(e) = events.recv().await {
-            if let Event::Received(c) = e {
-                // The apps put this on the clipboard; the spike only reports it.
-                log(format!("→ newest is now \"{}\"", preview(&c)));
+        while let Some(e) = n.next_event(&mut events).await {
+            // The apps put this on the clipboard; the daemon only reports it.
+            match e {
+                Event::Received(c) if c.kind == "text" => log(format!("→ newest is now \"{}\"", preview(&c))),
+                Event::Received(c) => match n.fetch_blob_retrying(&c, &config_dir().join("blobs"), &[Duration::from_secs(5)]).await {
+                    Some(path) => log(format!("→ fetched {} to {}", c.name.as_deref().unwrap_or("a file"), path.display())),
+                    None => log("→ couldn't fetch the file"),
+                },
+                Event::PeersChanged => {}
             }
         }
     });

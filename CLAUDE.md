@@ -94,6 +94,10 @@ clone with `git config core.hooksPath .githooks`.
 
 - `cd hub-rust && cargo test`. On a Mac with a shimmed `cc`, add
   `CC=/usr/bin/cc CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/usr/bin/cc`.
+- After changing how the apps sync: `cargo test` in `core/`, `swift test` in
+  `macos/`, `./gradlew testDebugUnitTest` in `android/`, then
+  `scripts/protocol-check.sh`, which runs the Swift and Kotlin engines against
+  the Rust one on 127.0.0.1. It needs JDK 17 or later for the Android half.
 - Nothing personal in the tree: no Tailscale addresses or MagicDNS names, host
   names, home paths or tokens. `gitleaks git --config .gitleaks.toml` and the
   pre-commit hook catch tokens, not names; check those by eye.

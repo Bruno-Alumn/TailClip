@@ -50,6 +50,9 @@ android {
         buildConfig = true
     }
 
+    // Tests run on the computer; Android's own classes (Log) just return defaults there.
+    testOptions.unitTests.isReturnDefaultValues = true
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -68,4 +71,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     // Google's on-device QR scanner: no camera permission, runs in Play services.
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
+    testImplementation("junit:junit:4.13.2")
+    // Android's org.json is a stub outside a phone.
+    testImplementation("org.json:json:20250517")
 }

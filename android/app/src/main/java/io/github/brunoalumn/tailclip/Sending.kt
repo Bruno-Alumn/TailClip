@@ -17,19 +17,34 @@ import android.webkit.MimeTypeMap
 import android.widget.Toast
 import kotlin.concurrent.thread
 
-/** Sends text and files from this phone to the hub. Blocking; call off the main thread. */
+/** Sends text and files from this phone to its group and hub. Blocking; call off the main thread. */
 object Outgoing {
     class Result(val sent: Int, val error: String?)
 
+    /** The peer node, started if Android had stopped the app since the last clip. */
+    private fun node(ctx: Context): PeerNode? {
+        P2P.node?.let { return it }
+        if (Prefs(ctx).p2pKey == null) return null
+        // Android can refuse this when the app isn't in front; the clip still goes out.
+        runCatching { SyncService.start(ctx) }
+        return P2P.start(ctx)
+    }
+
     fun sendText(ctx: Context, text: String): Result {
         val hub = Prefs(ctx).hub()
+        val node = node(ctx)
+        if (text.length > PeerNode.MAX_TEXT) return Result(0, ctx.getString(R.string.err_text_too_long))
         if (hub == null) {
-            val node = P2P.node ?: return Result(0, ctx.getString(R.string.err_not_paired))
-            val reached = node.sendText(text)
-            Prefs(ctx).lastSha = sha256(text)
-            return if (reached > 0) Result(1, null) else Result(0, ctx.getString(R.string.err_no_peers))
+            if (node == null) return Result(0, ctx.getString(R.string.err_not_paired))
+            return try {
+                if (!node.sendText(text)) return Result(0, ctx.getString(R.string.err_no_peers))
+                Prefs(ctx).lastSha = sha256(text)
+                Result(1, null)
+            } catch (_: PeerNode.TooLarge) {
+                Result(0, ctx.getString(R.string.err_text_too_long))
+            }
         }
-        P2P.node?.let { n -> thread { n.sendText(text) } }
+        node?.let { n -> thread { runCatching { n.sendText(text) } } }
         return try {
             val clip = hub.sendText(text)
             Prefs(ctx).lastSha = clip.sha256
@@ -41,7 +56,9 @@ object Outgoing {
 
     fun sendUris(ctx: Context, uris: List<Uri>, progress: (Int) -> Unit = {}): Result {
         val prefs = Prefs(ctx)
-        val hub = prefs.hub() ?: return Result(0, ctx.getString(if (prefs.p2pKey != null) R.string.err_p2p_files else R.string.err_not_paired))
+        val hub = prefs.hub()
+        val node = node(ctx)
+        if (hub == null && node == null) return Result(0, ctx.getString(R.string.err_not_paired))
         var sent = 0
         for ((i, uri) in uris.withIndex()) {
             progress(i)
@@ -50,8 +67,14 @@ object Outgoing {
                 val mime = ctx.contentResolver.getType(uri)
                     ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
                     ?: "application/octet-stream"
-                val clip = ctx.contentResolver.openInputStream(uri)!!.use { hub.sendFile(it, name, mime, size) }
-                prefs.lastSha = clip.sha256
+                var reached = false
+                if (node != null) {
+                    val (sha, took) = ctx.contentResolver.openInputStream(uri)!!.use { node.sendFile(it, name, mime) }
+                    prefs.lastSha = sha
+                    reached = took
+                }
+                if (hub != null) prefs.lastSha = ctx.contentResolver.openInputStream(uri)!!.use { hub.sendFile(it, name, mime, size) }.sha256
+                else if (!reached) return Result(sent, ctx.getString(R.string.err_no_peers))
                 sent++
             } catch (e: Exception) {
                 return Result(sent, errorText(ctx, e))
@@ -75,6 +98,7 @@ object Outgoing {
     fun errorText(ctx: Context, e: Exception): String = when {
         e is HubError && e.status == 401 -> ctx.getString(R.string.err_unauthorized)
         e is HubError && e.status == 413 -> ctx.getString(R.string.err_too_large)
+        e is PeerNode.TooLarge -> ctx.getString(R.string.err_too_large_peers)
         else -> ctx.getString(R.string.err_offline)
     }
 

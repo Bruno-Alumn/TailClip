@@ -3,6 +3,8 @@ import Foundation
 
 /// TailClip peer protocol v1 types (docs/design/protocol.md).
 let peerPort: UInt16 = 8788
+/// The longest text a device sends, in UTF-8 bytes. Longer text stays where it was copied.
+let maxText = 8_000_000
 let platformName = "macos"
 let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
 
@@ -33,6 +35,8 @@ struct Clip: Codable, Equatable, Identifiable {
 
     var isText: Bool { kind == "text" }
     var isImage: Bool { kind == "image" }
+    /// Goes on the clipboard as a picture; other image types go as a file.
+    var isPNG: Bool { isImage && (mime == "image/png" || name?.lowercased().hasSuffix(".png") == true) }
     var created: Date { ISO8601DateFormatter.lenient(createdAt) ?? Date() }
 }
 
@@ -124,7 +128,12 @@ struct Invite: Equatable {
 /// Hybrid logical clock: now in milliseconds, but never behind the last stamp seen.
 func tick(_ last: UInt64) -> UInt64 {
     let now = UInt64(Date().timeIntervalSince1970 * 1000)
-    return max(now, last + 1)
+    return max(now, last == .max ? last : last + 1)
+}
+
+/// Whether this is a SHA-256 as clips carry it, and so safe to use as a file name.
+func isSha256(_ s: String) -> Bool {
+    s.utf8.count == 64 && s.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
 }
 
 extension Data {

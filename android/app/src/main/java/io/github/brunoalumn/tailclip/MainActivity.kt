@@ -56,6 +56,7 @@ import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -144,7 +145,10 @@ private fun App() {
             SettingsScreen(onBack = { screen = Screen.Home }, onUnpaired = { paired = false })
         }
         else -> HomeScreen(onSettings = { screen = Screen.Settings }, onPairAgain = {
-            SyncService.stop(ctx); Prefs(ctx).unpair(); paired = false
+            SyncService.stop(ctx)
+            Prefs(ctx).unpairHub()
+            // Still in a peer group: Settings has the hub's Scan button.
+            if (Prefs(ctx).paired) { SyncService.start(ctx); screen = Screen.Settings } else paired = false
         })
     }
 }
@@ -162,7 +166,7 @@ private fun PairScreen(onPaired: () -> Unit) {
 
     fun pairWith(raw: String?) {
         // A peer-group invite (tailclip://join?...) joins without any hub.
-        raw?.let { P2PNode.parseInvite(it) }?.let { (key, seed) ->
+        raw?.let { PeerNode.parseInvite(it) }?.let { (key, seed) ->
             val prefs = Prefs(ctx)
             prefs.p2pKey = key
             prefs.p2pSeed = seed
@@ -202,7 +206,7 @@ private fun PairScreen(onPaired: () -> Unit) {
 
     Scaffold { pad ->
         Column(
-            Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()).padding(horizontal = 28.dp),
+            Modifier.fillMaxSize().padding(pad).imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 28.dp),
             verticalArrangement = Arrangement.Center,
         ) {
             Spacer(Modifier.height(40.dp))
@@ -233,7 +237,7 @@ private fun PairScreen(onPaired: () -> Unit) {
             OutlinedTextField(
                 value = link, onValueChange = { link = it; error = null },
                 label = { Text(stringResource(R.string.pair_link_label)) },
-                placeholder = { Text("http://100.x.y.z:8787/?token=…") },
+                placeholder = { Text("tailclip://join?…") },
                 singleLine = true, enabled = !busy,
                 modifier = Modifier.fillMaxWidth(),
                 keyboardOptions = KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Uri, imeAction = ImeAction.Go),
@@ -485,14 +489,16 @@ private fun EmptyState(conn: Conn) {
 
 // ---------------------------------------------------------------------------- clips
 
-private fun copyText(ctx: Context, text: String) {
-    ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("TailClip", text))
+/** Copies a clip's text and says so. */
+private fun copyText(ctx: Context, text: String, say: (String) -> Unit) {
+    val ok = Incoming.setClipboard(ctx, ClipData.newPlainText("TailClip", text))
+    say(ctx.getString(if (ok) R.string.copied else R.string.copy_too_long))
 }
 
 /** Saves a file clip into Download/TailClip and opens it. */
 private suspend fun saveAndOpen(ctx: Context, clip: Clip, say: (String) -> Unit) {
-    val hub = Prefs(ctx).hub() ?: return
-    val uri = withContext(Dispatchers.IO) { runCatching { Incoming.saveToDownloads(ctx, hub, clip) }.getOrNull() }
+    val source = Prefs(ctx).hub() ?: P2P.source(clip)
+    val uri = source?.let { withContext(Dispatchers.IO) { runCatching { Incoming.saveToDownloads(ctx, clip, it) }.getOrNull() } }
     if (uri == null) { say(ctx.getString(R.string.err_offline)); return }
     say(ctx.getString(R.string.saved_to_downloads))
     try {
@@ -508,8 +514,9 @@ private fun clipIcon(clip: Clip): ImageVector = if (clip.isText) Icons.AutoMirro
 private fun Thumb(clip: Clip, size: Int) {
     val ctx = LocalContext.current
     val px = with(androidx.compose.ui.platform.LocalDensity.current) { size.dp.roundToPx() }
-    val bmp by produceState(Thumbs.cached(clip.id), clip.id) {
-        if (value == null && clip.isImage) value = withContext(Dispatchers.IO) { Prefs(ctx).hub()?.let { Thumbs.load(it, clip, px) } }
+    val fetched by P2P.fetched.collectAsStateWithLifecycle()
+    val bmp by produceState(Thumbs.cached(clip.id), clip.id, fetched) {
+        if (value == null && clip.isImage) value = withContext(Dispatchers.IO) { Thumbs.load(ctx, clip, px) }
     }
     Box(
         Modifier.size(size.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainer),
@@ -547,7 +554,8 @@ private fun LatestCard(clip: Clip, say: (String) -> Unit) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest)) {
         Column(Modifier.padding(16.dp)) {
             if (clip.isText) {
-                Text(clip.text.orEmpty(), style = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp, lineHeight = 25.sp), maxLines = 10, overflow = TextOverflow.Ellipsis)
+                // Laying out megabytes of text to show ten lines would freeze the screen.
+                Text(clip.text.orEmpty().take(2_000), style = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp, lineHeight = 25.sp), maxLines = 10, overflow = TextOverflow.Ellipsis)
             } else Row(verticalAlignment = Alignment.CenterVertically) {
                 Thumb(clip, if (clip.isImage) 72 else 52)
                 Spacer(Modifier.width(14.dp))
@@ -558,7 +566,7 @@ private fun LatestCard(clip: Clip, say: (String) -> Unit) {
                 Box(Modifier.weight(1f)) { MetaLine(clip) }
                 Spacer(Modifier.width(12.dp))
                 if (clip.isText) {
-                    Button(onClick = { copyText(ctx, clip.text.orEmpty()); say(ctx.getString(R.string.copied)) }) {
+                    Button(onClick = { copyText(ctx, clip.text.orEmpty(), say) }) {
                         Icon(Icons.Outlined.ContentCopy, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(stringResource(R.string.copy))
                     }
                 } else {
@@ -576,7 +584,7 @@ private fun ClipRow(clip: Clip, say: (String) -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val act: () -> Unit = {
-        if (clip.isText) { copyText(ctx, clip.text.orEmpty()); say(ctx.getString(R.string.copied)) }
+        if (clip.isText) copyText(ctx, clip.text.orEmpty(), say)
         else scope.launch { saveAndOpen(ctx, clip, say) }
     }
     Row(
@@ -587,7 +595,7 @@ private fun ClipRow(clip: Clip, say: (String) -> Unit) {
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
-                if (clip.isText) clip.text.orEmpty().trim().replace('\n', ' ') else clip.filename ?: clip.kind,
+                if (clip.isText) clip.text.orEmpty().take(500).trim().replace('\n', ' ') else clip.filename ?: clip.kind,
                 style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
             MetaLine(clip)
@@ -689,11 +697,13 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
                     }
                 }
             }
-            Group(stringResource(R.string.set_p2p)) { P2PSettings() }
+            Group(stringResource(R.string.set_p2p)) { P2PSettings(onUnpaired) }
             Group(stringResource(R.string.set_hub)) {
                 if (prefs.hubPaired) {
                     ActionRow(prefs.hubUrl.orEmpty().removePrefix("http://"), stringResource(R.string.set_hub_help), stringResource(R.string.set_unpair)) {
-                        SyncService.stop(ctx); prefs.unpair(); onUnpaired()
+                        SyncService.stop(ctx)
+                        prefs.unpairHub()
+                        if (prefs.paired) { SyncService.start(ctx); tick++ } else onUnpaired()
                     }
                 } else {
                     HubPairRow()
@@ -752,12 +762,13 @@ private fun HubPairRow() {
     }
 }
 
-/** Peer-to-peer preview: join a group with `tailclipd invite-qr`, see who's reachable. */
+/** The phone's group: join it with the code from Add a Device on a computer, see who's reachable. */
 @Composable
-private fun P2PSettings() {
+private fun P2PSettings(onUnpaired: () -> Unit) {
     val ctx = LocalContext.current
     val prefs = remember { Prefs(ctx) }
     var joined by remember { mutableStateOf(prefs.p2pKey != null) }
+    var leaving by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf<String?>(null) }
     val node = P2P.node
     val peers by (node?.peers ?: kotlinx.coroutines.flow.MutableStateFlow(emptyMap())).collectAsStateWithLifecycle()
@@ -765,7 +776,7 @@ private fun P2PSettings() {
         ActionRow(stringResource(R.string.p2p_title), note ?: stringResource(R.string.p2p_help), stringResource(R.string.p2p_join)) {
             val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
             GmsBarcodeScanning.getClient(ctx, options).startScan().addOnSuccessListener { code ->
-                val invite = code.rawValue?.let { P2PNode.parseInvite(it) }
+                val invite = code.rawValue?.let { PeerNode.parseInvite(it) }
                 if (invite == null) { note = ctx.getString(R.string.p2p_bad_invite); return@addOnSuccessListener }
                 prefs.p2pKey = invite.first
                 prefs.p2pSeed = invite.second
@@ -778,12 +789,25 @@ private fun P2PSettings() {
         ActionRow(
             stringResource(R.string.p2p_title),
             pluralStringResource(R.plurals.p2p_peers, online, online, peers.size) +
-                if (P2PNode.tailscaleIp() == null) " " + stringResource(R.string.p2p_no_tailscale) else "",
+                if (P2P.tailscaleIp() == null) " " + stringResource(R.string.p2p_no_tailscale) else "",
             stringResource(R.string.p2p_leave),
-        ) {
-            P2P.stop(); prefs.leaveP2P(); joined = false
-        }
+        ) { leaving = true }
     }
+    if (leaving) AlertDialog(
+        onDismissRequest = { leaving = false },
+        title = { Text(stringResource(R.string.p2p_leave_title)) },
+        text = { Text(stringResource(R.string.p2p_leave_body)) },
+        confirmButton = {
+            TextButton(onClick = {
+                leaving = false
+                P2P.stop()
+                prefs.leaveP2P()
+                joined = false
+                if (!prefs.paired) { SyncService.stop(ctx); onUnpaired() }
+            }) { Text(stringResource(R.string.p2p_leave)) }
+        },
+        dismissButton = { TextButton(onClick = { leaving = false }) { Text(stringResource(android.R.string.cancel)) } },
+    )
 }
 
 @Composable

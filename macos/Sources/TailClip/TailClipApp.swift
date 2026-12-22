@@ -44,4 +44,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             AppModel.shared.launch()
         }
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated { AppModel.shared.node?.stop() }
+    }
 }

@@ -36,8 +36,11 @@ final class AppModel {
     private(set) var node: Node?
     private var hub: HubBridge?
     private let watcher = PasteboardWatcher()
+    private var updateTimer: Timer?
     /// SHA-256 of the last clip put on (or taken from) this Mac's clipboard, so nothing echoes.
     private var lastSha = ""
+    /// The copy being shared. The next one waits for it, so they go out in order.
+    private var sharing: Task<Void, Never>?
 
     private init() {
         phase = Storage.loadKey() == nil ? .welcome : .running
@@ -59,7 +62,19 @@ final class AppModel {
         // `open --env TAILCLIP_PAIR_HUB=<link>`: pairs with a 0.x hub (moving from the old agent).
         if let link = ProcessInfo.processInfo.environment["TAILCLIP_PAIR_HUB"], node != nil, hub == nil { _ = pairHub(link) }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.node?.askEveryone() }
+        }
+        // The panel or a window opened: show who is there now, not at the last look.
+        NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.opened() }
+        }
         checkForUpdate(force: false)
+        // TailClip runs for weeks; look again when the last look was 6 hours ago.
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkForUpdate(force: false) }
+        }
+        updateTimer?.tolerance = 600
     }
 
     /// Sample state for `--snapshot`: what the panel looks like with everything working.
@@ -132,11 +147,18 @@ final class AppModel {
 
     private func refresh() {
         guard let node else { return }
-        peers = node.peers
-        newest = node.newest
-        listening = node.listening
+        // Setting a value redraws what shows it, even if it's the same.
+        func set<T: Equatable>(_ path: ReferenceWritableKeyPath<AppModel, T>, _ v: T) { if self[keyPath: path] != v { self[keyPath: path] = v } }
+        set(\.peers, node.peers)
+        let clip = node.newest
+        if clip?.id != newest?.id { newest = clip }
+        set(\.listening, node.listening)
+        set(\.access, watcher.access)
+    }
+
+    private func opened() {
         access = watcher.access
-        tailscaleInstalled = Tailnet.cli != nil
+        node?.lookNow()
     }
 
     // MARK: hub (until every device runs a 1.0 app)
@@ -172,37 +194,53 @@ final class AppModel {
 
     private func copiedHere(_ c: PasteboardWatcher.Copied) {
         access = watcher.access
-        guard let node, !paused else { return }
+        guard node != nil, !paused else { return }
+        let before = sharing
+        sharing = Task {
+            await before?.value
+            await share(c)
+        }
+    }
+
+    /// Runs slow work (reading, hashing, converting) off the main thread, which draws the panel.
+    private func aside<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T { await Task.detached(operation: work).value }
+
+    private func share(_ c: PasteboardWatcher.Copied) async {
         switch c {
         case .text(let s):
-            let sha = Data(s.utf8).sha256Hex
-            guard sha != lastSha else { return }
-            lastSha = sha
-            node.share(kind: "text", text: s)
+            guard s.utf8.count <= maxText else { return }
+            let contents = await aside { Node.Contents(s) }
+            guard let node, contents.sha != lastSha else { return }
+            lastSha = contents.sha
+            node.share(kind: "text", text: s, contents: contents)
             if let hub { Task { await hub.sendText(s) } }
-        case .image(let png):
+        case .image(let data, let isPNG):
             guard syncFiles else { return }
-            let sha = png.sha256Hex
-            guard sha != lastSha else { return }
-            lastSha = sha
-            let url = Storage.blobDir.appendingPathComponent(sha)
-            try? png.write(to: url)
-            let name = Self.screenshotName()
-            node.share(kind: "image", file: url, name: name, mime: "image/png")
-            newestFile = url
-            if let hub { Task { await hub.sendFile(url, name: name, mime: "image/png", kind: "image") } }
+            let made: (URL, Node.Contents)? = await aside {
+                guard let png = isPNG ? data : NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:]) else { return nil }
+                let contents = Node.Contents(png)
+                let url = Storage.blobDir.appendingPathComponent(contents.sha)
+                return (try? png.write(to: url)).map { (url, contents) }
+            }
+            guard let node, let (url, contents) = made, contents.sha != lastSha else { return }
+            send(url, contents, name: Self.screenshotName(), mime: "image/png", kind: "image", node)
         case .files(let urls):
-            guard syncFiles, let url = urls.first(where: { u in (1...150_000_000).contains((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }),
-                  let d = try? Data(contentsOf: url, options: .mappedIfSafe) else { return }
-            let sha = d.sha256Hex
-            guard sha != lastSha else { return }
-            lastSha = sha
+            guard syncFiles else { return }
+            let found: (URL, Node.Contents)? = await aside {
+                let url = urls.first { u in (1...150_000_000).contains((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+                return url.flatMap { u in Node.Contents(u).map { (u, $0) } }
+            }
+            guard let node, let (url, contents) = found, contents.sha != lastSha else { return }
             let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-            let kind = mime.hasPrefix("image/") ? "image" : "file"
-            node.share(kind: kind, file: url, name: url.lastPathComponent, mime: mime)
-            newestFile = url
-            if let hub { Task { await hub.sendFile(url, name: url.lastPathComponent, mime: mime, kind: kind) } }
+            send(url, contents, name: url.lastPathComponent, mime: mime, kind: mime.hasPrefix("image/") ? "image" : "file", node)
         }
+    }
+
+    private func send(_ file: URL, _ contents: Node.Contents, name: String, mime: String, kind: String, _ node: Node) {
+        lastSha = contents.sha
+        newestFile = file
+        node.share(kind: kind, file: file, name: name, mime: mime, contents: contents)
+        if let hub { Task { await hub.sendFile(file, name: name, mime: mime, kind: kind) } }
     }
 
     static func screenshotName() -> String {
@@ -214,8 +252,8 @@ final class AppModel {
     // MARK: everywhere → here
 
     private func received(_ c: Clip) {
-        refresh()
-        guard let node, c.origin != node.me.id, c.sha256 != lastSha, !paused else { return }
+        // Not if it was overtaken by something copied here since.
+        guard let node, c.origin != node.me.id, c.sha256 != lastSha, !paused, node.newest?.id == c.id else { return }
         lastSha = c.sha256
         // Pass it on to hub-only devices too (the hub drops it if it already has it).
         if c.isText, let t = c.text {
@@ -225,19 +263,33 @@ final class AppModel {
         }
         guard syncFiles, c.size <= 150_000_000 else { notify("\(c.name ?? "A file") from \(c.originName)", "Too large to download automatically.") ; return }
         Task {
-            guard let blob = await node.fetchBlob(c) else { return }
-            let (dest, exists) = Storage.uniqueDownload(name: c.name ?? "clip", sha: c.sha256)
-            if !exists { try? FileManager.default.copyItem(at: blob, to: dest) }
-            newestFile = dest
-            if let hub { await hub.sendFile(dest, name: dest.lastPathComponent, mime: c.mime ?? "application/octet-stream", kind: c.kind) }
-            if c.isImage && (c.mime == "image/png" || dest.pathExtension.lowercased() == "png") {
-                watcher.write(image: dest)
-                notify("Image from \(c.originName)", "It’s on your clipboard. Press ⌘V to paste.")
-            } else {
-                watcher.write(file: dest)
-                notify("\(dest.lastPathComponent) from \(c.originName)", "Saved to Downloads/TailClip. Press ⌘V in Finder to paste it.")
+            // The device that has it may have gone to sleep right after the copy.
+            guard let blob = await node.fetchBlob(c, retryingAfter: [5, 15, 60, 300, 900]) else { return }
+            let dest = await aside {
+                let (dest, exists) = Storage.uniqueDownload(name: c.name ?? "clip", sha: c.sha256)
+                if !exists { try? FileManager.default.copyItem(at: blob, to: dest) }
+                return dest
             }
+            if await put(dest, sha: c.sha256, asPicture: c.isPNG) {
+                if c.isPNG {
+                    notify("Image from \(c.originName)", "It’s on your clipboard. Press ⌘V to paste.")
+                } else {
+                    notify("\(dest.lastPathComponent) from \(c.originName)", "Saved to Downloads/TailClip. Press ⌘V in Finder to paste it.")
+                }
+            }
+            // Last: a hub that is slow or off mustn't hold up the paste.
+            if let hub { await hub.sendFile(dest, name: dest.lastPathComponent, mime: c.mime ?? "application/octet-stream", kind: c.kind) }
         }
+    }
+
+    /// Puts a file from another device on the clipboard, unless something newer was copied
+    /// while it was on its way. Returns whether it did.
+    private func put(_ file: URL, sha: String, asPicture: Bool) async -> Bool {
+        let png = asPicture ? await aside { try? Data(contentsOf: file) } : nil
+        guard lastSha == sha else { return false }
+        newestFile = file
+        if let png { watcher.write(png: png) } else { watcher.write(file: file) }
+        return true
     }
 
     private func receivedFromHub(_ item: HubBridge.Item) {
@@ -249,19 +301,22 @@ final class AppModel {
         // Carry it into the peer group too, so phones and new apps get what hub-only devices copy.
         if item.kind == "text", let t = item.text {
             watcher.write(text: t)
-            if !fromPeer { node.share(kind: "text", text: t) }
+            if !fromPeer { Task.detached { node.share(kind: "text", text: t) } }
             return
         }
         guard syncFiles else { return }
         Task {
             guard let hub, let tmp = await hub.download(item) else { return }
             let name = item.filename ?? "clip"
-            let (dest, exists) = Storage.uniqueDownload(name: name, sha: item.sha256)
-            if !exists { try? FileManager.default.moveItem(at: tmp, to: dest) }
-            newestFile = dest
-            if item.kind == "image", item.mime == "image/png" { watcher.write(image: dest) } else { watcher.write(file: dest) }
-            if !fromPeer { node.share(kind: item.kind, file: dest, name: name, mime: item.mime ?? "application/octet-stream") }
-            notify("\(item.kind == "image" ? "Image" : name) from \(item.device)", item.kind == "image" ? "It’s on your clipboard." : "Saved to Downloads/TailClip.")
+            let dest = await aside {
+                let (dest, exists) = Storage.uniqueDownload(name: name, sha: item.sha256)
+                if !exists { try? FileManager.default.moveItem(at: tmp, to: dest) }
+                return dest
+            }
+            if await put(dest, sha: item.sha256, asPicture: item.kind == "image" && item.mime == "image/png") {
+                notify("\(item.kind == "image" ? "Image" : name) from \(item.device)", item.kind == "image" ? "It’s on your clipboard." : "Saved to Downloads/TailClip.")
+            }
+            if !fromPeer { await aside { _ = node.share(kind: item.kind, file: dest, name: name, mime: item.mime ?? "application/octet-stream") } }
         }
     }
 
@@ -271,7 +326,7 @@ final class AppModel {
         guard let c = newest else { return }
         lastSha = c.sha256
         if c.isText, let t = c.text { watcher.write(text: t) }
-        else if let f = newestFile { c.isImage ? watcher.write(image: f) : watcher.write(file: f) }
+        else if let f = newestFile { Task { await put(f, sha: c.sha256, asPicture: c.isPNG) } }
     }
 
     func revealNewest() {

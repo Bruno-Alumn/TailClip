@@ -41,12 +41,13 @@ matters more than most small projects'.
 
 ## The Android app
 
-- The app talks to the hub over plain HTTP, like every other client, so it
-  allows cleartext traffic. Use it only with Tailscale on: the WireGuard tunnel
-  is what encrypts that traffic.
-- It keeps the hub's address and token in app-private storage, excluded from
-  cloud backups and device-to-device transfers, and never logs them. It pairs
-  only from a link you scan or paste in the app; no other app can pair it.
+- The app talks to your other devices, and to a hub if you paired one, over
+  plain HTTP like every other client, so it allows cleartext traffic. Use it only
+  with Tailscale on: the WireGuard tunnel is what encrypts that traffic.
+- It keeps the group key, and a hub's address and token, in app-private storage,
+  excluded from cloud backups and device-to-device transfers, and never logs
+  them. It pairs only from a code or link you scan or paste in the app; no other
+  app can pair it.
 - It skips clipboard contents Android marks as sensitive when sending. Received
   files go to `Download/TailClip`, where other apps with storage access can see
   them, like any download.
@@ -77,9 +78,10 @@ matters more than most small projects'.
 
 ## Known limits
 
-- Clipboard history (the last 30 items, files included) is stored unencrypted on
-  the hub in `~/.local/share/tailclip`. Password managers that don't mark what
-  they copy as private aren't detected, so those passwords are stored too.
+- Each app stores the newest clip and recent images and files unencrypted in its
+  own data folder, readable only by your user. A hub stores the last 30 items,
+  files included, in `~/.local/share/tailclip`. Password managers that don't mark
+  what they copy as private aren't detected, so those passwords are stored too.
 - Device names are chosen by each device and shown to the others; the agents
   treat them as text only.
 

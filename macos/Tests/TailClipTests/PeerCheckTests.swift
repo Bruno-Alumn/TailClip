@@ -1,0 +1,68 @@
+import XCTest
+@testable import TailClip
+
+/// The Mac's engine against a running `tailclipd` (the Rust engine). scripts/protocol-check.sh
+/// starts the daemon and sets the environment; without it, this is skipped.
+final class PeerCheckTests: XCTestCase {
+    func testAgainstTheRustEngine() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let daemon = env["TAILCLIP_CHECK_PEER"], let key = env["TAILCLIP_CHECK_KEY"].flatMap(GroupKey.init(base64url:)) else {
+            throw XCTSkip("run scripts/protocol-check.sh")
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tailclip-check-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let node = Node(key: key, name: "Swift", dir: dir)
+        await node.startLocal()
+        let port = node.server.port!
+
+        func ask(_ path: String, _ body: [String: String]? = nil) async throws -> (Int, Data) {
+            var r = URLRequest(url: URL(string: "http://\(daemon)\(path)")!)
+            r.setValue(key.requestToken, forHTTPHeaderField: "X-TailClip-Key")
+            if let body {
+                r.httpMethod = "POST"
+                r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                r.httpBody = try JSONEncoder().encode(body)
+            }
+            let (d, resp) = try await URLSession.shared.data(for: r)
+            return ((resp as! HTTPURLResponse).statusCode, d)
+        }
+        func until(_ what: String, _ done: () async throws -> Bool) async throws {
+            for _ in 0..<200 {
+                if try await done() { return }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTFail("never happened: \(what)")
+        }
+
+        let answered = await node.greet(daemon)
+        XCTAssertTrue(answered)
+
+        // Mac → Rust: text, then a file it fetches by itself.
+        node.share(kind: "text", text: "from Swift, ünïcode ✓")
+        try await until("the daemon has the text") {
+            try JSONDecoder().decode(Clip?.self, from: await ask("/v1/newest").1)?.text == "from Swift, ünïcode ✓"
+        }
+        let data = Data((0..<2_000_000).map { UInt8($0 % 253) })
+        let file = dir.appendingPathComponent("from swift.bin")
+        try data.write(to: file)
+        let sent = try XCTUnwrap(node.share(kind: "file", file: file, name: "from swift.bin", mime: "application/octet-stream"))
+        try await until("the daemon has the file") { try await ask("/v1/blob/\(sent.sha256)").1 == data }
+
+        // Rust → Mac.
+        _ = try await ask("/local/send", ["text": "from Rust, ünïcode ✓"])
+        try await until("the Mac has the text") { node.newest?.text == "from Rust, ünïcode ✓" }
+        let theirs = dir.appendingPathComponent("from rust.png")
+        try data.dropFirst().write(to: theirs)
+        _ = try await ask("/local/send", ["path": theirs.path])
+        try await until("the Mac has the image clip") { node.newest?.kind == "image" && node.newest?.name == "from rust.png" }
+        let got = await node.fetchBlob(try XCTUnwrap(node.newest))
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(got)), Data(data.dropFirst()))
+
+        // What the Mac missed while asleep comes to it, without the Mac asking.
+        node.server.stop()
+        _ = try await ask("/local/send", ["text": "while the Mac slept"])
+        XCTAssertNotEqual(node.newest?.text, "while the Mac slept")
+        await node.startLocal(port: port)
+        try await until("the missed clip") { node.newest?.text == "while the Mac slept" }
+    }
+}

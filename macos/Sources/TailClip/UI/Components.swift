@@ -1,5 +1,6 @@
 import AppKit
 import CoreImage.CIFilterBuiltins
+import ImageIO
 import SwiftUI
 
 /// The menu bar glyph: a template image, so macOS tints it for light, dark and tinted menu bars.
@@ -84,5 +85,39 @@ struct Notice: View {
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(tint.opacity(0.08)))
+    }
+}
+
+/// A small picture of an image file. Decoding a large screenshot takes a moment, so that
+/// happens off the main thread, and once per file.
+struct Thumbnail: View {
+    var file: URL
+    @State private var image: NSImage?
+    @MainActor private static var last: (file: URL, image: NSImage)?
+
+    var body: some View {
+        Color.primary.opacity(0.06)
+            .overlay {
+                if let image = image ?? (Self.last?.file == file ? Self.last?.image : nil) {
+                    Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
+                }
+            }
+            .task(id: file) {
+                guard Self.last?.file != file else { image = Self.last?.image; return }
+                image = nil
+                let small = await Task.detached { [file] in Self.make(file) }.value
+                guard !Task.isCancelled, let small else { return }
+                image = NSImage(cgImage: small, size: .zero)
+                Self.last = (file, image!)
+            }
+    }
+
+    nonisolated static func make(_ file: URL) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
+        // 44 points on a Retina display, with room for wide images that are cropped to fill it.
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 264,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 }

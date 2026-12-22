@@ -54,10 +54,15 @@ fun parsePeers(a: JSONArray?): List<Peer> =
         Peer(p.optString("device"), p.optString("platform"), p.optStringOrNull("version"))
     }
 
+/** Where the bytes of an image or file come from: the hub, or another device. */
+fun interface ClipSource {
+    fun read(clip: Clip): InputStream
+}
+
 class HubError(val status: Int, message: String) : IOException(message)
 
 /** Talks to a TailClip hub over its HTTP API. Every call blocks; use it off the main thread. */
-class Hub(baseUrl: String, private val token: String, private val device: String) {
+class Hub(baseUrl: String, private val token: String, private val device: String) : ClipSource {
     val base = baseUrl.trimEnd('/')
 
     fun open(path: String, method: String = "GET", readTimeoutMs: Int = 30_000): HttpURLConnection {
@@ -112,10 +117,8 @@ class Hub(baseUrl: String, private val token: String, private val device: String
         return Clip.from(json(c).getJSONObject("item"))
     }
 
-    fun download(clip: Clip, out: OutputStream, progress: (Long) -> Unit = {}) {
-        val c = check(open("/api/files/" + Uri.encode(clip.id), readTimeoutMs = 120_000))
-        c.inputStream.use { copy(it, out, progress) }
-    }
+    override fun read(clip: Clip): InputStream =
+        check(open("/api/files/" + Uri.encode(clip.id), readTimeoutMs = 120_000)).inputStream
 
     fun fileBytes(clip: Clip, inline: Boolean = true): ByteArray {
         val c = check(open("/api/files/" + Uri.encode(clip.id) + if (inline) "?inline=1" else ""))

@@ -3,7 +3,8 @@
 Every TailClip app (Mac, Windows, Linux, Android) speaks this. There are three
 implementations: Rust in `core/` (Windows, Linux, the `tailclipd` test daemon),
 Swift in `macos/`, and Kotlin in `android/`. `scripts/protocol-check.sh` runs
-them against each other; change this file first, then all three.
+the Swift and Kotlin ones against the Rust one; change this file first, then
+all three.
 
 ## Transport
 
@@ -19,6 +20,13 @@ them against each other; change this file first, then all three.
     connection came from instead of the one claimed.
 - Requests and replies are JSON (`Content-Type: application/json`) except
   `/v1/blob`.
+- **Sizes:** a device sends text of at most 8,000,000 bytes (UTF-8), and accepts
+  request bodies up to 16 MiB, enough for that text with every byte escaped. It
+  answers 413 above that. It checks the key before it reads a body.
+- **Connections:** one request each; the answer carries `Connection: close`. A
+  kept connection can die while a device sleeps, and the next clip would go into
+  it. Send small answers in one piece with `TCP_NODELAY` on, or their end waits
+  a round trip for their start to be confirmed.
 
 ## Types
 
@@ -69,15 +77,40 @@ A device keeps exactly one clip, the newest.
     devices of the same Tailscale user.
   - Everyone merges the `peers` list of every `Hello` (gossip).
   - Android can't read Tailscale's status and relies on gossip and its invite.
+  - A round looks for peers that are away. A device that comes back says hello
+    itself, so rounds only find what that missed: every 30 to 60 s while a peer
+    went offline within the last hour (or none is known yet), otherwise every 5
+    minutes.
+  - A known peer that is offline is tried in every round. Addresses where nothing
+    answered as TailClip are left alone for 5 minutes.
+  - A peer with this device's own address is an earlier identity of this device:
+    drop it, and don't take it back from gossip.
 - **Sending:** after a local copy, `POST /v1/clip` to every known peer in
-  parallel, with 3 s timeouts.
-- **Catching up:** `GET /v1/hello` to known peers on start, when the network
-  or the Tailscale address changes, and (phones) when the screen turns on.
+  parallel, with 3 s to connect.
+- **Offline:** a peer is offline when it doesn't answer, or answers 401. One
+  that answers but turns a clip down is still online.
+- **Catching up:** `GET /v1/hello` to every known peer on start, after sleep,
+  when the network or the Tailscale address changes, when the user opens the
+  app (computers), and when the screen turns on (phones).
+- **Handing over:** the caller of `/v1/hello` compares the answer's `newest`
+  with its own.
+  - The peer's is newer: take it.
+  - The peer's is older: it missed something, so `POST` it our newest clip.
+  - The peer's is `null`: it has only just joined. Send nothing; it would paste
+    an old clip. It takes its first clip from its own hello, without pasting.
 - **Images and files:** the clip announces them; receivers fetch
-  `/v1/blob/<sha256>` from the origin, or from any peer that has it.
+  `/v1/blob/<sha256>` from the origin first, then from other online peers, then
+  from the rest.
+  - If nobody has it yet, try again after 5 s, 15 s, 1, 5 and 15 minutes, as
+    long as the clip is still the newest.
+  - Keep the bytes only if their SHA-256 matches. Ask for and serve only names
+    that are 64 lowercase hex digits.
   - Automatic downloads stop at 150 MB, and phones on mobile data at 25 MB.
   - A device serves only blobs it holds: its newest clip's, and the ones it
-    sent or received recently.
+    sent or received recently (20 on computers, 5 on phones), also after a
+    restart.
+  - `name` comes from another device: save under its last path component only,
+    without characters the system refuses.
 - **Private content:** clips marked secret by password managers are never
   sent:
   - macOS: `org.nspasteboard.ConcealedType` and related types;
