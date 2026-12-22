@@ -137,28 +137,45 @@ enum Tailnet {
     }
 
     /// The Tailscale CLI, wherever it's installed. A Finder-launched app has a minimal PATH.
-    static let cli: String? = {
+    /// Looked for each time: Tailscale can be installed while TailClip is running.
+    static var cli: String? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let candidates = [
+        return firstTool(in: [
             "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
             "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale", "\(home)/.local/bin/tailscale", "/usr/bin/tailscale",
-        ]
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
-    }()
+        ])
+    }
+
+    static func firstTool(in candidates: [String]) -> String? {
+        candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
 
     static func status() -> Status? {
-        guard let cli else { return nil }
+        guard let cli, let data = run(cli, ["status", "--json"]) else { return nil }
+        return parse(data)
+    }
+
+    /// Runs a tool and returns what it printed, or nil if it failed or didn't finish in time.
+    /// One that hangs would hold on to one of the few threads all syncing shares, every round.
+    static func run(_ tool: String, _ arguments: [String], timeout: TimeInterval = 10) -> Data? {
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: cli)
-        p.arguments = ["status", "--json"]
+        p.executableURL = URL(fileURLWithPath: tool)
+        p.arguments = arguments
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
         do { try p.run() } catch { return nil }
+        let late = DispatchWorkItem { if p.isRunning { p.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: late)
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        guard p.terminationStatus == 0,
-              let v = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        late.cancel()
+        return p.terminationStatus == 0 ? data : nil
+    }
+
+    /// Reads the answer of `tailscale status --json`.
+    static func parse(_ data: Data) -> Status? {
+        guard let v = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let me = v["Self"] as? [String: Any] else { return nil }
         func v4(_ n: [String: Any]) -> String? { (n["TailscaleIPs"] as? [String])?.first { $0.contains(".") } }
         let user = me["UserID"] as? Int
@@ -168,6 +185,45 @@ enum Tailnet {
             online.append((ip, peer["HostName"] as? String ?? ""))
         }
         return Status(selfIP: v4(me), selfName: me["HostName"] as? String, online: online)
+    }
+
+    /// Whether a call to `addr` stays inside Tailscale, given the address the system would send
+    /// it from. With Tailscale off, or to a device that has left the tailnet, a call to a
+    /// Tailscale address goes out over whatever network there is: whoever answers there would
+    /// get the clip, and could answer with one. Not knowing counts as yes.
+    static func staysInside(_ addr: String, sentFrom: (String) -> String? = sentFrom) -> Bool {
+        let to = String(addr.prefix { $0 != ":" })
+        guard inRange(to), let from = sentFrom(to) else { return true }
+        return inRange(from)
+    }
+
+    /// Tailscale's addresses, 100.64.0.0/10.
+    private static func inRange(_ ip: String) -> Bool {
+        let b = ip.split(separator: ".", omittingEmptySubsequences: false).map { UInt8($0) }
+        guard b.count == 4, let first = b[0], let second = b[1], b[2] != nil, b[3] != nil else { return false }
+        return first == 100 && second & 0xC0 == 64
+    }
+
+    /// The address this Mac would send from to reach an IPv4 address. Asking sends nothing.
+    static func sentFrom(_ ip: String) -> String? {
+        var to = sockaddr_in()
+        to.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        to.sin_family = sa_family_t(AF_INET)
+        to.sin_port = in_port_t(9).bigEndian
+        guard inet_pton(AF_INET, ip, &to.sin_addr) == 1 else { return nil }
+        let s = socket(AF_INET, SOCK_DGRAM, 0)
+        guard s >= 0 else { return nil }
+        defer { close(s) }
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        var from = sockaddr_in()
+        let found = withUnsafePointer(to: &to) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(s, $0, size) }
+        } == 0 && withUnsafeMutablePointer(to: &from) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(s, $0, &size) }
+        } == 0
+        guard found, from.sin_addr.s_addr != 0 else { return nil }
+        let b = withUnsafeBytes(of: from.sin_addr.s_addr) { Array($0) }
+        return "\(b[0]).\(b[1]).\(b[2]).\(b[3])"
     }
 
     /// This Mac's Tailscale IPv4, read from the network interfaces (cheap, no CLI).

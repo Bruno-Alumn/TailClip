@@ -68,7 +68,32 @@ def detect_tailscale_ip() -> str:
 def safe_filename(name: str) -> str:
     name = Path(name or "file.bin").name
     cleaned = "".join(c if c.isalnum() or c in "._- ()+" else "_" for c in name).strip(" .")
-    return cleaned[:180] or "file.bin"
+    return shorten_name(cleaned) or "file.bin"
+
+
+# Longest file name the hub keeps, in bytes. File systems allow 255 bytes per name, the
+# hub stores files with an id in front, and a receiver may add " (2)".
+MAX_NAME_BYTES = 180
+
+
+def shorten_name(name: str) -> str:
+    """Cuts a long name to MAX_NAME_BYTES and keeps its extension. Counted in bytes, not
+    letters: a name in Chinese or Russian takes two or three bytes per letter."""
+    if len(name.encode("utf-8")) <= MAX_NAME_BYTES:
+        return name
+    dot = name.rfind(".")
+    ext = name[dot:] if dot > 0 and len(name[dot:].encode("utf-8")) <= 16 else ""
+    stem = name[:len(name) - len(ext)].encode("utf-8")[:MAX_NAME_BYTES - len(ext.encode("utf-8"))]
+    return stem.decode("utf-8", "ignore").rstrip(" .") + ext
+
+
+def content_disposition(disp: str, fname: str) -> str:
+    """Header values have to be ASCII, so a name with other letters goes in twice: an
+    ASCII stand-in, and the real name percent-encoded (RFC 6266), which browsers prefer."""
+    if fname.isascii():
+        return f'{disp}; filename="{fname}"'
+    stand_in = "".join(c if c.isascii() else "_" for c in fname)
+    return f"{disp}; filename=\"{stand_in}\"; filename*=UTF-8''{quote(fname, safe='')}"
 
 
 class HubState:
@@ -76,6 +101,8 @@ class HubState:
         self.token = token
         self.lock = threading.RLock()
         self.items: list[dict] = []
+        # Files being written that no item points at yet; pruning leaves them alone.
+        self.pending: set[str] = set()
         self.subscribers: dict[str, tuple[queue.Queue, dict]] = {}
         FILES_DIR.mkdir(parents=True, exist_ok=True)
         self._load()
@@ -104,15 +131,29 @@ class HubState:
     def _prune_files(self):
         keep = {it["file_id"] for it in self.items if it.get("file_id")}
         for p in FILES_DIR.iterdir():
-            if p.is_file() and p.name not in keep:
+            if p.is_file() and p.name not in keep and p.name not in self.pending:
                 try:
                     p.unlink()
                 except OSError:
                     pass
 
+    def begin_file(self, file_id: str):
+        """Marks an upload that is still arriving, so a clip added meanwhile doesn't
+        prune its half-written file."""
+        with self.lock:
+            self.pending.add(file_id)
+
+    def abandon_file(self, file_id: str):
+        """Removes what an upload wrote, unless add_item has taken the file over."""
+        with self.lock:
+            if file_id in self.pending:
+                self.pending.discard(file_id)
+                (FILES_DIR / file_id).unlink(missing_ok=True)
+
     def add_item(self, item: dict) -> tuple[dict, bool]:
         """Add item unless identical to the current top item. Returns (item, is_new)."""
         with self.lock:
+            self.pending.discard(item.get("file_id"))
             if self.items and self.items[0].get("sha256") == item.get("sha256") and self.items[0].get("kind") == item.get("kind"):
                 # Duplicate of current clipboard head -> avoid echo loop
                 if item.get("file_id") and item["file_id"] != self.items[0].get("file_id"):
@@ -363,7 +404,7 @@ class TailClipHandler(BaseHTTPRequestHandler):
             # the hub's origin: only raster images go inline, and everything is sandboxed.
             inline_ok = mime in ("image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp")
             disp = "inline" if inline_ok and qs.get("inline") == ["1"] else "attachment"
-            self.send_header("Content-Disposition", f'{disp}; filename="{fname}"')
+            self.send_header("Content-Disposition", content_disposition(disp, fname))
             self.send_header("Cache-Control", "private, max-age=3600")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
@@ -442,7 +483,10 @@ class TailClipHandler(BaseHTTPRequestHandler):
             now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
             item_id = uuid.uuid4().hex[:12]
 
-            if ctype == "application/json":
+            raw_fname = unquote(self.headers.get("X-TailClip-Filename") or (qs.get("filename") or [""])[0])
+            # JSON without a file name is a text clip. With one, it is a file that happens
+            # to be JSON (every client names the files it sends) and is stored like any other.
+            if ctype == "application/json" and not raw_fname:
                 raw = self.rfile.read(length)
                 try:
                     payload = json.loads(raw.decode("utf-8"))
@@ -469,7 +513,6 @@ class TailClipHandler(BaseHTTPRequestHandler):
                 return self._send_json(200, {"ok": True, "duplicate": not is_new, "item": saved})
 
             # Binary upload: image or arbitrary file (streamed directly to disk)
-            raw_fname = unquote(self.headers.get("X-TailClip-Filename") or (qs.get("filename") or [""])[0])
             kind = (self.headers.get("X-TailClip-Kind") or (qs.get("kind") or [""])[0]).lower()
             if not raw_fname:
                 ext = mimetypes.guess_extension(ctype) or ".bin"
@@ -484,34 +527,43 @@ class TailClipHandler(BaseHTTPRequestHandler):
             dest = FILES_DIR / file_id
             h = hashlib.sha256()
             remaining = length
+            # Until the item is added, other clips must not prune this file, and an
+            # upload that fails or is cut off leaves nothing behind.
+            STATE.begin_file(file_id)
             try:
-                with dest.open("wb") as out:
-                    while remaining > 0:
-                        chunk = self.rfile.read(min(remaining, 256 * 1024))
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                        h.update(chunk)
-                        remaining -= len(chunk)
-            except Exception as exc:
-                dest.unlink(missing_ok=True)
-                return self._send_json(500, {"error": str(exc)})
+                try:
+                    with dest.open("wb") as out:
+                        while remaining > 0:
+                            chunk = self.rfile.read(min(remaining, 256 * 1024))
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            h.update(chunk)
+                            remaining -= len(chunk)
+                except Exception as exc:
+                    return self._send_json(500, {"error": str(exc)})
+                if remaining > 0:
+                    # The sender went away part-way: half a file is not a clip.
+                    self.close_connection = True
+                    return
 
-            actual_size = dest.stat().st_size
-            mime = ctype if ctype != "application/octet-stream" else (mimetypes.guess_type(fname)[0] or "application/octet-stream")
-            item = {
-                "id": item_id,
-                "kind": kind,
-                "filename": fname,
-                "file_id": file_id,
-                "mime": mime,
-                "size": actual_size,
-                "sha256": h.hexdigest(),
-                "device": origin,
-                "platform": platform,
-                "created_at": now_iso,
-            }
-            saved, is_new = STATE.add_item(item)
+                actual_size = dest.stat().st_size
+                mime = ctype if ctype != "application/octet-stream" else (mimetypes.guess_type(fname)[0] or "application/octet-stream")
+                item = {
+                    "id": item_id,
+                    "kind": kind,
+                    "filename": fname,
+                    "file_id": file_id,
+                    "mime": mime,
+                    "size": actual_size,
+                    "sha256": h.hexdigest(),
+                    "device": origin,
+                    "platform": platform,
+                    "created_at": now_iso,
+                }
+                saved, is_new = STATE.add_item(item)
+            finally:
+                STATE.abandon_file(file_id)
             return self._send_json(200, {"ok": True, "duplicate": not is_new, "item": saved})
 
         return self._send_json(404, {"error": "Not found"})

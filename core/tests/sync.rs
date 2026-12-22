@@ -362,3 +362,150 @@ fn old_files_are_cleared_out() {
     assert!(!left("stuck.part") && left("running.part"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Sends raw bytes to a device and returns the status it answers with, or None if it
+/// hangs up without one.
+async fn answer_to(addr: SocketAddr, request: &[u8]) -> Option<u16> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    // It may answer and hang up before all of a long request is out.
+    let _ = s.write_all(request).await;
+    let mut reply = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(30), s.read_to_end(&mut reply)).await.expect("an answer or the end, not silence");
+    std::str::from_utf8(reply.get(9..12)?).ok()?.parse().ok()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nonsense_from_the_network_is_turned_away_and_harms_nothing() {
+    // A panic in a release build closes the app, so none may happen, on whatever thread.
+    static PANICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        PANICKED.store(true, std::sync::atomic::Ordering::SeqCst);
+        usual(info);
+    }));
+
+    let key = GroupKey::generate();
+    let (a, b) = pair(&key).await;
+    let token = format!("X-TailClip-Key: {}", a.node.token);
+    let request = |first: &str, headers: &[&str], body: &[u8]| {
+        let mut r = format!("{first} HTTP/1.1\r\nHost: a\r\n").into_bytes();
+        for h in headers {
+            r.extend_from_slice(format!("{h}\r\n").as_bytes());
+        }
+        if !body.is_empty() {
+            r.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        }
+        r.extend_from_slice(b"\r\n");
+        r.extend_from_slice(body);
+        r
+    };
+    let json = "Content-Type: application/json";
+    let clip = serde_json::to_vec(&a.node.newest().unwrap()).unwrap();
+
+    // Without the group's key nothing is answered, whatever else is right.
+    for headers in [&[][..], &["X-TailClip-Key:"], &["X-TailClip-Key: 0000000000000000000000000000000000000000000000000000000000000000"], &["X-TailClip-Key: \u{e9}"]] {
+        assert_eq!(answer_to(a.addr, &request("GET /v1/hello", headers, b"")).await, Some(401), "{headers:?}");
+        assert_eq!(answer_to(a.addr, &request("GET /v1/blob/abc", headers, b"")).await, Some(401), "{headers:?}");
+        assert_eq!(answer_to(a.addr, &request("POST /v1/clip", &[headers, &[json]].concat(), &clip)).await, Some(401), "{headers:?}");
+    }
+
+    // Not HTTP, or more of it than anyone needs.
+    let many: Vec<String> = (0..300).map(|i| format!("X-{i}: {i}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).chain([token.as_str()]).collect();
+    let huge = format!("X-Long: {}", "x".repeat(1 << 20));
+    for raw in [
+        b"\0\x01\x02\xff\r\n\r\n".to_vec(),
+        b"hello\r\n\r\n".to_vec(),
+        format!("GET /v1/hello HTTP/9.9\r\n{token}\r\n\r\n").into_bytes(),
+        request(&format!("GET /v1/blob/{}", "a".repeat(200_000)), &[&token], b""),
+        request("GET /v1/hello", &many, b""),
+        request("GET /v1/hello", &[&huge, &token], b""),
+        request("POST /v1/clip", &[&token, json, "Content-Length: -1"], b""),
+        request("POST /v1/clip", &[&token, json, "Content-Length: 99999999999999999999999999"], b""),
+        request("POST /v1/clip", &[&token, json, "Transfer-Encoding: chunked"], b"zz\r\nnot a chunk\r\n"),
+    ] {
+        let status = answer_to(a.addr, &raw).await;
+        assert!(status.is_none_or(|s| (400..600).contains(&s)), "{status:?} to {:?}", String::from_utf8_lossy(&raw[..raw.len().min(60)]));
+    }
+
+    // The right key, and requests that make no sense.
+    for (first, expected) in [
+        ("GET /nothing", 404),
+        ("GET /v1/blob/", 404),
+        ("GET /v1/blob/not-a-hash", 404),
+        ("GET /v1/blob/..%2f..%2f..%2fetc%2fpasswd", 404),
+        ("GET /v1/blob/0000000000000000000000000000000000000000000000000000000000000000", 404),
+        ("GET /v1/blob/%ff%fe", 400),
+        ("POST /v1/hello", 405),
+        ("GET /v1/clip", 405),
+        ("DELETE /v1/newest", 405),
+    ] {
+        assert_eq!(answer_to(a.addr, &request(first, &[&token], b"")).await, Some(expected), "{first}");
+    }
+
+    // Clips that aren't clips.
+    let deep = "[".repeat(200_000);
+    let bodies: [&[u8]; 17] = [
+        b"{",
+        b"[]",
+        b"null",
+        b"\"text\"",
+        b"{}",
+        br#"{"id":"x","origin":"o","origin_name":"O","kind":"text","text":"no stamp","size":8,"sha256":"","created_at":""}"#,
+        br#"{"id":"x","origin":"o","origin_name":"O","stamp":-1,"kind":"text","text":"t","size":1,"sha256":"","created_at":""}"#,
+        br#"{"id":"x","origin":"o","origin_name":"O","stamp":1e400,"kind":"text","text":"t","size":1,"sha256":"","created_at":""}"#,
+        br#"{"id":"x","origin":"o","origin_name":"O","stamp":1.5,"kind":"text","text":"t","size":1,"sha256":"","created_at":""}"#,
+        br#"{"id":"x","origin":"o","origin_name":"O","stamp":"9999999999999","kind":"text","text":"t","size":1,"sha256":"","created_at":""}"#,
+        br#"{"id":"x","origin":"o","origin_name":"O","stamp":99999999999999999999999999,"kind":"text","text":"t","size":1,"sha256":"","created_at":""}"#,
+        br#"{"id":"x","origin":"o","origin_name":"O","stamp":9999999999999,"kind":"text","text":5,"size":1,"sha256":"","created_at":""}"#,
+        br#"{"id":"x","origin":"o","origin_name":"O","stamp":9999999999999,"kind":"text","text":"t","size":-1,"sha256":"","created_at":""}"#,
+        br#"{"id":["x"],"origin":{},"origin_name":null,"stamp":9999999999999,"kind":7,"size":1,"sha256":"","created_at":""}"#,
+        b"{\"id\":\"\xff\xfe\",\"origin\":\"o\",\"origin_name\":\"O\",\"stamp\":9999999999999,\"kind\":\"text\",\"text\":\"t\",\"size\":1,\"sha256\":\"\",\"created_at\":\"\"}",
+        b"{\"id\":\"\\ud800\",\"origin\":\"o\",\"origin_name\":\"O\",\"stamp\":9999999999999,\"kind\":\"text\",\"text\":\"t\",\"size\":1,\"sha256\":\"\",\"created_at\":\"\"}",
+        deep.as_bytes(),
+    ];
+    for body in bodies {
+        let status = answer_to(a.addr, &request("POST /v1/clip", &[&token, json], body)).await;
+        assert!(status.is_some_and(|s| (400..500).contains(&s)), "{status:?} to {:?}", String::from_utf8_lossy(&body[..body.len().min(80)]));
+    }
+    assert_eq!(answer_to(a.addr, &request("POST /v1/clip", &[&token, json], b"")).await.map(|s| s / 100), Some(4));
+    assert_eq!(answer_to(a.addr, &request("POST /v1/clip", &[&token], &clip)).await, Some(415), "not said to be JSON");
+    // More than a device accepts: said up front, or sent piece by piece without a length.
+    assert_eq!(answer_to(a.addr, &request("POST /v1/clip", &[&token, json, "Content-Length: 17000000"], b"")).await, Some(413));
+    let mut pieces = request("POST /v1/clip", &[&token, json, "Transfer-Encoding: chunked"], b"");
+    for _ in 0..17 {
+        pieces.extend_from_slice(b"100000\r\n");
+        pieces.extend_from_slice(&vec![b' '; 1 << 20]);
+        pieces.extend_from_slice(b"\r\n");
+    }
+    pieces.extend_from_slice(b"0\r\n\r\n");
+    let status = answer_to(a.addr, &pieces).await;
+    assert!(status.is_none_or(|s| s == 413), "{status:?}");
+
+    // Callers that say odd things about themselves are answered, and not remembered.
+    let b64 = |s: &str| {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s)
+    };
+    let mine = a.node.me().id;
+    for peer in [
+        "!!! not base64 !!!".to_string(),
+        b64("not JSON"),
+        b64(r#"{"id":5}"#),
+        b64(r#"{"id":"","name":"Nobody","platform":"linux","addr":"127.0.0.1:1","version":"1"}"#),
+        b64(&format!(r#"{{"id":"{mine}","name":"Me too","platform":"linux","addr":"127.0.0.1:1","version":"1"}}"#)),
+        b64(&format!(r#"{{"id":"c","name":"{}","platform":"linux","addr":"","version":"1"}}"#, "n".repeat(50_000))),
+    ] {
+        let header = format!("X-TailClip-Peer: {peer}");
+        assert_eq!(answer_to(a.addr, &request("GET /v1/hello", &[&token, &header], b"")).await, Some(200), "{:?}", &peer[..peer.len().min(40)]);
+    }
+
+    // After all that: the same peer, the same clip, and the next one arrives as ever.
+    let known: Vec<String> = a.node.state.lock().unwrap().peers.keys().cloned().collect();
+    assert_eq!(known, [b.node.me().id]);
+    assert_eq!(a.text().as_deref(), Some("first"));
+    assert_eq!(b.copy("and still syncing").await, [Ok(true)]);
+    assert_eq!(a.text().as_deref(), Some("and still syncing"));
+    assert!(!PANICKED.load(std::sync::atomic::Ordering::SeqCst), "something panicked");
+}

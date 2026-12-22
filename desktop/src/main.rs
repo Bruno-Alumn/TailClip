@@ -60,7 +60,8 @@ struct App {
     last_sha: Arc<Mutex<String>>,
     /// To the thread that reads what was copied here.
     copied: mpsc::Sender<CopiedHere>,
-    newest_file: RefCell<Option<PathBuf>>,
+    /// A clip's file on this computer: (the clip's SHA-256, where the file is).
+    newest_file: RefCell<Option<(String, PathBuf)>>,
     hub: RefCell<Option<hub::Hub>>,
     hub_ok: Cell<bool>,
     update_url: RefCell<Option<String>>,
@@ -131,7 +132,7 @@ fn main() {
     // Slint applies it to windows opened from now on.
     #[cfg(not(windows))]
     if let Err(e) = slint::set_xdg_app_id("tailclip") {
-        eprintln!("TailClip: app ID not set: {e}");
+        tailclip_core::log(format!("app ID not set: {e}"));
     }
 
     #[cfg(not(windows))]
@@ -219,8 +220,12 @@ impl App {
         }
         self.before_showing();
         self.flyout_focused.set(false);
+        // On Wayland every opening is a new window, and Slint tells a window its size limits
+        // only when they change. Without them sway tiles the panel across the screen instead of
+        // floating it, so one of them changes each time, by nothing that shows.
+        self.flyout.set_reopened(!self.flyout.get_reopened());
         if let Err(e) = self.flyout.show() {
-            eprintln!("TailClip: couldn't open the panel: {e}");
+            tailclip_core::log(format!("couldn't open the panel: {e}"));
         }
         if hypr::available() {
             self.rt.spawn_blocking(|| hypr::place_under_pointer("TailClip"));
@@ -245,7 +250,8 @@ impl App {
         let (left, top, right, bottom) = work_area();
         let margin = 12.0 * self.flyout.window().scale_factor() as f64;
         let cx = if cx.is_nan() { right - w / 2.0 - margin } else { cx };
-        let x = (cx - w / 2.0).clamp(left + margin, right - w - margin);
+        // The upper bound is kept above the lower one: `clamp` panics otherwise.
+        let x = (cx - w / 2.0).clamp(left + margin, (right - w - margin).max(left + margin));
         let y = if icon_top >= bottom - 4.0 || icon_bottom > bottom || cx.is_nan() { bottom - h - margin } else if icon_bottom <= top + 4.0 { top + margin } else { bottom - h - margin };
         self.flyout.window().set_position(slint::PhysicalPosition::new(x as i32, y as i32));
     }
@@ -305,6 +311,8 @@ impl App {
             }
             None => (vec![], None),
         };
+        // None while the newest clip's file is still on its way, or was never fetched.
+        let newest_file = newest.as_ref().and_then(|c| self.file_of(c));
         let online = peers.iter().filter(|p| p.online).count();
         let listening = me.as_ref().is_some_and(|m| !m.addr.is_empty());
         let status = if node.is_none() {
@@ -330,7 +338,7 @@ impl App {
         let in_tray = InTray {
             status: if settings.paused { "Paused".into() } else { status.clone() },
             paused: settings.paused,
-            latest: newest.as_ref().map(one_line),
+            latest: newest.as_ref().filter(|c| c.kind == "text" || newest_file.is_some()).map(one_line),
             fix: (!notice_action.is_empty()).then(|| (notice_title.to_string(), notice_action.to_string())),
         };
         if self.in_tray.borrow().as_ref() != Some(&in_tray) {
@@ -350,7 +358,6 @@ impl App {
                 online: p.online,
             })
             .collect();
-        let newest_file = self.newest_file.borrow().clone();
         let thumb = newest
             .as_ref()
             .filter(|c| c.kind == "image")
@@ -446,7 +453,7 @@ impl App {
 
     fn join_group(&self, text: String) {
         let Some((key, seed)) = core::parse_invite(&text) else {
-            self.each(|g| g.set_welcome_error("That isn’t a TailClip invite. Copy it again from another device’s Add a device screen.".into()));
+            self.each(|g| g.set_welcome_error("That isn’t a TailClip invite. Copy it again from another device’s Add a Device screen.".into()));
             return;
         };
         let _ = core::save_key(&key);
@@ -551,7 +558,7 @@ impl App {
                 if put_file(&dest, is_png(&c), &c.sha256, &last_sha) {
                     let (c, dest) = (c.clone(), dest.clone());
                     on_ui(move |a| {
-                        *a.newest_file.borrow_mut() = Some(dest);
+                        *a.newest_file.borrow_mut() = Some((c.sha256.clone(), dest));
                         notify_received(&c);
                         a.refresh();
                     });
@@ -607,17 +614,18 @@ impl App {
             }
             let mime = item.mime.clone().unwrap_or_else(|| "application/octet-stream".into());
             let kind = if item.kind == "image" { "image" } else { "file" };
-            if put_file(&dest, kind == "image" && mime == "image/png", &item.sha256, &last_sha) {
-                let dest = dest.clone();
+            let put = put_file(&dest, kind == "image" && mime == "image/png", &item.sha256, &last_sha);
+            // The clip before the panel is told: the file is shown with the clip it belongs to.
+            let clip = if from_peer { None } else { node.new_file_clip(kind, &dest, name, mime).ok() };
+            if put {
+                let (sha, dest) = (item.sha256.clone(), dest.clone());
                 on_ui(move |a| {
-                    *a.newest_file.borrow_mut() = Some(dest);
+                    *a.newest_file.borrow_mut() = Some((sha, dest));
                     a.refresh();
                 });
             }
-            if !from_peer {
-                if let Ok(c) = node.new_file_clip(kind, &dest, name, mime) {
-                    node.push_all(&c);
-                }
+            if let Some(c) = clip {
+                node.push_all(&c);
             }
         });
     }
@@ -643,7 +651,10 @@ impl App {
         let name = self.node.borrow().as_ref().map(|n| n.me().name).unwrap_or_else(hostname);
         let h = hub::Hub::new(url, token, name);
         h.listen(|item| on_ui(move |a| a.on_hub_item(item)), |ok| on_ui(move |a| { a.hub_ok.set(ok); a.refresh(); }));
-        *self.hub.borrow_mut() = Some(h);
+        // Pairing again, with this hub or another, takes the place of the listener before.
+        if let Some(old) = self.hub.borrow_mut().replace(h) {
+            old.stop();
+        }
         self.refresh();
     }
 
@@ -654,8 +665,11 @@ impl App {
             s.hub_token = None;
             s.save();
         }
-        // The listener thread stops with the app; nothing more is sent to the hub from now on.
-        *self.hub.borrow_mut() = None;
+        // Nothing more is sent to the hub or taken from it.
+        if let Some(h) = self.hub.borrow_mut().take() {
+            h.stop();
+        }
+        self.hub_ok.set(false);
         self.refresh();
     }
 
@@ -668,16 +682,23 @@ impl App {
         self.last_sha.lock().unwrap().clone_from(&c.sha256);
         if c.kind == "text" {
             clip::write_text(&c.text.unwrap_or_default());
-        } else if let Some(f) = self.newest_file.borrow().clone() {
+        } else if let Some(f) = self.file_of(&c) {
             let last_sha = Arc::clone(&self.last_sha);
             self.rt.spawn_blocking(move || put_file(&f, is_png(&c), &c.sha256, &last_sha));
         }
     }
 
     fn show_file(&self) {
-        if let Some(f) = self.newest_file.borrow().as_ref() {
-            reveal(f);
+        let newest = self.node.borrow().as_ref().and_then(|n| n.newest());
+        if let Some(f) = newest.and_then(|c| self.file_of(&c)) {
+            reveal(&f);
         }
+    }
+
+    /// Where a clip's file is on this computer, if it is the one that was last copied or
+    /// fetched. The file of the clip before must not stand in for one that hasn't arrived.
+    fn file_of(&self, c: &Clip) -> Option<PathBuf> {
+        self.newest_file.borrow().as_ref().filter(|(sha, _)| *sha == c.sha256).map(|(_, path)| path.clone())
     }
 
     fn toggle_pause(&self) {
@@ -801,10 +822,11 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
         });
     }
     let node = to.node;
+    let file = path.map(|p| (clip.sha256.clone(), p));
     std::thread::spawn(move || node.push_all(&clip));
     on_ui(move |a| {
-        if path.is_some() {
-            *a.newest_file.borrow_mut() = path;
+        if file.is_some() {
+            *a.newest_file.borrow_mut() = file;
         }
         a.refresh();
     });
@@ -1130,7 +1152,7 @@ fn notify_received(c: &Clip) {
             )
         });
         if let Err(e) = sent {
-            eprintln!("TailClip: no notification: {e}");
+            tailclip_core::log(format!("no notification: {e}"));
         }
     });
 }

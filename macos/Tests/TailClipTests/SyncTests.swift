@@ -187,6 +187,51 @@ final class SyncTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(silent), 3)
     }
 
+    func testTheLongestTextArrives() async {
+        let (a, b) = await pair(.generate())
+        // As long as text may be, and every byte of it takes two on the way.
+        let text = String(repeating: "\n", count: maxText)
+        a.share(kind: "text", text: text)
+        await until(20) { b.newest?.size == UInt64(maxText) }
+        XCTAssertTrue(b.newest?.text == text)
+        XCTAssertTrue(sees(a, b))
+    }
+
+    func testOnlyTheGroupGetsABodyRead() async {
+        let (a, _) = await pair(.generate())
+        // Another group's key, and a megabyte that never comes: turned away without waiting for it.
+        let started = Date()
+        let stranger = "POST /v1/clip HTTP/1.1\r\nX-TailClip-Key: \(GroupKey.generate().requestToken)\r\nContent-Length: 1000000\r\n\r\n"
+        let reply = await read(from: a.server.port!, sending: stranger, pause: .zero)
+        XCTAssertTrue(String(decoding: reply, as: UTF8.self).hasPrefix("HTTP/1.1 401"))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+        XCTAssertEqual(a.newest?.text, "first")
+    }
+
+    /// The app reads these on the main thread while the node changes them on its own queue.
+    func testThisMacCanBeAskedAboutWhileItChanges() async {
+        let n = await device(.generate(), "A")
+        let port = n.server.port!
+        await withTaskGroup(of: Void.self) { g in
+            g.addTask { for i in 0..<100 { n.rename("A\(i)"); n.hubURL = i % 2 == 0 ? "http://100.64.0.9:8787" : nil } }
+            g.addTask { for _ in 0..<2000 { _ = n.me.name.count + n.me.addr.count + (n.hubURL?.count ?? 0) } }
+            g.addTask { for _ in 0..<100 { await n.startLocal(port: port) } }
+        }
+        XCTAssertEqual(n.me.name, "A99")
+        XCTAssertEqual(n.me.addr, "127.0.0.1:\(port)")
+    }
+
+    func testTheHubIsRememberedAcrossARestart() {
+        let key = GroupKey.generate(), dir = tempDir()
+        Node(key: key, name: "A", dir: dir).hubURL = "http://100.64.0.9:8787"
+        XCTAssertEqual(Node(key: key, name: "A", dir: dir).hubURL, "http://100.64.0.9:8787")
+    }
+
+    func testASizeNoFormatterCanCountIsStillShown() {
+        // A clip states its size, and the panel shows it. This one used to end the app.
+        XCTAssertFalse(fileSize(.max).isEmpty)
+    }
+
     func testAMacIsNotItsOwnPeer() async {
         let (a, b) = await pair(.generate())
         // Another TailClip that ran on this Mac before, known from back then.

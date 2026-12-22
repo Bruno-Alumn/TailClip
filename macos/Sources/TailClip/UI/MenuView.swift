@@ -31,7 +31,7 @@ struct MenuView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Image(nsImage: menuBarIcon).renderingMode(.template).foregroundStyle(.secondary)
+            Image(nsImage: menuBarIcon).renderingMode(.template).foregroundStyle(.secondary).accessibilityHidden(true)
             Text("TailClip").font(.system(size: 13, weight: .semibold))
             Spacer()
             if model.phase == .running {
@@ -56,7 +56,8 @@ struct MenuView: View {
         if model.paused { return "Paused" }
         if !model.listening { return "Tailscale is off" }
         let n = model.onlinePeers.count
-        return n == 0 ? "No other devices" : n == 1 ? "1 device" : "\(n) devices"
+        if n == 0 { return model.peers.isEmpty ? "No other devices" : "No devices online" }
+        return n == 1 ? "1 device" : "\(n) devices"
     }
 
     private var statusHelp: String {
@@ -90,7 +91,7 @@ struct MenuView: View {
         if model.access != .alwaysAllow {
             Notice(symbol: "doc.on.clipboard", title: "Allow clipboard access",
                    message: "macOS asks before apps read what you copy. Set TailClip to Always Allow so it can send your copies.",
-                   action: "Open Settings", tint: .orange) { model.openClipboardSettings() }
+                   action: "Open Privacy Settings", tint: .orange) { model.openClipboardSettings() }
         }
         if let u = model.update {
             Notice(symbol: "arrow.down.circle", title: "TailClip \(u.version) is available",
@@ -124,7 +125,9 @@ struct MenuView: View {
                     if !c.isText, model.newestFile != nil {
                         Button("Show in Finder") { model.revealNewest() }.controlSize(.small)
                     }
+                    // An image or file can only be copied once it has arrived here.
                     Button(c.isText ? "Copy" : "Copy File") { model.copyNewest() }.controlSize(.small).keyboardShortcut(.defaultAction)
+                        .disabled(!c.isText && model.newestFile == nil)
                 }
             }
             .padding(11)

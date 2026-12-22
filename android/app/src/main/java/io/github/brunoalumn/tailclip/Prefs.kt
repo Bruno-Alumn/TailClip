@@ -3,6 +3,8 @@ package io.github.brunoalumn.tailclip
 import android.content.Context
 import android.os.Build
 import android.provider.Settings
+import java.io.File
+import java.io.IOException
 
 /**
  * Pairing and settings, in app-private storage. The token never leaves this file except
@@ -68,15 +70,32 @@ class Prefs(context: Context) {
     var p2pClock: Long
         get() = sp.getLong("p2p_clock", 0)
         set(v) = sp.edit().putLong("p2p_clock", v).apply()
+
+    /**
+     * The newest clip. In a file of its own: copied text can be megabytes, and Android reads
+     * all the preferences when the app starts and writes all of them when one changes.
+     * Like the preferences, it is never backed up.
+     */
+    private val newestFile by lazy { File(app.noBackupFilesDir, "p2p-newest.json") }
     var p2pNewest: String?
-        get() = sp.getString("p2p_newest", null)
-        set(v) = sp.edit().putString("p2p_newest", v).apply()
+        // 0.4.1 and earlier kept it in the preferences: moved over the first time it's read.
+        get() = runCatching { newestFile.readBytes().toString(Charsets.UTF_8) }.getOrNull()
+            ?: sp.getString("p2p_newest", null)?.also { p2pNewest = it }
+        set(v) {
+            try {
+                if (v == null) newestFile.delete() else File(newestFile.path + ".tmp").let { it.writeBytes(v.toByteArray()); it.renameTo(newestFile) }
+            } catch (_: IOException) {
+                // Storage is full. After a restart the phone gets this clip from its peers again.
+            }
+            if (sp.contains("p2p_newest")) sp.edit().remove("p2p_newest").apply()
+        }
     var p2pPeers: String?
         get() = sp.getString("p2p_peers", null)
         set(v) = sp.edit().putString("p2p_peers", v).apply()
 
     fun leaveP2P() {
         sp.edit().remove("p2p_key").remove("p2p_seed").remove("p2p_clock").remove("p2p_newest").remove("p2p_peers").apply()
+        p2pNewest = null
     }
 
     fun hub(): Hub? {

@@ -53,6 +53,17 @@ final class PasteboardTests: XCTestCase {
         XCTAssertEqual(texts, ["from a script"])
     }
 
+    func testTheMacsOwnIdleClockWorks() async {
+        // The clock the app runs with (seconds since the last key or click), not a stand-in.
+        watcher = PasteboardWatcher(pb)
+        watcher.onCopy = { [unowned self] in copied.append($0) }
+        watcher.start()
+        pb.clearContents()
+        pb.setString("with the real clock", forType: .string)
+        await until { !texts.isEmpty }
+        XCTAssertEqual(texts, ["with the real clock"])
+    }
+
     func testACopyThatTakesItsTimeIsWaitedFor() async {
         watch()
         pb.clearContents()
@@ -72,6 +83,21 @@ final class PasteboardTests: XCTestCase {
         await until { !texts.isEmpty }
         try? await Task.sleep(for: .milliseconds(400))
         XCTAssertEqual(texts, ["step 9"])
+    }
+
+    func testNothingIsReadWhilePausedOrSentAfterwards() async {
+        watch()
+        watcher.paused = true
+        pb.clearContents()
+        pb.setString("while paused", forType: .string)
+        try? await Task.sleep(for: .milliseconds(400))
+        watcher.paused = false
+        try? await Task.sleep(for: .milliseconds(400))
+        XCTAssertTrue(copied.isEmpty)
+        pb.clearContents()
+        pb.setString("after", forType: .string)
+        await until { !texts.isEmpty }
+        XCTAssertEqual(texts, ["after"])
     }
 
     func testPasswordsAndOwnWritesAreLeftAlone() async {

@@ -21,6 +21,9 @@ for pair in "VERSION:$v" "hub-rust/Cargo.toml:$cargo" "hub-rust/Cargo.lock:$lock
 done
 if ! grep -q "^## \[$want\]" CHANGELOG.md; then
   echo "::error::CHANGELOG.md has no '## [$want]' section"; bad=1
+# The section becomes the release notes, and hubs show its bullet points with the update.
+elif ! awk -v head="## [$want]" 'index($0, head) == 1 { on = 1; next } /^## \[/ { if (on) exit } on' CHANGELOG.md | grep '^- ' >/dev/null; then
+  echo "::error::CHANGELOG.md's '## [$want]' section has no bullet points"; bad=1
 fi
 [ "$bad" = 0 ] && echo "All versions are $want."
 exit $bad

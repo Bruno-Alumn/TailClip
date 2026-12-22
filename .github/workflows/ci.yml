@@ -72,6 +72,7 @@ jobs:
   hub:
     name: Hub tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Versions agree
@@ -83,27 +84,31 @@ jobs:
         run: |
           python3 -m py_compile hub-python/server.py clients/linux_agent.py clients/macos_agent.py
           python3 -c "import ast,sys; ast.parse(open('cli/tailclip').read())"
-          for f in deploy/*.sh clients/*.sh scripts/*.sh; do sh -n "$f"; done
+          for f in deploy/*.sh clients/*.sh scripts/*.sh packaging/linux/*.sh .githooks/*; do sh -n "$f"; done
           pwsh -NoProfile -Command '$bad = 0; foreach ($f in Get-ChildItem clients/*.ps1) { $e = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$e); if ($e) { $e | ForEach-Object { Write-Error "$($f.Name):$($_.Extent.StartLineNumber): $($_.Message)" }; $bad = 1 } }; exit $bad'
 
   android:
     name: Android app
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
-      - name: Build (debug) and test
+      # The release build shrinks the code and runs lint's fatal checks, which the debug
+      # build doesn't: found here, not by the release workflow after the tag is pushed.
+      - name: Build (debug and release) and test
         working-directory: android
-        run: ./gradlew assembleDebug testDebugUnitTest
+        run: ./gradlew assembleDebug assembleRelease testDebugUnitTest
       - name: Syncs with the Rust engine
         run: scripts/protocol-check.sh
 
   macos:
     name: Mac app
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Build and test
@@ -120,6 +125,7 @@ jobs:
   desktop:
     name: Windows app
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Test the engine
@@ -127,11 +133,12 @@ jobs:
         run: cargo test --locked
       - name: Build
         working-directory: desktop
-        run: cargo build --release
+        run: cargo build --release --locked
 
   desktop-linux:
     name: Linux app
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Libraries
@@ -142,5 +149,5 @@ jobs:
       - name: Build and test
         working-directory: desktop
         run: |
-          cargo build --release
+          cargo build --release --locked
           cargo test --release --locked

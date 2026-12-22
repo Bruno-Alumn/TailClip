@@ -4,6 +4,8 @@
 use serde::Deserialize;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Deserialize, Clone, Debug)]
@@ -26,6 +28,8 @@ pub struct Hub {
     token: String,
     device: String,
     agent: ureq::Agent,
+    /// Set when the user stops using this hub. Shared by every copy.
+    stopped: Arc<AtomicBool>,
 }
 
 /// Reads `http://100.x.y.z:8787/?token=abc`.
@@ -46,7 +50,13 @@ impl Hub {
             .http_status_as_error(false)
             .build()
             .into();
-        Self { base, token, device, agent }
+        Self { base, token, device, agent, stopped: Arc::default() }
+    }
+
+    /// Ends the listener: nothing more is taken from this hub. The thread itself goes when
+    /// the hub next writes to it, which it does at least every half minute.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
     }
 
     fn get(&self, path: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
@@ -57,12 +67,13 @@ impl Hub {
             .header("X-TailClip-Platform", crate::PLATFORM)
     }
 
-    /// Listens to the hub's event stream on a thread, reconnecting forever.
+    /// Listens to the hub's event stream on a thread, reconnecting until `stop`.
     pub fn listen(&self, on_item: impl Fn(Item) + Send + 'static, on_state: impl Fn(bool) + Send + 'static) {
         let me = self.clone();
         std::thread::spawn(move || {
             let mut backoff = 1;
-            loop {
+            let stopped = || me.stopped.load(Ordering::Relaxed);
+            while !stopped() {
                 let path = format!(
                     "/api/events?device={}&platform={}&version={}",
                     urlencode(&me.device),
@@ -78,6 +89,9 @@ impl Hub {
                         let mut event = String::new();
                         for line in reader.lines() {
                             let Ok(line) = line else { break };
+                            if stopped() {
+                                return;
+                            }
                             if let Some(e) = line.strip_prefix("event:") {
                                 event = e.trim().to_string();
                             } else if let Some(d) = line.strip_prefix("data:") {
@@ -89,6 +103,9 @@ impl Hub {
                             }
                         }
                     }
+                }
+                if stopped() {
+                    return;
                 }
                 on_state(false);
                 std::thread::sleep(Duration::from_secs(backoff));

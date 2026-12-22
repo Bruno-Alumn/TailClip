@@ -100,6 +100,10 @@ export component Flyout inherits Window {
     no-frame: true;
     always-on-top: true;
     width: 340px;
+    // Flipped before each opening on Linux, so the window's size limits count as changed
+    // and are sent again (see toggle_flyout_here). The panel is never this tall.
+    in-out property <bool> reopened;
+    max-height: reopened ? 4000px : 4001px;
     background: Palette.background;
     default-font-size: 13px;
 
@@ -183,7 +187,7 @@ export component Flyout inherits Window {
                             alignment: end;
                             spacing: 6px;
                             if !AppState.clip-is-text && AppState.clip-has-file: Button { text: "Show in Folder"; clicked => { AppState.show-file(); } }
-                            Button { text: AppState.clip-is-text ? "Copy" : "Copy File"; primary: true; clicked => { AppState.copy-clip(); } }
+                            Button { text: AppState.clip-is-text ? "Copy" : "Copy File"; primary: true; enabled: AppState.clip-is-text || AppState.clip-has-file; clicked => { AppState.copy-clip(); } }
                         }
                     }
                 }
@@ -259,6 +263,8 @@ export component SettingsWindow inherits Window {
                 VerticalLayout {
                     padding: 18px;
                     spacing: 18px;
+                    // A tall window (maximized, or tiled) keeps the sections together at the top.
+                    alignment: start;
                     if AppState.notice-title != "": Rectangle {
                         border-radius: 6px;
                         background: AppState.status-bad ? #d1343816 : Palette.accent-background.with-alpha(0.10);
@@ -285,21 +291,24 @@ export component SettingsWindow inherits Window {
                                 accepted(t) => { AppState.rename(t); }
                             }
                         }
+                        // The switches are bound both ways. A click sets a switch's own value, which
+                        // drops a one-way binding: it would then miss every change made elsewhere
+                        // (pausing from the panel or the tray menu, a login item that couldn't be set).
                         Row {
                             label: "Open at login";
-                            Switch { checked: AppState.open-at-login; toggled => { AppState.set-login(self.checked); } }
+                            Switch { checked <=> AppState.open-at-login; toggled => { AppState.set-login(self.checked); } }
                         }
                     }
                     Section {
                         title: "Syncing";
                         Row {
                             label: "Pause syncing";
-                            Switch { checked: AppState.paused; toggled => { AppState.toggle-pause(); } }
+                            Switch { checked <=> AppState.paused; toggled => { AppState.toggle-pause(); } }
                         }
                         Row {
                             label: "Sync images and files";
                             hint: "Files up to 150 MB arrive on the clipboard and in the TailClip folder in Downloads. Text always syncs.";
-                            Switch { checked: AppState.sync-files; toggled => { AppState.set-sync-files(self.checked); } }
+                            Switch { checked <=> AppState.sync-files; toggled => { AppState.set-sync-files(self.checked); } }
                         }
                     }
                 }
@@ -311,6 +320,8 @@ export component SettingsWindow inherits Window {
                 VerticalLayout {
                     padding: 18px;
                     spacing: 18px;
+                    // A tall window (maximized, or tiled) keeps the sections together at the top.
+                    alignment: start;
                     Section {
                         title: "Your devices";
                         if AppState.peers.length == 0: Text { text: "No other devices yet. Add one below."; color: Palette.foreground.with-alpha(0.6); }

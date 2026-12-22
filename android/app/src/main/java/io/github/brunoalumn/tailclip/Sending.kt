@@ -136,6 +136,10 @@ object Outgoing {
 fun sha256(text: String): String =
     java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
 
+/** Says how a send went, for long enough to read: why it failed takes a sentence or two. */
+private fun toast(ctx: Context, msg: String) =
+    Toast.makeText(ctx, msg, if (msg.length > 40) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
+
 /** "Share to TailClip" from any app: text, links, photos and files. */
 class ShareActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -158,8 +162,7 @@ class ShareActivity : Activity() {
             else if (!text.isNullOrBlank()) Outgoing.sendText(app, text)
             else Outgoing.Result(0, app.getString(R.string.nothing_to_send))
             runOnUiThread {
-                val msg = r.error ?: resources.getQuantityString(R.plurals.sent_items, r.sent, r.sent)
-                Toast.makeText(app, msg, Toast.LENGTH_SHORT).show()
+                toast(app, r.error ?: resources.getQuantityString(R.plurals.sent_items, r.sent, r.sent))
                 // Stay open until here: the app that shared the files can revoke access once we close.
                 finish()
             }
@@ -178,7 +181,7 @@ class SendClipboardActivity : Activity() {
         val app = applicationContext
         Outgoing.sendClipboard(this) { msg ->
             runOnUiThread {
-                Toast.makeText(app, msg, Toast.LENGTH_SHORT).show()
+                toast(app, msg)
                 finish()
             }
         }

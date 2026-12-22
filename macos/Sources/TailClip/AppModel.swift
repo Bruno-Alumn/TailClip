@@ -15,6 +15,7 @@ final class AppModel {
     private(set) var phase: Phase = .welcome
     private(set) var peers: [Node.PeerState] = []
     private(set) var newest: Clip?
+    /// The newest clip's image or file, once it is on this Mac.
     private(set) var newestFile: URL?
     private(set) var listening = false
     private(set) var tailscaleInstalled = Tailnet.cli != nil
@@ -24,7 +25,7 @@ final class AppModel {
     private(set) var update: (version: String, url: URL)?
     private(set) var checkingUpdate = false
     private(set) var updateNote: String?
-    var paused: Bool { didSet { UserDefaults.standard.set(paused, forKey: "paused"); watcher.paused = paused } }
+    var paused: Bool { didSet { UserDefaults.standard.set(paused, forKey: "paused"); watch() } }
     var syncFiles: Bool { didSet { UserDefaults.standard.set(syncFiles, forKey: "syncFiles") } }
     var deviceName: String {
         didSet {
@@ -39,6 +40,8 @@ final class AppModel {
     private var updateTimer: Timer?
     /// SHA-256 of the last clip put on (or taken from) this Mac's clipboard, so nothing echoes.
     private var lastSha = ""
+    /// SHA-256 of `newestFile`, to tell whose file it is.
+    private var newestFileSha = ""
     /// The copy being shared. The next one waits for it, so they go out in order.
     private var sharing: Task<Void, Never>?
 
@@ -50,7 +53,7 @@ final class AppModel {
     }
 
     func launch() {
-        watcher.paused = paused
+        watch()
         watcher.onCopy = { [weak self] c in self?.copiedHere(c) }
         watcher.start()
         access = watcher.access
@@ -76,6 +79,10 @@ final class AppModel {
         }
         updateTimer?.tolerance = 600
     }
+
+    /// The clipboard is left unread while syncing is paused, and until there is a group to send
+    /// copies to: macOS can ask the user about a read, and the welcome window hasn't said why yet.
+    private func watch() { watcher.paused = paused || node == nil }
 
     /// Sample state for `--snapshot`: what the panel looks like with everything working.
     func loadSampleForSnapshot() {
@@ -111,21 +118,31 @@ final class AppModel {
     }
 
     func leaveGroup() {
+        // The hub goes with the group, or Settings would keep showing it as paired.
+        unpairHub()
         node?.stop()
         node?.forgetAll()
         node = nil
-        hub?.stop()
-        hub = nil
+        watch()
         Storage.deleteKey()
-        Storage.deleteSecret("hub-token")
         peers = []
         newest = nil
+        (newestFile, newestFileSha) = (nil, "")
         phase = .welcome
     }
 
     var inviteLink: String? {
         guard let node else { return nil }
-        return Invite(key: node.key, peer: node.me.addr.isEmpty ? nil : node.me.addr).link
+        let addr = node.me.addr
+        return Invite(key: node.key, peer: addr.isEmpty ? nil : addr).link
+    }
+
+    /// Puts the invite on the clipboard as a clip of our own, so it isn't sent to the group
+    /// (or a hub) like something the user copied: it holds the group's key.
+    func copyInvite() {
+        guard let link = inviteLink else { return }
+        lastSha = Data(link.utf8).sha256Hex
+        watcher.write(text: link)
     }
 
     private func startNode(_ key: GroupKey) {
@@ -139,6 +156,7 @@ final class AppModel {
         n.onChange = { [weak self] in self?.refresh() }
         n.onReceived = { [weak self] c in self?.received(c) }
         node = n
+        watch()
         n.start()
         phase = .running
         if let base = n.hubURL, let token = Storage.loadSecret("hub-token") { startHub(base: base, token: token) }
@@ -151,9 +169,15 @@ final class AppModel {
         func set<T: Equatable>(_ path: ReferenceWritableKeyPath<AppModel, T>, _ v: T) { if self[keyPath: path] != v { self[keyPath: path] = v } }
         set(\.peers, node.peers)
         let clip = node.newest
-        if clip?.id != newest?.id { newest = clip }
+        if clip?.id != newest?.id {
+            newest = clip
+            // The last clip's file isn't this one's: it must not be shown or copied as if it were.
+            if clip?.sha256 != newestFileSha { newestFile = nil }
+        }
         set(\.listening, node.listening)
         set(\.access, watcher.access)
+        // An address on a Tailscale interface says as much as finding its command line tool.
+        set(\.tailscaleInstalled, listening || Tailnet.cli != nil)
     }
 
     private func opened() {
@@ -238,7 +262,7 @@ final class AppModel {
 
     private func send(_ file: URL, _ contents: Node.Contents, name: String, mime: String, kind: String, _ node: Node) {
         lastSha = contents.sha
-        newestFile = file
+        (newestFile, newestFileSha) = (file, contents.sha)
         node.share(kind: kind, file: file, name: name, mime: mime, contents: contents)
         if let hub { Task { await hub.sendFile(file, name: name, mime: mime, kind: kind) } }
     }
@@ -261,7 +285,9 @@ final class AppModel {
             if let hub { Task { await hub.sendText(t) } }
             return
         }
-        guard syncFiles, c.size <= 150_000_000 else { notify("\(c.name ?? "A file") from \(c.originName)", "Too large to download automatically.") ; return }
+        // Nothing to say if images and files are turned off: that isn't a file too large.
+        guard syncFiles else { return }
+        guard c.size <= 150_000_000 else { notify("\(c.name ?? "A file") from \(c.originName)", "Too large to download automatically.") ; return }
         Task {
             // The device that has it may have gone to sleep right after the copy.
             guard let blob = await node.fetchBlob(c, retryingAfter: [5, 15, 60, 300, 900]) else { return }
@@ -287,7 +313,7 @@ final class AppModel {
     private func put(_ file: URL, sha: String, asPicture: Bool) async -> Bool {
         let png = asPicture ? await aside { try? Data(contentsOf: file) } : nil
         guard lastSha == sha else { return false }
-        newestFile = file
+        (newestFile, newestFileSha) = (file, sha)
         if let png { watcher.write(png: png) } else { watcher.write(file: file) }
         return true
     }

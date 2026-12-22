@@ -18,67 +18,135 @@ final class HTTPServer {
         var body = Data()
 
         static func json<T: Encodable>(_ v: T) -> Response { Response(status: 200, body: (try? jsonEncoder.encode(v)) ?? Data("null".utf8)) }
-        static let unauthorized = Response(status: 401, body: Data("{}".utf8))
-        static let notFound = Response(status: 404, body: Data("{}".utf8))
+        static let unauthorized = refusal(401)
+        static let notFound = refusal(404)
+        static func refusal(_ status: Int) -> Response { Response(status: status, body: Data("{}".utf8)) }
     }
 
     private let maxBody = 16 * 1024 * 1024
+    /// A request's first line and headers together. Ours take a few hundred bytes.
+    private let maxHead = 64 * 1024
     /// A connection that makes no progress for this long is closed.
     private let patience: TimeInterval
     private let queue = DispatchQueue(label: "tailclip.http")
+    /// Guards `listener` and `ip`: the app asks from the main thread, the node moves the
+    /// listener from its own queue, and a failure arrives on ours.
+    private let lock = NSLock()
     private var listener: NWListener?
-    private(set) var boundIP: String?
+    private var ip: String?
+    var boundIP: String? { lock.withLock { ip } }
     /// The port in use, once listening.
-    var port: UInt16? { listener?.port?.rawValue }
+    var port: UInt16? { lock.withLock { listener?.port?.rawValue } }
     var handler: (Request) -> Response = { _ in .notFound }
+    /// Asked once a request's headers are in, before its body is read: whether the sender
+    /// holds the group's key. Anyone on the tailnet can connect; only the group gets a body read.
+    var allows: ([String: String]) -> Bool = { _ in true }
+    /// Called when the listener gave up by itself (its address went away, or the port is taken).
+    var onFailure: () -> Void = {}
+    /// Connections that haven't sent a whole request yet, oldest first (only on `queue`).
+    /// Anyone on the tailnet can open one and say nothing, and each takes a file descriptor;
+    /// a device of ours sends its request at once.
+    private var waiting: [NWConnection] = []
+    private let maxWaiting = 64
 
     init(patience: TimeInterval = 15) { self.patience = patience }
 
     /// Listens on `ip` only. Calling again with a new address moves the listener.
     func listen(on ip: String, port: UInt16 = peerPort) {
-        if boundIP == ip, listener != nil { return }
-        stop()
-        // Without `noDelay`, the end of a reply waits for the other side to confirm its start.
-        let tcp = NWProtocolTCP.Options()
-        tcp.noDelay = true
-        let params = NWParameters(tls: nil, tcp: tcp)
-        params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: port)!)
-        guard let l = try? NWListener(using: params) else { Log.info("can't listen on \(ip)"); return }
-        l.newConnectionHandler = { [weak self] c in self?.accept(c) }
-        l.stateUpdateHandler = { [weak self] s in
-            switch s {
-            case .ready: Log.info("listening on \(ip):\(self?.port ?? port)")
-            case .failed(let e):
-                Log.info("listener failed: \(e)")
-                self?.queue.asyncAfter(deadline: .now() + 5) { self?.boundIP = nil; self?.listener = nil }
-            default: break
+        lock.withLock {
+            if self.ip == ip, listener != nil { return }
+            close()
+            // Without `noDelay`, the end of a reply waits for the other side to confirm its start.
+            let tcp = NWProtocolTCP.Options()
+            tcp.noDelay = true
+            let params = NWParameters(tls: nil, tcp: tcp)
+            params.allowLocalEndpointReuse = true
+            params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: port)!)
+            guard let l = try? NWListener(using: params) else { Log.info("can't listen on \(ip)"); return }
+            l.newConnectionHandler = { [weak self] c in self?.accept(c) }
+            l.stateUpdateHandler = { [weak self, weak l] s in
+                switch s {
+                case .ready: Log.info("listening on \(ip):\(l?.port?.rawValue ?? port)")
+                case .failed(let e):
+                    Log.info("listener failed: \(e)")
+                    // Forgotten at once, so the next look at the network starts a new one. Not
+                    // if it has been replaced already: that one is fine.
+                    guard let self, let l else { return }
+                    let wasOurs = self.lock.withLock {
+                        guard self.listener === l else { return false }
+                        self.close()
+                        return true
+                    }
+                    if wasOurs { self.onFailure() }
+                default: break
+                }
             }
+            l.start(queue: queue)
+            listener = l
+            self.ip = ip
         }
-        l.start(queue: queue)
-        listener = l
-        boundIP = ip
     }
 
-    func stop() {
+    func stop() { lock.withLock { close() } }
+
+    /// With `lock` held.
+    private func close() {
         listener?.cancel()
         listener = nil
-        boundIP = nil
+        ip = nil
+    }
+
+    /// A request whose body may still be on its way.
+    private struct Head {
+        var request: Request
+        /// Where the body starts in what was received, and how long it is.
+        var bodyStart: Int
+        var length: Int
+    }
+
+    private enum Parsed {
+        case incomplete
+        case refused(Int)
+        case head(Head)
     }
 
     private func accept(_ c: NWConnection) {
+        // Whoever has kept us waiting longest makes room, so a crowd that says nothing
+        // can neither use up what the app may have open nor keep the group's devices out.
+        if waiting.count >= maxWaiting { waiting.removeFirst().cancel() }
+        waiting.append(c)
+        c.stateUpdateHandler = { [weak self, weak c] state in
+            if case .cancelled = state { self?.waiting.removeAll { $0 === c } }
+        }
         c.start(queue: queue)
         let watchdog = Watchdog(c, patience: patience, queue: queue)
         var buf = Data()
+        var head: Head?
         func readMore() {
             c.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, done, err in
                 guard let self else { c.cancel(); return }
                 watchdog.progress()
                 if let data { buf.append(data) }
-                if let req = self.parse(&buf, remote: c.endpoint) {
-                    let resp = self.handler(req)
-                    self.send(resp, on: c, watchdog)
-                } else if done || err != nil || buf.count > self.maxBody + 64 * 1024 {
+                if head == nil {
+                    let parsed = self.parseHead(buf, from: c.endpoint)
+                    if case .incomplete = parsed {} else { self.waiting.removeAll { $0 === c } }
+                    switch parsed {
+                    case .incomplete: break
+                    case .refused(let status): return self.send(.refusal(status), on: c, watchdog)
+                    case .head(let h):
+                        // Before the body is read, so only the group can make this Mac hold one,
+                        // and none longer than a clip can be.
+                        guard self.allows(h.request.headers) else { return self.send(.unauthorized, on: c, watchdog) }
+                        guard h.length <= self.maxBody else { return self.send(.refusal(413), on: c, watchdog) }
+                        buf.reserveCapacity(h.bodyStart + h.length)
+                        head = h
+                    }
+                }
+                if var h = head, buf.count - h.bodyStart >= h.length {
+                    h.request.body = buf.subdata(in: h.bodyStart..<(h.bodyStart + h.length))
+                    buf = Data()
+                    self.send(self.handler(h.request), on: c, watchdog)
+                } else if done || err != nil {
                     c.cancel()
                 } else {
                     readMore()
@@ -113,20 +181,26 @@ final class HTTPServer {
         }
     }
 
-    private func parse(_ buf: inout Data, remote: NWEndpoint) -> Request? {
-        guard let end = buf.range(of: Data("\r\n\r\n".utf8)) else { return nil }
-        guard let head = String(data: buf[..<end.lowerBound], encoding: .isoLatin1) else { return nil }
-        var lines = head.components(separatedBy: "\r\n")
+    /// Reads the request line and headers from what has arrived so far.
+    private func parseHead(_ buf: Data, from remote: NWEndpoint) -> Parsed {
+        guard let end = buf.range(of: Data("\r\n\r\n".utf8)) else { return buf.count > maxHead ? .refused(431) : .incomplete }
+        guard end.lowerBound <= maxHead else { return .refused(431) }
+        guard let text = String(data: buf[..<end.lowerBound], encoding: .isoLatin1) else { return .refused(400) }
+        var lines = text.components(separatedBy: "\r\n")
         let first = lines.removeFirst().split(separator: " ")
-        guard first.count >= 2 else { return nil }
+        guard first.count >= 2 else { return .refused(400) }
         var headers: [String: String] = [:]
         for l in lines {
             guard let i = l.firstIndex(of: ":") else { continue }
             headers[l[..<i].trimmingCharacters(in: .whitespaces).lowercased()] = l[l.index(after: i)...].trimmingCharacters(in: .whitespaces)
         }
-        let len = min(Int(headers["content-length"] ?? "0") ?? 0, maxBody)
-        let bodyStart = end.upperBound
-        guard buf.count - bodyStart >= len else { return nil }
+        // A length that isn't a count of bytes must not be taken for one: a negative one
+        // would name a body that ends before it starts.
+        var length = 0
+        if let stated = headers["content-length"] {
+            guard let n = Int(stated), n >= 0 else { return .refused(400) }
+            length = n
+        }
         var ip: String?
         if case let .hostPort(host, _) = remote {
             switch host {
@@ -136,13 +210,16 @@ final class HTTPServer {
             @unknown default: break
             }
         }
-        return Request(method: String(first[0]), path: String(first[1]), headers: headers,
-                       body: buf.subdata(in: bodyStart..<(bodyStart + len)), remoteIP: ip?.components(separatedBy: "%").first)
+        let request = Request(method: String(first[0]), path: String(first[1]), headers: headers, body: Data(),
+                              remoteIP: ip?.components(separatedBy: "%").first)
+        return .head(Head(request: request, bodyStart: end.upperBound, length: length))
     }
 
     private func send(_ r: Response, on c: NWConnection, _ watchdog: Watchdog) {
-        let reason = r.status == 200 ? "OK" : (r.status == 401 ? "Unauthorized" : (r.status == 400 ? "Bad Request" : "Not Found"))
-        let head = Data("HTTP/1.1 \(r.status) \(reason)\r\nContent-Type: \(r.contentType)\r\nContent-Length: \(r.body.count)\r\nConnection: close\r\n\r\n".utf8)
+        let reasons = [200: "OK", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 413: "Content Too Large", 431: "Request Header Fields Too Large"]
+        // A file's type comes from the device it was copied on. Nothing in it may start a line of its own.
+        let type = r.contentType.filter { ($0.asciiValue ?? 0) >= 0x20 && $0.asciiValue != 0x7F }
+        let head = Data("HTTP/1.1 \(r.status) \(reasons[r.status] ?? "Error")\r\nContent-Type: \(type.isEmpty ? "application/octet-stream" : type)\r\nContent-Length: \(r.body.count)\r\nConnection: close\r\n\r\n".utf8)
         // Piece by piece: a file is mapped from disk, and shouldn't be copied into memory whole.
         func send(_ head: Data, from start: Data.Index) {
             let end = r.body.index(start, offsetBy: 256 * 1024, limitedBy: r.body.endIndex) ?? r.body.endIndex

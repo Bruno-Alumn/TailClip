@@ -63,7 +63,9 @@ def cmd_version():
 
 def cmd_update():
     st = hub("/api/update/check", method="POST", timeout=30)
-    if st.get("error"):
+    # The hub keeps showing why the last install failed until one succeeds. Running
+    # this again is how to retry, so only an error from the check itself stops here.
+    if st.get("error") and not str(st["error"]).startswith("Update failed"):
         raise SystemExit(st["error"])
     if not st.get("available"):
         print(f"TailClip {st.get('current')} is the latest version.")
@@ -72,9 +74,10 @@ def cmd_update():
     if not st.get("can_install"):
         raise SystemExit("This hub can't update itself (no build for this machine, or its folder "
                          "isn't writable). Pull the source and run deploy/install-hub.sh instead.")
-    st = hub("/api/update/install", method="POST", timeout=30)
-    if st.get("error"):
-        raise SystemExit(st["error"])
+    started = hub("/api/update/install", method="POST", timeout=30)
+    # A hub that starts the install answers with its status; anything else is a refusal.
+    if "state" not in started:
+        raise SystemExit(started.get("error") or "The hub didn't start the update.")
     for _ in range(120):
         time.sleep(1)
         try:

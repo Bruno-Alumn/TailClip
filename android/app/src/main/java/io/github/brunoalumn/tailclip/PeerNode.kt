@@ -9,9 +9,11 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
@@ -40,6 +42,9 @@ interface PeerStore {
 
     /** This phone's address on the tailnet, or null while Tailscale is off. */
     fun address(): InetAddress?
+
+    /** The address of the device this phone joined through, from its invite. */
+    val seed: String? get() = null
 }
 
 /**
@@ -67,7 +72,8 @@ class PeerNode(
 
     class TooLarge : IOException("larger than $MAX_FILE bytes")
 
-    private val token: String = requestToken(Base64.getUrlDecoder().decode(store.key))
+    // 0.4.1 skipped stray characters in a pasted invite's key and saved them with it.
+    private val token: String = requestToken(Base64.getUrlDecoder().decode(store.key.filter { it in KEY_CHARS }))
     private val pool = Executors.newCachedThreadPool()
     @Volatile private var server: ServerSocket? = null
     @Volatile private var running = false
@@ -79,7 +85,8 @@ class PeerNode(
 
     init {
         val saved = runCatching { JSONArray(store.peers ?: "[]") }.getOrDefault(JSONArray())
-        peers.value = (0 until saved.length()).map { PeerInfo.from(saved.getJSONObject(it)) }.associate { it.id to Peer(it, false) }
+        peers.value = (0 until saved.length()).mapNotNull { saved.optJSONObject(it) }.map(PeerInfo::from)
+            .filter { it.id.isNotEmpty() }.associate { it.id to Peer(it, false) }
         store.blobDir.mkdirs()
         // Left over from downloads that were cut short.
         store.blobDir.listFiles { f -> f.name.endsWith(".part") }?.forEach { it.delete() }
@@ -280,7 +287,9 @@ class PeerNode(
     // ------------------------------------------------------------------ talking to peers
 
     private fun open(addr: String, path: String, method: String = "GET"): HttpURLConnection {
-        val c = URL("http://$addr$path").openConnection() as HttpURLConnection
+        if (!staysInside(addr)) throw IOException("Tailscale isn't carrying calls to $addr")
+        // Straight to the device: a proxy set for the Wi-Fi network can't reach the tailnet.
+        val c = URL("http://$addr$path").openConnection(Proxy.NO_PROXY) as HttpURLConnection
         c.requestMethod = method
         c.connectTimeout = 3_000
         c.readTimeout = 5_000
@@ -299,7 +308,7 @@ class PeerNode(
             val h = JSONObject(c.inputStream.use { it.readBytes().toString(Charsets.UTF_8) })
             val info = PeerInfo.from(h.getJSONObject("me")).let { if (it.addr.isEmpty()) it.copy(addr = addr) else it }
             learn(info, seen = true)
-            h.optJSONArray("peers")?.let { a -> for (i in 0 until a.length()) learn(PeerInfo.from(a.getJSONObject(i)), seen = false) }
+            h.optJSONArray("peers")?.let { a -> for (i in 0 until a.length()) a.optJSONObject(i)?.let { learn(PeerInfo.from(it), seen = false) } }
             val theirs = h.optJSONObject("newest")
             theirs?.let { accept(it, "caught up from ${info.name}") }
             synchronized(lock) { clock = maxOf(clock, h.optLong("clock")); store.clock = clock }
@@ -314,14 +323,18 @@ class PeerNode(
         false
     }
 
-    fun greetAsync(addr: String) = pool.execute { greet(addr) }
-
-    /** Asks every known peer for news: on start, when the network returns, when the screen turns on. */
+    /**
+     * Asks every known peer for news: on start, when the network returns, when the screen
+     * turns on, when the app is opened. The device this phone joined through is asked too
+     * until it has answered: it may have been out of reach when the invite was scanned, and
+     * until then nobody else knows this phone.
+     */
     fun catchUp(reason: String) {
         onChange()
         val all = peers.value.values.map { it.info }.filter { it.addr.isNotEmpty() }
         Log.i(TAG, "catching up ($reason) with ${all.size} peers")
         for (p in all) pool.execute { if (!greet(p.addr)) markOffline(p.id) }
+        store.seed?.takeIf { seed -> all.none { it.addr == seed } }?.let { seed -> pool.execute { greet(seed) } }
     }
 
     /** Sends a clip to one peer. True if it's there now. */
@@ -472,14 +485,42 @@ class PeerNode(
         private const val KEEP_BLOBS = 5
         private const val KEEP_ALL_MS = 15 * 60_000L
         private val SHA256 = Regex("[0-9a-f]{64}")
+        private val KEY_CHARS = (('A'..'Z') + ('a'..'z') + ('0'..'9') + '-' + '_').toSet()
 
-        /** `tailclip://join?k=<group key>&p=<ip:port>`, shown under Add a Device on a computer. */
+        /**
+         * `tailclip://join?k=<group key>&p=<ip:port>`, shown under Add a Device on a computer.
+         * A pasted one may have been wrapped onto several lines on its way here.
+         */
         fun parseInvite(raw: String): Pair<String, String?>? {
-            val q = raw.trim().takeIf { it.startsWith("tailclip://join?") }?.substringAfter('?') ?: return null
+            val q = raw.filterNot(Char::isWhitespace).takeIf { it.startsWith("tailclip://join?") }?.substringAfter('?') ?: return null
             val parts = q.split('&').mapNotNull { it.split('=', limit = 2).takeIf { p -> p.size == 2 } }.associate { it[0] to it[1] }
             val k = parts["k"]?.takeIf { runCatching { Base64.getUrlDecoder().decode(it).size == 32 }.getOrDefault(false) } ?: return null
             return k to parts["p"]?.takeIf { it.isNotEmpty() }
         }
+
+        /**
+         * Whether a call to `addr` stays inside Tailscale, given the address the phone would
+         * send it from. With Tailscale off, or to a device that has left the tailnet, a call to
+         * a Tailscale address goes out over whatever network there is: whoever answers there
+         * would get the clip, and could answer with one. Not knowing counts as yes.
+         */
+        fun staysInside(addr: String, sentFrom: (String) -> ByteArray? = ::sentFrom): Boolean {
+            val to = addr.substringBefore(':')
+            val b = to.split('.').map { it.toUByteOrNull()?.toByte() ?: return true }
+            if (b.size != 4 || !inTailscaleRange(b.toByteArray())) return true
+            return inTailscaleRange(sentFrom(to) ?: return true)
+        }
+
+        /** 100.64.0.0/10. A mobile carrier may hand out the same addresses. */
+        private fun inTailscaleRange(ip: ByteArray) = ip.size == 4 && ip[0].toInt() == 100 && ip[1].toInt() and 0xc0 == 64
+
+        /** The IPv4 address this phone would send from to reach `ip`, a numeric one. Asking sends nothing. */
+        private fun sentFrom(ip: String): ByteArray? = runCatching {
+            DatagramSocket().use { s ->
+                s.connect(InetSocketAddress(ip, 9))
+                s.localAddress.takeUnless { it.isAnyLocalAddress }?.address?.takeIf { it.size == 4 }
+            }
+        }.getOrNull()
 
         /** Newer means a later stamp; ties go to the higher origin ID. */
         fun isNewer(c: JSONObject, than: JSONObject?): Boolean {

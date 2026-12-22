@@ -247,6 +247,14 @@ impl Updater {
             std::thread::sleep(Duration::from_millis(200));
             waited += Duration::from_millis(200);
         }
+        // Two requests can come in together (a double click, or the scheduled check with
+        // auto-update on). If the one this waited for succeeded, the new binary is in
+        // place and the hub is about to restart into it. Installing again would copy
+        // that new binary over `.prev`, and `--rollback` would have nothing to go back to.
+        if self.status().state == "restarting" {
+            self.busy.store(false, Ordering::SeqCst);
+            return Err("The update is already installed.".into());
+        }
         notify(&self.set(|s| {
             s.state = "installing".into();
             s.error = None;
@@ -404,6 +412,25 @@ mod tests {
         assert!(!is_newer("garbage", "0.2.0"));
         assert!(parse_version("1.2").is_none());
         assert!(parse_version("1.2.3.4").is_none());
+    }
+
+    #[test]
+    fn second_install_does_nothing_once_the_first_succeeded() {
+        let u = Updater::new();
+        u.set(|s| {
+            s.available = true;
+            s.latest = Some("9.9.9".into());
+            // Nothing listens here; the test fails if anything is fetched at all.
+            s.asset_url = Some("http://127.0.0.1:9/tailclip-rs".into());
+            s.sums_url = Some("http://127.0.0.1:9/SHA256SUMS".into());
+            s.state = "restarting".into();
+        });
+        let err = u
+            .install(&|s| panic!("status changed to {}", s.state))
+            .unwrap_err();
+        assert_eq!(err, "The update is already installed.");
+        assert_eq!(u.status().state, "restarting");
+        assert!(!u.busy.load(Ordering::SeqCst), "the next check must not be blocked");
     }
 
     #[test]

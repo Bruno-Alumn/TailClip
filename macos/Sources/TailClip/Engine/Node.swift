@@ -27,14 +27,22 @@ final class Node {
     private var networkChange: DispatchWorkItem?
     var lastLook = Date.distantPast
 
-    private(set) var me: PeerInfo
+    /// This Mac as other devices know it. The app reads it on the main thread while the
+    /// address changes on the node's queue, so everyone outside that queue asks through it.
+    var me: PeerInfo { q.sync { myself } }
+    private var myself: PeerInfo
     private var clock: UInt64
     private var newestClip: Clip?
     private var peerMap: [String: PeerState] = [:]
     private var notTailClip: [String: Date] = [:]
     /// Images and files this Mac can hand out, newest last.
     private var blobs: [Storage.Blob] = []
-    var hubURL: String? { didSet { save() } }
+    /// The 0.x hub this Mac passes clips to and from, if it's paired with one.
+    var hubURL: String? {
+        get { q.sync { hub } }
+        set { q.sync { hub = newValue }; save() }
+    }
+    private var hub: String?
 
     /// Called on the main queue.
     var onReceived: (Clip) -> Void = { _ in }
@@ -47,19 +55,23 @@ final class Node {
         token = key.requestToken
         try? FileManager.default.createDirectory(at: dir.appendingPathComponent("blobs"), withIntermediateDirectories: true)
         let saved = Storage.loadState(from: dir)
-        me = PeerInfo(id: saved?.id ?? UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
-                      name: name, platform: platformName, version: appVersion)
+        myself = PeerInfo(id: saved?.id ?? UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
+                          name: name, platform: platformName, version: appVersion)
         clock = saved?.clock ?? 0
         newestClip = saved?.newest
-        hubURL = saved?.hubURL
+        hub = saved?.hubURL
         for p in saved?.peers ?? [] { peerMap[p.id] = PeerState(info: p, online: false) }
         blobs = (saved?.blobs ?? []).filter { FileManager.default.fileExists(atPath: $0.path) }
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 3
         cfg.timeoutIntervalForResource = 600
         cfg.waitsForConnectivity = false
+        // Straight to the device: a proxy set for the web can't reach the tailnet.
+        cfg.connectionProxyDictionary = [:]
         session = URLSession(configuration: cfg)
+        server.allows = { [weak self] headers in self?.holdsKey(headers) ?? false }
         server.handler = { [weak self] r in self?.handle(r) ?? .notFound }
+        server.onFailure = { [weak self] in self?.changed() }
         Storage.pruneBlobs(in: blobDir, newest: newestClip?.sha256)
         save()
     }
@@ -69,7 +81,7 @@ final class Node {
     var listening: Bool { server.boundIP != nil }
 
     func rename(_ name: String) {
-        q.sync { me.name = name }
+        q.sync { myself.name = name }
         save()
     }
 
@@ -135,6 +147,8 @@ final class Node {
     func stop() {
         timer?.cancel()
         monitor?.cancel()
+        // A network change that is still settling would start listening again.
+        q.sync { networkChange?.cancel() }
         server.stop()
         disk.sync {}
     }
@@ -152,7 +166,7 @@ final class Node {
 
     /// Whatever once ran at our own address under another identity is no peer.
     private func setAddress(_ addr: String) {
-        me.addr = addr
+        myself.addr = addr
         let others = peerMap.filter { addr.isEmpty || $0.value.info.addr != addr }
         if others.count < peerMap.count {
             peerMap = others
@@ -163,7 +177,7 @@ final class Node {
 
     private func save() {
         saving.withLock {
-            let s = q.sync { Storage.Saved(id: me.id, clock: clock, newest: newestClip, peers: peerMap.values.map(\.info), hubURL: hubURL, blobs: blobs) }
+            let s = q.sync { Storage.Saved(id: myself.id, clock: clock, newest: newestClip, peers: peerMap.values.map(\.info), hubURL: hub, blobs: blobs) }
             Storage.saveState(s, to: dir)
         }
     }
@@ -172,8 +186,12 @@ final class Node {
 
     // MARK: serving
 
+    private func holdsKey(_ headers: [String: String]) -> Bool {
+        headers["x-tailclip-key"].map { constantTimeEqual($0, token) } ?? false
+    }
+
     private func handle(_ r: HTTPServer.Request) -> HTTPServer.Response {
-        guard let t = r.headers["x-tailclip-key"], constantTimeEqual(t, token) else { return .unauthorized }
+        guard holdsKey(r.headers) else { return .unauthorized }
         if let h = r.headers["x-tailclip-peer"], let d = Data(base64urlNoPad: h), var info = try? JSONDecoder().decode(PeerInfo.self, from: d) {
             if let ip = r.remoteIP, !ip.hasPrefix("127.") { info.addr = "\(ip):\(peerPort)" }
             if !info.addr.isEmpty { learn(info, seen: true) }
@@ -197,7 +215,7 @@ final class Node {
     }
 
     private func hello() -> Hello {
-        q.sync { Hello(me: me, clock: clock, newest: newestClip, peers: peerMap.values.map(\.info)) }
+        q.sync { Hello(me: myself, clock: clock, newest: newestClip, peers: peerMap.values.map(\.info)) }
     }
 
     // MARK: state
@@ -224,7 +242,7 @@ final class Node {
     }
 
     func learn(_ info: PeerInfo, seen: Bool) {
-        let mine = q.sync { me }
+        let mine = me
         guard !info.id.isEmpty, info.id != mine.id, info.addr.isEmpty || info.addr != mine.addr else { return }
         let changedAny: Bool = q.sync {
             // One address is one device: a device seen at an address replaces any older
@@ -269,10 +287,11 @@ final class Node {
     private func request(_ addr: String, _ path: String, method: String = "GET", body: Data? = nil, timeout: TimeInterval = 3) throws -> URLRequest {
         // Addresses come from other devices; one that isn't an address must not take the app down.
         guard let url = URL(string: "http://\(addr)\(path)") else { throw URLError(.badURL) }
+        guard Tailnet.staysInside(addr) else { throw URLError(.cannotConnectToHost) }
         var r = URLRequest(url: url, timeoutInterval: timeout)
         r.httpMethod = method
         r.setValue(token, forHTTPHeaderField: "X-TailClip-Key")
-        r.setValue((try? jsonEncoder.encode(q.sync { me }))?.base64urlNoPad, forHTTPHeaderField: "X-TailClip-Peer")
+        r.setValue((try? jsonEncoder.encode(me))?.base64urlNoPad, forHTTPHeaderField: "X-TailClip-Peer")
         if let body { r.httpBody = body; r.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         return r
     }
@@ -358,7 +377,7 @@ final class Node {
         if let file { keepBlob(sha, file) }
         let clip: Clip = q.sync {
             clock = tick(clock)
-            let c = Clip(id: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), origin: me.id, originName: me.name,
+            let c = Clip(id: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), origin: myself.id, originName: myself.name,
                          stamp: clock, kind: kind, text: text, name: name, mime: mime, size: size, sha256: sha, createdAt: ISO8601DateFormatter.now())
             newestClip = c
             return c

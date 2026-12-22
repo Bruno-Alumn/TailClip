@@ -29,6 +29,7 @@ class TestDevice(override val key: String, override val name: String) : PeerStor
     val dir: File = Files.createTempDirectory("tailclip-test").toFile()
     override val blobDir = File(dir, "blobs")
     override fun address(): InetAddress? = InetAddress.getByName("127.0.0.1")
+    override var seed: String? = null
 
     /** What the app was told to put on the clipboard or save. */
     val applied = CopyOnWriteArrayList<JSONObject>()
@@ -111,6 +112,26 @@ class PeerNodeTest {
         a.sleep()
         b.node.catchUp("test")
         until("B noticed A left") { !b.sees(a) }
+    }
+
+    @Test fun `the device a phone joined through is asked until it answers`() {
+        val a = device("A"); val b = device("B")
+        b.node.sendText("copied on B")
+        // B's computer was asleep when A scanned its invite.
+        a.seed = b.addr
+        b.sleep()
+        a.node.catchUp("joined")
+        until("A gave up on B for now") { !a.node.greet(a.seed!!) }
+        assertEquals(emptySet<String>(), a.node.peers.value.keys)
+        b.wake()
+        a.node.catchUp("screen on")
+        until("A found the device it joined through") { a.sees(b) && a.text == "copied on B" }
+        // What it starts from is not news to paste.
+        assertEquals(emptyList<JSONObject>(), a.applied)
+        // From here on B is a peer like any other.
+        b.sleep()
+        a.node.catchUp("screen on")
+        until("A noticed B left") { !a.sees(b) }
     }
 
     @Test fun `a device that just joined gets no old clip to paste`() {
@@ -225,6 +246,60 @@ class PeerNodeTest {
         assertFalse(a.peers!!.contains("old"))
     }
 
+    @Test fun `saved state that makes no sense doesn't stop the phone`() {
+        val (a, b) = pair()
+        a.sleep()
+        a.peers = """[7, "x", {}, {"name": "nobody"}, ${b.node.me().json()}]"""
+        a.newest = "{\"id\": "
+        a.wake()
+        assertEquals(setOf("b"), a.node.peers.value.keys)
+        assertNull(a.node.newest)
+        a.node.catchUp("test")
+        until("A is back in step") { a.sees(b) && a.text == "first" }
+        a.sleep()
+        a.peers = "nothing like a list"
+        a.wake()
+        assertEquals(emptySet<String>(), a.node.peers.value.keys)
+    }
+
+    @Test fun `a key that 0_4_1 saved with stray characters still opens the group`() {
+        val a = device("A")
+        // Its decoder skipped what isn't base64, so a pasted invite could leave these behind.
+        val b = device("B", key.take(10) + " \n" + key.drop(10) + "=")
+        assertTrue(b.node.greet(a.addr))
+        assertTrue(a.sees(b))
+    }
+
+    @Test fun `a proxy set on the phone is not asked the way to a peer`() {
+        val names = listOf("http.proxyHost", "http.proxyPort", "http.nonProxyHosts")
+        val before = names.associateWith { System.getProperty(it) }
+        try {
+            // Nothing listens there, as with a Wi-Fi proxy that can't see the tailnet.
+            System.setProperty("http.proxyHost", "127.0.0.1")
+            System.setProperty("http.proxyPort", "9")
+            System.setProperty("http.nonProxyHosts", "")
+            val (a, b) = pair()
+            a.node.sendFile("hello".byteInputStream(), "report.pdf", "application/pdf")
+            assertEquals("hello", b.node.fetchBlob(b.applied.last())?.readText())
+        } finally {
+            before.forEach { (name, value) -> if (value == null) System.clearProperty(name) else System.setProperty(name, value) }
+        }
+    }
+
+    @Test fun `nothing is sent to a Tailscale address over another network`() {
+        fun ip(s: String) = InetAddress.getByName(s).address
+        // Tailscale is up: the call leaves from the phone's Tailscale address.
+        assertTrue(PeerNode.staysInside("100.64.0.2:8788") { ip("100.127.0.1") })
+        // Tailscale is off, or the device left the tailnet: it would leave by Wi-Fi.
+        for (wifi in listOf("192.168.1.20", "10.0.0.5", "100.128.0.1")) {
+            assertFalse(wifi, PeerNode.staysInside("100.64.0.2:8788") { ip(wifi) })
+        }
+        // No network at all: the call fails by itself. Tests on this computer never ask.
+        assertTrue(PeerNode.staysInside("100.64.0.2:8788") { null })
+        assertTrue(PeerNode.staysInside("127.0.0.1:8788") { throw AssertionError("asked") })
+        assertTrue(PeerNode.staysInside("not an address") { throw AssertionError("asked") })
+    }
+
     @Test fun `a device outside the group gets nothing`() {
         val (a, _) = pair()
         val stranger = device("Stranger", newKey())
@@ -291,6 +366,9 @@ class PeerNodeTest {
     @Test fun `invites are checked`() {
         assertEquals(key to "127.0.0.1:8788", PeerNode.parseInvite(" tailclip://join?k=$key&p=127.0.0.1:8788\n"))
         assertNotNull(PeerNode.parseInvite("tailclip://join?k=$key"))
+        // Wrapped onto two lines by whatever it was pasted from.
+        assertEquals(key to "127.0.0.1:8788", PeerNode.parseInvite("tailclip://join?k=${key.take(20)}\n  ${key.drop(20)}&p=127.0.0.1:8788"))
+        assertNull(PeerNode.parseInvite("tailclip://join?k=${key.dropLast(1)}!"))
         assertNull(PeerNode.parseInvite("tailclip://join?k=short"))
         assertNull(PeerNode.parseInvite("https://example.com/?k=$key"))
     }

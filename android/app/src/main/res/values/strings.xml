@@ -22,7 +22,7 @@
     <string name="notif_file">%1$s from %2$s</string>
     <string name="notif_file_text">Saved to Download/TailClip. Tap to open.</string>
     <string name="notif_file_waiting">%1$s from %2$s</string>
-    <string name="notif_file_waiting_text">Large file on mobile data. Open TailClip to download it.</string>
+    <string name="notif_file_waiting_text">Too large to download automatically. Open TailClip to save it.</string>
 
     <!-- Pairing -->
     <string name="pair_title">Connect your devices</string>
@@ -36,7 +36,7 @@
     <string name="pair_not_a_link">That isn’t a TailClip pairing code. Scan the QR code another of your devices shows.</string>
     <string name="pair_bad_token">The hub didn’t accept that token. Show the QR code again and scan the new one.</string>
     <string name="pair_unreachable">Couldn’t reach the hub at %s. Check that Tailscale is on.</string>
-    <string name="pair_scan_failed">The scanner didn’t start. Try pasting the link instead.</string>
+    <string name="pair_scan_failed">The scanner didn’t start. Try pasting the invite instead.</string>
     <string name="pair_again">Pair again</string>
 
     <!-- Home -->
@@ -84,7 +84,7 @@
     </plurals>
     <string name="sent_clipboard">Clipboard sent to your devices</string>
     <string name="clipboard_empty">The clipboard is empty</string>
-    <string name="clipboard_already_synced">That came from your other devices, so they already have it</string>
+    <string name="clipboard_already_synced">Your other devices already have that</string>
     <string name="clipboard_sensitive">That looks like a password, so it stays on this phone</string>
     <string name="nothing_to_send">Nothing to send</string>
     <string name="err_not_paired">Open TailClip and connect it to your devices first</string>
@@ -102,7 +102,7 @@
     <string name="set_autocopy">Copy received text</string>
     <string name="set_autocopy_help">Text from your other devices goes straight onto this phone’s clipboard.</string>
     <string name="set_mobile">Download large files on mobile data</string>
-    <string name="set_mobile_help">When off, files over 25 MB wait until you’re on Wi-Fi or open them here.</string>
+    <string name="set_mobile_help">When off, a file over 25 MB that arrives on mobile data waits until you save it here.</string>
     <string name="set_background">Background</string>
     <string name="set_battery">Battery</string>
     <string name="set_battery_ok">TailClip can run in the background.</string>

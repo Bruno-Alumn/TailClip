@@ -8,6 +8,8 @@ let menuBarIcon: NSImage = {
     let img = Bundle.main.image(forResource: "MenuIconTemplate") ?? NSImage(systemSymbolName: "paperclip", accessibilityDescription: "TailClip")!
     img.isTemplate = true
     img.size = NSSize(width: 18, height: 18)
+    // What VoiceOver calls the menu bar item.
+    img.accessibilityDescription = "TailClip"
     return img
 }()
 
@@ -53,7 +55,8 @@ func relativeTime(_ d: Date) -> String {
 }
 
 func fileSize(_ n: UInt64) -> String {
-    ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
+    // Another device states the size, and can state more than the formatter counts to.
+    ByteCountFormatter.string(fromByteCount: Int64(clamping: n), countStyle: .file)
 }
 
 /// A small status dot with a label, used in the menu header and device lists.
@@ -107,8 +110,9 @@ struct Thumbnail: View {
                 image = nil
                 let small = await Task.detached { [file] in Self.make(file) }.value
                 guard !Task.isCancelled, let small else { return }
-                image = NSImage(cgImage: small, size: .zero)
-                Self.last = (file, image!)
+                let made = NSImage(cgImage: small, size: .zero)
+                image = made
+                Self.last = (file, made)
             }
     }
 

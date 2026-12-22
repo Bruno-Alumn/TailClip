@@ -16,10 +16,30 @@ pub use win::*;
 #[cfg(not(windows))]
 pub use other::*;
 
+/// A PNG as a plain 24-bit BMP, the kind the Windows clipboard takes as it is. A picture
+/// with transparency or shades of grey would become a BMP with colour masks or a palette,
+/// which doesn't survive the way there. What was see-through turns white.
+#[cfg(any(windows, test))]
+fn flat_bmp(png: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(png).ok()?;
+    let rgb = if img.color().has_alpha() {
+        let img = img.into_rgba8();
+        image::RgbImage::from_fn(img.width(), img.height(), |x, y| {
+            let [r, g, b, a] = img.get_pixel(x, y).0.map(u32::from);
+            image::Rgb([r, g, b].map(|c| ((c * a + 255 * (255 - a) + 127) / 255) as u8))
+        })
+    } else {
+        img.into_rgb8()
+    };
+    let mut bmp = std::io::Cursor::new(Vec::new());
+    rgb.write_to(&mut bmp, image::ImageFormat::Bmp).ok()?;
+    Some(bmp.into_inner())
+}
+
 #[cfg(windows)]
 mod win {
     use super::Copied;
-    use clipboard_win::{formats, get_clipboard, raw, register_format, set_clipboard, Clipboard, Setter};
+    use clipboard_win::{formats, get_clipboard, raw, register_format, Clipboard, Setter};
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -124,8 +144,12 @@ mod win {
     }
 
     pub fn write_text(text: &str) {
-        mark_own_write();
-        let _ = set_clipboard(formats::Unicode, text);
+        // As patient as for pictures and files: a clip that can't be written is lost.
+        if let Ok(_clip) = Clipboard::new_attempts(TRIES) {
+            mark_own_write();
+            // Empties the clipboard first.
+            let _ = formats::Unicode.write_clipboard(&text);
+        }
     }
 
     /// An image ready for the clipboard. Converting a large one takes a moment.
@@ -136,9 +160,8 @@ mod win {
 
     pub fn picture(png_path: &Path) -> Option<Picture> {
         let png = std::fs::read(png_path).ok()?;
-        let mut bmp = std::io::Cursor::new(Vec::new());
-        image::load_from_memory(&png).ok()?.write_to(&mut bmp, image::ImageFormat::Bmp).ok()?;
-        Some(Picture { png, bmp: bmp.into_inner() })
+        let bmp = super::flat_bmp(&png)?;
+        Some(Picture { png, bmp })
     }
 
     /// Puts an image on the clipboard as a bitmap (what most apps paste) plus PNG (keeps transparency).
@@ -174,6 +197,8 @@ mod other {
     use std::io::Read;
     use std::os::fd::AsFd;
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use wayland_client::backend::ObjectId;
     use wayland_client::globals::{registry_queue_init, GlobalListContents};
     use wayland_client::protocol::{wl_registry, wl_seat};
@@ -186,9 +211,17 @@ mod other {
     use wl_clipboard_rs::copy::{self, MimeSource, MimeType as CopyMime, Source};
     use wl_clipboard_rs::paste::{self, ClipboardType, MimeType, Seat};
 
-    /// Offered along with everything TailClip puts on the clipboard, to tell it from what
-    /// other apps copy.
-    const OURS: &str = "application/x-tailclip";
+    /// Offered along with the text and files TailClip puts on the clipboard, to tell them
+    /// from what other apps copy. Every write has its own mark: a clipboard manager that
+    /// brings back an older clip brings back the mark it had then, and that is a copy like
+    /// any other.
+    const OURS: &str = "application/x-tailclip-";
+    /// The mark of the last write.
+    static MARK: Mutex<String> = Mutex::new(String::new());
+
+    fn is_ours(mime: &str) -> bool {
+        mime.starts_with(OURS) && MARK.lock().is_ok_and(|mark| *mark == mime)
+    }
 
     struct Watch {
         on_change: fn(),
@@ -210,7 +243,7 @@ mod other {
     }
     impl Dispatch<ZwlrDataControlOfferV1, ()> for Watch {
         fn event(st: &mut Self, offer: &ZwlrDataControlOfferV1, ev: zwlr_data_control_offer_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-            if matches!(ev, zwlr_data_control_offer_v1::Event::Offer { mime_type } if mime_type == OURS) {
+            if matches!(ev, zwlr_data_control_offer_v1::Event::Offer { mime_type } if is_ours(&mime_type)) {
                 st.ours = Some(offer.id());
             }
         }
@@ -258,12 +291,21 @@ mod other {
 
     /// Calls `on_change` on the UI thread whenever another app changes the clipboard.
     pub fn watch(on_change: fn()) {
-        std::thread::spawn(move || loop {
-            if let Err(e) = watch_loop(on_change) {
-                eprintln!("TailClip: clipboard watch stopped ({e}); retrying");
+        std::thread::spawn(move || {
+            let mut said = String::new();
+            loop {
+                let began = std::time::Instant::now();
+                if let Err(e) = watch_loop(on_change) {
+                    // Said once while it keeps failing the same way. On a desktop without
+                    // data-control that is every try, for as long as TailClip runs.
+                    if e != said || began.elapsed() > std::time::Duration::from_secs(10) {
+                        tailclip_core::log(format!("clipboard watch stopped ({e}); retrying"));
+                        said = e;
+                    }
+                }
+                // The compositor restarted or the session isn't up yet.
+                std::thread::sleep(std::time::Duration::from_secs(3));
             }
-            // The compositor restarted or the session isn't up yet.
-            std::thread::sleep(std::time::Duration::from_secs(3));
         });
     }
 
@@ -345,16 +387,25 @@ mod other {
         (!text.is_empty()).then_some(Copied::Text(text))
     }
 
-    fn set(mut sources: Vec<MimeSource>) {
-        sources.push(MimeSource { source: Source::Bytes([].into()), mime_type: CopyMime::Specific(OURS.into()) });
+    /// Puts `sources` on the clipboard. `marked` as TailClip's own, `watch` doesn't report it.
+    fn set(mut sources: Vec<MimeSource>, marked: bool) {
+        if marked {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_nanos()).unwrap_or_default();
+            let mark = format!("{OURS}{now:x}");
+            sources.push(MimeSource { source: Source::Bytes([].into()), mime_type: CopyMime::Specific(mark.clone()) });
+            // Before the compositor can tell `watch` about the new offer.
+            if let Ok(mut last) = MARK.lock() {
+                *last = mark;
+            }
+        }
         // Served from a background thread until another app takes the clipboard.
         if let Err(e) = copy::Options::new().copy_multi(sources) {
-            eprintln!("TailClip: couldn't set the clipboard: {e}");
+            tailclip_core::log(format!("couldn't set the clipboard: {e}"));
         }
     }
 
     pub fn write_text(text: &str) {
-        set(vec![MimeSource { source: Source::Bytes(text.as_bytes().into()), mime_type: CopyMime::Text }]);
+        set(vec![MimeSource { source: Source::Bytes(text.as_bytes().into()), mime_type: CopyMime::Text }], true);
     }
 
     /// The bytes of an image, ready for the clipboard.
@@ -364,17 +415,21 @@ mod other {
         std::fs::read(png).ok().map(Picture)
     }
 
+    /// Not marked: the types are offered in no particular order, and tools that take the
+    /// first one when none is text (a plain `wl-paste` does) would get the empty mark instead
+    /// of the picture every other time. A picture of ours is recognised by its hash.
     pub fn write_picture(p: Picture) {
-        set(vec![MimeSource { source: Source::Bytes(p.0.into()), mime_type: CopyMime::Specific("image/png".into()) }]);
+        set(vec![MimeSource { source: Source::Bytes(p.0.into()), mime_type: CopyMime::Specific("image/png".into()) }], false);
     }
 
     /// File managers paste the file itself: uri-list for most, the GNOME format for Nautilus.
     pub fn write_file(path: &Path) {
         let uri = format!("file://{}", encode_path(&path.to_string_lossy()));
-        set(vec![
+        let sources = vec![
             MimeSource { source: Source::Bytes(format!("{uri}\r\n").into_bytes().into()), mime_type: CopyMime::Specific("text/uri-list".into()) },
             MimeSource { source: Source::Bytes(format!("copy\n{uri}").into_bytes().into()), mime_type: CopyMime::Specific("x-special/gnome-copied-files".into()) },
-        ]);
+        ];
+        set(sources, true);
     }
 
     #[cfg(test)]
@@ -398,6 +453,18 @@ mod other {
         }
 
         #[test]
+        fn only_the_last_write_counts_as_ours() {
+            let mark = |m: &str| *MARK.lock().unwrap() = m.to_string();
+            assert!(!is_ours(""));
+            mark("application/x-tailclip-1");
+            assert!(is_ours("application/x-tailclip-1"));
+            mark("application/x-tailclip-2");
+            // Brought back by a clipboard manager, or left over from before a restart.
+            assert!(!is_ours("application/x-tailclip-1"));
+            assert!(!is_ours("text/plain"));
+        }
+
+        #[test]
         fn file_links_become_paths_and_back() {
             for path in ["/home/me/Müller 100%.pdf", "/tmp/請求書 #1?.txt"] {
                 assert_eq!(decode_uri(&encode_path(path)), path);
@@ -407,5 +474,36 @@ mod other {
                 assert_eq!(decode_uri(odd), odd);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png(img: image::DynamicImage) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn any_png_becomes_a_plain_24_bit_bmp() {
+        let mut see_through = image::RgbaImage::from_pixel(3, 2, image::Rgba([200, 100, 0, 255]));
+        see_through.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        see_through.put_pixel(1, 0, image::Rgba([0, 0, 0, 128]));
+        let grey = image::GrayImage::from_pixel(3, 2, image::Luma([90]));
+        let plain = image::RgbImage::from_pixel(3, 2, image::Rgb([1, 2, 3]));
+        for img in [image::DynamicImage::from(see_through.clone()), grey.into(), plain.into()] {
+            let bmp = flat_bmp(&png(img)).unwrap();
+            let u32_at = |i: usize| u32::from_le_bytes(bmp[i..i + 4].try_into().unwrap());
+            // A 40-byte BITMAPINFOHEADER, 24 bits a pixel, not compressed, pixels right after the headers.
+            assert_eq!((u32_at(14), bmp[28], u32_at(30), u32_at(10)), (40, 24, 0, 54));
+        }
+        let back = image::load_from_memory(&flat_bmp(&png(see_through.into())).unwrap()).unwrap().into_rgb8();
+        assert_eq!(back.get_pixel(0, 0).0, [255, 255, 255]);
+        assert_eq!(back.get_pixel(1, 0).0, [127, 127, 127]);
+        assert_eq!(back.get_pixel(2, 1).0, [200, 100, 0]);
+        assert_eq!(flat_bmp(b"not a picture"), None);
     }
 }

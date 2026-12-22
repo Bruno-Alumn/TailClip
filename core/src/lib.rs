@@ -50,7 +50,15 @@ pub fn platform() -> &'static str {
 }
 
 pub fn log(msg: impl AsRef<str>) {
-    eprintln!("{} {}", chrono::Local::now().format("%H:%M:%S%.3f"), msg.as_ref());
+    let line = format!("{} {}\n", chrono::Local::now().format("%H:%M:%S%.3f"), msg.as_ref());
+    // `eprint!` panics once nobody reads the log any more (a terminal that was closed), and
+    // in a release build a panic ends the app. Debug builds keep it: tests capture what it prints.
+    if cfg!(debug_assertions) {
+        eprint!("{line}");
+    } else {
+        use std::io::Write;
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
 }
 
 // ---------------------------------------------------------------------------- types
@@ -260,7 +268,7 @@ pub fn prune_blobs(dir: &Path, newest: Option<&str>) {
         }
         files.push((modified, path));
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
     for (_, path) in files.into_iter().skip(KEEP_BLOBS - usize::from(newest.is_some())) {
         let _ = fs::remove_file(path);
     }
@@ -289,6 +297,9 @@ pub struct Tailnet {
     pub self_name: Option<String>,
     /// Online devices that belong to the same Tailscale user, by IPv4 address.
     pub online: Vec<(String, String)>,
+    /// Online devices of other users, and tagged ones, by IPv4 address. Nobody looks for
+    /// TailClip there, but one that joined with an invite isn't offline either.
+    pub others: Vec<String>,
 }
 
 fn tailscale_bin() -> String {
@@ -353,16 +364,17 @@ fn read_status(json: &[u8]) -> Option<Tailnet> {
             .find(|ip| ip.contains('.'))
             .map(str::to_string)
     };
-    let mut online = Vec::new();
+    let (mut online, mut others) = (Vec::new(), Vec::new());
     if let Some(peers) = v.get("Peer").and_then(|p| p.as_object()) {
         for p in peers.values() {
             let is_online = p.get("Online").and_then(|o| o.as_bool()).unwrap_or(false);
             let same_user = my_user.is_some() && p.get("UserID").and_then(|u| u.as_i64()) == my_user;
-            if is_online && same_user {
-                if let Some(ip) = v4(p) {
-                    let name = p.get("HostName").and_then(|h| h.as_str()).unwrap_or("").to_string();
-                    online.push((ip, name));
-                }
+            let (true, Some(ip)) = (is_online, v4(p)) else { continue };
+            if same_user {
+                let name = p.get("HostName").and_then(|h| h.as_str()).unwrap_or("").to_string();
+                online.push((ip, name));
+            } else {
+                others.push(ip);
             }
         }
     }
@@ -370,6 +382,7 @@ fn read_status(json: &[u8]) -> Option<Tailnet> {
         self_ip: v4(me),
         self_name: me.get("HostName").and_then(|h| h.as_str()).map(str::to_string),
         online,
+        others,
     })
 }
 
@@ -392,6 +405,8 @@ pub struct State {
 }
 
 /// What happened, for the app to show or act on (put the text on the clipboard).
+// A clip in a box would change what every app matches on, to save bytes in a rare event.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Event {
     Received(Clip),
@@ -455,6 +470,9 @@ impl Node {
             // A new connection each time. A kept one can lead to a device that has gone since,
             // and clips are too far apart to gain from it.
             .max_idle_connections(0)
+            // Straight to the device. A proxy from HTTP_PROXY or HTTPS_PROXY is for the web:
+            // it can't reach a tailnet, and has no business seeing what was copied.
+            .proxy(None)
             .http_status_as_error(false)
             .build()
             .into();
@@ -572,13 +590,14 @@ impl Node {
         }
         // A device that never held a clip takes a caught-up one as its starting point.
         let first_ever = st.newest.is_none();
-        log(format!("{how}: \"{}\" from {} (t={})", preview(&clip), clip.origin_name, clip.stamp));
         st.newest = Some(clip.clone());
         drop(st);
-        // The clipboard first: someone may be waiting to paste. The disk can follow.
+        let said = format!("{how}: \"{}\" from {} (t={})", preview(&clip), clip.origin_name, clip.stamp);
+        // The clipboard first: someone may be waiting to paste. The log and the disk can follow.
         if !(first_ever && how.starts_with("caught up")) {
             let _ = self.events.send(Event::Received(clip));
         }
+        log(said);
         self.save();
         true
     }
@@ -592,6 +611,7 @@ impl Node {
         let mut st = self.state.lock().unwrap();
         // One address is one device: a device seen at an address replaces older identities
         // there, and gossip about a different identity at a known address is ignored.
+        let known = st.peers.len();
         if !info.addr.is_empty() {
             if seen {
                 st.peers.retain(|id, p| *id == info.id || p.info.addr != info.addr);
@@ -599,7 +619,10 @@ impl Node {
                 return;
             }
         }
-        let changed = match st.peers.get_mut(&info.id) {
+        let replaced = st.peers.len() < known;
+        let mut found = None;
+        // What the app shows, and what is kept on disk: who is online right now isn't.
+        let (shown, stored) = match st.peers.get_mut(&info.id) {
             Some(p) => {
                 let was = (p.info.clone(), p.online);
                 if !info.addr.is_empty() {
@@ -611,19 +634,22 @@ impl Node {
                     p.info.version = info.version;
                 }
                 p.online |= seen;
-                was != (p.info.clone(), p.online)
+                (was.1 != p.online, was.0 != p.info)
             }
             None => {
-                if seen {
-                    log(format!("found {} ({}) at {}", info.name, info.platform, info.addr));
-                }
+                found = seen.then(|| format!("found {} ({}) at {}", info.name, info.platform, info.addr));
                 st.peers.insert(info.id.clone(), Peer { info, online: seen, lost: None });
-                true
+                (true, true)
             }
         };
         drop(st);
-        if changed {
+        if let Some(found) = found {
+            log(found);
+        }
+        if stored || replaced {
             self.save();
+        }
+        if shown || stored || replaced {
             let _ = self.events.send(Event::PeersChanged);
         }
     }
@@ -635,8 +661,9 @@ impl Node {
             return;
         }
         p.lost = Some(Instant::now());
-        log(format!("lost {}", p.info.name));
+        let name = p.info.name.clone();
         drop(st);
+        log(format!("lost {name}"));
         let _ = self.events.send(Event::PeersChanged);
     }
 
@@ -647,6 +674,9 @@ impl Node {
     /// Blocking HTTP call to another node.
     fn call(&self, addr: &str, path: &str, body: Option<&[u8]>) -> Result<ureq::http::Response<ureq::Body>, CallError> {
         use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+        if !stays_inside(addr, sent_from) {
+            return Err(CallError::Gone("Tailscale isn't carrying calls to it".into()));
+        }
         let url = format!("http://{addr}{path}");
         let res = match body {
             Some(json) => self
@@ -802,7 +832,7 @@ impl Node {
             all.into_iter().map(|p| p.info.addr.clone()).collect()
         };
         let _ = fs::create_dir_all(dir);
-        for addr in sources {
+        for addr in sources.into_iter().filter(|addr| stays_inside(addr, sent_from)) {
             let url = format!("http://{addr}/v1/blob/{}", clip.sha256);
             let res = self
                 .agent
@@ -819,7 +849,7 @@ impl Node {
             }
             let tmp = dir.join(format!("{}.part", clip.sha256));
             let Ok(mut out) = fs::File::create(&tmp) else { continue };
-            let mut reader = res.body_mut().with_config().limit(clip.size + 1).reader();
+            let mut reader = res.body_mut().with_config().limit(clip.size.saturating_add(1)).reader();
             let mut hasher = Sha256::new();
             let mut buf = vec![0u8; 1 << 16];
             let mut ok = true;
@@ -923,7 +953,7 @@ impl Node {
                 .peers
                 .values()
                 .filter(|p| p.online && !p.info.addr.is_empty() && p.info.platform != "android")
-                .filter(|p| !online_ips.iter().any(|ip| p.info.addr.starts_with(&format!("{ip}:"))))
+                .filter(|p| !online_ips.iter().chain(&net.others).any(|ip| p.info.addr.starts_with(&format!("{ip}:"))))
                 .map(|p| p.info.id.clone())
                 .collect();
             drop(st);
@@ -1007,14 +1037,34 @@ pub fn preview(c: &Clip) -> String {
     if rest.next().is_some() { start + "…" } else { start }
 }
 
+/// The address this computer would send from to reach `to`. Asking sends nothing.
+fn sent_from(to: std::net::SocketAddr) -> Option<std::net::IpAddr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect(to).ok()?;
+    // An address of all zeros is no answer; it counts as not knowing.
+    Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified())
+}
+
 /// The addresses this computer would send from to reach Tailscale and the internet. They
-/// change when Tailscale connects or the network does, and asking sends nothing.
+/// change when Tailscale connects or the network does.
 fn routes() -> [Option<std::net::IpAddr>; 2] {
-    ["100.100.100.100:9", "192.0.2.1:9"].map(|to| {
-        let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-        s.connect(to).ok()?;
-        Some(s.local_addr().ok()?.ip())
-    })
+    ["100.100.100.100:9", "192.0.2.1:9"].map(|to| sent_from(to.parse().ok()?))
+}
+
+/// Tailscale's addresses, 100.64.0.0/10. A mobile carrier may hand out the same ones.
+fn in_tailscale_range(ip: std::net::IpAddr) -> bool {
+    matches!(ip, std::net::IpAddr::V4(ip) if ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
+}
+
+/// Whether a call to `addr` stays inside Tailscale, given the address the system would send
+/// it from. With Tailscale off, or to a device that has left the tailnet, a call to a
+/// Tailscale address goes out over whatever network there is: whoever answers there would
+/// get the clip, and could answer with one. Inside Tailscale a call always leaves from this
+/// device's own Tailscale address, or the other side wouldn't take it.
+fn stays_inside(addr: &str, sent_from: impl FnOnce(std::net::SocketAddr) -> Option<std::net::IpAddr>) -> bool {
+    let Ok(to) = addr.parse::<std::net::SocketAddr>() else { return true };
+    // Tests talk on 127.0.0.1. Where nothing can be sent at all, nothing leaks either.
+    !in_tailscale_range(to.ip()) || sent_from(to).is_none_or(in_tailscale_range)
 }
 
 pub fn ct_eq(a: &str, b: &str) -> bool {
@@ -1024,6 +1074,27 @@ pub fn ct_eq(a: &str, b: &str) -> bool {
 
 pub fn decode_peer_header(v: &str) -> Option<PeerInfo> {
     serde_json::from_slice(&B64.decode(v).ok()?).ok()
+}
+
+/// Lowercase hex SHA-256, as clips carry it.
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+/// The SHA-256 and size of a file, read piece by piece.
+pub fn sha256_file(path: &Path) -> std::io::Result<(String, u64)> {
+    let mut f = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    let mut size = 0u64;
+    loop {
+        let n = std::io::Read::read(&mut f, &mut buf)?;
+        if n == 0 {
+            return Ok((hex::encode(hasher.finalize()), size));
+        }
+        size += n as u64;
+        hasher.update(&buf[..n]);
+    }
 }
 
 // ---------------------------------------------------------------------------- server
@@ -1039,13 +1110,109 @@ pub mod server {
         routing::{get, post},
         Json, Router,
     };
+    use std::future::Future;
     use std::net::SocketAddr;
-    use tokio::io::AsyncReadExt;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
-    /// Turns away anything without the group's key, before reading its body.
+    /// How long a connection may stand still. A large file on a slow link takes minutes, so
+    /// only a pause counts, not the total time.
+    const PATIENCE: Duration = Duration::from_secs(15);
+
+    /// Hands out connections that end once their other side goes silent: a device that fell
+    /// asleep or lost its network partway, or something that connects and says nothing.
+    /// Each would otherwise stay open, with its task and socket, for as long as the app runs.
+    struct Patient(tokio::net::TcpListener, Duration);
+
+    impl axum::serve::Listener for Patient {
+        type Io = Watched<tokio::net::TcpStream>;
+        type Addr = SocketAddr;
+
+        async fn accept(&mut self) -> (Self::Io, SocketAddr) {
+            let (io, from) = axum::serve::Listener::accept(&mut self.0).await;
+            (Watched::new(io, self.1), from)
+        }
+
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            self.0.local_addr()
+        }
+    }
+
+    /// A connection that fails with `TimedOut` once nothing has moved on it for `patience`.
+    pub(super) struct Watched<S> {
+        io: S,
+        patience: Duration,
+        /// When bytes last went in or out.
+        moved: tokio::time::Instant,
+        alarm: Pin<Box<tokio::time::Sleep>>,
+    }
+
+    impl<S> Watched<S> {
+        pub(super) fn new(io: S, patience: Duration) -> Self {
+            Self { io, patience, moved: tokio::time::Instant::now(), alarm: Box::pin(tokio::time::sleep(patience)) }
+        }
+
+        /// Notes that bytes moved, or ends a wait that has lasted too long.
+        fn watch<T>(&mut self, cx: &mut Context<'_>, io: Poll<std::io::Result<T>>) -> Poll<std::io::Result<T>> {
+            if io.is_ready() {
+                self.moved = tokio::time::Instant::now();
+                return io;
+            }
+            while self.alarm.as_mut().poll(cx).is_ready() {
+                if self.moved.elapsed() >= self.patience {
+                    return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+                }
+                let next = self.moved + self.patience;
+                self.alarm.as_mut().reset(next);
+            }
+            Poll::Pending
+        }
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+            let io = Pin::new(&mut self.io).poll_read(cx, buf);
+            self.watch(cx, io)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            let io = Pin::new(&mut self.io).poll_write(cx, buf);
+            self.watch(cx, io)
+        }
+
+        fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[std::io::IoSlice<'_>]) -> Poll<std::io::Result<usize>> {
+            let io = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+            self.watch(cx, io)
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            self.io.is_write_vectored()
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+
+    /// Turns away anything without the group's key, or longer than a device accepts, before
+    /// reading its body.
     async fn authed(AxState(node): AxState<Arc<Node>>, req: Request, next: Next) -> Response {
         let ok = req.headers().get("x-tailclip-key").and_then(|v| v.to_str().ok()).is_some_and(|t| ct_eq(t, &node.token));
-        let mut res = if ok { next.run(req).await } else { StatusCode::UNAUTHORIZED.into_response() };
+        let length = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+        let mut res = if !ok {
+            StatusCode::UNAUTHORIZED.into_response()
+        } else if length.is_some_and(|n| n > MAX_BODY as u64) {
+            StatusCode::PAYLOAD_TOO_LARGE.into_response()
+        } else {
+            next.run(req).await
+        };
         // Callers that keep connections (macOS and Android do) would send the next clip into
         // one that died while this computer slept.
         res.headers_mut().insert(header::CONNECTION, header::HeaderValue::from_static("close"));
@@ -1183,10 +1350,14 @@ pub mod server {
 
     /// Answers other devices on a listener until the task is dropped.
     pub async fn answer(node: Arc<Node>, listener: tokio::net::TcpListener) {
+        answer_patiently(node, listener, PATIENCE).await
+    }
+
+    pub(super) async fn answer_patiently(node: Arc<Node>, listener: tokio::net::TcpListener, patience: Duration) {
         use axum::serve::ListenerExt;
         // Without this, the end of a reply waits for the other side to confirm its start.
-        let listener = listener.tap_io(|s| {
-            let _ = s.set_nodelay(true);
+        let listener = Patient(listener, patience).tap_io(|s| {
+            let _ = s.io.set_nodelay(true);
         });
         let _ = axum::serve(listener, router(node).into_make_service_with_connect_info::<SocketAddr>()).await;
     }
@@ -1268,15 +1439,26 @@ pub mod server {
 
     async fn listen(node: Arc<Node>, host: String) {
         let Ok(addr) = format!("{host}:{PORT}").parse::<SocketAddr>() else { return };
-        // The address can take a moment to come up after Tailscale connects.
-        for _ in 0..10 {
+        listen_at(node, addr).await
+    }
+
+    /// Listens on an address once it is there, however long that takes: a moment after
+    /// Tailscale connects, or hours when Tailscale is switched off and still names its address.
+    /// Giving up would leave a device that sends and never receives. `run` drops this task
+    /// when the address changes.
+    pub(super) async fn listen_at(node: Arc<Node>, addr: SocketAddr) {
+        let mut said = false;
+        loop {
             match tokio::net::TcpListener::bind(addr).await {
                 Ok(l) => {
                     log(format!("listening on {addr}"));
                     return answer(node, l).await;
                 }
                 Err(e) => {
-                    log(format!("can't listen on {addr} yet: {e}"));
+                    // Said once, however long it goes on.
+                    if !std::mem::replace(&mut said, true) {
+                        log(format!("can't listen on {addr} yet: {e}"));
+                    }
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 }
             }
@@ -1390,6 +1572,190 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_ends_a_connection_and_slowness_does_not() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let patience = Duration::from_secs(15);
+        let timed_out = |e: std::io::Error| e.kind() == std::io::ErrorKind::TimedOut;
+
+        // Connected, and then nothing.
+        let (_theirs, ours) = tokio::io::duplex(1024);
+        let mut ours = server::Watched::new(ours, patience);
+        let started = tokio::time::Instant::now();
+        assert!(ours.read(&mut [0u8; 16]).await.is_err_and(timed_out));
+        assert_eq!(started.elapsed(), patience);
+
+        // A byte every ten seconds for five minutes: slow, but never still.
+        let (mut theirs, ours) = tokio::io::duplex(1024);
+        let mut ours = server::Watched::new(ours, patience);
+        tokio::spawn(async move {
+            for _ in 0..30 {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                theirs.write_all(b"x").await.unwrap();
+            }
+        });
+        let mut all = Vec::new();
+        ours.read_to_end(&mut all).await.unwrap();
+        assert_eq!(all.len(), 30);
+
+        // A file sent to a device that reads a little every ten seconds, then stops for good
+        // without hanging up, as a phone out of range does.
+        let (mut theirs, ours) = tokio::io::duplex(1024);
+        let mut ours = server::Watched::new(ours, patience);
+        let started = tokio::time::Instant::now();
+        let reader = tokio::spawn(async move {
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                theirs.read_exact(&mut [0u8; 100]).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            drop(theirs);
+        });
+        assert!(ours.write_all(&vec![7u8; 1 << 20]).await.is_err_and(timed_out));
+        assert_eq!(started.elapsed(), Duration::from_secs(60) + patience, "counted from the last byte that went out");
+        reader.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_that_goes_silent_is_hung_up_on() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("tailclip-test-{}", uuid::Uuid::new_v4()));
+        let node = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // A real server with little patience, so this takes seconds and not a minute.
+        tokio::spawn(server::answer_patiently(Arc::clone(&node), listener, Duration::from_secs(1)));
+        let key = format!("X-TailClip-Key: {}", node.token);
+
+        // Nothing at all, half a request, and a clip whose sender stops partway.
+        let clip = format!("POST /v1/clip HTTP/1.1\r\nHost: a\r\n{key}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{{\"id\":");
+        let silent = ["".to_string(), "GET /v1/hello HTTP/1.1\r\nHost: a\r\n".to_string(), clip].map(|start| {
+            tokio::spawn(async move {
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                s.write_all(start.as_bytes()).await.unwrap();
+                let hung_up = tokio::time::timeout(Duration::from_secs(30), s.read_to_end(&mut Vec::new())).await;
+                assert!(hung_up.is_ok(), "still open after {start:?}");
+            })
+        });
+        for s in silent {
+            s.await.unwrap();
+        }
+        assert_eq!(node.newest(), None);
+
+        // A file for a device that asks and then stops reading: not all of it is sent.
+        const SIZE: usize = 24 << 20;
+        let path = dir.join("big");
+        fs::write(&path, vec![7u8; SIZE]).unwrap();
+        let sha = "ab".repeat(32);
+        node.new_hashed_file_clip("file", &path, "big".into(), "application/octet-stream".into(), sha.clone(), SIZE as u64);
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET /v1/blob/{sha} HTTP/1.1\r\nHost: a\r\n{key}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut got = vec![0u8; 4096];
+        let n = s.read(&mut got).await.unwrap();
+        got.truncate(n);
+        assert!(got.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        // What was on its way, or an error where the rest was dropped.
+        let _ = s.read_to_end(&mut got).await;
+        assert!(got.len() < SIZE, "all of it was kept for a device that had stopped reading");
+
+        // One that talks is answered as ever.
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET /v1/newest HTTP/1.1\r\nHost: a\r\n{key}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n") && answer.contains("\"sha256\":\"abab"), "{answer}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn listening_starts_whenever_the_address_comes_up() {
+        // Taken, as an address is refused while Tailscale is switched off but still names it.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!("tailclip-test-{}", uuid::Uuid::new_v4()));
+        let node = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
+        let listening = tokio::spawn(server::listen_at(node, addr));
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert!(!listening.is_finished(), "gave up");
+        assert!(tokio::net::TcpStream::connect(addr).await.is_ok_and(|s| s.peer_addr().is_ok()), "the other one still has it");
+        drop(taken);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!listening.is_finished());
+        assert!(tokio::net::TcpStream::connect(addr).await.is_ok(), "nobody listens an hour later");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_disk_is_written_only_when_what_it_holds_changes() {
+        let dir = std::env::temp_dir().join(format!("tailclip-test-{}", uuid::Uuid::new_v4()));
+        let node = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
+        let b = PeerInfo { id: "b".into(), name: "B".into(), platform: "linux".into(), addr: "100.64.0.2:8788".into(), version: "1".into() };
+        node.learn(b.clone(), true);
+        let state = dir.join("state.json");
+        assert!(fs::read_to_string(&state).unwrap().contains(r#""name":"B""#));
+
+        // Away and back: the app hears of both, and the file, which doesn't say who is online, stays.
+        fs::remove_file(&state).unwrap();
+        let mut events = node.events.subscribe();
+        node.mark_offline("b");
+        node.learn(b.clone(), true);
+        assert!(node.state.lock().unwrap().peers["b"].online);
+        assert!(matches!((events.try_recv(), events.try_recv()), (Ok(Event::PeersChanged), Ok(Event::PeersChanged))));
+        assert!(!state.exists(), "written again with nothing new in it");
+
+        node.learn(PeerInfo { name: "B, renamed".into(), ..b.clone() }, true);
+        assert!(fs::read_to_string(&state).unwrap().contains(r#""name":"B, renamed""#));
+        // Another identity at B's address goes, and stays gone after a restart.
+        node.learn(PeerInfo { id: "c".into(), name: "C".into(), ..b.clone() }, true);
+        let saved = fs::read_to_string(&state).unwrap();
+        assert!(saved.contains(r#""name":"C""#) && !saved.contains("renamed"), "{saved}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_a_device_tailscale_calls_offline_is_taken_for_offline() {
+        let net = read_status(
+            br#"{"Self":{"UserID":1,"HostName":"here","TailscaleIPs":["100.64.0.1"]},"Peer":{
+            "a":{"UserID":1,"HostName":"mine","TailscaleIPs":["100.64.0.2"],"Online":true},
+            "b":{"UserID":1,"HostName":"mine, off","TailscaleIPs":["100.64.0.3"],"Online":false},
+            "c":{"UserID":2,"HostName":"tagged server","TailscaleIPs":["100.64.0.4"],"Online":true},
+            "d":{"UserID":2,"HostName":"tagged, off","TailscaleIPs":["100.64.0.5"],"Online":false}}}"#,
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("tailclip-test-{}", uuid::Uuid::new_v4()));
+        let node = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
+        // All five joined by invite and were online a moment ago. Nobody is greeted here: the
+        // only address a round would try, 100.64.0.2, is known and online already.
+        for (id, last) in [("a", 2), ("b", 3), ("c", 4), ("d", 5), ("gone from the tailnet", 6)] {
+            let addr = format!("100.64.0.{last}:{PORT}");
+            node.learn(PeerInfo { id: id.into(), name: id.into(), platform: "linux".into(), addr, version: String::new() }, true);
+        }
+        node.discover_with(Some(net));
+        let mut online: Vec<String> = node.state.lock().unwrap().peers.values().filter(|p| p.online).map(|p| p.info.id.clone()).collect();
+        online.sort();
+        assert_eq!(online, ["a", "c"], "c belongs to someone else on the tailnet, and is there");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nothing_is_sent_to_a_tailscale_address_over_another_network() {
+        let from = |ip: [u8; 4]| move |_| Some(std::net::IpAddr::from(ip));
+        // Tailscale is up: the call leaves from this device's Tailscale address.
+        assert!(stays_inside("100.64.0.2:8788", from([100, 64, 0, 1])));
+        assert!(stays_inside("100.127.255.254:8788", from([100, 100, 1, 1])));
+        // Tailscale is off, or the device left the tailnet: it would leave by Wi-Fi.
+        assert!(!stays_inside("100.64.0.2:8788", from([192, 168, 1, 20])));
+        assert!(!stays_inside("100.64.0.2:8788", from([10, 0, 0, 5])));
+        assert!(!stays_inside("100.64.0.2:8788", from([100, 128, 0, 1])), "just past Tailscale's range");
+        // No network at all: the call fails by itself.
+        assert!(stays_inside("100.64.0.2:8788", |_| None));
+        // Tests on this computer, which never ask.
+        assert!(stays_inside("127.0.0.1:8788", |_| unreachable!()));
+        assert!(stays_inside("192.168.1.9:8788", |_| unreachable!()));
+        assert!(stays_inside("not an address", |_| unreachable!()));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn the_daemon_is_asked_without_the_command_line_tool() {
@@ -1428,26 +1794,5 @@ mod tests {
         assert_eq!(k.request_token(), k2.request_token());
         assert_ne!(k.request_token(), GroupKey::generate().request_token());
         assert!(parse_invite("tailclip://join?p=1.2.3.4:1").is_none());
-    }
-}
-
-/// Lowercase hex SHA-256, as clips carry it.
-pub fn sha256_hex(data: &[u8]) -> String {
-    hex::encode(Sha256::digest(data))
-}
-
-/// The SHA-256 and size of a file, read piece by piece.
-pub fn sha256_file(path: &Path) -> std::io::Result<(String, u64)> {
-    let mut f = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1 << 16];
-    let mut size = 0u64;
-    loop {
-        let n = std::io::Read::read(&mut f, &mut buf)?;
-        if n == 0 {
-            return Ok((hex::encode(hasher.finalize()), size));
-        }
-        size += n as u64;
-        hasher.update(&buf[..n]);
     }
 }

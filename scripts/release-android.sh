@@ -11,9 +11,11 @@ cd "$(dirname "$0")/.."
 die() { echo "release-android: $*" >&2; exit 1; }
 
 v=$(cat VERSION); tag="v$v"
-[ -z "$(git status --porcelain)" ] || die "commit or stash your changes first"
+# Build output that git doesn't ignore counts too: the build must be the tag's files only.
+[ -z "$(git status --porcelain)" ] || { git status --short >&2; die "commit, stash or remove these first"; }
 [ "$(git rev-parse HEAD)" = "$(git rev-parse "$tag^{commit}" 2>/dev/null)" ] || die "check out $tag first"
-gh release view "$tag" >/dev/null 2>&1 || die "the $tag release isn't published yet; wait for the release workflow"
+command -v gh >/dev/null 2>&1 || die "needs gh, the GitHub CLI"
+gh release view "$tag" >/dev/null || die "no $tag release to attach to (gh says why, above); if it isn't published yet, wait for the release workflow"
 
 keystore=${TAILCLIP_KEYSTORE:-$HOME/.config/tailclip-android/release.jks}
 [ -f "$keystore" ] || die "no signing key at $keystore"

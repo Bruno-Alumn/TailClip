@@ -24,6 +24,7 @@ fn local(path: &str, body: Option<serde_json::Value>) -> serde_json::Value {
     let key = key_or_exit();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
+        .proxy(None)
         .http_status_as_error(false)
         .build()
         .into();

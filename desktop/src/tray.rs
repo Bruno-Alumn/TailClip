@@ -4,8 +4,6 @@
 //! panel (placed under the pointer on Hyprland); right-clicking shows a short menu.
 
 use crate::{on_ui, App, InTray};
-#[cfg(not(windows))]
-use slint::ComponentHandle;
 
 #[cfg(windows)]
 pub type Handle = tray_icon::TrayIcon;
@@ -67,7 +65,14 @@ impl App {
 pub struct LinuxTray {
     now: InTray,
     dark: bool,
+    /// Whether a system tray is there to show the icon.
+    there: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
+
+/// How long after starting a tray may turn up before the app shows a window instead.
+/// At login the app and the desktop's bar start at the same time.
+#[cfg(not(windows))]
+const TRAY_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The glyph for a dark or light desktop. The tray asks for it on every update.
 #[cfg(not(windows))]
@@ -112,10 +117,13 @@ pub fn prefers_dark() -> bool {
     read() != Some(2)
 }
 
-/// Calls `on_change` when the desktop switches between dark and light mode.
+/// Calls `on_change` with the desktop's mode now, and whenever it switches between dark and light.
 #[cfg(not(windows))]
 fn watch_color_scheme(on_change: impl Fn(bool) + Send + 'static) {
     std::thread::spawn(move || {
+        // Asked here and not while starting: a portal that is slow to answer (a common
+        // misconfiguration on tiling desktops) would hold up the whole app for as long.
+        on_change(prefers_dark());
         let Ok(conn) = zbus::blocking::Connection::session() else { return };
         let Ok(proxy) = zbus::blocking::Proxy::new(&conn, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings") else { return };
         let Ok(signals) = proxy.receive_signal("SettingChanged") else { return };
@@ -149,6 +157,14 @@ impl ksni::Tray for LinuxTray {
     fn activate(&mut self, _x: i32, _y: i32) {
         on_ui(|a| a.toggle_flyout_here());
     }
+    fn watcher_online(&self) {
+        self.there.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
+        // Stay: the icon appears once a tray does.
+        self.there.store(false, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
         let mut items: Vec<MenuItem<Self>> = vec![StandardItem { label: menu_label(&self.now.status), enabled: false, ..Default::default() }.into()];
@@ -174,8 +190,12 @@ impl ksni::Tray for LinuxTray {
 impl App {
     pub fn make_tray(&self) {
         use ksni::TrayMethods;
-        let tray = LinuxTray { now: InTray { status: "Starting…".into(), paused: false, latest: None, fix: None }, dark: prefers_dark() };
-        match self.rt.block_on(tray.spawn()) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let there = std::sync::Arc::new(AtomicBool::new(true));
+        // Dark until the desktop says otherwise: most bars are.
+        let tray = LinuxTray { now: InTray { status: "Starting…".into(), paused: false, latest: None, fix: None }, dark: true, there: there.clone() };
+        // A tray that isn't there yet is waited for: at login the bar may start after TailClip.
+        match self.rt.block_on(tray.assume_sni_available(true).spawn()) {
             Ok(h) => {
                 let handle = h.clone();
                 let rt = self.rt.handle().clone();
@@ -186,13 +206,20 @@ impl App {
                     });
                 });
                 *self.tray.borrow_mut() = Some(h);
+                slint::Timer::single_shot(TRAY_GRACE, move || {
+                    if !there.load(Ordering::Relaxed) {
+                        crate::with_app(|a| a.no_tray("none has turned up"));
+                    }
+                });
             }
-            Err(e) => {
-                // No tray on this desktop: keep the app reachable through its window.
-                eprintln!("TailClip: no system tray ({e}); showing Settings instead");
-                let _ = self.settings_win.show();
-            }
+            Err(e) => self.no_tray(&e.to_string()),
         }
+    }
+
+    /// No tray on this desktop: keeps the app reachable through its window.
+    fn no_tray(&self, why: &str) {
+        tailclip_core::log(format!("no system tray ({why}); showing Settings instead"));
+        self.open_settings(0);
     }
 
     pub fn update_tray(&self, now: &InTray) {

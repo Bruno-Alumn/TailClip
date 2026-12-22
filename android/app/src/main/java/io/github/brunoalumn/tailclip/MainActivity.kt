@@ -2,7 +2,9 @@ package io.github.brunoalumn.tailclip
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.StatusBarManager
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
@@ -16,6 +18,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -40,6 +43,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -94,9 +98,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -116,6 +122,7 @@ import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.temporal.ChronoUnit
 import java.util.Date
+import kotlin.concurrent.thread
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -126,7 +133,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (Prefs(this).paired) SyncService.start(this)
+        if (Prefs(this).paired) {
+            SyncService.start(this)
+            // Someone who opens the app wants to see what's there now, not as of the last time the screen came on.
+            thread { P2P.catchUp("opened") }
+        }
         Updates.check(this)
     }
 }
@@ -158,6 +169,7 @@ private fun App() {
 @Composable
 private fun PairScreen(onPaired: () -> Unit) {
     val ctx = LocalContext.current
+    val res = LocalResources.current
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -175,7 +187,7 @@ private fun PairScreen(onPaired: () -> Unit) {
             return
         }
         val parsed = raw?.let { Hub.parsePairing(it) }
-        if (parsed == null) { error = ctx.getString(R.string.pair_not_a_link); return }
+        if (parsed == null) { error = res.getString(R.string.pair_not_a_link); return }
         val (url, token) = parsed
         busy = true; error = null
         scope.launch {
@@ -198,8 +210,8 @@ private fun PairScreen(onPaired: () -> Unit) {
                     notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                 } else onPaired()
             }.onFailure { e ->
-                error = if (e is HubError && e.status == 401) ctx.getString(R.string.pair_bad_token)
-                else ctx.getString(R.string.pair_unreachable, url.removePrefix("http://"))
+                error = if (e is HubError && e.status == 401) res.getString(R.string.pair_bad_token)
+                else res.getString(R.string.pair_unreachable, url.removePrefix("http://"))
             }
         }
     }
@@ -223,7 +235,7 @@ private fun PairScreen(onPaired: () -> Unit) {
                     val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
                     GmsBarcodeScanning.getClient(ctx, options).startScan()
                         .addOnSuccessListener { pairWith(it.rawValue) }
-                        .addOnFailureListener { error = ctx.getString(R.string.pair_scan_failed) }
+                        .addOnFailureListener { error = res.getString(R.string.pair_scan_failed) }
                 },
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth().height(52.dp),
@@ -300,7 +312,7 @@ private fun HomeScreen(onSettings: () -> Unit, onPairAgain: () -> Unit) {
             update?.let { u ->
                 item {
                     Notice(stringResource(R.string.update_title, u.version), stringResource(R.string.update_body), stringResource(R.string.update_download)) {
-                        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u.apkUrl)))
+                        open(ctx, Intent(Intent.ACTION_VIEW, Uri.parse(u.apkUrl)))
                     }
                 }
             }
@@ -381,14 +393,24 @@ private fun Notice(title: String, body: String, action: String, onAction: () -> 
 @Composable
 private fun SetupHints() {
     val ctx = LocalContext.current
+    val activity = LocalActivity.current
     var tick by remember { mutableIntStateOf(0) }
-    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { tick++ }
+    var refusedOnceBefore by remember { mutableStateOf(false) }
+    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        tick++
+        // After two refusals Android no longer shows its question and answers no by itself.
+        // What's left then is the switch in its own settings.
+        if (!granted && !refusedOnceBefore && !refusedNotificationsOnce(activity)) {
+            open(ctx, Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName))
+        }
+    }
     LifecycleResumed { tick++ }
     @Suppress("UNUSED_EXPRESSION") tick
     val needsNotif = Build.VERSION.SDK_INT >= 33 && !Notifications.canPost(ctx)
     val needsBattery = !ctx.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName)
     when {
         needsNotif -> Notice(stringResource(R.string.hint_notif_title), stringResource(R.string.hint_notif_body), stringResource(R.string.allow)) {
+            refusedOnceBefore = refusedNotificationsOnce(activity)
             notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         needsBattery -> Notice(stringResource(R.string.hint_battery_title), stringResource(R.string.hint_battery_body), stringResource(R.string.allow)) {
@@ -397,9 +419,24 @@ private fun SetupHints() {
     }
 }
 
+/** True between the first refusal of notifications and the second: Android will ask once more. */
+private fun refusedNotificationsOnce(activity: Activity?): Boolean =
+    Build.VERSION.SDK_INT >= 33 && activity?.shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS) == true
+
 @SuppressLint("BatteryLife")
 fun requestBatteryExemption(ctx: Context) {
-    ctx.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${ctx.packageName}")))
+    // Not every Android has the question itself; they all have the list of apps.
+    if (!open(ctx, Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${ctx.packageName}")))) {
+        open(ctx, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+    }
+}
+
+/** Opens another app's screen. False if this phone has none for it. */
+private fun open(ctx: Context, intent: Intent): Boolean = try {
+    ctx.startActivity(intent)
+    true
+} catch (_: ActivityNotFoundException) {
+    false
 }
 
 @Composable
@@ -415,6 +452,7 @@ private fun LifecycleResumed(onResume: () -> Unit) {
 @Composable
 private fun Composer(onSent: (String) -> Unit) {
     val ctx = LocalContext.current
+    val res = LocalResources.current
     val scope = rememberCoroutineScope()
     var text by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
@@ -422,7 +460,7 @@ private fun Composer(onSent: (String) -> Unit) {
     fun finish(r: Outgoing.Result, clearText: Boolean) {
         sending = false
         if (r.error == null && clearText) text = ""
-        onSent(r.error ?: ctx.resources.getQuantityString(R.plurals.sent_items, r.sent, r.sent))
+        onSent(r.error ?: res.getQuantityString(R.plurals.sent_items, r.sent, r.sent))
     }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -537,7 +575,7 @@ private fun MetaLine(clip: Clip) {
     val ctx = LocalContext.current
     val me = remember { Prefs(ctx) }
     val parts = buildList {
-        add(if (Incoming.isMine(me, clip)) ctx.getString(R.string.this_phone) else clip.device)
+        add(if (Incoming.isMine(me, clip)) stringResource(R.string.this_phone) else clip.device)
         if (!clip.isText) add(fmtSize(clip.size))
         add(relativeTime(ctx, clip.createdAt))
     }
@@ -637,6 +675,7 @@ fun relativeTime(ctx: Context, iso: String): String {
 @Composable
 private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
     val ctx = LocalContext.current
+    val res = LocalResources.current
     val prefs = remember { Prefs(ctx) }
     var name by remember { mutableStateOf(prefs.deviceName) }
     var autoCopy by remember { mutableStateOf(prefs.autoCopy) }
@@ -691,7 +730,7 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     ActionRow(stringResource(R.string.set_tile), stringResource(R.string.set_tile_help), stringResource(R.string.add)) {
                         ctx.getSystemService(StatusBarManager::class.java).requestAddTileService(
-                            ComponentName(ctx, SendTileService::class.java), ctx.getString(R.string.tile_label),
+                            ComponentName(ctx, SendTileService::class.java), res.getString(R.string.tile_label),
                             Icon.createWithResource(ctx, R.drawable.ic_notification), ContextCompat.getMainExecutor(ctx),
                         ) {}
                     }
@@ -720,11 +759,11 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
                     if (update != null) stringResource(R.string.update_download) else stringResource(R.string.check),
                 ) {
                     val u = update
-                    if (u != null) ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u.apkUrl))) else Updates.check(ctx, force = true)
+                    if (u != null) open(ctx, Intent(Intent.ACTION_VIEW, Uri.parse(u.apkUrl))) else Updates.check(ctx, force = true)
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Row(
-                    Modifier.fillMaxWidth().clickable { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Bruno-Alumn/TailClip"))) }.padding(16.dp),
+                    Modifier.fillMaxWidth().clickable { open(ctx, Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Bruno-Alumn/TailClip"))) }.padding(16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(stringResource(R.string.set_source), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
@@ -740,23 +779,24 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
 @Composable
 private fun HubPairRow() {
     val ctx = LocalContext.current
+    val res = LocalResources.current
     val scope = rememberCoroutineScope()
     var note by remember { mutableStateOf<String?>(null) }
     ActionRow(stringResource(R.string.set_no_hub), note ?: stringResource(R.string.set_no_hub_help), stringResource(R.string.pair_scan_short)) {
         val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
         GmsBarcodeScanning.getClient(ctx, options).startScan().addOnSuccessListener { code ->
             val parsed = code.rawValue?.let { Hub.parsePairing(it) }
-            if (parsed == null) { note = ctx.getString(R.string.pair_not_a_link); return@addOnSuccessListener }
+            if (parsed == null) { note = res.getString(R.string.pair_not_a_link); return@addOnSuccessListener }
             val (url, token) = parsed
-            note = ctx.getString(R.string.pair_checking)
+            note = res.getString(R.string.pair_checking)
             scope.launch {
                 val prefs = Prefs(ctx)
                 val r = withContext(Dispatchers.IO) { runCatching { Hub(url, token, prefs.deviceName).let { it.info(); it.history().firstOrNull()?.sha256 } } }
                 r.onSuccess { head ->
                     prefs.hubUrl = url; prefs.token = token; prefs.lastSha = head ?: ""
                     SyncService.stop(ctx); SyncService.start(ctx)
-                    note = ctx.getString(R.string.set_hub_paired)
-                }.onFailure { note = ctx.getString(R.string.pair_unreachable, url.removePrefix("http://")) }
+                    note = res.getString(R.string.set_hub_paired)
+                }.onFailure { note = res.getString(R.string.pair_unreachable, url.removePrefix("http://")) }
             }
         }
     }
@@ -766,6 +806,7 @@ private fun HubPairRow() {
 @Composable
 private fun P2PSettings(onUnpaired: () -> Unit) {
     val ctx = LocalContext.current
+    val res = LocalResources.current
     val prefs = remember { Prefs(ctx) }
     var joined by remember { mutableStateOf(prefs.p2pKey != null) }
     var leaving by remember { mutableStateOf(false) }
@@ -777,7 +818,7 @@ private fun P2PSettings(onUnpaired: () -> Unit) {
             val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
             GmsBarcodeScanning.getClient(ctx, options).startScan().addOnSuccessListener { code ->
                 val invite = code.rawValue?.let { PeerNode.parseInvite(it) }
-                if (invite == null) { note = ctx.getString(R.string.p2p_bad_invite); return@addOnSuccessListener }
+                if (invite == null) { note = res.getString(R.string.p2p_bad_invite); return@addOnSuccessListener }
                 prefs.p2pKey = invite.first
                 prefs.p2pSeed = invite.second
                 joined = true
@@ -820,13 +861,17 @@ private fun Group(title: String, content: @Composable () -> Unit) {
 
 @Composable
 private fun SwitchRow(title: String, help: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable { onChange(!checked) }.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+    // The whole row is the switch, so TalkBack stops once and reads the title, the help and on or off together.
+    Row(
+        Modifier.fillMaxWidth().toggleable(value = checked, role = Role.Switch, onValueChange = onChange).padding(16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
             Text(help, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Spacer(Modifier.width(16.dp))
-        Switch(checked = checked, onCheckedChange = onChange)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 

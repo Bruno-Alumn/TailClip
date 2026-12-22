@@ -117,8 +117,7 @@ private struct DevicesTab: View {
                             Text("**Phone:** open the TailClip app and scan this code.")
                             Text("**Computer:** copy the invite, then paste it into TailClip on the other computer.")
                             Button(copied ? "Copied" : "Copy Invite") {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(link, forType: .string)
+                                model.copyInvite()
                                 copied = true
                             }
                             Text("The code and invite let a device into your group. Only share them with your own devices.")

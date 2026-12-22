@@ -10,8 +10,13 @@ tmp=$(mktemp -d)
 pid=
 trap '[ -z "$pid" ] || kill "$pid" 2>/dev/null; rm -rf "$tmp"' EXIT INT TERM
 
-(cd core && cargo build --quiet --locked)
-daemon=${CARGO_TARGET_DIR:-core/target}/debug/tailclipd
+# TAILCLIP_CHECK_DAEMON names a tailclipd to check against instead of building this tree's.
+if [ -n "${TAILCLIP_CHECK_DAEMON:-}" ]; then
+    daemon=$TAILCLIP_CHECK_DAEMON
+else
+    (cd core && cargo build --quiet --locked)
+    daemon=${CARGO_TARGET_DIR:-core/target}/debug/tailclipd
+fi
 export TAILCLIP_CHECK_PEER=127.0.0.1:8788
 
 # Starts a fresh daemon in a group of its own. No Tailscale, so it finds nobody else;
@@ -43,6 +48,13 @@ run() {
         tail -n 40 "$tmp/out" >&2
         echo "-- tailclipd:" >&2
         tail -n 40 "$tmp"/*.log >&2
+        exit 1
+    fi
+    # A test that doesn't get the daemon's address skips itself and passes. The daemon
+    # lists the devices it met, indented: one has to be there.
+    if ! "$daemon" status 2>/dev/null | grep '^  ' >/dev/null; then
+        echo "protocol-check: the $1 test passed without talking to tailclipd" >&2
+        tail -n 40 "$tmp/out" >&2
         exit 1
     fi
     echo "   ok"

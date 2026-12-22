@@ -23,6 +23,22 @@ jobs:
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then scripts/check-version.sh "${GITHUB_REF_NAME#v}"; else scripts/check-version.sh; fi
 
+  # CI runs these on every push, but a tag can be pushed before CI has finished or
+  # without it. Nothing is published unless they pass on the commit being released.
+  test:
+    name: Hub and engine tests
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Hub
+        working-directory: hub-rust
+        run: cargo test --locked
+      - name: Engine
+        working-directory: core
+        run: cargo test --locked
+
   build:
     name: Build ${{ matrix.asset }}
     needs: check
@@ -159,7 +175,7 @@ jobs:
 
   publish:
     name: Publish
-    needs: [build, android, windows, linux, arch]
+    needs: [test, build, android, windows, linux, arch]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
@@ -172,6 +188,17 @@ jobs:
           merge-multiple: true
       - name: Only what's released
         run: rm -f dist/tailclip-app-*
+      # Hubs and the Windows and Linux apps find their update by these names
+      # (asset_name() in hub-rust/src/update.rs, installer_suffix() in desktop/src/main.rs).
+      - name: Every file an update looks for is there
+        working-directory: dist
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          for f in tailclip-rs-x86_64-linux tailclip-rs-aarch64-linux \
+                   "TailClip-Setup-$v-windows-x64.exe" "TailClip-$v-linux-amd64.deb" \
+                   "TailClip-$v-linux-arm64.deb" "TailClip-$v-linux-x86_64.pkg.tar.zst"; do
+            [ -s "$f" ] || { echo "::error::$f is missing"; exit 1; }
+          done
       - name: Checksums
         working-directory: dist
         run: sha256sum tailclip-* TailClip-* > SHA256SUMS && cat SHA256SUMS

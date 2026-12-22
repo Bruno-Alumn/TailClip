@@ -112,24 +112,23 @@ fn ensure_token() -> String {
     tok
 }
 
-fn detect_tailscale_ip() -> String {
+/// The address to listen on besides 127.0.0.1: `TAILCLIP_HOST`, or the one Tailscale
+/// reports. `None` while Tailscale has no address, as on a machine that came up
+/// before its network did.
+fn tailscale_ip() -> Option<String> {
     if let Ok(h) = env::var("TAILCLIP_HOST") {
         let h = h.trim();
         if !h.is_empty() {
-            return h.to_string();
+            return Some(h.to_string());
         }
     }
-    if let Ok(out) = Command::new("tailscale").args(["ip", "-4"]).output() {
-        if out.status.success() {
-            if let Some(line) = String::from_utf8_lossy(&out.stdout).lines().next() {
-                let ip = line.trim();
-                if !ip.is_empty() {
-                    return ip.to_string();
-                }
-            }
-        }
+    let out = Command::new("tailscale").args(["ip", "-4"]).output().ok()?;
+    if !out.status.success() {
+        return None;
     }
-    "127.0.0.1".to_string()
+    let text = String::from_utf8_lossy(&out.stdout);
+    let ip = text.lines().next()?.trim();
+    (!ip.is_empty()).then(|| ip.to_string())
 }
 
 fn safe_filename(name: &str) -> String {
@@ -148,12 +147,52 @@ fn safe_filename(name: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim_matches(|c| c == ' ' || c == '.');
-    let out: String = trimmed.chars().take(180).collect();
+    let out = shorten_name(trimmed);
     if out.is_empty() {
         "file.bin".into()
     } else {
         out
     }
+}
+
+/// Longest file name the hub keeps, in bytes. File systems allow 255 bytes per name,
+/// the hub stores files with an id in front, and a receiver may add " (2)".
+const MAX_NAME_BYTES: usize = 180;
+
+/// Cuts a long name down to `MAX_NAME_BYTES`, keeping its extension, which decides how
+/// the file opens on the other device. Counted in bytes, not letters: a name in
+/// Chinese or Russian takes two or three bytes per letter.
+fn shorten_name(name: &str) -> String {
+    if name.len() <= MAX_NAME_BYTES {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && name.len() - i <= 16 => name.split_at(i),
+        _ => (name, ""),
+    };
+    let mut end = MAX_NAME_BYTES - ext.len();
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    let stem = stem[..end].trim_end_matches([' ', '.']);
+    format!("{stem}{ext}")
+}
+
+/// `Content-Disposition` for a download. Header values have to be ASCII, so a name
+/// with other letters goes in twice: an ASCII stand-in, and the real name
+/// percent-encoded (RFC 6266), which browsers use when it is there.
+fn content_disposition(disp: &str, fname: &str) -> String {
+    if fname.is_ascii() {
+        return format!("{disp}; filename=\"{fname}\"");
+    }
+    let ascii: String = fname
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { '_' })
+        .collect();
+    format!(
+        "{disp}; filename=\"{ascii}\"; filename*=UTF-8''{}",
+        urlencoding::encode(fname)
+    )
 }
 
 /// Where to save a received file in `dir` without overwriting a different file of the
@@ -258,11 +297,44 @@ struct SseBroadcast {
 struct InnerState {
     items: Vec<ClipItem>,
     peers: HashMap<String, PeerInfo>,
+    /// Files being written that no item points at yet (see `PendingFile`).
+    pending: HashSet<String>,
+}
+
+/// A file on its way into `files_dir`: an upload still arriving, or a copy still being
+/// made. Pruning removes every file no item points at, so without this a clip added
+/// in the meantime would delete the half-written file and leave an item without one.
+/// `add_item` takes the file over. Dropped before that (the upload failed or the
+/// sender went away), it removes what was written.
+struct PendingFile<'a> {
+    state: &'a AppState,
+    file_id: String,
+}
+
+impl<'a> PendingFile<'a> {
+    fn new(state: &'a AppState, file_id: &str) -> Self {
+        let mut g = state.inner.lock().unwrap();
+        g.pending.insert(file_id.to_string());
+        Self {
+            state,
+            file_id: file_id.to_string(),
+        }
+    }
+}
+
+impl Drop for PendingFile<'_> {
+    fn drop(&mut self) {
+        let mut g = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.pending.remove(&self.file_id) {
+            let _ = fs::remove_file(self.state.files_dir.join(&self.file_id));
+        }
+    }
 }
 
 struct AppState {
     token: String,
-    ts_ip: String,
+    /// Changes once, if Tailscale only gets its address after the hub has started.
+    ts_ip: Mutex<String>,
     port: u16,
     max_history: usize,
     max_upload_bytes: usize,
@@ -283,7 +355,17 @@ impl AppState {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(250);
-        let ddir = data_dir();
+        Self::open(token, ts_ip, port, data_dir(), max_history, max_upload_mb)
+    }
+
+    fn open(
+        token: String,
+        ts_ip: String,
+        port: u16,
+        ddir: PathBuf,
+        max_history: usize,
+        max_upload_mb: usize,
+    ) -> Arc<Self> {
         let files_dir = ddir.join("files");
         let history_file = ddir.join("history.json");
         let _ = fs::create_dir_all(&files_dir);
@@ -312,7 +394,7 @@ impl AppState {
         let (tx, _) = broadcast::channel(64);
         Arc::new(Self {
             token,
-            ts_ip,
+            ts_ip: Mutex::new(ts_ip),
             port,
             max_history,
             max_upload_bytes: max_upload_mb * 1024 * 1024,
@@ -321,10 +403,15 @@ impl AppState {
             inner: Mutex::new(InnerState {
                 items,
                 peers: HashMap::new(),
+                pending: HashSet::new(),
             }),
             tx,
             updater: update::Updater::new(),
         })
+    }
+
+    fn ts_ip(&self) -> String {
+        self.ts_ip.lock().unwrap().clone()
     }
 
     fn save_locked(&self, items: &[ClipItem]) {
@@ -336,14 +423,18 @@ impl AppState {
         }
     }
 
-    fn prune_files_locked(&self, items: &[ClipItem]) {
-        let keep: HashSet<&str> = items.iter().filter_map(|i| i.file_id.as_deref()).collect();
+    fn prune_files_locked(&self, inner: &InnerState) {
+        let keep: HashSet<&str> = inner
+            .items
+            .iter()
+            .filter_map(|i| i.file_id.as_deref())
+            .collect();
         if let Ok(entries) = fs::read_dir(&self.files_dir) {
             for e in entries.flatten() {
                 let p = e.path();
                 if p.is_file() {
                     if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                        if !keep.contains(name) {
+                        if !keep.contains(name) && !inner.pending.contains(name) {
                             let _ = fs::remove_file(&p);
                         }
                     }
@@ -377,6 +468,10 @@ impl AppState {
 
     fn add_item(&self, item: ClipItem) -> (ClipItem, bool) {
         let mut g = self.inner.lock().unwrap();
+        // From here the item owns its file (or, for a duplicate, it is removed below).
+        if let Some(ref fid) = item.file_id {
+            g.pending.remove(fid);
+        }
         if let Some(head) = g.items.first() {
             if head.sha256 == item.sha256 && head.kind == item.kind {
                 if let Some(ref fid) = item.file_id {
@@ -392,7 +487,7 @@ impl AppState {
             g.items.truncate(self.max_history);
         }
         self.save_locked(&g.items);
-        self.prune_files_locked(&g.items);
+        self.prune_files_locked(&g);
         self.broadcast("clip", &item);
         (item, true)
     }
@@ -405,7 +500,7 @@ impl AppState {
             return false;
         }
         self.save_locked(&g.items);
-        self.prune_files_locked(&g.items);
+        self.prune_files_locked(&g);
         self.broadcast("delete", &json!({ "id": id }));
         true
     }
@@ -414,7 +509,7 @@ impl AppState {
         let mut g = self.inner.lock().unwrap();
         g.items.clear();
         self.save_locked(&g.items);
-        self.prune_files_locked(&g.items);
+        self.prune_files_locked(&g);
         self.broadcast("clear", &json!({}));
     }
 }
@@ -466,7 +561,7 @@ fn base_url(state: &AppState, headers: &HeaderMap) -> String {
             return format!("http://{}", host);
         }
     }
-    format!("http://{}:{}", state.ts_ip, state.port)
+    format!("http://{}:{}", state.ts_ip(), state.port)
 }
 
 fn unauthorized() -> Response {
@@ -531,7 +626,7 @@ async fn handle_index(
 }
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
-    Json(json!({ "ok": true, "host": state.ts_ip, "port": state.port, "version": VERSION }))
+    Json(json!({ "ok": true, "host": state.ts_ip(), "port": state.port, "version": VERSION }))
         .into_response()
 }
 
@@ -564,11 +659,12 @@ async fn handle_info(
         let g = state.inner.lock().unwrap();
         AppState::peers_locked(&g.peers)
     };
+    let ts_ip = state.ts_ip();
     Json(json!({
-        "host": state.ts_ip,
+        "host": ts_ip,
         "port": state.port,
-        "url": format!("http://{}:{}", state.ts_ip, state.port),
-        "pair_url": format!("http://{}:{}/?token={}", state.ts_ip, state.port, urlencoding::encode(&state.token)),
+        "url": format!("http://{}:{}", ts_ip, state.port),
+        "pair_url": format!("http://{}:{}/?token={}", ts_ip, state.port, urlencoding::encode(&state.token)),
         "hostname": hostname_str(),
         "peers": peers,
         "max_upload_mb": state.max_upload_bytes / (1024 * 1024),
@@ -747,6 +843,7 @@ async fn handle_get_file(
     let size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
     let mime = item
         .mime
+        .filter(|m| HeaderValue::from_str(m).is_ok())
         .unwrap_or_else(|| "application/octet-stream".into());
     let fname = safe_filename(item.filename.as_deref().unwrap_or("file.bin"));
     // Files come from any device on the tailnet, so the browser must never run them as
@@ -767,10 +864,7 @@ async fn handle_get_file(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
         .header(header::CONTENT_LENGTH, size.to_string())
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("{}; filename=\"{}\"", disp, fname),
-        )
+        .header(header::CONTENT_DISPOSITION, content_disposition(disp, &fname))
         .header(header::CACHE_CONTROL, "private, max-age=3600")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CONTENT_SECURITY_POLICY, "sandbox; default-src 'none'")
@@ -953,10 +1047,11 @@ async fn handle_pair_qr(
     }
     // Same link as the pairing text: the Tailscale address, even when this page was
     // opened on the hub itself through 127.0.0.1.
-    let base = if state.ts_ip == "127.0.0.1" {
+    let ts_ip = state.ts_ip();
+    let base = if ts_ip == "127.0.0.1" {
         base_url(&state, &headers)
     } else {
-        format!("http://{}:{}", state.ts_ip, state.port)
+        format!("http://{}:{}", ts_ip, state.port)
     };
     let url = format!("{}/?token={}", base, urlencoding::encode(&state.token));
     let Ok(code) = qrcode::QrCode::with_error_correction_level(url.as_bytes(), qrcode::EcLevel::M)
@@ -1023,7 +1118,16 @@ async fn handle_post_clip(
     let now_iso = Utc::now().to_rfc3339();
     let item_id = Uuid::new_v4().simple().to_string()[..12].to_string();
 
-    if ctype == "application/json" {
+    let raw_fname = headers
+        .get("x-tailclip-filename")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .or_else(|| qs.get("filename").cloned())
+        .unwrap_or_default();
+
+    // JSON without a file name is a text clip. With one, it is a file that happens to
+    // be JSON (every client names the files it sends) and is stored like any other.
+    if ctype == "application/json" && raw_fname.is_empty() {
         let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Failed reading body" })))
                 .into_response();
@@ -1073,12 +1177,6 @@ async fn handle_post_clip(
     }
 
     // Stream binary upload directly to disk with incremental SHA-256
-    let raw_fname = headers
-        .get("x-tailclip-filename")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
-        .or_else(|| qs.get("filename").cloned())
-        .unwrap_or_default();
     let decoded_fname = urlencoding::decode(&raw_fname)
         .map(|s| s.into_owned())
         .unwrap_or(raw_fname);
@@ -1108,6 +1206,9 @@ async fn handle_post_clip(
 
     let file_id = format!("{}-{}", item_id, fname);
     let dest = state.files_dir.join(&file_id);
+    // Until the item is added, this keeps the file from being pruned by other clips
+    // and removes it on every way out of here, including a sender that goes away.
+    let _pending = PendingFile::new(&state, &file_id);
     let Ok(mut out) = tokio::fs::File::create(&dest).await else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1124,8 +1225,6 @@ async fn handle_post_clip(
             Ok(data) => {
                 total += data.len();
                 if total > state.max_upload_bytes {
-                    drop(out);
-                    let _ = tokio::fs::remove_file(&dest).await;
                     return (
                         StatusCode::PAYLOAD_TOO_LARGE,
                         Json(json!({ "error": "Payload exceeds limit" })),
@@ -1134,8 +1233,6 @@ async fn handle_post_clip(
                 }
                 hasher.update(&data);
                 if out.write_all(&data).await.is_err() {
-                    drop(out);
-                    let _ = tokio::fs::remove_file(&dest).await;
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         Json(json!({ "error": "Write failed" })),
@@ -1144,8 +1241,6 @@ async fn handle_post_clip(
                 }
             }
             Err(_) => {
-                drop(out);
-                let _ = tokio::fs::remove_file(&dest).await;
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "error": "Stream interrupted" })),
@@ -1155,11 +1250,16 @@ async fn handle_post_clip(
         }
     }
     if total == 0 {
-        drop(out);
-        let _ = tokio::fs::remove_file(&dest).await;
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Empty body" }))).into_response();
     }
-    let _ = out.flush().await;
+    // The last write may still be on its way to the file; a failure shows up here.
+    if out.flush().await.is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "Write failed" })),
+        )
+            .into_response();
+    }
 
     let mime = if ctype != "application/octet-stream" {
         ctype
@@ -1547,6 +1647,8 @@ fn ingest_local_clipboard(
                                 let item_id = Uuid::new_v4().simple().to_string()[..12].to_string();
                                 let file_id = format!("{}-{}", item_id, fname);
                                 let dest = state.files_dir.join(&file_id);
+                                // Not pruned by a clip that arrives during the copy.
+                                let _pending = PendingFile::new(state, &file_id);
                                 if fs::copy(p, &dest).is_ok() {
                                     let mime = mime_guess::from_path(&fname)
                                         .first_or_octet_stream()
@@ -1597,6 +1699,7 @@ fn ingest_local_clipboard(
                 let shot = screenshot_name();
                 let file_id = format!("{}-{}", item_id, safe_filename(&shot));
                 let dest = state.files_dir.join(&file_id);
+                let _pending = PendingFile::new(state, &file_id);
                 if fs::write(&dest, &raw).is_ok() {
                     state.add_item(ClipItem {
                         id: item_id,
@@ -1679,6 +1782,64 @@ fn close_inherited_fds() {
     }
 }
 
+/// For a hub that started before Tailscale had an address (the machine booted faster
+/// than its network, say): without this it would listen on 127.0.0.1 alone until
+/// someone restarted it. Asks `find` for the address every `every`, and listens there
+/// as soon as that works.
+fn listen_when_tailscale_is_up(
+    state: Arc<AppState>,
+    app: Router,
+    find: impl Fn() -> Option<String> + Send + Sync + 'static,
+    every: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let find = Arc::new(find);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(every).await;
+            let f = Arc::clone(&find);
+            // `tailscale ip` is a child process: keep it off the async workers.
+            let Ok(Some(ip)) = tokio::task::spawn_blocking(move || f()).await else {
+                continue;
+            };
+            let Ok(addr) = format!("{}:{}", ip, state.port).parse::<SocketAddr>() else {
+                continue;
+            };
+            // Fails while the address isn't on the interface yet; the next round retries.
+            if let Ok(listener) = TcpListener::bind(addr).await {
+                *state.ts_ip.lock().unwrap() = ip;
+                println!("[TailClip-RS] Tailscale is up: now also on http://{addr}");
+                let _ = axum::serve(listener, app).await;
+                return;
+            }
+        }
+    })
+}
+
+fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/", get(handle_index))
+        .route("/index.html", get(handle_index))
+        .route("/manifest.json", get(handle_manifest))
+        .route("/favicon.ico", get(handle_favicon))
+        .route("/icons/{name}", get(handle_icon))
+        .route("/api/health", get(handle_health))
+        .route("/api/login", post(handle_login))
+        .route("/api/info", get(handle_info))
+        .route("/api/latest", get(handle_latest))
+        .route("/api/history", get(handle_history))
+        .route("/api/events", get(handle_events))
+        .route("/api/files/{id}", get(handle_get_file))
+        .route("/api/clear", post(handle_clear))
+        .route("/api/clip", post(handle_post_clip))
+        .route("/api/items/{id}", delete(handle_delete_item))
+        .route("/install/{name}", get(handle_install_script))
+        .route("/api/update", get(handle_update_status))
+        .route("/api/update/check", post(handle_update_check))
+        .route("/api/update/install", post(handle_update_install))
+        .route("/api/pair.svg", get(handle_pair_qr))
+        .with_state(state)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if let Some(code) = setup::run(&args) {
@@ -1709,7 +1870,8 @@ async fn async_main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8787);
     let token = ensure_token();
-    let ts_ip = detect_tailscale_ip();
+    let found = tailscale_ip();
+    let ts_ip = found.clone().unwrap_or_else(|| "127.0.0.1".into());
     let state = AppState::new(token, ts_ip.clone(), port);
     sync_cli_beside_binary();
     start_update_checks(Arc::clone(&state));
@@ -1719,28 +1881,7 @@ async fn async_main() {
         start_embedded_agent(Arc::clone(&state));
     }
 
-    let app = Router::new()
-        .route("/", get(handle_index))
-        .route("/index.html", get(handle_index))
-        .route("/manifest.json", get(handle_manifest))
-        .route("/favicon.ico", get(handle_favicon))
-        .route("/icons/{name}", get(handle_icon))
-        .route("/api/health", get(handle_health))
-        .route("/api/login", post(handle_login))
-        .route("/api/info", get(handle_info))
-        .route("/api/latest", get(handle_latest))
-        .route("/api/history", get(handle_history))
-        .route("/api/events", get(handle_events))
-        .route("/api/files/{id}", get(handle_get_file))
-        .route("/api/clear", post(handle_clear))
-        .route("/api/clip", post(handle_post_clip))
-        .route("/api/items/{id}", delete(handle_delete_item))
-        .route("/install/{name}", get(handle_install_script))
-        .route("/api/update", get(handle_update_status))
-        .route("/api/update/check", post(handle_update_check))
-        .route("/api/update/install", post(handle_update_install))
-        .route("/api/pair.svg", get(handle_pair_qr))
-        .with_state(Arc::clone(&state));
+    let app = router(Arc::clone(&state));
 
     println!(
         "[TailClip-RS] Unified Hub + Wayland Agent on http://{}:{} (and 127.0.0.1:{})",
@@ -1757,10 +1898,17 @@ async fn async_main() {
     };
 
     let mut handles = Vec::new();
+    // Stays false while other devices can't reach the hub. `TAILCLIP_HOST=127.0.0.1`
+    // asks for exactly that, so there is nothing to wait for then.
+    let mut on_tailnet = found.as_deref() == Some("127.0.0.1");
     for host in hosts {
-        let addr: SocketAddr = format!("{}:{}", host, port).parse().unwrap();
+        let Ok(addr) = format!("{}:{}", host, port).parse::<SocketAddr>() else {
+            eprintln!("[TailClip-RS] Can't listen on {host}: it isn't an IPv4 address");
+            continue;
+        };
         match TcpListener::bind(addr).await {
             Ok(listener) => {
+                on_tailnet |= host != "127.0.0.1";
                 let router = app.clone();
                 handles.push(tokio::spawn(async move {
                     let _ = axum::serve(listener, router).await;
@@ -1768,6 +1916,15 @@ async fn async_main() {
             }
             Err(e) => eprintln!("[TailClip-RS] Failed to bind {}: {}", addr, e),
         }
+    }
+    if !on_tailnet {
+        println!("[TailClip-RS] Other devices can't reach the hub yet: waiting for Tailscale");
+        handles.push(listen_when_tailscale_is_up(
+            Arc::clone(&state),
+            app.clone(),
+            tailscale_ip,
+            Duration::from_secs(30),
+        ));
     }
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -1786,6 +1943,8 @@ async fn async_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpStream;
 
     #[test]
     fn test_safe_filename_sanitizes_traversal() {
@@ -1793,6 +1952,37 @@ mod tests {
         assert_eq!(safe_filename("hello world (1).png"), "hello world (1).png");
         assert_eq!(safe_filename("..."), "file.bin");
         assert_eq!(safe_filename(""), "file.bin");
+    }
+
+    #[test]
+    fn test_long_names_are_cut_in_bytes_and_keep_their_extension() {
+        // 120 letters of three bytes each: far over what a file system takes.
+        let name = safe_filename(&format!("{}.pdf", "報告書".repeat(40)));
+        assert!(name.len() <= MAX_NAME_BYTES, "{} bytes", name.len());
+        assert_eq!(name, format!("{}報.pdf", "報告書".repeat(19)));
+        let name = safe_filename(&format!("{}.tar.gz", "a".repeat(300)));
+        assert_eq!(name, format!("{}.gz", "a".repeat(177)));
+        // Nothing that looks like an extension: cut where it fits, without a trailing dot.
+        assert_eq!(safe_filename(&"b".repeat(300)), "b".repeat(180));
+        let cut_at_dot = format!("{}.{}", "c".repeat(179), "d".repeat(100));
+        assert_eq!(safe_filename(&cut_at_dot), "c".repeat(179));
+        // Names that fit are left alone.
+        let fits = format!("{}.png", "d".repeat(176));
+        assert_eq!(safe_filename(&fits), fits);
+    }
+
+    #[test]
+    fn test_content_disposition_is_always_ascii() {
+        assert_eq!(
+            content_disposition("attachment", "report (2).pdf"),
+            "attachment; filename=\"report (2).pdf\""
+        );
+        let v = content_disposition("inline", "résumé 日本.png");
+        assert_eq!(
+            v,
+            "inline; filename=\"r_sum_ __.png\"; filename*=UTF-8''r%C3%A9sum%C3%A9%20%E6%97%A5%E6%9C%AC.png"
+        );
+        assert!(HeaderValue::from_str(&v).is_ok());
     }
 
     fn clip(id: &str) -> ClipItem {
@@ -1822,9 +2012,235 @@ mod tests {
 
     fn block_on<F: std::future::Future>(f: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .unwrap()
             .block_on(f)
+    }
+
+    const TOKEN: &str = "test-token-0123456789abcdef";
+
+    /// A hub on a free port of 127.0.0.1, with its data in a fresh temporary folder.
+    struct TestHub {
+        addr: SocketAddr,
+        state: Arc<AppState>,
+        dir: PathBuf,
+    }
+
+    impl Drop for TestHub {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn test_hub() -> TestHub {
+        let dir = std::env::temp_dir().join(format!("tailclip-test-{}", Uuid::new_v4().simple()));
+        let state = AppState::open(TOKEN.into(), "127.0.0.1".into(), 0, dir.clone(), 30, 1);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(Arc::clone(&state));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        TestHub { addr, state, dir }
+    }
+
+    impl TestHub {
+        fn stored_files(&self) -> Vec<String> {
+            fs::read_dir(&self.state.files_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        }
+
+        /// Sends the first part of an upload and returns once the hub has written it.
+        async fn start_upload(&self, name: &str, total: usize, first: &[u8]) -> TcpStream {
+            let mut s = TcpStream::connect(self.addr).await.unwrap();
+            let head = format!(
+                "POST /api/clip HTTP/1.1\r\nHost: test\r\nConnection: close\r\nX-TailClip-Token: {TOKEN}\r\n\
+                 Content-Type: application/octet-stream\r\nX-TailClip-Filename: {name}\r\nContent-Length: {total}\r\n\r\n"
+            );
+            s.write_all(head.as_bytes()).await.unwrap();
+            s.write_all(first).await.unwrap();
+            for _ in 0..400 {
+                let written = self.stored_files().first().map(|f| {
+                    fs::metadata(self.state.files_dir.join(f)).map(|m| m.len()).unwrap_or(0)
+                });
+                if written == Some(first.len() as u64) {
+                    return s;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("the hub never wrote the first part of the upload");
+        }
+    }
+
+    struct Reply {
+        status: u16,
+        head: String,
+        body: Vec<u8>,
+    }
+
+    impl Reply {
+        fn json(&self) -> Value {
+            serde_json::from_slice(&self.body).unwrap()
+        }
+    }
+
+    async fn read_reply(s: &mut TcpStream) -> Reply {
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+        Reply {
+            status: head[9..12].parse().unwrap(),
+            head,
+            body: raw[split + 4..].to_vec(),
+        }
+    }
+
+    /// One request on its own connection, signed in with the hub's token.
+    async fn request(hub: &TestHub, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
+        let mut s = TcpStream::connect(hub.addr).await.unwrap();
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\nX-TailClip-Token: {TOKEN}\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (k, v) in headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        s.write_all(head.as_bytes()).await.unwrap();
+        s.write_all(body).await.unwrap();
+        read_reply(&mut s).await
+    }
+
+    #[test]
+    fn test_hub_listens_on_tailscale_once_it_has_an_address() {
+        block_on(async {
+            // A free port nothing listens on: the hub came up before Tailscale did.
+            let port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+            let dir = std::env::temp_dir().join(format!("tailclip-test-{}", Uuid::new_v4().simple()));
+            let state = AppState::open(TOKEN.into(), "not-up-yet".into(), port, dir.clone(), 30, 1);
+            let hub = TestHub {
+                addr: SocketAddr::from(([127, 0, 0, 1], port)),
+                state: Arc::clone(&state),
+                dir,
+            };
+            // No address the first two times, like `tailscale ip -4` before it connects.
+            // The address that then shows up is 127.0.0.1, the only one a test may use.
+            let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let n = Arc::clone(&asked);
+            let find = move || {
+                (n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2).then(|| "127.0.0.1".to_string())
+            };
+            listen_when_tailscale_is_up(Arc::clone(&state), router(state), find, Duration::from_millis(20));
+
+            assert!(TcpStream::connect(hub.addr).await.is_err(), "nothing listens before the address exists");
+            for _ in 0..400 {
+                if TcpStream::connect(hub.addr).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let health = request(&hub, "GET", "/api/health", &[], b"").await;
+            assert_eq!(health.status, 200);
+            assert_eq!(health.json()["host"], "127.0.0.1");
+            assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+            let info = request(&hub, "GET", "/api/info", &[], b"").await.json();
+            assert_eq!(info["url"], format!("http://127.0.0.1:{port}"));
+        });
+    }
+
+    #[test]
+    fn test_file_with_a_non_ascii_name_downloads() {
+        block_on(async {
+            let hub = test_hub().await;
+            let name = urlencoding::encode("résumé 日本.txt").into_owned();
+            let up = request(&hub, "POST", "/api/clip", &[("Content-Type", "text/plain"), ("X-TailClip-Filename", &name)], b"hello").await;
+            assert_eq!(up.status, 200);
+            let item = up.json()["item"].clone();
+            assert_eq!(item["filename"], "résumé 日本.txt");
+            let id = item["id"].as_str().unwrap();
+            let down = request(&hub, "GET", &format!("/api/files/{id}"), &[], b"").await;
+            assert_eq!(down.status, 200, "{}", down.head);
+            assert_eq!(down.body, b"hello");
+            assert!(
+                down.head.contains("content-disposition: attachment; filename=\"r_sum_ __.txt\"; filename*=UTF-8''r%C3%A9sum%C3%A9%20%E6%97%A5%E6%9C%AC.txt"),
+                "{}",
+                down.head
+            );
+        });
+    }
+
+    #[test]
+    fn test_json_file_is_stored_as_a_file_and_json_text_as_text() {
+        block_on(async {
+            let hub = test_hub().await;
+            let file = br#"{"name": "demo", "text": "inside the file"}"#;
+            let up = request(&hub, "POST", "/api/clip", &[("Content-Type", "application/json"), ("X-TailClip-Filename", "data.json"), ("X-TailClip-Kind", "file")], file).await;
+            assert_eq!(up.status, 200);
+            let item = up.json()["item"].clone();
+            assert_eq!(item["kind"], "file");
+            assert_eq!(item["filename"], "data.json");
+            assert_eq!(item["mime"], "application/json");
+            let id = item["id"].as_str().unwrap();
+            assert_eq!(request(&hub, "GET", &format!("/api/files/{id}"), &[], b"").await.body, file);
+
+            // The same body without a file name is what every client sends for text.
+            let up = request(&hub, "POST", "/api/clip", &[("Content-Type", "application/json")], br#"{"text": "copied text", "device": "Mac"}"#).await;
+            let item = up.json()["item"].clone();
+            assert_eq!(item["kind"], "text");
+            assert_eq!(item["text"], "copied text");
+            assert_eq!(item["device"], "Mac");
+        });
+    }
+
+    #[test]
+    fn test_upload_keeps_its_file_when_clips_arrive_meanwhile() {
+        block_on(async {
+            let hub = test_hub().await;
+            let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+            let (first, rest) = data.split_at(100_000);
+            let mut s = hub.start_upload("big.bin", data.len(), first).await;
+            // Each of these prunes the files no item points at.
+            hub.state.add_item(clip("copied-meanwhile"));
+            hub.state.delete_item("copied-meanwhile");
+            hub.state.clear();
+            s.write_all(rest).await.unwrap();
+            let up = read_reply(&mut s).await;
+            assert_eq!(up.status, 200);
+            let id = up.json()["item"]["id"].as_str().unwrap().to_string();
+            let down = request(&hub, "GET", &format!("/api/files/{id}"), &[], b"").await;
+            assert_eq!(down.status, 200, "{}", String::from_utf8_lossy(&down.body));
+            assert!(down.body == data);
+            // Once its item is deleted the file goes too, as before.
+            hub.state.delete_item(&id);
+            assert!(hub.stored_files().is_empty());
+        });
+    }
+
+    #[test]
+    fn test_upload_that_fails_or_is_cut_off_leaves_no_file() {
+        block_on(async {
+            let hub = test_hub().await;
+            let s = hub.start_upload("half.bin", 200_000, &[7u8; 100_000]).await;
+            assert_eq!(hub.stored_files().len(), 1);
+            drop(s);
+            for _ in 0..400 {
+                if hub.stored_files().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(hub.stored_files().is_empty());
+
+            let empty = request(&hub, "POST", "/api/clip", &[("Content-Type", "image/png"), ("X-TailClip-Filename", "empty.png")], b"").await;
+            assert_eq!(empty.status, 400);
+            assert!(hub.stored_files().is_empty());
+            assert!(hub.state.inner.lock().unwrap().pending.is_empty());
+            assert!(hub.state.inner.lock().unwrap().items.is_empty());
+        });
     }
 
     #[test]

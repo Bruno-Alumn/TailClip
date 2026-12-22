@@ -218,13 +218,14 @@ class SyncService : Service() {
     private val screenOn = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             // Android may have held back pushes while the phone dozed; ask peers for news.
-            P2P.node?.let { n -> thread { n.listen(); n.catchUp("screen on") } }
+            thread { P2P.catchUp("screen on") }
         }
     }
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(screenOn) }
         P2P.stop()
+        P2P.onChange = null
         running = false
         conn?.disconnect()
         worker?.interrupt()
@@ -238,7 +239,7 @@ class SyncService : Service() {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 if (sleeping) worker?.interrupt()
-                P2P.node?.let { n -> thread { Thread.sleep(1_500); n.listen(); n.catchUp("network") } }
+                thread { Thread.sleep(1_500); P2P.catchUp("network", always = true) }
             }
         }
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(cb)
@@ -348,6 +349,8 @@ class SyncService : Service() {
         updateNotification()
     }
 
+    /** From any thread. One at a time, so that the newest status is the one that stays up. */
+    @Synchronized
     private fun updateNotification() {
         if (!running) return
         // Every clip and hello leads here, and the text is nearly always the same.

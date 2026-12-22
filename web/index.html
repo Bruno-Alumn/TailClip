@@ -79,6 +79,8 @@ code, .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; 
 .btn.danger.solid { background: var(--danger); color: light-dark(#fff, #2a0b08); }
 .btn.done, .btn.done:hover { color: var(--ok); }
 .btn.primary.done { background: var(--brand); color: var(--brand-ink); }
+.btn.failed, .btn.failed:hover:not(:disabled) { color: var(--danger); }
+.btn.primary.failed, .btn.primary.failed:hover:not(:disabled) { background: var(--surface-2); color: var(--danger); }
 
 /* ---------- layout ---------- */
 .wrap { max-width: 680px; margin: 0 auto; padding: 0 16px calc(48px + env(safe-area-inset-bottom)); }
@@ -105,6 +107,8 @@ code, .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; 
   display: flex; align-items: center; gap: 10px; margin: 0 0 12px; padding: 10px 14px;
   border-radius: var(--radius-sm); font-size: 14px;
   background: light-dark(#fff4e5, #2b2112); color: light-dark(#8a4b00, #f5c26b);
+  /* Stays in view further down the list: nothing below it is up to date while it shows. */
+  position: sticky; top: calc(8px + env(safe-area-inset-top)); z-index: 2;
 }
 
 /* ---------- composer ---------- */
@@ -266,6 +270,7 @@ dialog::backdrop { background: rgb(8 12 20 / 0.42); overflow: hidden; overscroll
 .hub-line .ver { display: flex; align-items: center; gap: 4px 14px; flex-wrap: wrap; margin-top: 4px; }
 .hub-line .ver .btn { margin: 0 0 0 -10px; }
 .hub-line .ver p { flex-basis: 100%; margin: 0; font-size: 13px; }
+.sheet .form-error { margin: 8px 0 0; color: var(--danger); }
 .update { margin: 14px 0 4px; padding: 14px 16px; border-radius: 14px; background: var(--brand-soft); }
 .sheet .update h2 { margin: 0 0 2px; font-size: 15px; color: var(--text); }
 .sheet .update p { margin: 0 0 8px; }
@@ -459,6 +464,7 @@ details.more-info p { margin-top: 8px; }
         <p id="checkNote" role="status"></p>
       </div>
       <button class="btn quiet danger" type="button" id="clearBtn">Clear history…</button>
+      <p class="form-error" id="clearError" role="alert" hidden></p>
     </div>
   </div>
 </dialog>
@@ -578,15 +584,18 @@ async function copyImage(it) {
   const blob = await (await fetch(fileUrl(it, true))).blob();
   await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
 }
-function flashDone(btn, label = "Copied") {
+function flash(btn, cls, ic, label, say, ms) {
   if (btn.dataset.busy) return;
   btn.dataset.busy = "1";
   const html = btn.innerHTML;
-  btn.classList.add("done");
-  btn.innerHTML = icon("check") + (btn.classList.contains("icon") ? "" : `<span>${label}</span>`);
-  announce(label);
-  setTimeout(() => { btn.classList.remove("done"); btn.innerHTML = html; delete btn.dataset.busy; }, 1600);
+  btn.classList.add(cls);
+  btn.innerHTML = icon(ic) + (btn.classList.contains("icon") ? "" : `<span>${label}</span>`);
+  announce(say);
+  setTimeout(() => { btn.classList.remove(cls); btn.innerHTML = html; delete btn.dataset.busy; }, ms);
 }
+const flashDone = (btn, label = "Copied") => flash(btn, "done", "check", label, label, 1600);
+// Says so on the button that was pressed, where the eye already is.
+const flashFailed = (btn, say = "Couldn’t copy") => flash(btn, "failed", "x", "Couldn’t copy", say, 2600);
 
 // ---------- rendering ----------
 function fromLine(it, { size: withSize = true } = {}) {
@@ -648,7 +657,7 @@ async function commitDelete(id) {
   const before = state.items;
   state.items = state.items.filter((x) => x.id !== id); renderItems();
   try { const r = await api(`/api/items/${encodeURIComponent(id)}`, { method: "DELETE" }); if (!r.ok && r.status !== 404) throw new Error(); }
-  catch (err) { if (err.message !== "signed out") { state.items = before; renderItems(); announce("Couldn’t delete. Check that the hub is reachable."); } }
+  catch (err) { if (err.message !== "signed out") { state.items = before; renderItems(); showComposerError("Couldn’t delete. Check that the hub is reachable."); } }
 }
 // Leaving the page during the undo window still deletes what was deleted.
 addEventListener("pagehide", () => {
@@ -840,37 +849,53 @@ function renderSetup() {
 }
 
 // ---------- data ----------
+let loadedAt = 0;
 async function loadHistory() {
   const d = await (await api("/api/history")).json();
   state.items = d.items || [];
   if (d.peers) state.peers = d.peers;
   state.loaded = true;
+  loadedAt = Date.now();
   $("#latest").dataset.id = "";
   renderItems(); renderPeers();
 }
 
 function setOnline(ok) {
-  clearTimeout(offlineTimer);
-  if (ok) { $("#offline").hidden = true; return; }
+  if (ok) { clearTimeout(offlineTimer); offlineTimer = null; $("#offline").hidden = true; return; }
   // A short blip (hub restart, network change) reconnects by itself; only say something if it lasts.
+  // The browser reports every failed try, a few seconds apart, so the first one starts the
+  // clock and the later ones must not restart it.
+  if (offlineTimer || !$("#offline").hidden) return;
   offlineTimer = setTimeout(() => {
+    offlineTimer = null;
     $("#offline").hidden = false;
     api("/api/info").catch(() => {}); // notices an expired sign-in
   }, 4000);
 }
 
+let retryTimer = null;
 function connect() {
+  clearTimeout(retryTimer);
   if (es) es.close();
   es = new EventSource(`/api/events?device=${encodeURIComponent(myName)}&platform=${MY_PLATFORM}`);
+  const mine = es;
   es.onopen = () => setOnline(true);
-  es.onerror = () => setOnline(false);
+  es.onerror = () => {
+    setOnline(false);
+    // The browser retries a dropped connection by itself, but gives up for good when the
+    // answer isn't an event stream (a proxy's error page, say). Then it's on us.
+    if (mine === es && es.readyState === EventSource.CLOSED) retryTimer = setTimeout(connect, 5000);
+  };
   // Sent on every (re)connect: reload so nothing that happened while away stays missing.
   es.addEventListener("hello", (e) => {
     const h = JSON.parse(e.data || "{}");
     // The hub was updated while this page was open: load the new web app.
     if (h.version && state.info?.version && h.version !== state.info.version) { location.reload(); return; }
     setUpdate(h.update);
-    setOnline(true); loadHistory().catch(() => {});
+    setOnline(true);
+    // Not needed right after the page loaded the list itself, when its newest clip is still the hub's.
+    const current = Date.now() - loadedAt < 3000 && (h.latest?.id ?? null) === (state.items[0]?.id ?? null);
+    if (!current) loadHistory().catch(() => {});
   });
   es.addEventListener("update", (e) => setUpdate(JSON.parse(e.data)));
   es.addEventListener("peers", (e) => { state.peers = JSON.parse(e.data); renderPeers(); });
@@ -1012,9 +1037,9 @@ document.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-act]"); if (!b) return;
   const act = b.dataset.act, id = b.dataset.id, key = Number(b.dataset.key);
   const it = id && state.items.find((x) => x.id === id);
-  if (act === "copy" && it) { if (await copyText(it.text)) flashDone(b); else announce("Couldn’t copy"); }
+  if (act === "copy" && it) { if (await copyText(it.text)) flashDone(b); else flashFailed(b); }
   else if (act === "copy-image" && it) {
-    try { await copyImage(it); flashDone(b); } catch { announce("Couldn’t copy the image. Use Save instead."); }
+    try { await copyImage(it); flashDone(b); } catch { flashFailed(b, "Couldn’t copy the image. Use Save instead."); }
   }
   else if (act === "toggle") {
     if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
@@ -1040,7 +1065,7 @@ document.addEventListener("click", async (e) => {
 
 // Devices sheet
 const devices = $("#devices");
-$("#devicesBtn").addEventListener("click", () => { renderPeers(); renderSetup(); renderUpdate(); $("#myName").value = myName; devices.showModal(); });
+$("#devicesBtn").addEventListener("click", () => { renderPeers(); renderSetup(); renderUpdate(); $("#myName").value = myName; $("#clearError").hidden = true; devices.showModal(); });
 $("#checkUpdate").addEventListener("click", checkForUpdate);
 $("#updateCard").addEventListener("click", (e) => { if (e.target.closest('[data-act="install-update"]')) installUpdate(); });
 $("#myName").addEventListener("change", (e) => {
@@ -1074,11 +1099,15 @@ $("#revealCmd").addEventListener("click", (e) => {
   renderSetup();
 });
 $("#copyCmd").addEventListener("click", async (e) => {
+  const btn = e.currentTarget; // gone from the event once the copy has finished
   const tab = tabs.find((t) => t.getAttribute("aria-selected") === "true");
   const which = { "tab-mac": "mac", "tab-win": "win", "tab-phone": "phone" }[tab.id];
-  if (await copyText(state.cmds[which])) flashDone(e.currentTarget);
+  if (await copyText(state.cmds[which])) flashDone(btn); else flashFailed(btn);
 });
-$("#copyTermux").addEventListener("click", async (e) => { if (await copyText(state.cmds.termux)) flashDone(e.currentTarget); });
+$("#copyTermux").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  if (await copyText(state.cmds.termux)) flashDone(btn); else flashFailed(btn);
+});
 $("#clearBtn").addEventListener("click", () => {
   const n = state.items.length;
   $("#clearText").textContent = n
@@ -1088,7 +1117,16 @@ $("#clearBtn").addEventListener("click", () => {
 });
 $("#confirmClear").addEventListener("close", async (e) => {
   const d = e.currentTarget, v = d.returnValue; d.returnValue = "";
-  if (v === "clear") { try { await api("/api/clear", { method: "POST" }); devices.close(); announce("History cleared"); } catch {} }
+  if (v !== "clear") return;
+  const er = $("#clearError");
+  er.hidden = true;
+  try {
+    const r = await api("/api/clear", { method: "POST" });
+    if (!r.ok) throw new Error(String(r.status));
+    devices.close(); announce("History cleared");
+  } catch (err) {
+    if (err.message !== "signed out") { er.textContent = "Couldn’t clear the history. Check that the hub is reachable."; er.hidden = false; }
+  }
 });
 // Light dismiss for browsers without <dialog closedby>.
 if (!("closedBy" in HTMLDialogElement.prototype)) {
@@ -1102,6 +1140,7 @@ if (!("closedBy" in HTMLDialogElement.prototype)) {
 
 // Sign in
 function showLogin() {
+  clearTimeout(retryTimer);
   if (es) { es.close(); es = null; }
   for (const d of document.querySelectorAll("dialog[open]")) d.close();
   $("#app").hidden = true; $("#login").hidden = false;
@@ -1133,7 +1172,17 @@ async function boot() {
   connect();
   setInterval(refreshTimes, 30000); // keeps "2 min ago" honest
 }
-boot().catch(() => { $("#app").hidden = false; setOnline(false); });
+// The page arrived but the hub stopped answering: say so and keep trying.
+function start() { boot().catch(() => { $("#app").hidden = false; setOnline(false); setTimeout(start, 5000); }); }
+start();
+
+// A phone suspends the page in the background and can leave its connection looking open
+// when it is dead. Coming back after a while, start a new one: its hello reloads the list.
+let hiddenAt = 0;
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { hiddenAt = Date.now(); return; }
+  if (MY_PLATFORM !== "web" && es && hiddenAt && Date.now() - hiddenAt > 30000) connect();
+});
 </script>
 </body>
 </html>

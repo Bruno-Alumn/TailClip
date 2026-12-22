@@ -1,6 +1,8 @@
 package io.github.brunoalumn.tailclip
 
 import android.content.Context
+import android.os.SystemClock
+import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import org.json.JSONObject
@@ -29,6 +31,8 @@ object P2P {
 
     /** Files from a sleeping device: worth asking again for a while. */
     private val RETRIES_MS = listOf(5_000L, 15_000L, 60_000L, 300_000L, 900_000L)
+    private val publishing = Any()
+    private var asked = 0L
 
     private class Store(private val ctx: Context, private val prefs: Prefs) : PeerStore {
         override val key = prefs.p2pKey!!
@@ -39,6 +43,7 @@ object P2P {
         override var peers by prefs::p2pPeers
         override val blobDir = File(ctx.cacheDir, "blobs")
         override fun address() = tailscaleIp()
+        override val seed get() = prefs.p2pSeed
     }
 
     /** Starts the node if this phone is in a group. Blocking; call off the main thread. */
@@ -47,20 +52,45 @@ object P2P {
         val ctx = context.applicationContext
         val prefs = Prefs(ctx)
         if (prefs.p2pKey == null) return null
-        val n = node ?: PeerNode(
-            Store(ctx, prefs),
-            onClip = { c ->
-                kotlin.concurrent.thread(name = "tailclip-incoming") {
-                    // Of two clips at once, only the newer one belongs on the clipboard.
-                    if (node?.newest?.optString("id") == c.optString("id")) Incoming.apply(ctx, prefs, c.toClip(prefs.p2pId), source(c, RETRIES_MS))
-                }
-            },
-            onChange = { publish(prefs) },
-        ).also { node = it }
+        val n = node ?: try {
+            PeerNode(
+                Store(ctx, prefs),
+                onClip = { c ->
+                    kotlin.concurrent.thread(name = "tailclip-incoming") {
+                        // Of two clips at once, only the newer one belongs on the clipboard.
+                        if (node?.newest?.optString("id") == c.optString("id")) Incoming.apply(ctx, prefs, c.toClip(prefs.p2pId), source(c, RETRIES_MS))
+                    }
+                },
+                onChange = { publish(prefs) },
+            )
+        } catch (e: IllegalArgumentException) {
+            // A saved key that isn't one. Thrown on, it would end the app every time it starts.
+            Log.w("TailClipP2P", "can't use the saved group key: ${e.message}")
+            return null
+        }
+        node = n
         n.listen()
-        prefs.p2pSeed?.let { seed -> if (n.peers.value.values.none { it.info.addr == seed }) n.greetAsync(seed) }
+        asked = SystemClock.elapsedRealtime()
         n.catchUp("start")
         return n
+    }
+
+    /**
+     * Listens at the phone's current address and asks every device for news. Blocking; call
+     * off the main thread. Nothing happens once the node has been stopped.
+     *
+     * Waking the phone with the app in front asks for this twice in the same moment. The
+     * second time would only fetch the same answers, so it waits out a few seconds, unless
+     * the network has just changed and the earlier answers no longer count (`always`).
+     */
+    @Synchronized
+    fun catchUp(reason: String, always: Boolean = false) {
+        val n = node ?: return
+        n.listen()
+        val now = SystemClock.elapsedRealtime()
+        if (!always && now - asked < 3_000) return
+        asked = now
+        n.catchUp(reason)
     }
 
     @Synchronized
@@ -82,15 +112,18 @@ object P2P {
     /** Without a hub, the screens and notification show the peer group's state. */
     private fun publish(prefs: Prefs) {
         if (prefs.hubPaired) return
-        val n = node ?: return
-        val online = n.peers.value.values.filter { it.online }
-        SyncState.status.value = SyncState.status.value.copy(
-            conn = if (online.isNotEmpty()) Conn.Connected else if (tailscaleIp() == null) Conn.Offline else Conn.Connecting,
-            peers = online.map { Peer(it.info.name, it.info.platform, it.info.version) } +
-                Peer(prefs.deviceName, PLATFORM, BuildConfig.VERSION_NAME),
-            items = listOfNotNull(n.newest?.toClip(prefs.p2pId)),
-            hubVersion = null,
-        )
+        // One at a time: of two that overlap, the older view of the peers could be the one that stays.
+        synchronized(publishing) {
+            val n = node ?: return
+            val online = n.peers.value.values.filter { it.online }
+            SyncState.status.value = SyncState.status.value.copy(
+                conn = if (online.isNotEmpty()) Conn.Connected else if (tailscaleIp() == null) Conn.Offline else Conn.Connecting,
+                peers = online.map { Peer(it.info.name, it.info.platform, it.info.version) } +
+                    Peer(prefs.deviceName, PLATFORM, BuildConfig.VERSION_NAME),
+                items = listOfNotNull(n.newest?.toClip(prefs.p2pId)),
+                hubVersion = null,
+            )
+        }
         onChange?.invoke()
     }
 

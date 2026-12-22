@@ -1,5 +1,7 @@
 # Build artifacts
 hub-rust/target/
+core/target/
+/dist/
 __pycache__/
 *.pyc
 
