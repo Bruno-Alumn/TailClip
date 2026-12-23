@@ -5,6 +5,14 @@ its GitHub release, and the hub shows its bullet points when it offers the updat
 
 ## [Unreleased]
 
+### Added
+- Android: when the phone or TailClip restarts and Tailscale is off, TailClip turns Tailscale on, so syncing works after a reboot without opening either app. If you turn Tailscale off yourself, it stays off. Settings has a switch for this.
+- Android: the app says when Tailscale is off and turns it on with one tap. The new "Start with your phone" settings lead to what Oppo, OnePlus, Samsung and other phones need to keep apps running.
+
+### Fixed
+- Android: after a restart, the phone keeps looking for your devices for several minutes. If Tailscale was slow to connect, it used to wait until the screen came on or the app was opened.
+- Android: if the phone closes TailClip for good to save battery, it starts again within about a quarter of an hour.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added

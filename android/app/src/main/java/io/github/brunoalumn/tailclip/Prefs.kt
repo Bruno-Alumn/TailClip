@@ -42,6 +42,19 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("download_on_mobile", false)
         set(v) = sp.edit().putBoolean("download_on_mobile", v).apply()
 
+    /** Turn Tailscale on if it's off when the phone, or TailClip, has restarted. */
+    var startTailscale: Boolean
+        get() = sp.getBoolean("start_tailscale", true)
+        set(v) = sp.edit().putBoolean("start_tailscale", v).apply()
+
+    /** The start-up settings have been shown once. */
+    var sawStartup: Boolean
+        get() = sp.getBoolean("saw_startup", false)
+        set(v) = sp.edit().putBoolean("saw_startup", v).apply()
+
+    /** The peer group lives on the tailnet; a hub can also be on the home network. */
+    val needsTailscale: Boolean get() = p2pKey != null || (hubPaired && Hub.onTailnet(hubUrl.orEmpty()))
+
     /** SHA-256 of the last clip this phone received or sent, so nothing is applied twice. */
     var lastSha: String
         get() = sp.getString("last_sha", "") ?: ""

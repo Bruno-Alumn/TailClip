@@ -1,0 +1,150 @@
+package io.github.brunoalumn.tailclip
+
+import android.app.job.JobInfo
+import android.app.job.JobParameters
+import android.app.job.JobScheduler
+import android.app.job.JobService
+import android.content.BroadcastReceiver
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.Build
+import android.util.Log
+import kotlin.concurrent.thread
+
+private const val TAG = "TailClipStart"
+
+/** Starts syncing after a reboot or an app update, if the phone is paired. */
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        // Some phones announce a fast restart with an action of their own.
+        if (intent.action !in STARTS || !Prefs(context).paired) return
+        Log.i(TAG, "starting: ${intent.action?.substringAfterLast('.')}")
+        Keeper.schedule(context)
+        SyncService.tryStart(context)
+    }
+
+    private companion object {
+        val STARTS = setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED, "android.intent.action.QUICKBOOT_POWERON")
+    }
+}
+
+/**
+ * Looks every quarter of an hour whether syncing still runs, and starts it if not. Android
+ * restarts the service itself in most cases, but some phones close apps for good to save
+ * battery, or leave out the announcement after a reboot. The job survives both.
+ */
+class Keeper : JobService() {
+    override fun onStartJob(params: JobParameters): Boolean {
+        if (!Prefs(this).paired) getSystemService(JobScheduler::class.java).cancel(JOB)
+        else if (!SyncService.alive) {
+            Log.i(TAG, "syncing had stopped; starting it again")
+            SyncService.tryStart(this)
+        }
+        return false
+    }
+
+    override fun onStopJob(params: JobParameters) = false
+
+    companion object {
+        private const val JOB = 1
+
+        fun schedule(ctx: Context) {
+            val jobs = ctx.getSystemService(JobScheduler::class.java)
+            // Scheduling it again would start its quarter of an hour over.
+            if (jobs.getPendingJob(JOB) != null) return
+            val job = JobInfo.Builder(JOB, ComponentName(ctx, Keeper::class.java))
+                .setPeriodic(JobInfo.getMinPeriodMillis()).setPersisted(true).build()
+            runCatching { jobs.schedule(job) }.onFailure { Log.w(TAG, "no regular check: ${it.message}") }
+        }
+    }
+}
+
+/** The Tailscale app on this phone. TailClip can see whether it's on and ask it to connect. */
+object Tailscale {
+    private const val APP = "com.tailscale.ipn"
+
+    fun installed(ctx: Context) = ctx.packageManager.getLaunchIntentForPackage(APP) != null
+
+    /** Asks Tailscale to connect. It does so without a screen if it has been set up on this phone. */
+    fun connect(ctx: Context) {
+        Log.i(TAG, "asking Tailscale to connect")
+        ctx.sendBroadcast(
+            Intent("$APP.CONNECT_VPN").setClassName(APP, "$APP.IPNReceiver").addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES),
+        )
+    }
+
+    /** Tailscale's own screen, or its download page if this phone doesn't have it. */
+    fun screen(ctx: Context): Intent = ctx.packageManager.getLaunchIntentForPackage(APP)
+        ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://tailscale.com/download/android"))
+
+    /** Android runs one VPN at a time: connecting Tailscale would switch this one off. */
+    @Suppress("DEPRECATION")
+    fun otherVpnOn(ctx: Context): Boolean {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java)
+        return P2P.tailscaleIp() == null &&
+            cm.allNetworks.any { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true }
+    }
+}
+
+/**
+ * Gets the phone from "just started" to "connected". After a reboot TailClip is often up before
+ * Tailscale, and Tailscale may not come up at all: Android starts it only if it is the phone's
+ * always-on VPN, and phones that close TailClip to save battery close Tailscale along with it.
+ */
+class Settler(
+    private val tailscaleUp: () -> Boolean,
+    /** Whether TailClip may turn Tailscale on: the setting, and no other VPN in its place. */
+    private val mayConnect: () -> Boolean,
+    private val connected: () -> Boolean,
+    private val connect: () -> Unit,
+    private val lookForDevices: () -> Unit,
+) {
+    // Once it has been on, whoever turns it off means it.
+    private var hasBeenUp = false
+    private var asked = 0
+
+    /** One look at where things stand, and the next step. True once there is nothing left to do. */
+    fun step(): Boolean {
+        if (!tailscaleUp()) {
+            if (hasBeenUp) return true
+            if (asked < MAX_ASKS && mayConnect()) { asked++; connect() }
+            return false
+        }
+        hasBeenUp = true
+        if (connected()) return true
+        lookForDevices()
+        return false
+    }
+
+    /** Runs through [WAITS_MS]. Blocking; an interrupt ends it. */
+    fun run(waitsMs: List<Long> = WAITS_MS) {
+        try {
+            for (wait in waitsMs) { Thread.sleep(wait); if (step()) return }
+        } catch (_: InterruptedException) {
+        }
+    }
+
+    companion object {
+        /** Tailscale tells the person when it can't connect by itself. A few of those are enough. */
+        const val MAX_ASKS = 3
+        val WAITS_MS = listOf(3_000L, 7_000L, 20_000L, 30_000L, 60_000L, 120_000L, 300_000L)
+    }
+}
+
+/** Phones whose makers close or hold back apps in ways that Android's own battery setting doesn't cover. */
+enum class Maker {
+    Oppo, Samsung, Other, None;
+
+    companion object {
+        fun of(manufacturer: String = Build.MANUFACTURER): Maker = when (manufacturer.lowercase()) {
+            "oppo", "realme", "oneplus" -> Oppo
+            "samsung" -> Samsung
+            "xiaomi", "vivo", "huawei", "honor", "meizu", "asus", "tecno", "infinix", "itel" -> Other
+            else -> None
+        }
+    }
+}

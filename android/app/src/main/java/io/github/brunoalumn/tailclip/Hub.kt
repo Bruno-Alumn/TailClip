@@ -142,6 +142,15 @@ class Hub(baseUrl: String, private val token: String, private val device: String
     }
 
     companion object {
+        /** Whether a hub's address is one that only Tailscale reaches. */
+        fun onTailnet(url: String): Boolean {
+            val host = url.substringAfter("://").substringBefore('/').substringBefore(':').lowercase()
+            val parts = host.split('.').map { it.toIntOrNull() }
+            return host.endsWith(".ts.net") || (parts.size == 4 && parts[0] == 100 && parts[1] in 64..127) ||
+                // A bare name is MagicDNS: Android has no other way to look one up.
+                (host.isNotEmpty() && '.' !in host && host != "localhost")
+        }
+
         /**
          * Reads a pairing link like `http://100.x.y.z:8787/?token=abc` (what the web app's
          * QR code and `tailclip pair` show) into the hub's address and token.

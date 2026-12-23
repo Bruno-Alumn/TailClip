@@ -186,6 +186,13 @@ Android pauses apps to save battery. In TailClip's settings, allow it to run in
 the background. On a Samsung phone, also open **Settings › Battery › Background
 usage limits** and make sure TailClip isn't in **Sleeping apps**. Tailscale has
 to stay on too. When the phone reconnects, it catches up with the newest clip.
+
+To have both running after a restart, open **Start with your phone** in
+TailClip's settings. The surest step is Android's **Always-on VPN** for
+Tailscale. On Oppo, OnePlus and Realme phones, also turn on **Auto launch** and
+**Allow background activity** for TailClip and Tailscale, under **Battery usage**
+in each app's info. After a restart, syncing begins once you've unlocked the
+phone for the first time.
 </details>
 
 <details>

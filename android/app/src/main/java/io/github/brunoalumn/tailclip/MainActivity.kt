@@ -109,11 +109,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.DateFormat
@@ -316,7 +319,7 @@ private fun HomeScreen(onSettings: () -> Unit, onPairAgain: () -> Unit) {
                     }
                 }
             }
-            item { SetupHints() }
+            item { SetupHints(onSettings) }
             item { Composer(onSent = { say(it) }) }
             val items = status.items
             if (items.isEmpty() && (status.conn == Conn.Connecting || status.conn == Conn.Idle)) {
@@ -378,7 +381,7 @@ private fun SectionTitle(text: String) {
 
 @Composable
 private fun Notice(title: String, body: String, action: String, onAction: () -> Unit) {
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
+    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
         Column(Modifier.padding(16.dp)) {
             Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(4.dp))
@@ -391,7 +394,7 @@ private fun Notice(title: String, body: String, action: String, onAction: () -> 
 
 /** Asks for what background sync needs, one item at a time, and disappears once done. */
 @Composable
-private fun SetupHints() {
+private fun SetupHints(onSettings: () -> Unit) {
     val ctx = LocalContext.current
     val activity = LocalActivity.current
     var tick by remember { mutableIntStateOf(0) }
@@ -407,6 +410,8 @@ private fun SetupHints() {
     LifecycleResumed { tick++ }
     @Suppress("UNUSED_EXPRESSION") tick
     val needsNotif = Build.VERSION.SDK_INT >= 33 && !Notifications.canPost(ctx)
+    val prefs = remember { Prefs(ctx) }
+    val tailscaleOff = tailscaleOff(prefs)
     val needsBattery = !ctx.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName)
     when {
         needsNotif -> Notice(stringResource(R.string.hint_notif_title), stringResource(R.string.hint_notif_body), stringResource(R.string.allow)) {
@@ -415,6 +420,46 @@ private fun SetupHints() {
         }
         needsBattery -> Notice(stringResource(R.string.hint_battery_title), stringResource(R.string.hint_battery_body), stringResource(R.string.allow)) {
             requestBatteryExemption(ctx)
+        }
+        tailscaleOff -> TailscaleOffNotice()
+        !prefs.sawStartup && prefs.needsTailscale -> Notice(stringResource(R.string.hint_startup_title), stringResource(R.string.hint_startup_body), stringResource(R.string.hint_startup_show)) {
+            prefs.sawStartup = true
+            onSettings()
+        }
+    }
+}
+
+/** Whether syncing waits for Tailscale to be turned on. Looks again every other second while on screen. */
+@Composable
+private fun tailscaleOff(prefs: Prefs): Boolean {
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val off by produceState(false, owner) {
+        owner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                value = withContext(Dispatchers.IO) { prefs.needsTailscale && P2P.tailscaleIp() == null }
+                delay(2_000)
+            }
+        }
+    }
+    return off
+}
+
+@Composable
+private fun TailscaleOffNotice() {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val installed = Tailscale.installed(ctx)
+    Notice(
+        stringResource(if (installed) R.string.ts_off_title else R.string.ts_missing_title),
+        stringResource(R.string.ts_off_body), stringResource(if (installed) R.string.ts_turn_on else R.string.ts_get),
+    ) {
+        if (!installed) open(ctx, Tailscale.screen(ctx))
+        else scope.launch {
+            Tailscale.connect(ctx)
+            // Signed out, or never allowed to connect: only its own screen can help. This ends
+            // with the notice, which goes away once Tailscale is on.
+            delay(5_000)
+            open(ctx, Tailscale.screen(ctx))
         }
     }
 }
@@ -736,6 +781,7 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
                     }
                 }
             }
+            if (prefs.needsTailscale) Group(stringResource(R.string.set_startup)) { StartupSettings(prefs) }
             Group(stringResource(R.string.set_p2p)) { P2PSettings(onUnpaired) }
             Group(stringResource(R.string.set_hub)) {
                 if (prefs.hubPaired) {
@@ -849,6 +895,29 @@ private fun P2PSettings(onUnpaired: () -> Unit) {
         },
         dismissButton = { TextButton(onClick = { leaving = false }) { Text(stringResource(android.R.string.cancel)) } },
     )
+}
+
+/** What gets TailClip and Tailscale running after a restart, and keeps them so. */
+@Composable
+private fun StartupSettings(prefs: Prefs) {
+    val ctx = LocalContext.current
+    var turnOn by remember { mutableStateOf(prefs.startTailscale) }
+    SwitchRow(stringResource(R.string.set_ts_start), stringResource(R.string.set_ts_start_help), turnOn) { turnOn = it; prefs.startTailscale = it }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    ActionRow(stringResource(R.string.set_always_on), stringResource(R.string.set_always_on_help), stringResource(R.string.open)) {
+        open(ctx, Intent(Settings.ACTION_VPN_SETTINGS))
+    }
+    val appInfo = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}"))
+    val (title, help, page) = when (Maker.of()) {
+        Maker.Oppo -> Triple(R.string.set_oppo, R.string.set_oppo_help, appInfo)
+        Maker.Samsung -> Triple(R.string.set_samsung, R.string.set_samsung_help, Intent(Intent.ACTION_POWER_USAGE_SUMMARY))
+        Maker.Other -> Triple(R.string.set_autostart, R.string.set_autostart_help, appInfo)
+        Maker.None -> return
+    }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    ActionRow(stringResource(title), stringResource(help), stringResource(R.string.open)) {
+        if (!open(ctx, page)) open(ctx, appInfo)
+    }
 }
 
 @Composable

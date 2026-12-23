@@ -16,6 +16,7 @@
     <string name="status_connected_alone">Connected to your hub</string>
     <string name="status_connecting">Looking for your devices…</string>
     <string name="status_offline">Can’t reach your devices. Is Tailscale on?</string>
+    <string name="status_tailscale_off">Tailscale is off. Tap to turn it on.</string>
     <string name="status_unauthorized">Pair this phone again to keep syncing</string>
     <string name="notif_image">Image from %s</string>
     <string name="notif_image_text">It’s on your clipboard and in Download/TailClip.</string>
@@ -75,6 +76,14 @@
     <string name="hint_battery_title">Keep syncing in the background</string>
     <string name="hint_battery_body">Android pauses apps to save battery. Allow TailClip to run so clips arrive while the screen is off.</string>
     <string name="allow">Allow</string>
+    <string name="ts_off_title">Tailscale is off</string>
+    <string name="ts_missing_title">Tailscale isn’t installed</string>
+    <string name="ts_off_body">TailClip reaches your other devices through Tailscale.</string>
+    <string name="ts_turn_on">Turn on</string>
+    <string name="ts_get">Get Tailscale</string>
+    <string name="hint_startup_title">Start with your phone</string>
+    <string name="hint_startup_body">Check the settings that bring TailClip and Tailscale back after a restart.</string>
+    <string name="hint_startup_show">Show settings</string>
 
     <!-- Sending -->
     <string name="sending">Sending to your devices…</string>
@@ -107,6 +116,18 @@
     <string name="set_battery">Battery</string>
     <string name="set_battery_ok">TailClip can run in the background.</string>
     <string name="set_battery_help">Android may pause TailClip while the screen is off.</string>
+    <string name="set_startup">Start with your phone</string>
+    <string name="set_ts_start">Turn on Tailscale</string>
+    <string name="set_ts_start_help">If Tailscale is off when this phone or TailClip restarts, TailClip turns it on.</string>
+    <string name="set_always_on">Always-on VPN</string>
+    <string name="set_always_on_help">Tap the gear next to Tailscale and turn on Always-on VPN. Android then starts Tailscale with the phone.</string>
+    <string name="open">Open</string>
+    <string name="set_oppo">Auto launch</string>
+    <string name="set_oppo_help">Under Battery usage, turn on Auto launch and Allow background activity. Do the same in Tailscale’s App info.</string>
+    <string name="set_samsung">Sleeping apps</string>
+    <string name="set_samsung_help">Under Background usage limits, add TailClip and Tailscale to the apps that never sleep.</string>
+    <string name="set_autostart">Autostart</string>
+    <string name="set_autostart_help">If this phone has an autostart setting, allow it for TailClip and Tailscale.</string>
     <string name="set_tile">Quick Settings tile</string>
     <string name="set_tile_help">Send what you copied with one tap from the notification shade.</string>
     <string name="add">Add</string>

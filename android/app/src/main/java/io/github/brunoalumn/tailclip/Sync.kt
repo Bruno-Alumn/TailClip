@@ -187,6 +187,7 @@ class SyncService : Service() {
     @Volatile private var running = false
     @Volatile private var sleeping = false
     private var worker: Thread? = null
+    private var settling: Thread? = null
     @Volatile private var conn: HttpURLConnection? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var shownStatus = ""
@@ -194,26 +195,48 @@ class SyncService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Before anything else: Android ends an app that was started this way and doesn't show itself.
+        try {
+            startForeground(
+                Notifications.STATUS_ID, statusNotification(SyncState.status.value),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+            )
+        } catch (e: IllegalStateException) {
+            // Android won't have it from the background right now. The regular check tries again.
+            Log.w(TAG, "can't run in the background: ${e.message}")
+            stopSelf()
+            return START_NOT_STICKY
+        }
         val prefs = Prefs(this)
         if (!prefs.paired) {
             stopSelf()
             return START_NOT_STICKY
         }
-        startForeground(
-            Notifications.STATUS_ID, statusNotification(SyncState.status.value),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
-        )
         if (intent?.action == ACTION_RECONNECT) conn?.disconnect()
         if (!running) {
             running = true
+            alive = true
+            Keeper.schedule(this)
             worker = thread(name = "tailclip-events") { loop() }
             watchNetwork()
             P2P.onChange = { updateNotification() }
             thread(name = "tailclip-p2p-start") { P2P.start(this) }
             registerReceiver(screenOn, android.content.IntentFilter(Intent.ACTION_SCREEN_ON))
+            if (prefs.needsTailscale) settling = thread(name = "tailclip-settle") { settler(prefs).run() }
         }
         return START_STICKY
     }
+
+    private fun settler(prefs: Prefs) = Settler(
+        tailscaleUp = { P2P.tailscaleIp() != null },
+        mayConnect = { prefs.startTailscale && Tailscale.installed(this) && !Tailscale.otherVpnOn(this) },
+        connected = { SyncState.status.value.conn == Conn.Connected },
+        connect = { Tailscale.connect(this) },
+        lookForDevices = {
+            if (sleeping) worker?.interrupt()
+            P2P.catchUp("still looking", always = true)
+        },
+    )
 
     private val screenOn = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -227,6 +250,8 @@ class SyncService : Service() {
         P2P.stop()
         P2P.onChange = null
         running = false
+        alive = false
+        settling?.interrupt()
         conn?.disconnect()
         worker?.interrupt()
         netCallback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
@@ -365,7 +390,7 @@ class SyncService : Service() {
             Conn.Connected -> if (others == 0) getString(R.string.status_connected_alone)
                 else resources.getQuantityString(R.plurals.status_connected, others, others)
             Conn.Unauthorized -> getString(R.string.status_unauthorized)
-            Conn.Offline -> getString(R.string.status_offline)
+            Conn.Offline -> getString(if (Prefs(this).needsTailscale && P2P.tailscaleIp() == null) R.string.status_tailscale_off else R.string.status_offline)
             else -> getString(R.string.status_connecting)
         }
     }
@@ -393,17 +418,17 @@ class SyncService : Service() {
             ContextCompat.startForegroundService(ctx, i)
         }
 
+        /** Whether the service runs in this process. */
+        @Volatile var alive = false
+            private set
+
+        /** The same with nobody looking: Android may refuse it, and then the regular check tries again. */
+        fun tryStart(ctx: Context) {
+            runCatching { start(ctx) }.onFailure { Log.w(TAG, "couldn't start syncing: ${it.message}") }
+        }
+
         fun stop(ctx: Context) {
             ctx.stopService(Intent(ctx, SyncService::class.java))
-        }
-    }
-}
-
-/** Starts syncing after a reboot or an app update, if the phone is paired. */
-class BootReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED || intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-            if (Prefs(context).paired) SyncService.start(context)
         }
     }
 }
