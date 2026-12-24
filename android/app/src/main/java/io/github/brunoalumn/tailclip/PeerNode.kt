@@ -50,6 +50,40 @@ interface PeerStore {
 }
 
 /**
+ * The clips this phone last sent or received, newest first, so that an older one can be copied
+ * again. In memory only: what was on the clipboard should not pile up on disk.
+ */
+class Recent {
+    private class Entry(val clip: JSONObject, val textBytes: Int)
+
+    private var entries = emptyList<Entry>()
+
+    val clips: List<JSONObject> @Synchronized get() = entries.map { it.clip }
+
+    /** Adds the newest clip. The same content again moves to the top. */
+    @Synchronized
+    fun add(clip: JSONObject) {
+        val text = if (clip.optString("kind", "text") == "text") clip.optString("text").toByteArray().size else 0
+        val all = listOf(Entry(clip, text)) + entries.filter { it.clip.optString("sha256") != clip.optString("sha256") }
+        var total = 0
+        entries = all.take(MAX_CLIPS).filterIndexed { i, e -> total += e.textBytes; i == 0 || e.textBytes == 0 || total <= MAX_TEXT_BYTES }
+    }
+
+    /** Leaves only the newest. */
+    @Synchronized
+    fun clear() { entries = entries.take(1) }
+
+    @Synchronized
+    fun forget() { entries = emptyList() }
+
+    companion object {
+        const val MAX_CLIPS = 10
+        /** All texts together. The newest stays, however long it is. */
+        const val MAX_TEXT_BYTES = 4_000_000
+    }
+}
+
+/**
  * The phone's node in the peer group (docs/design/protocol.md): syncs with other devices
  * directly. The phone can't ask Tailscale who is online, so it learns peers from the
  * device it joined through and from gossip. No Android UI or clipboard in here.
@@ -61,6 +95,7 @@ class PeerNode(
     /** A clip from another device that is news here. Called off the main thread. */
     private val onClip: (JSONObject) -> Unit = {},
     private val onChange: () -> Unit = {},
+    val recent: Recent = Recent(),
 ) {
     data class PeerInfo(val id: String, val name: String, val platform: String, val addr: String, val version: String = "") {
         fun json(): JSONObject = JSONObject().put("id", id).put("name", name).put("platform", platform).put("addr", addr).put("version", version)
@@ -90,6 +125,7 @@ class PeerNode(
         val saved = runCatching { JSONArray(store.peers ?: "[]") }.getOrDefault(JSONArray())
         peers.value = (0 until saved.length()).mapNotNull { saved.optJSONObject(it) }.map(PeerInfo::from)
             .filter { it.id.isNotEmpty() }.associate { it.id to Peer(it, false) }
+        newestClip?.let(recent::add)
         store.blobDir.mkdirs()
         // Left over from downloads that were cut short.
         store.blobDir.listFiles { f -> f.name.endsWith(".part") }?.forEach { it.delete() }
@@ -149,7 +185,8 @@ class PeerNode(
 
     @Synchronized
     fun stop() {
-        running = false
+        // An answer that is still on its way must not bring a clip back after leaving the group.
+        synchronized(lock) { running = false }
         hangUp()
     }
 
@@ -245,12 +282,14 @@ class PeerNode(
     fun accept(clip: JSONObject, how: String): Boolean {
         val firstEver: Boolean
         synchronized(lock) {
+            if (!running) return false
             clock = maxOf(clock, clip.optLong("stamp"))
             store.clock = clock
             if (!isNewer(clip, newestClip)) return false
             firstEver = newestClip == null
             newestClip = clip
             store.newest = clip.toString()
+            recent.add(clip)
         }
         // The clipboard first: someone may be waiting to paste. The screen can follow.
         // Just joined: what we caught up on is the starting point, not news to paste.
@@ -392,7 +431,7 @@ class PeerNode(
             JSONObject().put("id", UUID.randomUUID().toString().replace("-", "")).put("origin", store.id)
                 .put("origin_name", store.name).put("stamp", clock).put("size", size).put("sha256", sha)
                 .put("created_at", java.time.Instant.now().toString()).apply(fill)
-                .also { newestClip = it; store.newest = it.toString() }
+                .also { newestClip = it; store.newest = it.toString(); recent.add(it) }
         }
         onChange()
         val body = clip.toString().toByteArray()
@@ -413,6 +452,19 @@ class PeerNode(
         val (file, sha) = store(input, MAX_FILE) ?: throw TooLarge()
         val kind = if (mime.startsWith("image/")) "image" else "file"
         return sha to share(sha, file.length()) { put("kind", kind).put("name", name).put("mime", mime) }
+    }
+
+    /**
+     * Makes an earlier clip the newest one everywhere, as if it had just been copied here.
+     * Blocking; returns whether a device has it, or null if its image or file is nowhere to be found.
+     */
+    fun sendAgain(clip: JSONObject): Boolean? {
+        val kind = clip.optString("kind")
+        if (kind == "text") return sendText(clip.optString("text"))
+        val file = fetchBlob(clip) ?: return null
+        // As good as new: the clean-up goes by age.
+        file.setLastModified(System.currentTimeMillis())
+        return share(file.name, file.length()) { put("kind", kind).put("name", clip.optString("name")).put("mime", clip.optString("mime")) }
     }
 
     // ------------------------------------------------------------------ images and files

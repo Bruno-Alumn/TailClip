@@ -222,6 +222,81 @@ class PeerNodeTest {
         assertEquals(5, kept())
     }
 
+    private val TestDevice.recent get() = node.recent.clips.map { it.optString("text").ifEmpty { it.optString("name") } }
+
+    @Test fun `recent clips are the last ten, sent or received, each once`() {
+        val (a, b) = pair()
+        b.node.sendText("from B")
+        a.node.sendFile("hello".byteInputStream(), "report.pdf", "application/pdf")
+        a.node.sendText("first")
+        val all = listOf("first", "report.pdf", "from B")
+        assertEquals(all, a.recent)
+        assertEquals(all, b.recent)
+        repeat(12) { a.node.sendText("text $it") }
+        assertEquals((11 downTo 2).map { "text $it" }, b.recent)
+        b.node.recent.clear()
+        assertEquals(listOf("text 11"), b.recent)
+
+        // A phone that starts again, or has just joined, begins with the newest.
+        a.sleep(); a.wake()
+        assertEquals(listOf("text 11"), a.recent)
+        val c = device("C")
+        c.node.greet(a.addr)
+        assertEquals(listOf("text 11"), c.recent)
+    }
+
+    @Test fun `recent texts share four megabytes and the newest always stays`() {
+        val a = device("A")
+        fun send(c: Char, mb: Int) = a.node.sendText(c.toString().repeat(mb * 1_000_000))
+        fun kept() = a.recent.joinToString("") { it.take(1) }
+        send('1', 1); send('2', 2); send('3', 1)
+        assertEquals("321", kept())
+        a.node.sendFile("x".byteInputStream(), "file", "application/pdf")
+        send('4', 1)
+        assertEquals("4f32", kept())
+        send('5', 7)
+        assertEquals("5f", kept())
+        send('6', 1)
+        assertEquals("6f", kept())
+    }
+
+    @Test fun `an earlier clip copied again is the newest everywhere`() {
+        val (a, b) = pair()
+        b.node.sendFile("hello".byteInputStream(), "photo.png", "image/png")
+        b.node.sendText("second")
+        val photo = a.node.recent.clips[1]
+        assertNull(a.node.blob(photo.getString("sha256")))
+        assertEquals(true, a.node.sendAgain(a.node.recent.clips[2]))
+        assertEquals(listOf("first", "second", "photo.png"), b.recent)
+        assertEquals("first", b.applied.last().getString("text"))
+        // The picture comes from B, and goes out as A's.
+        assertEquals(true, a.node.sendAgain(photo))
+        val again = b.applied.last()
+        for (k in listOf("kind", "name", "mime", "size", "sha256")) assertEquals(photo.get(k), again.get(k))
+        assertEquals(a.id, again.getString("origin"))
+        assertEquals(listOf("photo.png", "first", "second"), a.recent)
+
+        // Nobody has the file any more: nothing changes.
+        b.node.sendFile("gone".byteInputStream(), "gone.pdf", "application/pdf")
+        b.node.blob(b.node.newest!!.getString("sha256"))!!.delete()
+        b.node.sendText("last")
+        assertNull(a.node.sendAgain(a.node.recent.clips[1]))
+        assertEquals("last", a.text)
+        assertEquals("last", b.text)
+    }
+
+    @Test fun `an answer that comes after leaving the group brings nothing back`() {
+        val (a, b) = pair()
+        b.node.sendText("late")
+        val late = b.node.newest!!
+        a.sleep()
+        a.newest = null
+        a.node.recent.forget()
+        assertFalse(a.node.accept(JSONObject(late.toString()).put("stamp", Long.MAX_VALUE), "caught up from B"))
+        assertNull(a.newest)
+        assertEquals(emptyList<String>(), a.recent)
+    }
+
     @Test fun `sending is done once one device has it, whoever else is slow`() {
         val (a, b) = pair()
         // It takes the connection and never answers, like a computer that just went to sleep.

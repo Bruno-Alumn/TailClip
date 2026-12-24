@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "TailClip",
-    platforms: [.macOS("15.4")],
+    platforms: [.macOS("14.0")],
     targets: [
         .executableTarget(
             name: "TailClip",

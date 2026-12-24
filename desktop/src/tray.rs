@@ -1,9 +1,12 @@
 //! The tray icon. Windows: the notification-area icon opens the flyout next to it.
 //! Linux: a StatusNotifierItem over D-Bus with a monochrome glyph that follows the
 //! system's dark or light mode, like a Mac menu bar icon. Clicking it opens the same
-//! panel (placed under the pointer on Hyprland); right-clicking shows a short menu.
+//! panel (under the pointer on Hyprland, beside the icon on X11); right-clicking shows a
+//! short menu.
 
 use crate::{on_ui, App, InTray};
+#[cfg(not(windows))]
+use slint::ComponentHandle;
 
 #[cfg(windows)]
 pub type Handle = tray_icon::TrayIcon;
@@ -64,6 +67,8 @@ impl App {
 #[cfg(not(windows))]
 pub struct LinuxTray {
     now: InTray,
+    /// The clips before the newest one: (what to show, the clip's SHA-256).
+    recent: Vec<(String, String)>,
     dark: bool,
     /// Whether a system tray is there to show the icon.
     there: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -154,8 +159,11 @@ impl ksni::Tray for LinuxTray {
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip { title: "TailClip".into(), description: self.now.status.clone(), ..Default::default() }
     }
-    fn activate(&mut self, _x: i32, _y: i32) {
-        on_ui(|a| a.toggle_flyout_here());
+    fn activate(&mut self, x: i32, y: i32) {
+        on_ui(move |a| {
+            a.toggle_flyout_here();
+            a.put_flyout_at(x, y);
+        });
     }
     fn watcher_online(&self) {
         self.there.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -166,7 +174,7 @@ impl ksni::Tray for LinuxTray {
         true
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
+        use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
         let mut items: Vec<MenuItem<Self>> = vec![StandardItem { label: menu_label(&self.now.status), enabled: false, ..Default::default() }.into()];
         if let Some((problem, action)) = &self.now.fix {
             items.push(StandardItem { label: menu_label(problem), enabled: false, ..Default::default() }.into());
@@ -175,6 +183,18 @@ impl ksni::Tray for LinuxTray {
         items.push(MenuItem::Separator);
         if let Some(l) = &self.now.latest {
             items.push(StandardItem { label: format!("Copy “{}”", menu_label(l)), activate: Box::new(|_| on_ui(|a| a.copy_clip())), ..Default::default() }.into());
+        }
+        if !self.recent.is_empty() {
+            let copy = |(label, sha): &(String, String)| {
+                let sha = sha.clone();
+                StandardItem { label: menu_label(label), activate: Box::new(move |_| { let sha = sha.clone(); on_ui(move |a| a.copy_recent(&sha)) }), ..Default::default() }.into()
+            };
+            let mut submenu: Vec<MenuItem<Self>> = self.recent.iter().map(copy).collect();
+            submenu.push(MenuItem::Separator);
+            submenu.push(StandardItem { label: "Clear".into(), activate: Box::new(|_| on_ui(|a| a.clear_recent())), ..Default::default() }.into());
+            items.push(SubMenu { label: "Recent".into(), submenu, ..Default::default() }.into());
+        }
+        if self.now.latest.is_some() || !self.recent.is_empty() {
             items.push(MenuItem::Separator);
         }
         items.push(CheckmarkItem { label: "Pause syncing".into(), checked: self.now.paused, activate: Box::new(|_| on_ui(|a| a.toggle_pause())), ..Default::default() }.into());
@@ -186,6 +206,15 @@ impl ksni::Tray for LinuxTray {
     }
 }
 
+/// Where a panel of `size` goes for a click on a tray icon: under it, or above it in the lower
+/// half of the `screen` (left, top, width, height), `bar` away from the click and inside the screen.
+#[cfg(not(windows))]
+fn beside((x, y): (i32, i32), (w, h): (i32, i32), [left, top, width, height]: [i32; 4], bar: i32) -> (i32, i32) {
+    let below = y < top + height / 2;
+    let inside = |at: i32, from: i32, room: i32| at.min(from + room).max(from);
+    (inside(x - w / 2, left + 6, width - w - 12), inside(if below { y + bar } else { y - bar - h }, top, height - h))
+}
+
 #[cfg(not(windows))]
 impl App {
     pub fn make_tray(&self) {
@@ -193,7 +222,7 @@ impl App {
         use std::sync::atomic::{AtomicBool, Ordering};
         let there = std::sync::Arc::new(AtomicBool::new(true));
         // Dark until the desktop says otherwise: most bars are.
-        let tray = LinuxTray { now: InTray { status: "Starting…".into(), paused: false, latest: None, fix: None }, dark: true, there: there.clone() };
+        let tray = LinuxTray { now: InTray { status: "Starting…".into(), paused: false, latest: None, fix: None }, recent: vec![], dark: true, there: there.clone() };
         // A tray that isn't there yet is waited for: at login the bar may start after TailClip.
         match self.rt.block_on(tray.assume_sni_available(true).spawn()) {
             Ok(h) => {
@@ -216,14 +245,55 @@ impl App {
         }
     }
 
-    /// No tray on this desktop: keeps the app reachable through its window.
+    /// On X11, moves the panel next to the icon that was clicked at `x`, `y`: window managers
+    /// open it in a corner. On Wayland apps can't place their windows.
+    fn put_flyout_at(&self, x: i32, y: i32) {
+        use slint::winit_030::WinitWindowAccessor;
+        let window = self.flyout.window();
+        // Some trays don't say where the click was.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() || !window.is_visible() || (x, y) == (0, 0) {
+            return;
+        }
+        let screens: Vec<_> = window.with_winit_window(|w| w.available_monitors().map(|m| (m.position(), m.size())).collect()).unwrap_or_default();
+        let size = window.size();
+        let screen = screens.iter().map(|(at, size)| [at.x, at.y, size.width as i32, size.height as i32]).find(|[left, top, w, h]| (*left..left + w).contains(&x) && (*top..top + h).contains(&y));
+        if let Some(screen) = screen {
+            let (x, y) = beside((x, y), (size.width as i32, size.height as i32), screen, (28.0 * window.scale_factor()) as i32);
+            window.set_position(slint::PhysicalPosition::new(x, y));
+        }
+    }
+
+    /// No tray on this desktop, like GNOME without its AppIndicator extension. Opening TailClip
+    /// again from the apps menu shows it (`show_again`), so at login no window gets in the way.
     fn no_tray(&self, why: &str) {
-        tailclip_core::log(format!("no system tray ({why}); showing Settings instead"));
-        self.open_settings(0);
+        tailclip_core::log(format!("no system tray ({why}); opening TailClip again shows it"));
+        self.each(|g| g.set_tray_hint("This desktop has no system tray, so TailClip runs out of sight. Open it again from your apps to see the latest clip, or to add your phone and other computers.".into()));
+        if !std::env::args().any(|a| a == "--background") && !self.welcome.window().is_visible() {
+            self.open_settings(0);
+        }
     }
 
     pub fn update_tray(&self, now: &InTray) {
         let (Some(h), now) = (self.tray.borrow().clone(), now.clone()) else { return };
-        self.rt.spawn(async move { h.update(move |t| t.now = now).await });
+        let recent = crate::recent_for_menu();
+        self.rt.spawn(async move { h.update(move |t| (t.now, t.recent) = (now, recent)).await });
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::beside;
+
+    #[test]
+    fn the_panel_opens_next_to_the_icon_and_inside_the_screen() {
+        let screen = [0, 0, 1024, 768];
+        // A bar at the top, one at the bottom, and icons in the corners.
+        assert_eq!(beside((500, 13), (340, 490), screen, 28), (330, 41));
+        assert_eq!(beside((500, 755), (340, 490), screen, 28), (330, 237));
+        assert_eq!(beside((1010, 13), (340, 490), screen, 28), (678, 41));
+        assert_eq!(beside((5, 755), (340, 490), screen, 28), (6, 237));
+        // A second screen to the right, and a panel taller than the screen.
+        assert_eq!(beside((1100, 13), (340, 490), [1024, 0, 800, 600], 28), (1030, 41));
+        assert_eq!(beside((500, 13), (340, 900), screen, 28), (330, 0));
     }
 }

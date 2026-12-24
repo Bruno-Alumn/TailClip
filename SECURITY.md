@@ -79,7 +79,8 @@ matters more than most small projects'.
 ## Known limits
 
 - Each app stores the newest clip and recent images and files unencrypted in its
-  own data folder, readable only by your user. A hub stores the last 30 items,
+  own data folder, readable only by your user. The list of recent clips stays in
+  memory. A hub stores the last 30 items,
   files included, in `~/.local/share/tailclip`. Password managers that don't mark
   what they copy as private aren't detected, so those passwords are stored too.
 - Device names are chosen by each device and shown to the others; the agents

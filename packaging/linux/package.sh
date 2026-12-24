@@ -2,7 +2,14 @@
 # Packages a built TailClip Linux app:
 #   packaging/linux/package.sh deb  <binary> <version> <arch: amd64|arm64>
 #   packaging/linux/package.sh arch <binary> <version> <arch: x86_64|aarch64>
-# Output goes to dist/. The deb needs dpkg-deb; the Arch package needs makepkg.
+#   packaging/linux/package.sh rpm  <binary> <version> <arch: x86_64|aarch64>
+# Output goes to dist/. The deb needs dpkg-deb, the Arch package makepkg, and the rpm
+# (Fedora, openSUSE) rpmbuild, which Debian and Ubuntu have in their "rpm" package.
+#
+# The dependency lists name libraries the app only loads when it opens a window, so ldd
+# doesn't show them: Wayland's on Wayland, and the X11 ones (Xcursor, Xi, xkbcommon-x11)
+# on X11, where the app can't start without them. curl fetches the update check, and
+# Ubuntu's desktop doesn't come with it.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -28,7 +35,7 @@ Package: tailclip
 Version: $version
 Architecture: $arch
 Maintainer: Bruno-Alumn <171815746+Bruno-Alumn@users.noreply.github.com>
-Depends: libc6, libfontconfig1, libxkbcommon0, libwayland-client0, libdbus-1-3
+Depends: curl, libc6 (>= 2.35), libfontconfig1, libxkbcommon0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon-x11-0
 Recommends: tailscale
 Section: utils
 Priority: optional
@@ -59,7 +66,7 @@ pkgdesc="Copy on one device, paste on another, over Tailscale"
 arch=('$arch')
 url="https://github.com/Bruno-Alumn/TailClip"
 license=('LicenseRef-All-rights-reserved')
-depends=('fontconfig' 'libxkbcommon' 'wayland' 'dbus')
+depends=('curl' 'fontconfig' 'libxkbcommon' 'wayland' 'libx11' 'libxcb' 'libxcursor' 'libxi' 'libxkbcommon-x11')
 optdepends=('tailscale: finding your other devices')
 install=tailclip.install
 options=('!strip' '!debug')
@@ -69,6 +76,59 @@ PKG
     mv "$root/dist/tailclip-$version-1-$arch.pkg.tar.zst" "$root/dist/TailClip-$version-linux-$arch.pkg.tar.zst"
     out="$root/dist/TailClip-$version-linux-$arch.pkg.tar.zst"
     ;;
-*) echo "usage: $0 deb|arch <binary> <version> <arch>" >&2; exit 2 ;;
+rpm)
+    stage "$work/files"
+    lib() { echo "Requires: $1()(64bit)"; }
+    # What the binary is linked to, glibc's version included, rpmbuild finds by itself.
+    # Libraries by file name: Fedora and openSUSE call the packages differently.
+    cat > "$work/tailclip.spec" <<SPEC
+%global debug_package %{nil}
+%global _build_id_links none
+%global __os_install_post %{nil}
+%global _binary_payload w19.zstdio
+Name: tailclip
+Version: $version
+Release: 1
+Summary: Copy on one device, paste on another, over Tailscale
+License: LicenseRef-All-rights-reserved
+URL: https://github.com/Bruno-Alumn/TailClip
+Requires: curl
+$(lib libxkbcommon.so.0)
+$(lib libwayland-client.so.0)
+$(lib libX11.so.6)
+$(lib libX11-xcb.so.1)
+$(lib libxcb.so.1)
+$(lib libXcursor.so.1)
+$(lib libXi.so.6)
+$(lib libxkbcommon-x11.so.0)
+Recommends: tailscale
+
+%description
+TailClip keeps the clipboard in sync across your computers and phone,
+directly between your devices over your own Tailscale network.
+
+%install
+cp -a "$work/files/." "%{buildroot}/"
+
+%files
+/usr/bin/tailclip-app
+/usr/share/applications/tailclip.desktop
+/usr/share/icons/hicolor/*/apps/tailclip.png
+%dir /usr/share/licenses/tailclip
+%license /usr/share/licenses/tailclip/LICENSE
+
+%post
+$(cat "$here/postinst.sh")
+
+%postun
+# Only when it is removed: an upgrade runs this too, after the new version's %%post script.
+[ "\$1" = 0 ] || exit 0
+$(cat "$here/postrm.sh")
+SPEC
+    rpmbuild -bb --quiet --target "$arch" --define "_topdir $work/rpm" --define "_rpmdir $work/out" "$work/tailclip.spec" >&2
+    out="$root/dist/TailClip-$version-linux-$arch.rpm"
+    mv "$work/out/$arch/tailclip-$version-1.$arch.rpm" "$out"
+    ;;
+*) echo "usage: $0 deb|arch|rpm <binary> <version> <arch>" >&2; exit 2 ;;
 esac
 echo "$out"

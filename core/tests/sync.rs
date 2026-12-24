@@ -240,6 +240,30 @@ async fn files_survive_a_restart_and_come_from_whoever_has_them() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_file_fetched_twice_at_once_arrives_whole_both_times() {
+    let key = GroupKey::generate();
+    let (a, b) = pair(&key).await;
+    let data: Vec<u8> = (0..20_000_000u32).map(|i| (i % 251) as u8).collect();
+    let clip = a.file("big.bin", &data);
+    // It arrives, and is then copied again from the recent clips before it is all there.
+    let fetches: Vec<_> = (0..4)
+        .map(|i| {
+            let (node, dir, clip) = (Arc::clone(&b.node), b.dir.join("blobs"), clip.clone());
+            tokio::task::spawn_blocking(move || {
+                std::thread::sleep(Duration::from_millis(i * 15));
+                let got = node.fetch_blob(&clip, &dir).expect("A serves it to everyone who asks");
+                sha256_file(&got).unwrap().0
+            })
+        })
+        .collect();
+    for f in fetches {
+        assert_eq!(f.await.unwrap(), clip.sha256, "handed out half written");
+    }
+    let left: Vec<_> = std::fs::read_dir(b.dir.join("blobs")).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(left, [clip.sha256.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_file_is_fetched_once_its_device_is_back() {
     let key = GroupKey::generate();
     let (mut a, b) = pair(&key).await;

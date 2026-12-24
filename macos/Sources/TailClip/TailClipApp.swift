@@ -17,13 +17,6 @@ struct TailClipApp: App {
         Settings {
             SettingsView().environment(model)
         }
-
-        Window("Welcome to TailClip", id: "welcome") {
-            WelcomeView().environment(model)
-        }
-        .windowResizability(.contentSize)
-        .windowStyle(.hiddenTitleBar)
-        .defaultLaunchBehavior(model.phase == .welcome ? .presented : .suppressed)
     }
 }
 
@@ -33,8 +26,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let args = CommandLine.arguments
             if args.contains("--status") {
                 // Diagnostics: what macOS currently allows this app to do with the clipboard.
-                let names: [NSPasteboard.AccessBehavior: String] = [.default: "default (never asked)", .ask: "ask", .alwaysAllow: "always allow", .alwaysDeny: "always deny"]
-                print("clipboard access: \(names[NSPasteboard.general.accessBehavior] ?? "unknown")")
+                let names: [PasteboardWatcher.Access: String] = [.notAsked: "default (never asked)", .asks: "ask", .allowed: "always allow", .denied: "always deny"]
+                print("clipboard access: \(names[PasteboardWatcher().access] ?? "unknown")")
                 print("tailscale: \(Tailnet.localIP() ?? "no address"), cli \(Tailnet.cli ?? "not found")")
                 exit(0)
             }

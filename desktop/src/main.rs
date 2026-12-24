@@ -13,6 +13,7 @@ mod tray;
 use settings::Settings;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
@@ -23,11 +24,23 @@ slint::include_modules!();
 
 pub const VERSION: &str = env!("TAILCLIP_VERSION");
 pub const PLATFORM: &str = if cfg!(windows) { "windows" } else { "linux" };
+/// What a recent clip says while its file is on its way.
+const FETCHING: &str = "Fetching…";
 const REPO: &str = "Bruno-Alumn/TailClip";
 /// Apps can write one copy in several steps. It's read once nothing has changed for this long.
 const SETTLE: Duration = Duration::from_millis(50);
 /// How often to look for devices that are away. Asking Tailscale starts a program on Windows.
 const LOOK_EVERY: Duration = Duration::from_secs(if cfg!(windows) { 60 } else { 30 });
+
+/// The clips before the newest one, for a tray menu: (what to show, the clip's SHA-256).
+/// `update_tray` is called when they change; `App::copy_recent` copies one again and
+/// `App::clear_recent` empties the list.
+static IN_MENU: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+#[cfg_attr(windows, allow(dead_code))]
+pub fn recent_for_menu() -> Vec<(String, String)> {
+    IN_MENU.lock().unwrap().clone()
+}
 
 thread_local! {
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
@@ -60,8 +73,12 @@ struct App {
     last_sha: Arc<Mutex<String>>,
     /// To the thread that reads what was copied here.
     copied: mpsc::Sender<CopiedHere>,
-    /// A clip's file on this computer: (the clip's SHA-256, where the file is).
-    newest_file: RefCell<Option<(String, PathBuf)>>,
+    /// Where the recent clips' files are on this computer, by the clips' SHA-256.
+    files: RefCell<HashMap<String, PathBuf>>,
+    /// The clips before the newest one, as the panel shows them.
+    recent: Rc<VecModel<RecentRow>>,
+    /// What became of a recent clip that had to be fetched: (its SHA-256, what to show).
+    recent_note: RefCell<Option<(String, &'static str)>>,
     hub: RefCell<Option<hub::Hub>>,
     hub_ok: Cell<bool>,
     update_url: RefCell<Option<String>>,
@@ -72,6 +89,9 @@ struct App {
     flyout_hidden_at: Cell<Option<Instant>>,
     /// The panel has had focus since it was shown: only then does losing it close the panel.
     flyout_focused: Cell<bool>,
+    /// The tray icon the panel belongs to: its middle, top and bottom.
+    #[cfg(windows)]
+    flyout_at: Cell<(f64, f64, f64)>,
     in_tray: RefCell<Option<InTray>>,
 }
 
@@ -117,7 +137,9 @@ fn main() {
         settings: RefCell::new(Settings::load()),
         last_sha,
         copied,
-        newest_file: RefCell::new(None),
+        files: RefCell::default(),
+        recent: Rc::default(),
+        recent_note: RefCell::new(None),
         hub: RefCell::new(None),
         hub_ok: Cell::new(false),
         update_url: RefCell::new(None),
@@ -125,6 +147,8 @@ fn main() {
         qr: RefCell::new(None),
         flyout_hidden_at: Cell::new(None),
         flyout_focused: Cell::new(false),
+        #[cfg(windows)]
+        flyout_at: Cell::new((f64::NAN, 0.0, 0.0)),
         in_tray: RefCell::new(None),
     });
     APP.with(|a| *a.borrow_mut() = Some(Rc::clone(&app)));
@@ -140,6 +164,7 @@ fn main() {
     app.wire(&app.flyout.global::<AppState>());
     app.wire(&app.settings_win.global::<AppState>());
     app.wire(&app.welcome.global::<AppState>());
+    app.flyout.global::<AppState>().set_recent(ModelRc::from(Rc::clone(&app.recent)));
     app.watch_flyout_focus();
     app.make_tray();
     clip::watch(|| SETTLING.with(|t| t.start(slint::TimerMode::SingleShot, SETTLE, || with_app(|a| a.on_local_copy()))));
@@ -183,6 +208,11 @@ impl App {
 
     fn wire(&self, g: &AppState) {
         g.on_copy_clip(|| with_app(|a| a.copy_clip()));
+        g.on_copy_recent(|sha| with_app(|a| a.copy_recent(&sha)));
+        g.on_clear_recent(|| with_app(|a| a.clear_recent()));
+        g.on_close_panel(|| with_app(|a| {
+            let _ = a.flyout.hide();
+        }));
         g.on_show_file(|| with_app(|a| a.show_file()));
         g.on_toggle_pause(|| with_app(|a| a.toggle_pause()));
         g.on_open_settings(|tab| with_app(|a| a.open_settings(tab)));
@@ -219,6 +249,7 @@ impl App {
             return;
         }
         self.before_showing();
+        self.flyout.invoke_start_over();
         self.flyout_focused.set(false);
         // On Wayland every opening is a new window, and Slint tells a window its size limits
         // only when they change. Without them sway tiles the panel across the screen instead of
@@ -244,22 +275,38 @@ impl App {
             return;
         }
         self.before_showing();
+        self.flyout.invoke_start_over();
         let _ = self.flyout.show();
+        self.flyout_at.set((cx, icon_top, icon_bottom));
         let size = self.flyout.window().size();
-        let (w, h) = (size.width as f64, size.height as f64);
+        self.place_flyout(size.width as f64, size.height as f64);
+    }
+
+    /// Puts the flyout, `w` by `h` pixels, next to the tray icon it was opened from and inside
+    /// the screen.
+    #[cfg(windows)]
+    fn place_flyout(&self, w: f64, h: f64) {
+        let (cx, icon_top, icon_bottom) = self.flyout_at.get();
         let (left, top, right, bottom) = work_area();
         let margin = 12.0 * self.flyout.window().scale_factor() as f64;
         let cx = if cx.is_nan() { right - w / 2.0 - margin } else { cx };
         // The upper bound is kept above the lower one: `clamp` panics otherwise.
         let x = (cx - w / 2.0).clamp(left + margin, (right - w - margin).max(left + margin));
         let y = if icon_top >= bottom - 4.0 || icon_bottom > bottom || cx.is_nan() { bottom - h - margin } else if icon_bottom <= top + 4.0 { top + margin } else { bottom - h - margin };
-        self.flyout.window().set_position(slint::PhysicalPosition::new(x as i32, y as i32));
+        self.flyout.window().set_position(slint::PhysicalPosition::new(x as i32, y.max(top) as i32));
     }
 
     fn watch_flyout_focus(&self) {
         use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
         self.flyout.window().on_winit_window_event(|_w, ev| {
             match ev {
+                // It grows and shrinks while open: a notice appears, the recent clips are cleared.
+                #[cfg(windows)]
+                WindowEvent::Resized(size) => with_app(|a| {
+                    if a.flyout.window().is_visible() {
+                        a.place_flyout(size.width as f64, size.height as f64);
+                    }
+                }),
                 WindowEvent::Focused(true) => with_app(|a| a.flyout_focused.set(true)),
                 // Wayland compositors can report "not focused" before the first focus.
                 WindowEvent::Focused(false) => with_app(|a| {
@@ -279,6 +326,15 @@ impl App {
         self.each(|g| g.set_settings_tab(tab));
         self.before_showing();
         let _ = self.settings_win.show();
+    }
+
+    /// The app was started again while it runs.
+    fn show_up(&self) {
+        if self.node.borrow().is_some() {
+            self.open_settings(0);
+        } else {
+            let _ = self.welcome.show();
+        }
     }
 
     // ------------------------------------------------------------------ state shown in the UI
@@ -306,7 +362,7 @@ impl App {
             Some(n) => {
                 let st = n.state.lock().unwrap();
                 let mut ps: Vec<core::Peer> = st.peers.values().cloned().collect();
-                ps.sort_by(|a, b| a.info.name.to_lowercase().cmp(&b.info.name.to_lowercase()));
+                ps.sort_by_key(|p| p.info.name.to_lowercase());
                 (ps, st.newest.clone())
             }
             None => (vec![], None),
@@ -338,16 +394,33 @@ impl App {
         let in_tray = InTray {
             status: if settings.paused { "Paused".into() } else { status.clone() },
             paused: settings.paused,
-            latest: newest.as_ref().filter(|c| c.kind == "text" || newest_file.is_some()).map(one_line),
+            latest: newest.as_ref().filter(|c| c.kind == "text" || newest_file.is_some()).map(core::one_line),
             fix: (!notice_action.is_empty()).then(|| (notice_title.to_string(), notice_action.to_string())),
         };
-        if self.in_tray.borrow().as_ref() != Some(&in_tray) {
+        let mut recent = node.as_ref().map(|n| n.recent()).unwrap_or_default();
+        recent.drain(..recent.len().min(1)); // The newest one is shown on its own.
+        let in_menu: Vec<(String, String)> = recent.iter().map(|c| (c.line.clone(), c.sha256.clone())).collect();
+        let menu_changed = {
+            let mut shown = IN_MENU.lock().unwrap();
+            *shown != in_menu && { *shown = in_menu; true }
+        };
+        if menu_changed || self.in_tray.borrow().as_ref() != Some(&in_tray) {
             self.update_tray(&in_tray);
             *self.in_tray.borrow_mut() = Some(in_tray);
         }
         if !windows {
             return;
         }
+
+        let note = self.recent_note.borrow().clone();
+        show_rows(&self.recent, recent.into_iter().map(|c| RecentRow {
+            meta: match &note {
+                Some((sha, note)) if *sha == c.sha256 => (*note).into(),
+                _ => format!("{} · {}", c.origin_name, relative_time(&c.created_at)).into(),
+            },
+            line: c.line.into(),
+            sha: c.sha256.into(),
+        }).collect());
 
         let rows: Vec<PeerRow> = peers
             .iter()
@@ -425,6 +498,17 @@ impl App {
             }
         });
         self.rt.spawn(core::server::run(Arc::clone(&node), LOOK_EVERY, false));
+        // The newest clip outlives a restart, and so does its file.
+        let n = Arc::clone(&node);
+        self.rt.spawn_blocking(move || {
+            let Some(c) = n.newest().filter(|c| c.kind != "text") else { return };
+            if let Some(path) = n.local_blob(&c, &settings::blob_dir()).and_then(|b| pasteable(&c, b, false)) {
+                on_ui(move |a| {
+                    a.keep_file(&c.sha256, path);
+                    a.refresh();
+                });
+            }
+        });
         *self.node.borrow_mut() = Some(node);
         self.rt.spawn_blocking(|| {
             let blocked = firewall_blocked();
@@ -485,6 +569,12 @@ impl App {
         self.settings.borrow().save();
         if let Some(n) = self.node.borrow().as_ref() {
             n.rename(&name);
+        }
+        // The hub tells copies made here from others by this computer's name.
+        let hub = { let s = self.settings.borrow(); s.hub_url.clone().zip(s.hub_token.clone()) };
+        let paired = self.hub.borrow().is_some();
+        if let Some((url, token)) = hub.filter(|_| paired) {
+            self.start_hub(url, token);
         }
         self.refresh();
     }
@@ -554,14 +644,11 @@ impl App {
             let Some(blob) = node.fetch_blob_retrying(&c, &settings::blob_dir(), &waits).await else { return };
             tokio::task::spawn_blocking(move || {
                 let name = c.name.clone().unwrap_or_else(|| "clip".into());
-                let (dest, exists) = settings::unique_download(&name, &c.sha256);
-                if !exists && std::fs::copy(&blob, &dest).is_err() {
-                    return;
-                }
+                let Some(dest) = save_download(&c, &blob) else { return };
                 if put_file(&dest, is_png(&c), &c.sha256, &last_sha) {
                     let (c, dest) = (c.clone(), dest.clone());
                     on_ui(move |a| {
-                        *a.newest_file.borrow_mut() = Some((c.sha256.clone(), dest));
+                        a.keep_file(&c.sha256, dest);
                         notify_received(&c);
                         a.refresh();
                     });
@@ -612,7 +699,7 @@ impl App {
         self.rt.spawn_blocking(move || {
             let name = item.filename.clone().unwrap_or_else(|| "clip".into());
             let (dest, exists) = settings::unique_download(&name, &item.sha256);
-            if !exists && h.download(&item, &dest).is_none() {
+            if !exists && !h.download(&item, &dest) {
                 return;
             }
             let mime = item.mime.clone().unwrap_or_else(|| "application/octet-stream".into());
@@ -623,7 +710,7 @@ impl App {
             if put {
                 let (sha, dest) = (item.sha256.clone(), dest.clone());
                 on_ui(move |a| {
-                    *a.newest_file.borrow_mut() = Some((sha, dest));
+                    a.keep_file(&sha, dest);
                     a.refresh();
                 });
             }
@@ -651,8 +738,8 @@ impl App {
     }
 
     fn start_hub(&self, url: String, token: String) {
-        let name = self.node.borrow().as_ref().map(|n| n.me().name).unwrap_or_else(hostname);
-        let h = hub::Hub::new(url, token, name);
+        let Some(node) = self.node.borrow().clone() else { return };
+        let h = hub::Hub::new(url, token, node.me().name, node);
         h.listen(|item| on_ui(move |a| a.on_hub_item(item)), |ok| on_ui(move |a| { a.hub_ok.set(ok); a.refresh(); }));
         // Pairing again, with this hub or another, takes the place of the listener before.
         if let Some(old) = self.hub.borrow_mut().replace(h) {
@@ -698,10 +785,92 @@ impl App {
         }
     }
 
-    /// Where a clip's file is on this computer, if it is the one that was last copied or
-    /// fetched. The file of the clip before must not stand in for one that hasn't arrived.
+    /// Copies one of the recent clips again: it goes on the clipboard here and becomes the
+    /// newest clip everywhere. While paused, only on the clipboard, as with "Copy".
+    pub fn copy_recent(&self, sha: &str) {
+        let Some(node) = self.node.borrow().clone() else { return };
+        let Some(c) = node.recent_clip(sha) else { return };
+        let newest = node.newest().map(|n| n.id);
+        let to = CopiedHere { node, hub: self.hub.borrow().clone(), sync_files: true };
+        let paused = self.settings.borrow().paused;
+        if c.kind == "text" {
+            let _ = self.flyout.hide();
+            let last = Arc::clone(&self.last_sha);
+            // On the UI thread like every text, but the sending isn't.
+            let mut last = last.lock().unwrap();
+            last.clone_from(&c.sha256);
+            clip::write_text(c.text.as_deref().unwrap_or_default());
+            if !paused {
+                send_everywhere(to.node.new_clip_again(c), None, to);
+            }
+            return;
+        }
+        if self.recent_note.borrow().as_ref().is_some_and(|(s, note)| s == sha && *note == FETCHING) {
+            return;
+        }
+        *self.recent_note.borrow_mut() = Some((c.sha256.clone(), FETCHING));
+        self.refresh();
+        let (known, last_sha) = (self.file_of(&c), Arc::clone(&self.last_sha));
+        self.rt.spawn_blocking(move || {
+            let same = |p: &PathBuf| core::sha256_file(p).is_ok_and(|(s, _)| s == c.sha256);
+            let path = known.filter(same).or_else(|| pasteable(&c, to.node.fetch_blob(&c, &settings::blob_dir())?, true));
+            let Some(path) = path else {
+                on_ui(move |a| {
+                    notify_gone(&c);
+                    *a.recent_note.borrow_mut() = Some((c.sha256, "None of your devices that are on has it any more"));
+                    a.refresh();
+                });
+                return;
+            };
+            let picture = is_png(&c).then(|| clip::picture(&path)).flatten();
+            let mut last = last_sha.lock().unwrap();
+            // Something newer came while it was fetched: that one stays.
+            let current = to.node.newest().map(|n| n.id) == newest;
+            if current {
+                last.clone_from(&c.sha256);
+                match picture {
+                    Some(p) => clip::write_picture(p),
+                    None => clip::write_file(&path),
+                }
+            }
+            let sha = c.sha256.clone();
+            if current && !paused {
+                send_everywhere(to.node.new_clip_again(c), Some(path.clone()), to);
+            }
+            drop(last);
+            on_ui(move |a| {
+                // Unless another one is being fetched by now.
+                a.recent_note.borrow_mut().take_if(|(s, _)| *s == sha);
+                a.keep_file(&sha, path);
+                if current {
+                    let _ = a.flyout.hide();
+                }
+                a.refresh();
+            });
+        });
+    }
+
+    /// Forgets the recent clips except the newest one.
+    pub fn clear_recent(&self) {
+        if let Some(n) = self.node.borrow().as_ref() {
+            n.clear_recent();
+        }
+        self.recent_note.take();
+        self.refresh();
+    }
+
+    /// Where a clip's file is on this computer, once it was copied or fetched here. No other
+    /// clip's file stands in for one that hasn't arrived.
     fn file_of(&self, c: &Clip) -> Option<PathBuf> {
-        self.newest_file.borrow().as_ref().filter(|(sha, _)| *sha == c.sha256).map(|(_, path)| path.clone())
+        self.files.borrow().get(&c.sha256).cloned()
+    }
+
+    /// Remembers where a clip's file is, for as long as the clip is one of the recent ones.
+    fn keep_file(&self, sha: &str, path: PathBuf) {
+        let recent = self.node.borrow().as_ref().map(|n| n.recent()).unwrap_or_default();
+        let mut files = self.files.borrow_mut();
+        files.insert(sha.to_string(), path);
+        files.retain(|s, _| recent.iter().any(|c| c.sha256 == *s));
     }
 
     fn toggle_pause(&self) {
@@ -773,6 +942,9 @@ impl App {
 
 /// Reads what was copied on this computer and sends it everywhere.
 fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
+    // Not something to send, but the last clip isn't on the clipboard any more: it counts as
+    // news again, and a file still on its way must not replace what was copied.
+    let not_ours_to_send = || last_sha.lock().unwrap().clear();
     // Held until this copy is the newest clip, so what arrives in between is judged against it.
     // None if it's nothing new: what we put there ourselves, or the same thing copied again.
     let is_news = |sha: &str| {
@@ -788,7 +960,7 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
     let (clip, path) = match clip::read() {
         Some(clip::Copied::Text(t)) => {
             if t.len() > core::MAX_TEXT {
-                return;
+                return not_ours_to_send();
             }
             let Some(_last) = is_news(&core::sha256_hex(t.as_bytes())) else { return };
             (to.node.new_text_clip(t), None)
@@ -805,7 +977,7 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
             file(path, "image", name, "image/png".into(), sha, png.len() as u64)
         }
         Some(clip::Copied::Files(files)) if to.sync_files => {
-            let Some(f) = files.into_iter().find(|f| f.metadata().is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= 150_000_000)) else { return };
+            let Some(f) = files.into_iter().find(|f| f.metadata().is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= 150_000_000)) else { return not_ours_to_send() };
             let Ok((sha, size)) = core::sha256_file(&f) else { return };
             let Some(_last) = is_news(&sha) else { return };
             let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
@@ -813,8 +985,13 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
             let kind = if mime.starts_with("image/") { "image" } else { "file" };
             file(f, kind, name, mime, sha, size)
         }
-        _ => return,
+        _ => return not_ours_to_send(),
     };
+    send_everywhere(clip, path, to);
+}
+
+/// Sends a clip to the other devices and the hub, and shows it here.
+fn send_everywhere(clip: Clip, path: Option<PathBuf>, to: CopiedHere) {
     // At the same time, so a hub or a device that doesn't answer holds up nobody else.
     if let Some(h) = to.hub {
         let (c, path) = (clip.clone(), path.clone());
@@ -828,11 +1005,47 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
     let file = path.map(|p| (clip.sha256.clone(), p));
     std::thread::spawn(move || node.push_all(&clip));
     on_ui(move |a| {
-        if file.is_some() {
-            *a.newest_file.borrow_mut() = file;
+        if let Some((sha, path)) = file {
+            a.keep_file(&sha, path);
         }
         a.refresh();
     });
+}
+
+/// Saves a clip's file from TailClip's own folder in Downloads, under the clip's name.
+fn save_download(c: &Clip, blob: &std::path::Path) -> Option<PathBuf> {
+    let (dest, exists) = settings::unique_download(c.name.as_deref().unwrap_or("clip"), &c.sha256);
+    (exists || std::fs::copy(blob, &dest).is_ok()).then_some(dest)
+}
+
+/// A clip's file where it can be pasted from. TailClip's own folder names files by their
+/// hash, which is fine for a picture's contents but not for a file someone pastes; that one
+/// has to be in Downloads, and is put there if `save`.
+fn pasteable(c: &Clip, blob: PathBuf, save: bool) -> Option<PathBuf> {
+    if is_png(c) || !blob.starts_with(settings::blob_dir()) {
+        return Some(blob);
+    }
+    if save {
+        return save_download(c, &blob);
+    }
+    let (dest, exists) = settings::unique_download(c.name.as_deref().unwrap_or("clip"), &c.sha256);
+    exists.then_some(dest)
+}
+
+/// Brings a list in the panel up to date. Only rows that changed are touched, so the one
+/// under the pointer or with the keyboard focus stays what it is.
+fn show_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+    use slint::Model;
+    while model.row_count() > rows.len() {
+        model.remove(model.row_count() - 1);
+    }
+    for (i, row) in rows.into_iter().enumerate() {
+        match model.row_data(i) {
+            Some(old) if old == row => {}
+            Some(_) => model.set_row_data(i, row),
+            None => model.push(row),
+        }
+    }
 }
 
 /// Puts a file from another device on the clipboard, unless something newer was copied
@@ -851,15 +1064,6 @@ fn put_file(path: &std::path::Path, as_picture: bool, sha: &str, last_sha: &Mute
 }
 
 // ---------------------------------------------------------------------- helpers
-
-/// The start of a clip on one line, for the tray menu.
-fn one_line(c: &Clip) -> String {
-    let start: String = match &c.text {
-        Some(t) => t.trim_start().chars().take(200).collect(),
-        None => return c.name.clone().unwrap_or_default(),
-    };
-    start.split_whitespace().collect::<Vec<_>>().join(" ")
-}
 
 fn platform_label(p: &str) -> &'static str {
     match p {
@@ -947,42 +1151,63 @@ fn qr_image(text: &str) -> Option<slint::Image> {
 
 /// GitHub's latest release: the download URL of this platform's build, if it's newer.
 fn latest_release() -> Result<Option<String>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).build().into();
-    let v: serde_json::Value = agent
-        .get(format!("https://api.github.com/repos/{REPO}/releases/latest"))
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", &format!("TailClip-{PLATFORM}/{VERSION}"))
-        .call()
-        .map_err(|e| e.to_string())?
-        .body_mut()
-        .read_json()
-        .map_err(|e| e.to_string())?;
+    let answer = get_https(&format!("https://api.github.com/repos/{REPO}/releases/latest"))?;
+    let release = serde_json::from_slice(&answer).map_err(|e| e.to_string())?;
+    Ok(newer_release(&release, VERSION, &installer_suffix()))
+}
+
+/// Fetches a page with curl, which comes with Windows 10 and later and with most Linux
+/// systems, as the hub does. The app's own HTTP client has no encryption built in: between
+/// devices, Tailscale does that.
+fn get_https(url: &str) -> Result<Vec<u8>, String> {
+    let mut cmd = std::process::Command::new(if cfg!(windows) { r"C:\Windows\System32\curl.exe" } else { "curl" });
+    cmd.args(["-fsSL", "--proto", "=https", "--max-time", "15", "-H", "Accept: application/vnd.github+json", "-A"]);
+    cmd.arg(format!("TailClip-{PLATFORM}/{VERSION}")).arg(url).stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().map_err(|e| format!("curl: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(out.stdout)
+}
+
+/// Where to download `v`, a release as GitHub describes it, if it's newer than `current`:
+/// the installer whose name ends with `want`.
+fn newer_release(v: &serde_json::Value, current: &str, want: &str) -> Option<String> {
     let tag = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v');
     let newer = {
         let p = |s: &str| s.split('.').map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-        p(tag) > p(VERSION)
+        p(tag) > p(current)
     };
-    let want = installer_suffix();
     let asset = v["assets"].as_array().and_then(|a| {
         a.iter().find_map(|x| {
             let name = x["name"].as_str()?;
-            (name.starts_with("TailClip-") && name.ends_with(&want)).then(|| x["browser_download_url"].as_str().map(str::to_string)).flatten()
+            (name.starts_with("TailClip-") && name.ends_with(want)).then(|| x["browser_download_url"].as_str().map(str::to_string)).flatten()
         })
     });
     // No installer of this kind in the release: send the user to the release page.
     let page = v["html_url"].as_str().map(str::to_string);
-    Ok(if newer { asset.or(page) } else { None })
+    if newer { asset.or(page) } else { None }
 }
 
 /// The end of the installer's file name for this computer, e.g. "windows-x64.exe",
-/// "linux-amd64.deb" or "linux-x86_64.pkg.tar.zst" (see packaging/).
+/// "linux-amd64.deb", "linux-x86_64.rpm" or "linux-x86_64.pkg.tar.zst" (see packaging/).
 fn installer_suffix() -> String {
-    if cfg!(windows) {
-        return "windows-x64.exe".into();
-    }
     let arm = cfg!(target_arch = "aarch64");
-    if std::path::Path::new("/usr/bin/pacman").exists() {
-        format!("linux-{}.pkg.tar.zst", if arm { "aarch64" } else { "x86_64" })
+    if cfg!(windows) {
+        return if arm { "windows-arm64.exe" } else { "windows-x64.exe" }.into();
+    }
+    let has = |p: &str| std::path::Path::new(p).exists();
+    let cpu = if arm { "aarch64" } else { "x86_64" };
+    if has("/usr/bin/pacman") {
+        format!("linux-{cpu}.pkg.tar.zst")
+    } else if has("/usr/bin/rpm") && !has("/etc/debian_version") {
+        // Debian and Ubuntu can have the rpm tool installed too.
+        format!("linux-{cpu}.rpm")
     } else {
         format!("linux-{}.deb", if arm { "arm64" } else { "amd64" })
     }
@@ -990,26 +1215,54 @@ fn installer_suffix() -> String {
 
 // ---------------------------------------------------------------------- per-platform bits
 
+/// Whether the system started the app at login, and not the user.
+fn in_background() -> bool {
+    std::env::args().any(|a| a == "--background")
+}
+
+/// Whether this is the only TailClip running. If not, the one that runs already is asked to
+/// show itself: someone who starts the app again is looking for it.
 #[cfg(windows)]
 fn single_instance() -> bool {
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-    use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name: Vec<u16> = "Local\\TailClipApp\0".encode_utf16().collect();
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     unsafe {
-        CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        GetLastError() != ERROR_ALREADY_EXISTS
+        let show = CreateEventW(std::ptr::null(), 0, 0, wide("Local\\TailClipShow").as_ptr());
+        CreateMutexW(std::ptr::null(), 0, wide("Local\\TailClipApp").as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if !in_background() {
+                AllowSetForegroundWindow(ASFW_ANY);
+                SetEvent(show);
+            }
+            return false;
+        }
+        let show = show as usize;
+        std::thread::spawn(move || {
+            while WaitForSingleObject(show as HANDLE, INFINITE) == WAIT_OBJECT_0 {
+                on_ui(|a| a.show_up());
+            }
+        });
     }
+    true
 }
 
 #[cfg(not(windows))]
 fn single_instance() -> bool {
+    use std::io::{Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
     let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
     let path = PathBuf::from(dir).join("tailclip-app.sock");
     let listener = match UnixListener::bind(&path) {
         Ok(l) => l,
-        Err(_) if UnixStream::connect(&path).is_ok() => return false,
         Err(_) => {
+            if let Ok(mut running) = UnixStream::connect(&path) {
+                if !in_background() {
+                    let _ = running.write_all(b"show");
+                }
+                return false;
+            }
             // Left behind by a crash.
             let _ = std::fs::remove_file(&path);
             match UnixListener::bind(&path) {
@@ -1018,7 +1271,15 @@ fn single_instance() -> bool {
             }
         }
     };
-    Box::leak(Box::new(listener));
+    std::thread::spawn(move || {
+        for asks in listener.incoming().flatten() {
+            let _ = asks.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut what = Vec::new();
+            if asks.take(4).read_to_end(&mut what).is_ok() && what == b"show" {
+                on_ui(|a| a.show_up());
+            }
+        }
+    });
     true
 }
 
@@ -1134,6 +1395,17 @@ fn set_login_item(on: bool) {
     }
 }
 
+/// Says that a recent clip can't be copied again: chosen from the tray menu, there is no
+/// panel to say it in.
+#[cfg(not(windows))]
+fn notify_gone(c: &Clip) {
+    let name = c.name.as_deref().map(core::safe_file_name).unwrap_or_default();
+    notify(format!("Couldn’t copy {name}"), "None of your devices that are on has it any more.");
+}
+
+#[cfg(windows)]
+fn notify_gone(_: &Clip) {}
+
 /// Says that an image or file has arrived, as the desktop's own notification.
 #[cfg(not(windows))]
 fn notify_received(c: &Clip) {
@@ -1143,6 +1415,11 @@ fn notify_received(c: &Clip) {
     } else {
         (format!("{name} from {}", c.origin_name), "Saved to Downloads/TailClip and ready to paste.")
     };
+    notify(title, body);
+}
+
+#[cfg(not(windows))]
+fn notify(title: String, body: &'static str) {
     std::thread::spawn(move || {
         let hints = std::collections::HashMap::<&str, zbus::zvariant::Value>::new();
         let sent = zbus::blocking::Connection::session().and_then(|bus| {
@@ -1206,6 +1483,34 @@ mod tests {
         let thumb = thumbnail(&path);
         let _ = std::fs::remove_file(&path);
         assert!(thumb.is_some());
+    }
+
+    #[test]
+    fn a_newer_release_leads_to_this_systems_installer() {
+        let v = serde_json::json!({
+            "tag_name": "v1.10.0",
+            "html_url": "https://example.invalid/release",
+            "assets": [
+                { "name": "tailclip-x86_64", "browser_download_url": "https://example.invalid/hub" },
+                { "name": "TailClip-Setup-1.10.0-windows-x64.exe", "browser_download_url": "https://example.invalid/x64" },
+            ],
+        });
+        let found = |current, want| newer_release(&v, current, want);
+        assert_eq!(found("1.9.3", "windows-x64.exe").as_deref(), Some("https://example.invalid/x64"));
+        assert_eq!(found("1.9.3", "windows-arm64.exe").as_deref(), Some("https://example.invalid/release"));
+        assert_eq!(found("1.10.0", "windows-x64.exe"), None);
+        assert_eq!(found("2.0.0", "windows-x64.exe"), None);
+        assert_eq!(newer_release(&serde_json::json!({ "message": "rate limited" }), "1.0.0", "windows-x64.exe"), None);
+    }
+
+    #[test]
+    fn a_list_is_brought_up_to_date_row_by_row() {
+        use slint::Model;
+        let model = VecModel::<i32>::default();
+        for rows in [vec![1, 2, 3], vec![4, 1, 2, 3], vec![4], vec![], vec![7, 8]] {
+            show_rows(&model, rows.clone());
+            assert_eq!(model.iter().collect::<Vec<_>>(), rows);
+        }
     }
 
     #[test]

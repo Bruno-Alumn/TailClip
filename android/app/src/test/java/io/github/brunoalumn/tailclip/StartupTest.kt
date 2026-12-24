@@ -9,9 +9,10 @@ class StartupTest {
     private var up = false
     private var may = true
     private var connected = false
+    private var closed = false
     private var asks = 0
     private var looks = 0
-    private val settler = Settler({ up }, { may }, { connected }, { asks++ }, { looks++ })
+    private val settler = Settler({ up }, { may }, { connected }, { asks++ }, { looks++ }, { closed })
 
     @Test
     fun `after a reboot Tailscale is asked to connect, then devices are looked for until one answers`() {
@@ -40,6 +41,39 @@ class StartupTest {
         up = false
         assertTrue(settler.step())
         assertEquals(0, asks)
+    }
+
+    @Test
+    fun `Tailscale closed by the phone is a new start, switched off by a person is not`() {
+        // Not on yet: nothing was closed.
+        closed = true
+        assertFalse(settler.tailscaleWasClosed())
+        up = true
+        assertFalse(settler.tailscaleWasClosed())
+        up = false
+        assertTrue(settler.tailscaleWasClosed())
+        assertFalse("once", settler.tailscaleWasClosed())
+
+        // Switched off, and closed by the phone only later: it stays off.
+        up = true; closed = false
+        assertFalse(settler.tailscaleWasClosed())
+        up = false
+        assertFalse(settler.tailscaleWasClosed())
+        closed = true
+        assertFalse(settler.tailscaleWasClosed())
+        assertTrue(settler.step())
+        assertEquals(0, asks)
+    }
+
+    @Test
+    fun `someone who turns Tailscale off right after it came on is left alone`() {
+        assertFalse(settler.step())
+        up = true
+        // The network says so before the next look.
+        assertFalse(settler.tailscaleWasClosed())
+        up = false
+        assertTrue(settler.step())
+        assertEquals(1, asks)
     }
 
     @Test

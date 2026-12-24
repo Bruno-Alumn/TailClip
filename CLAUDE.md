@@ -35,7 +35,7 @@ clone with `git config core.hooksPath .githooks`.
 - `android/` is the Android app (Kotlin, Compose; package
   `io.github.brunoalumn.tailclip`, permanent). `Sync.kt` holds the foreground
   service and what happens to received clips, `Startup.kt` what brings it (and
-  Tailscale) back after a reboot or a kill, `Sending.kt` the share target and
+  Tailscale) back after a reboot or a kill, `PeerNode.kt` the peer protocol, `Sending.kt` the share target and
   Quick Settings tile, `MainActivity.kt` the screens. Its version comes from
   `VERSION`. Release APKs are signed with the owner's key (`TAILCLIP_KEYSTORE*`
   environment variables); never commit a keystore.
@@ -43,13 +43,13 @@ clone with `git config core.hooksPath .githooks`.
   `io.github.brunoalumn.tailclip`). `Engine/` speaks the peer protocol
   (`docs/design/protocol.md`) and bridges to a 0.x hub; `Clipboard/` watches the
   pasteboard; `UI/` holds the menu panel, Settings and the welcome window.
-  `make` builds and signs `dist/TailClip.app` (version from `VERSION`);
+  `make` builds and signs a universal `dist/TailClip.app` (version from `VERSION`);
   `scripts/release-macos.sh` notarizes and attaches the DMG to a release.
   `TailClip --snapshot <dir>` renders the screens to PNGs, light and dark.
 - `desktop/` is the Windows and Linux tray app: Rust, `tailclip-core`, a Slint UI
-  (`ui/app.slint`, Fluent style). `src/clip.rs` holds the event-driven clipboard
-  code per platform (Win32 clipboard listener; Wayland data-control plus
-  wl-clipboard-rs), `src/tray.rs` the tray (`tray-icon` with a flyout on Windows;
+  (`ui/app.slint`, Fluent style). `src/clip/` holds the event-driven clipboard
+  code per platform (`win.rs`: Win32 clipboard listener; `linux/`: Wayland
+  data-control, or X11 where there is none, which on GNOME means XWayland), `src/tray.rs` the tray (`tray-icon` with a flyout on Windows;
   a StatusNotifierItem through `ksni` on Linux, whose menu is the main UI because
   Wayland can't place a pop-up by the icon). Build on the target OS with
   `cargo build --release`. On Linux, "Open at login" installs the systemd user
@@ -76,7 +76,8 @@ clone with `git config core.hooksPath .githooks`.
    `scripts/release-android.sh`. It signs the APK with the key in
    `~/.config/tailclip-android/` (password in the Keychain), attaches
    `tailclip-android.apk` to the release and adds it to `SHA256SUMS`. The key
-   is never uploaded anywhere.
+   is never uploaded anywhere. `scripts/release-macos.sh` does the same for the Mac
+   app. Both end with `scripts/attach.sh`, which takes turns, so they can run side by side.
 
 ## Installers
 
@@ -84,9 +85,10 @@ clone with `git config core.hooksPath .githooks`.
   Applications; `scripts/release-macos.sh` attaches it to a release.
 - **Windows:** `packaging/windows/TailClip.iss` (Inno Setup 6), a per-user
   install into `%LOCALAPPDATA%\Programs\TailClip` with no admin prompt. Built
-  by the release workflow on GitHub's Windows runners (`TailClip-Setup-<v>-windows-x64.exe`).
-- **Linux:** `packaging/linux/package.sh` makes a `.deb` (amd64, arm64) and an
-  Arch `.pkg.tar.zst` (x86_64). Their install scripts open TCP 8788 to
+  by the release workflow on GitHub's Windows runners, x64 and ARM (`/DArch=arm64`):
+  `TailClip-Setup-<v>-windows-x64.exe` and `…-arm64.exe`.
+- **Linux:** `packaging/linux/package.sh` makes a `.deb` (amd64, arm64), an
+  `.rpm` (x86_64, aarch64) and an Arch `.pkg.tar.zst` (x86_64). Their install scripts open TCP 8788 to
   100.64.0.0/10 in firewalld or ufw, and remove it again on uninstall.
 - The desktop apps' update check picks the installer whose name ends with its
   platform's suffix (`installer_suffix()` in `desktop/src/main.rs`); keep the

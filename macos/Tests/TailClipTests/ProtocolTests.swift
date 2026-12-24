@@ -37,6 +37,13 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNil(Invite("http://100.1.2.3:8787/?token=abc"))
     }
 
+    func testHubLinks() {
+        XCTAssertEqual(HubBridge.parse(" http://100.64.0.1:8787/?token=aaaaaaaaaaaaaaaa\n")?.base, "http://100.64.0.1:8787")
+        XCTAssertEqual(HubBridge.parse("http://[fd7a::1]:8787/?token=aaaaaaaaaaaaaaaa")?.base, "http://[fd7a::1]:8787")
+        XCTAssertNil(HubBridge.parse("http://100.64.0.1:8787/?token=short"))
+        XCTAssertNil(HubBridge.parse("http://my%20hub:8787/?token=aaaaaaaaaaaaaaaa"), "a host no request can be made to")
+    }
+
     func testClipJSONUsesSnakeCase() throws {
         let c = Clip(id: "i", origin: "o", originName: "Mac", stamp: 5, kind: "text", text: "hi", size: 2, sha256: "s", createdAt: "t")
         let json = String(data: try jsonEncoder.encode(c), encoding: .utf8)!

@@ -30,9 +30,13 @@ winreg = "0.56"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # In-process Wayland clipboard (data-control protocol): no wl-paste/wl-copy processes.
-wl-clipboard-rs = "0.9"
+wl-clipboard-rs = "0.9.4"
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+# The clipboard through X11, where there is no data-control: GNOME and X11 desktops. The
+# version the windows (winit) already use.
+x11rb = { version = "0.13", features = ["xfixes"] }
 rustix = { version = "1", features = ["event"] }
 # Tray icon over D-Bus (StatusNotifierItem), no GTK.
 ksni = "0.3"

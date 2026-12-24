@@ -9,9 +9,9 @@
 Text, images and files you copy show up on your other computers and your phone, over your own Tailscale network.
 
 <a href="https://github.com/Bruno-Alumn/TailClip/releases/latest"><img src="https://img.shields.io/github/v/release/Bruno-Alumn/TailClip?style=flat-square&color=0b2a8a&label=release" alt="Latest release"></a>
-<img src="https://img.shields.io/badge/macOS-15.4%2B-1f2937?style=flat-square&logo=apple&logoColor=white" alt="macOS 15.4 or later">
+<img src="https://img.shields.io/badge/macOS-14%2B-1f2937?style=flat-square&logo=apple&logoColor=white" alt="macOS 14 or later">
 <img src="https://img.shields.io/badge/Windows-10_%7C_11-1f2937?style=flat-square&logo=windows&logoColor=white" alt="Windows 10 or 11">
-<img src="https://img.shields.io/badge/Linux-Wayland-1f2937?style=flat-square&logo=linux&logoColor=white" alt="Linux with Wayland">
+<img src="https://img.shields.io/badge/Linux-Wayland_%7C_X11-1f2937?style=flat-square&logo=linux&logoColor=white" alt="Linux with Wayland or X11">
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-All_rights_reserved-6b7280?style=flat-square" alt="All rights reserved"></a>
 
 [Features](#features) · [Install](#install) · [Using TailClip](#using-tailclip) · [Troubleshooting](#troubleshooting) · [Privacy](#privacy) · [Contribute](#contribute)
@@ -41,6 +41,9 @@ server to keep running.
 - On a Mac, a Linux desktop or an Android phone, a notification tells you when an image or file has arrived.
 - On Android, the TailClip app puts text from your computers on the phone's clipboard while it sits in the background, saves images and files to `Download/TailClip`, and adds **TailClip** to the share menu and a **Send clipboard** tile to Quick Settings.
 
+- The last 10 clips are listed in each app, so you can copy an older one again.
+- Cells from a spreadsheet arrive as text you can edit, not as a picture.
+
 **On your own devices**
 
 - Runs entirely on your machines over Tailscale. No third-party server sees what you copy.
@@ -63,10 +66,11 @@ to the same account. Download the installers from the
 
 | Device | Download | Then |
 |:--|:--|:--|
-| Mac (macOS 15.4 or later) | `TailClip-<version>.dmg` | Drag TailClip to Applications and open it. |
-| Windows 10 or 11 | `TailClip-Setup-<version>-windows-x64.exe` | Run it. It installs for your account, with no admin prompt. |
+| Mac (macOS 14 or later, Apple silicon or Intel) | `TailClip-<version>.dmg` | Drag TailClip to Applications and open it. |
+| Windows 10 or 11 | `TailClip-Setup-<version>-windows-x64.exe` (or `arm64` for a PC with an ARM processor) | Run it. It installs for your account, with no admin prompt. |
 | Linux, Arch or EndeavourOS | `TailClip-<version>-linux-x86_64.pkg.tar.zst` | Open it with your package manager. |
-| Linux, Debian or Ubuntu | `TailClip-<version>-linux-amd64.deb` (or `arm64`) | Open it with Software, or your package manager. |
+| Linux, Fedora or openSUSE | `TailClip-<version>-linux-x86_64.rpm` (or `aarch64`) | Open it with Software, or your package manager. |
+| Linux, Debian 12 or Ubuntu 22.04 and later | `TailClip-<version>-linux-amd64.deb` (or `arm64`) | Open it with Software, or your package manager. |
 | Android | `tailclip-android.apk` | Open it on the phone. Android asks once to let your browser install apps. |
 
 1. **First device:** open TailClip and choose **This is my first device**.
@@ -76,9 +80,10 @@ to the same account. Download the installers from the
 On a Mac, TailClip asks once for clipboard access; choose **Always Allow** so
 it can send what you copy. The Linux packages let other devices on your
 tailnet reach TailClip through firewalld or ufw, and nothing else. The Linux
-app needs a Wayland desktop with a system tray (KDE, Hyprland or Sway with a bar
-that has one) that lets apps follow the clipboard through the data-control
-protocol, which GNOME doesn't offer.
+app works on GNOME, KDE Plasma, Hyprland and Sway, and on X11 desktops such as
+Xfce, Cinnamon and MATE. Its menu is in the system tray. GNOME shows one only
+with the AppIndicator extension, which Ubuntu includes; without it, open TailClip
+again from your apps to bring up its window.
 
 ### Updates
 
@@ -222,9 +227,10 @@ Each app makes one kind of request of its own: every 6 hours it asks GitHub's
 API for the latest TailClip release, sending nothing but its version number.
 Nothing downloads until you choose to update.
 
-Each device keeps only the newest clip, plus recent images and files so other
+Each device stores only the newest clip, plus recent images and files so other
 devices can fetch them, in the app's own data folder; files you receive are
-also saved in `Downloads/TailClip`. Passwords you copy from a password manager that marks them as private
+also saved in `Downloads/TailClip`. The list of recent clips is kept in memory
+and never stored. Passwords you copy from a password manager that marks them as private
 (1Password, KeePassXC and most others) are skipped and never leave the device.
 See [SECURITY.md](SECURITY.md) for more on the group key.
 
@@ -303,7 +309,7 @@ override with `systemctl --user edit tailclip-hub`.
 |:--|:--|:--|
 | `TAILCLIP_PORT` | `8787` | Port the hub listens on |
 | `TAILCLIP_HOST` | from `tailscale ip -4` | Address to listen on besides `127.0.0.1` |
-| `TAILCLIP_MAX_HISTORY` | `30` | Items the hub keeps |
+| `TAILCLIP_MAX_HISTORY` | `30` | Items the hub keeps (with at most 32 MB of text) |
 | `TAILCLIP_MAX_UPLOAD_MB` | `250` | Largest upload the hub accepts |
 | `TAILCLIP_DATA_DIR` | `~/.local/share/tailclip` | History and stored files |
 | `TAILCLIP_CONFIG_DIR` | `~/.config/tailclip` | The token |

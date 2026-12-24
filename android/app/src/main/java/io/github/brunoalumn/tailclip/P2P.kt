@@ -32,6 +32,8 @@ object P2P {
     /** Files from a sleeping device: worth asking again for a while. */
     private val RETRIES_MS = listOf(5_000L, 15_000L, 60_000L, 300_000L, 900_000L)
     private val publishing = Any()
+    /** Outlives the node, which goes when the sync service restarts. */
+    private val recent = Recent()
     private var asked = 0L
 
     private class Store(private val ctx: Context, private val prefs: Prefs) : PeerStore {
@@ -62,6 +64,7 @@ object P2P {
                     }
                 },
                 onChange = { publish(prefs) },
+                recent = recent,
             )
         } catch (e: IllegalArgumentException) {
             // A saved key that isn't one. Thrown on, it would end the app every time it starts.
@@ -99,6 +102,30 @@ object P2P {
         node = null
     }
 
+    /** Leaves the group and forgets what came from it. */
+    fun leave(prefs: Prefs) {
+        stop()
+        prefs.leaveP2P()
+        recent.forget()
+        if (!prefs.hubPaired) SyncState.status.value = SyncStatus()
+    }
+
+    /** Empties the list of recent clips down to the newest. */
+    fun clearRecent(prefs: Prefs) {
+        recent.clear()
+        publish(prefs)
+    }
+
+    /** Makes a clip on screen the newest one everywhere. Blocking; false if its image or file is nowhere to be found. */
+    fun sendAgain(prefs: Prefs, clip: Clip): Boolean {
+        val c = find(clip) ?: return false
+        val reached = node?.sendAgain(c) ?: return false
+        if (reached) prefs.lastSha = clip.sha256
+        return true
+    }
+
+    private fun find(clip: Clip) = recent.clips.find { it.optString("id") == clip.id }
+
     /** Where the bytes of a peer's image or file come from. */
     private fun source(clip: JSONObject, retriesMs: List<Long>) = ClipSource {
         val file = node?.fetchBlob(clip, retriesMs) ?: throw IOException("no device has the file")
@@ -106,8 +133,10 @@ object P2P {
         file.inputStream()
     }
 
-    /** The same for a clip on screen: the newest one, asked for once. */
-    fun source(clip: Clip): ClipSource? = node?.newest?.takeIf { it.optString("id") == clip.id }?.let { source(it, emptyList()) }
+    /** The same for a clip on screen, asked for once. */
+    fun source(clip: Clip): ClipSource? = find(clip)?.let { source(it, emptyList()) }
+
+    val anyoneOnline: Boolean get() = node?.peers?.value?.values?.any { it.online } == true
 
     /** Without a hub, the screens and notification show the peer group's state. */
     private fun publish(prefs: Prefs) {
@@ -120,7 +149,7 @@ object P2P {
                 conn = if (online.isNotEmpty()) Conn.Connected else if (tailscaleIp() == null) Conn.Offline else Conn.Connecting,
                 peers = online.map { Peer(it.info.name, it.info.platform, it.info.version) } +
                     Peer(prefs.deviceName, PLATFORM, BuildConfig.VERSION_NAME),
-                items = listOfNotNull(n.newest?.toClip(prefs.p2pId)),
+                items = prefs.p2pId.let { me -> recent.clips.map { it.toClip(me) } },
                 hubVersion = null,
             )
         }

@@ -21,10 +21,4 @@ gh release view "$tag" >/dev/null || die "no $tag release to attach to (gh says 
 dmg="macos/dist/TailClip-$v.dmg"
 [ -f "$dmg" ] || die "no disk image at $dmg"
 
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-cp "$dmg" "$tmp/TailClip-$v.dmg"
-gh release download "$tag" -p SHA256SUMS -D "$tmp"
-grep -v " TailClip-.*\.dmg$" "$tmp/SHA256SUMS" > "$tmp/sums" || true
-(cd "$tmp" && shasum -a 256 "TailClip-$v.dmg" >> sums && mv sums SHA256SUMS && cat SHA256SUMS)
-gh release upload "$tag" "$tmp/TailClip-$v.dmg" "$tmp/SHA256SUMS" --clobber
-echo "Attached TailClip-$v.dmg to $tag."
+scripts/attach.sh "$tag" "$dmg"

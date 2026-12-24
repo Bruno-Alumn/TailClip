@@ -5,13 +5,44 @@ its GitHub release, and the hub shows its bullet points when it offers the updat
 
 ## [Unreleased]
 
+Windows and Linux: earlier versions couldn't check for updates, so download this one yourself once.
+
 ### Added
-- Android: when the phone or TailClip restarts and Tailscale is off, TailClip turns Tailscale on, so syncing works after a reboot without opening either app. If you turn Tailscale off yourself, it stays off. Settings has a switch for this.
+- Every app lists your last 10 clips. Pick an older one to copy it again on all your devices. The list is kept in memory only and is gone when the app quits.
+- Linux: TailClip works on GNOME, the default on Ubuntu and Fedora, and on X11 desktops such as Xfce, Cinnamon and MATE.
+- Linux: an RPM package for Fedora and openSUSE, for x86_64 and ARM.
+- Windows on ARM: an installer of its own, so TailClip runs without emulation.
+- Mac: TailClip runs on Intel Macs, and on macOS 14 and later.
+- Android: when the phone or TailClip restarts and Tailscale is off, TailClip turns Tailscale on, so syncing works after a reboot without opening either app. It does the same if the phone closes Tailscale to save battery. Settings has a switch for this.
 - Android: the app says when Tailscale is off and turns it on with one tap. The new "Start with your phone" settings lead to what Oppo, OnePlus, Samsung and other phones need to keep apps running.
+- Mac: copied JPEG, HEIC, GIF and WebP pictures sync too.
+
+### Changed
+- Spreadsheet cells and text from slides arrive as text, not as a picture of them.
+- Windows and Linux: starting TailClip while it's already running opens its window. On a Linux desktop without a tray, that is how to reach it.
+- Windows and Linux: a hub on your tailnet is only called through Tailscale, and never through a web proxy.
+- Android: copying several files sends all of them, not only the first.
+- Mac: **Copy Invite** marks the invite as private, so clipboard managers that respect the mark don't keep it.
+- Mac: while syncing is paused, TailClip no longer checks the clipboard.
+- Hub: long texts take far less memory and disk. The history keeps at most 32 MB of text, and always the newest clip.
+- Hub: on a computer without a desktop, it no longer starts a program every two seconds.
 
 ### Fixed
+- Windows and Linux: checking for updates works. It failed every time before.
+- Linux: copies are noticed again on current KDE Plasma.
+- Windows and Mac: something you copy just as a clip arrives from another device is no longer lost.
+- Mac, Windows and Linux: a file that arrives late no longer replaces a password you copied in the meantime.
+- Mac, Windows and Linux: **Copy File** works after a restart.
+- Windows and Linux: when a device stops partway through sending a file, another one that has it is asked after 30 seconds.
+- Windows and Linux: the connection to a hub no longer drops every 70 seconds, and large files no longer fill the memory on their way to or from it.
+- Windows: the app no longer needs the Visual C++ runtime to be installed.
+- Mac: an image or file that didn't arrive can be copied again on its device.
+- Mac: after sleep, or when Tailscale comes back, the Mac finds your devices sooner and keeps trying to receive.
+- Mac and Android: after leaving a group, nothing from it can turn up in the next one.
 - Android: after a restart, the phone keeps looking for your devices for several minutes. If Tailscale was slow to connect, it used to wait until the screen came on or the app was opened.
-- Android: if the phone closes TailClip for good to save battery, it starts again within about a quarter of an hour.
+- Android: if the phone closes TailClip for good to save battery, it starts again within about a quarter of an hour. If Android doesn't allow that, a notification says so.
+- Android: a clip in the list no longer shows the picture of another one.
+- Hub: something copied on its computer right after a clip arrived is sent too, and clipboard sync comes back when the desktop restarts under another name.
 
 ## [0.5.0] - 2026-12-22
 

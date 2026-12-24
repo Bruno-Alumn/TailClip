@@ -85,6 +85,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -336,12 +337,21 @@ private fun HomeScreen(onSettings: () -> Unit, onPairAgain: () -> Unit) {
                 item { SectionTitle(stringResource(R.string.latest)) }
                 item { LatestCard(items.first(), ::say) }
                 if (items.size > 1) {
-                    item { SectionTitle(stringResource(R.string.earlier)) }
+                    item {
+                        Row(verticalAlignment = Alignment.Bottom) {
+                            Box(Modifier.weight(1f)) { SectionTitle(stringResource(R.string.earlier)) }
+                            // A hub keeps its own history. Not a TextButton: its height would push the list down.
+                            if (!prefs.hubPaired) Text(
+                                stringResource(R.string.clear), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.clip(CircleShape).clickable(role = Role.Button) { P2P.clearRecent(prefs) }.padding(horizontal = 12.dp),
+                            )
+                        }
+                    }
                     item {
                         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest)) {
                             items.drop(1).forEachIndexed { i, clip ->
                                 if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                ClipRow(clip, ::say)
+                                ClipRow(clip, again = !prefs.hubPaired, ::say)
                             }
                         }
                     }
@@ -578,11 +588,40 @@ private fun copyText(ctx: Context, text: String, say: (String) -> Unit) {
     say(ctx.getString(if (ok) R.string.copied else R.string.copy_too_long))
 }
 
+/**
+ * Puts an earlier clip on this phone's clipboard, and makes it the newest one on every device,
+ * as if it had been copied again now.
+ */
+private suspend fun copyAgain(ctx: Context, clip: Clip, say: (String) -> Unit) {
+    val prefs = Prefs(ctx)
+    if (clip.isText) {
+        val ok = Incoming.setClipboard(ctx, ClipData.newPlainText("TailClip", clip.text.orEmpty()))
+        say(ctx.getString(if (ok) R.string.copied else R.string.copy_too_long))
+        if (ok) withContext(Dispatchers.IO) { P2P.sendAgain(prefs, clip) }
+        return
+    }
+    // Other apps can only paste a file they can open, and Downloads is where they can.
+    val uri = save(ctx, clip)
+    if (uri == null) { say(whyMissing(ctx)); return }
+    prefs.lastReceivedUri = uri.toString()
+    Incoming.setClipboard(ctx, ClipData.newUri(ctx.contentResolver, clip.filename, uri))
+    say(ctx.getString(R.string.copied))
+    // The copy kept for other devices may be gone while the one in Downloads is still there.
+    withContext(Dispatchers.IO) { if (!P2P.sendAgain(prefs, clip)) Outgoing.sendUris(ctx, listOf(uri)) }
+}
+
+private suspend fun save(ctx: Context, clip: Clip): Uri? = withContext(Dispatchers.IO) {
+    (Prefs(ctx).hub() ?: P2P.source(clip))?.let { runCatching { Incoming.saveToDownloads(ctx, clip, it) }.getOrNull() }
+}
+
+/** Why an image or file couldn't be had. */
+private fun whyMissing(ctx: Context) =
+    ctx.getString(if (!Prefs(ctx).hubPaired && P2P.anyoneOnline) R.string.err_file_gone else R.string.err_offline)
+
 /** Saves a file clip into Download/TailClip and opens it. */
 private suspend fun saveAndOpen(ctx: Context, clip: Clip, say: (String) -> Unit) {
-    val source = Prefs(ctx).hub() ?: P2P.source(clip)
-    val uri = source?.let { withContext(Dispatchers.IO) { runCatching { Incoming.saveToDownloads(ctx, clip, it) }.getOrNull() } }
-    if (uri == null) { say(ctx.getString(R.string.err_offline)); return }
+    val uri = save(ctx, clip)
+    if (uri == null) { say(whyMissing(ctx)); return }
     say(ctx.getString(R.string.saved_to_downloads))
     try {
         ctx.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, clip.mime ?: "*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
@@ -594,7 +633,8 @@ private suspend fun saveAndOpen(ctx: Context, clip: Clip, say: (String) -> Unit)
 private fun clipIcon(clip: Clip): ImageVector = if (clip.isText) Icons.AutoMirrored.Outlined.Notes else Icons.AutoMirrored.Outlined.InsertDriveFile
 
 @Composable
-private fun Thumb(clip: Clip, size: Int) {
+// A row shows another clip once a new one arrives; the picture must not stay behind.
+private fun Thumb(clip: Clip, size: Int) = key(clip.id) {
     val ctx = LocalContext.current
     val px = with(androidx.compose.ui.platform.LocalDensity.current) { size.dp.roundToPx() }
     val fetched by P2P.fetched.collectAsStateWithLifecycle()
@@ -662,12 +702,14 @@ private fun LatestCard(clip: Clip, say: (String) -> Unit) {
     }
 }
 
+/** An earlier clip. With `again`, copying it also makes it the newest on every device; a hub's history is only for this phone. */
 @Composable
-private fun ClipRow(clip: Clip, say: (String) -> Unit) {
+private fun ClipRow(clip: Clip, again: Boolean, say: (String) -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val act: () -> Unit = {
-        if (clip.isText) copyText(ctx, clip.text.orEmpty(), say)
+        if (clip.isText && again) scope.launch { copyAgain(ctx, clip, say) }
+        else if (clip.isText) copyText(ctx, clip.text.orEmpty(), say)
         else scope.launch { saveAndOpen(ctx, clip, say) }
     }
     Row(
@@ -682,6 +724,9 @@ private fun ClipRow(clip: Clip, say: (String) -> Unit) {
                 style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
             MetaLine(clip)
+        }
+        if (again && !clip.isText) IconButton(onClick = { scope.launch { copyAgain(ctx, clip, say) } }) {
+            Icon(Icons.Outlined.ContentCopy, stringResource(R.string.copy), tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
         }
         Icon(
             if (clip.isText) Icons.Outlined.ContentCopy else Icons.Outlined.FileDownload,
@@ -887,8 +932,7 @@ private fun P2PSettings(onUnpaired: () -> Unit) {
         confirmButton = {
             TextButton(onClick = {
                 leaving = false
-                P2P.stop()
-                prefs.leaveP2P()
+                P2P.leave(prefs)
                 joined = false
                 if (!prefs.paired) { SyncService.stop(ctx); onUnpaired() }
             }) { Text(stringResource(R.string.p2p_leave)) }

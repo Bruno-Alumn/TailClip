@@ -1,8 +1,8 @@
-use super::Copied;
+use super::{text_wins, Copied};
 use clipboard_win::{formats, get_clipboard, raw, register_format, Clipboard, Setter};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::DataExchange::AddClipboardFormatListener;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -12,15 +12,23 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 static ON_CHANGE: OnceLock<fn()> = OnceLock::new();
 
-/// Our own writes, from any thread, come back as change notifications; ignore those.
-static IGNORE_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+/// Put on the clipboard along with everything TailClip writes, to tell it from what other
+/// apps copy.
+const OURS: &str = "TailClip Own Copy";
+/// Nothing was copied since the last write. A clipboard manager can bring back an older
+/// clip together with its mark, and that is a copy like any other.
+static UNTOUCHED: AtomicBool = AtomicBool::new(false);
 /// How often to try, 5 ms apart, while another app has the clipboard open.
 const TRIES: usize = 60;
+/// The same for reading, which nobody waits for: Excel can hold on to a large copy for a while.
+const READ_TRIES: usize = 400;
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_CLIPBOARDUPDATE {
-        let ours = IGNORE_UNTIL.lock().is_ok_and(|t| t.is_some_and(|t| Instant::now() < t));
+        // Several changes can arrive as one message, so what counts is what is there now.
+        let ours = format_present(OURS) && UNTOUCHED.load(Ordering::SeqCst);
         if !ours {
+            UNTOUCHED.store(false, Ordering::SeqCst);
             if let Some(f) = ON_CHANGE.get() {
                 f();
             }
@@ -44,9 +52,11 @@ pub fn watch(on_change: fn()) {
     }
 }
 
+/// Marks what was just written as ours, while the clipboard is still open.
 fn mark_own_write() {
-    if let Ok(mut t) = IGNORE_UNTIL.lock() {
-        *t = Some(Instant::now() + Duration::from_millis(400));
+    if let Some(f) = register_format(OURS) {
+        let _ = raw::set_without_clear(f.get(), b"1");
+        UNTOUCHED.store(true, Ordering::SeqCst);
     }
 }
 
@@ -74,13 +84,21 @@ fn is_private() -> bool {
 
 /// What was copied. Waits for the app it came from, so not for the UI thread.
 pub fn read() -> Option<Copied> {
-    let _clip = Clipboard::new_attempts(TRIES).ok()?;
+    let open = Clipboard::new_attempts(READ_TRIES).ok()?;
     if is_private() {
         return None;
     }
     if clipboard_win::is_format_avail(formats::CF_HDROP) {
-        let files: Vec<String> = get_clipboard(formats::FileList).ok()?;
-        return Some(Copied::Files(files.into_iter().take(5).map(PathBuf::from).collect()));
+        let files: Vec<String> = get_clipboard(formats::FileList).unwrap_or_default();
+        if !files.is_empty() {
+            return Some(Copied::Files(files.into_iter().take(5).map(PathBuf::from).collect()));
+        }
+    }
+    let text = get_clipboard::<String, _>(formats::Unicode).ok().filter(|t| !t.is_empty());
+    // Excel puts a picture of the cells next to their text; browsers and the Snipping Tool
+    // put a picture alone or with its address.
+    if text.as_deref().is_some_and(text_wins) {
+        return text.map(Copied::Text);
     }
     if let Some(png) = register_format("PNG") {
         if clipboard_win::is_format_avail(png.get()) {
@@ -91,6 +109,8 @@ pub fn read() -> Option<Copied> {
     }
     if clipboard_win::is_format_avail(formats::CF_DIB) || clipboard_win::is_format_avail(formats::CF_BITMAP) {
         if let Ok(bmp) = get_clipboard::<Vec<u8>, _>(formats::Bitmap) {
+            // Converting a large picture takes a moment; other apps can have the clipboard.
+            drop(open);
             if let Ok(img) = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp) {
                 let mut out = std::io::Cursor::new(Vec::new());
                 if img.write_to(&mut out, image::ImageFormat::Png).is_ok() {
@@ -99,16 +119,15 @@ pub fn read() -> Option<Copied> {
             }
         }
     }
-    let text: String = get_clipboard(formats::Unicode).ok()?;
-    (!text.is_empty()).then_some(Copied::Text(text))
+    text.map(Copied::Text)
 }
 
 pub fn write_text(text: &str) {
     // As patient as for pictures and files: a clip that can't be written is lost.
     if let Ok(_clip) = Clipboard::new_attempts(TRIES) {
-        mark_own_write();
         // Empties the clipboard first.
         let _ = formats::Unicode.write_clipboard(&text);
+        mark_own_write();
     }
 }
 
@@ -127,12 +146,12 @@ pub fn picture(png_path: &Path) -> Option<Picture> {
 /// Puts an image on the clipboard as a bitmap (what most apps paste) plus PNG (keeps transparency).
 pub fn write_picture(p: Picture) {
     if let Ok(_clip) = Clipboard::new_attempts(TRIES) {
-        mark_own_write();
         let _ = raw::empty();
         let _ = formats::Bitmap.write_clipboard(&p.bmp);
         if let Some(f) = register_format("PNG") {
             let _ = raw::set_without_clear(f.get(), &p.png);
         }
+        mark_own_write();
     }
 }
 
@@ -140,9 +159,9 @@ pub fn write_picture(p: Picture) {
 pub fn write_file(path: &Path) {
     let p = path.to_string_lossy().to_string();
     if let Ok(_clip) = Clipboard::new_attempts(TRIES) {
-        mark_own_write();
         let _ = raw::empty();
         let files = [p.as_str()];
         let _ = formats::FileList.write_clipboard(&files[..]);
+        mark_own_write();
     }
 }

@@ -25,6 +25,8 @@ final class Node {
     private var monitor: NWPathMonitor?
     private var timer: DispatchSourceTimer?
     private var networkChange: DispatchWorkItem?
+    /// The round that is under way. A new one takes its place.
+    private var asking: Task<Void, Never>?
     var lastLook = Date.distantPast
 
     /// This Mac as other devices know it. The app reads it on the main thread while the
@@ -33,6 +35,10 @@ final class Node {
     private var myself: PeerInfo
     private var clock: UInt64
     private var newestClip: Clip?
+    /// The newest clip and those before it. Never written to disk.
+    private var recents = RecentClips()
+    /// This Mac left the group. An answer still on its way must not bring any of it back.
+    private var left = false
     private var peerMap: [String: PeerState] = [:]
     private var notTailClip: [String: Date] = [:]
     /// Images and files this Mac can hand out, newest last.
@@ -59,6 +65,7 @@ final class Node {
                           name: name, platform: platformName, version: appVersion)
         clock = saved?.clock ?? 0
         newestClip = saved?.newest
+        if let newestClip { recents.add(newestClip) }
         hub = saved?.hubURL
         for p in saved?.peers ?? [] { peerMap[p.id] = PeerState(info: p, online: false) }
         blobs = (saved?.blobs ?? []).filter { FileManager.default.fileExists(atPath: $0.path) }
@@ -77,12 +84,20 @@ final class Node {
     }
 
     var newest: Clip? { q.sync { newestClip } }
+    /// The last clips sent or received, newest first.
+    var recent: [Clip] { q.sync { recents.clips } }
     var peers: [PeerState] { q.sync { Array(peerMap.values) }.sorted { $0.info.name.localizedStandardCompare($1.info.name) == .orderedAscending } }
     var listening: Bool { server.boundIP != nil }
 
     func rename(_ name: String) {
         q.sync { myself.name = name }
         save()
+    }
+
+    /// Forgets the recent clips but the newest.
+    func clearRecent() {
+        q.sync { recents.clear() }
+        changed()
     }
 
     // MARK: lifecycle
@@ -106,7 +121,11 @@ final class Node {
         let t = DispatchSource.makeTimerSource(queue: q)
         t.schedule(deadline: .now() + 60, repeating: 60, leeway: .seconds(15))
         t.setEventHandler { [weak self] in
-            guard let self, isRoundDue(at: Date()) else { return }
+            guard let self else { return }
+            // macOS doesn't report every change of Tailscale's address, and a listener can fail
+            // while nothing changes. Without this, the Mac would stay deaf until the next change.
+            if Tailnet.localIP() != server.boundIP { return askEveryone() }
+            guard isRoundDue(at: Date()) else { return }
             lastLook = Date()
             Task.detached { await self.discover() }
         }
@@ -125,10 +144,15 @@ final class Node {
     /// opens the panel. What we last heard about who is online means nothing then.
     func askEveryone() {
         rebind()
-        q.async { self.lastLook = Date() }
-        Task.detached {
-            await self.catchUp()
-            await self.discover()
+        q.async {
+            self.lastLook = Date()
+            self.asking?.cancel()
+            self.asking = Task.detached {
+                await self.catchUp()
+                await self.discover()
+                // Right after sleep, Tailscale takes some seconds to reach anyone.
+                await self.catchUpIfAlone(after: [5, 10])
+            }
         }
     }
 
@@ -148,7 +172,7 @@ final class Node {
         timer?.cancel()
         monitor?.cancel()
         // A network change that is still settling would start listening again.
-        q.sync { networkChange?.cancel() }
+        q.sync { networkChange?.cancel(); asking?.cancel() }
         server.stop()
         disk.sync {}
     }
@@ -226,10 +250,12 @@ final class Node {
     @discardableResult
     func accept(_ clip: Clip, how: String) -> Bool {
         let (isNew, firstEver): (Bool, Bool) = q.sync {
+            guard !left else { return (false, false) }
             clock = max(clock, clip.stamp)
             guard clip.isNewer(than: newestClip) else { return (false, false) }
             let first = newestClip == nil
             newestClip = clip
+            recents.add(clip)
             return (true, first)
         }
         guard isNew else { return false }
@@ -237,7 +263,7 @@ final class Node {
         let apply = !(firstEver && how.hasPrefix("caught up"))
         DispatchQueue.main.async { if apply { self.onReceived(clip) }; self.onChange() }
         Log.info("\(how): \(clip.kind) from \(clip.originName)")
-        save()
+        disk.async { self.save() }
         return true
     }
 
@@ -245,6 +271,7 @@ final class Node {
         let mine = me
         guard !info.id.isEmpty, info.id != mine.id, info.addr.isEmpty || info.addr != mine.addr else { return }
         let changedAny: Bool = q.sync {
+            guard !left else { return false }
             // One address is one device: a device seen at an address replaces any older
             // identity there (an app reinstalled, or a test daemon replaced by the app).
             if seen, !info.addr.isEmpty {
@@ -277,7 +304,7 @@ final class Node {
     }
 
     func forgetAll() {
-        q.sync { peerMap = [:]; newestClip = nil; clock = 0; blobs = [] }
+        q.sync { left = true; peerMap = [:]; newestClip = nil; recents = RecentClips(); clock = 0; blobs = [] }
         save()
         changed()
     }
@@ -339,7 +366,7 @@ final class Node {
         await withTaskGroup(of: Void.self) { g in
             for addr in candidates {
                 g.addTask {
-                    if !(await self.greet(addr)) { self.q.sync { self.notTailClip[addr] = Date() } }
+                    if !(await self.greet(addr)), !Task.isCancelled { self.q.sync { self.notTailClip[addr] = Date() } }
                 }
             }
         }
@@ -349,7 +376,17 @@ final class Node {
     func catchUp(onlyMissing: Bool = false) async {
         let all = q.sync { peerMap.values.filter { !$0.info.addr.isEmpty && !(onlyMissing && $0.online) } }
         await withTaskGroup(of: Void.self) { g in
-            for p in all { g.addTask { if !(await self.greet(p.info.addr)) { self.markOffline(p.info.id) } } }
+            for p in all { g.addTask { if !(await self.greet(p.info.addr)), !Task.isCancelled { self.markOffline(p.info.id) } } }
+        }
+    }
+
+    /// Asks the known peers again after each of `waits` (seconds), as long as none has answered.
+    func catchUpIfAlone(after waits: [TimeInterval]) async {
+        for wait in waits {
+            guard !Task.isCancelled, q.sync(execute: { !peerMap.isEmpty && !peerMap.values.contains(where: \.online) }) else { return }
+            try? await Task.sleep(for: .seconds(wait))
+            guard !Task.isCancelled else { return }
+            await catchUp(onlyMissing: true)
         }
     }
 
@@ -360,6 +397,8 @@ final class Node {
         let sha: String
         let size: UInt64
 
+        /// What a clip we have already says about itself.
+        init(_ c: Clip) { sha = c.sha256; size = c.size }
         init(_ d: Data) { sha = d.sha256Hex; size = UInt64(d.count) }
         init(_ text: String) { self.init(Data(text.utf8)) }
         init?(_ file: URL) {
@@ -375,13 +414,16 @@ final class Node {
         guard let contents = contents ?? text.map(Contents.init) ?? file.flatMap(Contents.init) else { return nil }
         let (sha, size) = (contents.sha, contents.size)
         if let file { keepBlob(sha, file) }
-        let clip: Clip = q.sync {
+        let made: Clip? = q.sync {
+            guard !left else { return nil }
             clock = tick(clock)
             let c = Clip(id: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), origin: myself.id, originName: myself.name,
                          stamp: clock, kind: kind, text: text, name: name, mime: mime, size: size, sha256: sha, createdAt: ISO8601DateFormatter.now())
             newestClip = c
+            recents.add(c)
             return c
         }
+        guard let clip = made else { return nil }
         changed()
         Task.detached { await self.push(clip) }
         disk.async { self.save() }
@@ -399,7 +441,7 @@ final class Node {
     private func push(_ clip: Data, to p: PeerInfo) async {
         let started = Date()
         guard let (data, resp) = try? await session.data(for: request(p.addr, "/v1/clip", method: "POST", body: clip)) else {
-            markOffline(p.id)
+            if !Task.isCancelled { markOffline(p.id) }
             return
         }
         switch (resp as? HTTPURLResponse)?.statusCode {
@@ -414,14 +456,25 @@ final class Node {
         }
     }
 
+    /// The image or file with this SHA-256, if this Mac has it: what was copied here, unless it
+    /// changed since, or what another device sent.
+    func heldFile(_ sha: String) -> URL? {
+        guard isSha256(sha) else { return nil }
+        let copied = q.sync { blobs.last { $0.sha == sha } }.map { URL(fileURLWithPath: $0.path) }
+        return [copied, blobDir.appendingPathComponent(sha)].compactMap { $0 }.first { Contents($0)?.sha == sha }
+    }
+
+    /// Whether this is TailClip's own copy, under a name that means nothing to anyone.
+    func isOwnCopy(_ file: URL) -> Bool { file.deletingLastPathComponent().path == blobDir.path }
+
     /// Fetches an image or file announced by a clip, from its origin first, then anyone.
     func fetchBlob(_ clip: Clip) async -> URL? {
         guard isSha256(clip.sha256) else { return nil }
-        let dest = blobDir.appendingPathComponent(clip.sha256)
-        if let d = try? Data(contentsOf: dest, options: .mappedIfSafe), d.sha256Hex == clip.sha256 {
-            keepBlob(clip.sha256, dest)
-            return dest
+        if let here = heldFile(clip.sha256) {
+            keepBlob(clip.sha256, here)
+            return here
         }
+        let dest = blobDir.appendingPathComponent(clip.sha256)
         let sources = q.sync { () -> [String] in
             let all = peerMap.values.filter { !$0.info.addr.isEmpty }
             let origin = all.filter { $0.info.id == clip.origin }, others = all.filter { $0.info.id != clip.origin }

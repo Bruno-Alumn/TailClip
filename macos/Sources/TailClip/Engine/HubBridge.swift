@@ -30,7 +30,9 @@ final class HubBridge {
         guard let c = URLComponents(string: link.trimmingCharacters(in: .whitespacesAndNewlines)),
               let scheme = c.scheme, scheme.hasPrefix("http"), let host = c.host,
               let token = c.queryItems?.first(where: { $0.name == "token" })?.value, token.count >= 16 else { return nil }
-        return ("\(scheme)://\(host)\(c.port.map { ":\($0)" } ?? "")", token)
+        let base = "\(scheme)://\(host)\(c.port.map { ":\($0)" } ?? "")"
+        // A name can be fine in a link and still not make an address, with a space in it for one.
+        return URL(string: base) == nil ? nil : (base, token)
     }
 
     init(base: String, token: String, device: String) {
@@ -47,7 +49,7 @@ final class HubBridge {
             var backoff: UInt64 = 1
             while !Task.isCancelled, let self {
                 do {
-                    var r = self.request("/api/events?device=\(self.device.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")&platform=\(platformName)&version=\(appVersion)")
+                    var r = self.request("/api/events?device=\(self.device.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")&platform=\(platformName)&version=\(appVersion)")
                     r.timeoutInterval = 70
                     let (bytes, resp) = try await self.session.bytes(for: r)
                     guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.userAuthenticationRequired) }

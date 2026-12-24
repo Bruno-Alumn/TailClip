@@ -1,8 +1,10 @@
 name: Release
 
-# Pushing a tag like v0.2.0 builds static Linux hubs for x86_64 and ARM64 and publishes
-# them with a SHA256SUMS file. The Android app is checked here, then signed and attached
-# on the owner's Mac with scripts/release-android.sh. Hubs find the release through GitHub's API, check each
+# Pushing a tag like v0.2.0 builds the static Linux hubs, the Windows installers and the
+# Linux packages, and publishes them with a SHA256SUMS file. The Android app is checked
+# here, then signed and attached on the owner's Mac with scripts/release-android.sh; the
+# Mac app follows with scripts/release-macos.sh. Nothing here uses a cache, so what ships
+# is built from the tag alone. Hubs find the release through GitHub's API, check each
 # download against SHA256SUMS and only install it when the user asks. Running it by
 # hand from the Actions tab builds and checks everything without publishing.
 on:
@@ -94,14 +96,32 @@ jobs:
             || { echo "::error::the APK has the wrong version"; exit 1; }
 
   windows:
-    name: Windows installer
+    name: Windows installer (${{ matrix.arch }})
     needs: check
-    runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - { runner: windows-latest, arch: x64, target: x86_64-pc-windows-msvc, machine: "8664" }
+          - { runner: windows-11-arm, arch: arm64, target: aarch64-pc-windows-msvc, machine: AA64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
+      # crt-static: without it the app needs the Visual C++ runtime, which a fresh Windows
+      # doesn't have and the installer doesn't bring.
       - name: Build the app
         working-directory: desktop
-        run: cargo build --release --locked
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Built for this processor, and needs nothing installed
+        shell: pwsh
+        run: |
+          $b = [IO.File]::ReadAllBytes("$PWD/desktop/target/${{ matrix.target }}/release/TailClip.exe")
+          $machine = '{0:X4}' -f [BitConverter]::ToUInt16($b, [BitConverter]::ToInt32($b, 0x3C) + 4)
+          if ($machine -ne '${{ matrix.machine }}') { Write-Output "::error::TailClip.exe is for machine $machine"; exit 1 }
+          if ([Text.Encoding]::ASCII.GetString($b) -match 'VCRUNTIME\d+\w*\.dll') { Write-Output "::error::TailClip.exe needs $($Matches[0])"; exit 1 }
       - name: Inno Setup
         shell: pwsh
         run: |
@@ -111,13 +131,13 @@ jobs:
         working-directory: packaging/windows
         run: |
           $v = (Get-Content ../../VERSION -Raw).Trim()
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$v" TailClip.iss
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$v" /DArch=${{ matrix.arch }} "/DSourceExe=..\..\desktop\target\${{ matrix.target }}\release\TailClip.exe" TailClip.iss
           if ($LASTEXITCODE) { exit 1 }
           Get-ChildItem ../../dist
       - uses: actions/upload-artifact@v7
         with:
-          name: windows-installer
-          path: dist/TailClip-Setup-*.exe
+          name: windows-installer-${{ matrix.arch }}
+          path: dist/TailClip-Setup-*-windows-${{ matrix.arch }}.exe
           if-no-files-found: error
 
   linux:
@@ -126,7 +146,8 @@ jobs:
     strategy:
       matrix:
         include:
-          # 22.04's glibc is old enough for most current distributions.
+          # The oldest glibc the app runs on is the runner's: 2.35 here, which is Ubuntu 22.04,
+          # Debian 12, Fedora 36 and later. Anything newer would leave some of those out.
           - { runner: ubuntu-22.04, deb: amd64, arch: x86_64 }
           - { runner: ubuntu-22.04-arm, deb: arm64, arch: aarch64 }
     runs-on: ${{ matrix.runner }}
@@ -141,6 +162,18 @@ jobs:
         run: |
           cp desktop/target/release/TailClip tailclip-app-${{ matrix.arch }}
           packaging/linux/package.sh deb tailclip-app-${{ matrix.arch }} "$(cat VERSION)" ${{ matrix.deb }}
+      - name: RPM package
+        run: |
+          command -v rpmbuild >/dev/null || sudo apt-get install -y -qq rpm
+          v=$(cat VERSION)
+          packaging/linux/package.sh rpm tailclip-app-${{ matrix.arch }} "$v" ${{ matrix.arch }}
+          rpm -qp --requires "dist/TailClip-$v-linux-${{ matrix.arch }}.rpm"
+          rpm -qpl "dist/TailClip-$v-linux-${{ matrix.arch }}.rpm" | grep -x /usr/bin/tailclip-app
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-rpm-${{ matrix.arch }}
+          path: dist/TailClip-*.rpm
+          if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
           name: linux-deb-${{ matrix.deb }}
@@ -195,8 +228,10 @@ jobs:
         run: |
           v="${GITHUB_REF_NAME#v}"
           for f in tailclip-rs-x86_64-linux tailclip-rs-aarch64-linux \
-                   "TailClip-Setup-$v-windows-x64.exe" "TailClip-$v-linux-amd64.deb" \
-                   "TailClip-$v-linux-arm64.deb" "TailClip-$v-linux-x86_64.pkg.tar.zst"; do
+                   "TailClip-Setup-$v-windows-x64.exe" "TailClip-Setup-$v-windows-arm64.exe" \
+                   "TailClip-$v-linux-amd64.deb" "TailClip-$v-linux-arm64.deb" \
+                   "TailClip-$v-linux-x86_64.rpm" "TailClip-$v-linux-aarch64.rpm" \
+                   "TailClip-$v-linux-x86_64.pkg.tar.zst"; do
             [ -s "$f" ] || { echo "::error::$f is missing"; exit 1; }
           done
       - name: Checksums

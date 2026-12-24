@@ -8,6 +8,8 @@ import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -77,6 +79,19 @@ object Tailscale {
         )
     }
 
+    /**
+     * Whether Tailscale went away without anyone switching it off: the phone closed the whole
+     * app, or it was updated, since `seenUp`. It doesn't come back by itself from either.
+     * Someone who switches it off leaves the app as it was.
+     */
+    fun wasClosed(ctx: Context, seenUp: Long): Boolean = try {
+        val app = ctx.packageManager.getPackageInfo(APP, 0)
+        app.lastUpdateTime > seenUp || (app.applicationInfo?.flags ?: 0) and ApplicationInfo.FLAG_STOPPED != 0
+    } catch (_: PackageManager.NameNotFoundException) {
+        // In the middle of an update, or uninstalled; `installed` tells which when it's time to ask.
+        true
+    }
+
     /** Tailscale's own screen, or its download page if this phone doesn't have it. */
     fun screen(ctx: Context): Intent = ctx.packageManager.getLaunchIntentForPackage(APP)
         ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://tailscale.com/download/android"))
@@ -102,19 +117,42 @@ class Settler(
     private val connected: () -> Boolean,
     private val connect: () -> Unit,
     private val lookForDevices: () -> Unit,
+    /** Whether Tailscale was closed since this moment, rather than switched off. */
+    private val closedSince: (Long) -> Boolean = { false },
 ) {
     // Once it has been on, whoever turns it off means it.
     private var hasBeenUp = false
     private var asked = 0
+    /** When Tailscale was last seen on, or 0 once it was seen to be off. */
+    private var seenUp = 0L
+
+    /**
+     * To call when a network came or went. True if Tailscale was on and has been closed: then
+     * everything starts over, with a new Settler. What was switched off stays off, also when
+     * the phone closes Tailscale later on.
+     */
+    @Synchronized
+    fun tailscaleWasClosed(): Boolean {
+        if (tailscaleUp()) { sawTailscale(); return false }
+        val since = seenUp
+        seenUp = 0
+        return since > 0 && closedSince(since)
+    }
+
+    private fun sawTailscale() {
+        hasBeenUp = true
+        seenUp = System.currentTimeMillis()
+    }
 
     /** One look at where things stand, and the next step. True once there is nothing left to do. */
+    @Synchronized
     fun step(): Boolean {
         if (!tailscaleUp()) {
             if (hasBeenUp) return true
             if (asked < MAX_ASKS && mayConnect()) { asked++; connect() }
             return false
         }
-        hasBeenUp = true
+        sawTailscale()
         if (connected()) return true
         lookForDevices()
         return false

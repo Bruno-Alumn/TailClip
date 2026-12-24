@@ -4,7 +4,6 @@ import SwiftUI
 /// The panel that opens from the menu bar icon: the newest clip, what needs attention, and a few actions.
 struct MenuView: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
 
     var body: some View {
@@ -17,6 +16,7 @@ struct MenuView: View {
                 } else {
                     notices
                     newestCard
+                    if !model.recent.isEmpty { recentList }
                 }
             }
             .padding(12)
@@ -54,7 +54,7 @@ struct MenuView: View {
 
     private var statusText: String {
         if model.paused { return "Paused" }
-        if !model.listening { return "Tailscale is off" }
+        if !model.listening { return model.portTaken ? "Can’t receive" : "Tailscale is off" }
         let n = model.onlinePeers.count
         if n == 0 { return model.peers.isEmpty ? "No other devices" : "No devices online" }
         return n == 1 ? "1 device" : "\(n) devices"
@@ -71,7 +71,7 @@ struct MenuView: View {
             Text("Set up TailClip").font(.system(size: 13, weight: .semibold))
             Text("Copy on one device, paste on another, over your own Tailscale network.")
                 .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Button("Get Started…") { openWindow(id: "welcome"); NSApp.activate(ignoringOtherApps: true) }
+            Button("Get Started…") { WelcomeWindow.show() }
                 .buttonStyle(.borderedProminent).controlSize(.regular).padding(.top, 2)
         }
     }
@@ -82,13 +82,18 @@ struct MenuView: View {
                    message: "TailClip finds your other devices through Tailscale.", action: "Get Tailscale", tint: .red) {
                 NSWorkspace.shared.open(URL(string: "https://tailscale.com/download/mac")!)
             }
+        } else if model.portTaken {
+            Notice(symbol: "exclamationmark.triangle", title: "This Mac can’t receive clips",
+                   message: "Another app uses port \(String(peerPort)), or TailClip is open for another user of this Mac.", action: "Try Again", tint: .red) {
+                model.node?.askEveryone()
+            }
         } else if !model.listening {
             Notice(symbol: "network.slash", title: "Tailscale is off",
                    message: "Turn it on and TailClip reconnects by itself.", action: "Open Tailscale", tint: .red) {
                 NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Tailscale.app"))
             }
         }
-        if model.access != .alwaysAllow {
+        if model.access != .allowed {
             Notice(symbol: "doc.on.clipboard", title: "Allow clipboard access",
                    message: "macOS asks before apps read what you copy. Set TailClip to Always Allow so it can send your copies.",
                    action: "Open Privacy Settings", tint: .orange) { model.openClipboardSettings() }
@@ -109,7 +114,7 @@ struct MenuView: View {
                 }
                 if c.isText {
                     // Laying out megabytes of text to show six lines would freeze the app.
-                    Text((c.text ?? "").prefix(1000)).font(.system(size: 12.5)).lineLimit(6).textSelection(.enabled)
+                    Text(Clip.start(of: c.text ?? "", 1000)).font(.system(size: 12.5)).lineLimit(6).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     HStack(spacing: 10) {
@@ -143,6 +148,36 @@ struct MenuView: View {
         }
     }
 
+    private var recentList: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Recent").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("Clear") { model.clearRecent() }.buttonStyle(.link).font(.system(size: 11))
+                    .help("Forgets all but the latest clip on this Mac")
+                    .accessibilityLabel("Clear recent clips")
+            }
+            .padding(.horizontal, 2)
+            // Half a row shows that there is more to scroll to.
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(Array(model.recent.enumerated()), id: \.element.id) { i, clip in
+                        RecentRow(clip: clip, fetching: model.fetching == clip.id) { model.copyAgain(clip.id) }
+                            .keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: .command)
+                            .help("Copy again (⌘\(i + 1))")
+                    }
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(height: RecentRow.height * min(CGFloat(model.recent.count), 4.5))
+            // In line with the menu items below.
+            .padding(.horizontal, -6)
+            if let note = model.recentNote {
+                Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 2)
+            }
+        }
+    }
+
     @ViewBuilder private func thumb(_ c: Clip) -> some View {
         if c.isImage, let f = model.newestFile {
             Thumbnail(file: f)
@@ -172,6 +207,51 @@ struct MenuView: View {
         UserDefaults.standard.set(tab, forKey: "settingsTab")
         openSettings()
         NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+/// An older clip. A click copies it again.
+struct RecentRow: View {
+    static let height: CGFloat = 36
+    var clip: AppModel.Recent
+    var fetching: Bool
+    var perform: () -> Void
+    @State private var hover = false
+
+    private var symbol: String {
+        switch clip.kind {
+        case "text": return "text.alignleft"
+        case "image": return "photo"
+        default: return "doc"
+        }
+    }
+
+    var body: some View {
+        Button(action: perform) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol).font(.system(size: 12)).frame(width: 16).foregroundStyle(hover ? .white : .secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(clip.line).font(.system(size: 12.5)).lineLimit(1).truncationMode(clip.kind == "text" ? .tail : .middle)
+                    Text("\(clip.from) · \(relativeTime(clip.created))").font(.system(size: 10.5)).lineLimit(1)
+                        .foregroundStyle(hover ? .white.opacity(0.8) : .secondary)
+                }
+                Spacer(minLength: 0)
+                if fetching {
+                    ProgressView().controlSize(.mini)
+                } else if hover {
+                    Image(systemName: "doc.on.doc").font(.system(size: 11)).foregroundStyle(.white)
+                }
+            }
+            .foregroundStyle(hover ? .white : .primary)
+            .padding(.horizontal, 8)
+            .frame(height: Self.height)
+            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(hover ? Color.accentColor : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .accessibilityLabel("\(clip.line), from \(clip.from), \(relativeTime(clip.created))")
+        .accessibilityHint("Copies it again, here and on your other devices")
     }
 }
 

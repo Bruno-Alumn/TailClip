@@ -30,8 +30,17 @@ final class PasteboardWatcher {
     /// Seconds since anyone last touched this Mac's keyboard, mouse or trackpad.
     private let idle: () -> TimeInterval
     private var lastChange: Int
+    /// The change that is about to be read.
+    private var reading: Int?
     private var timer: Timer?
-    var paused = false
+    private var started = false
+    /// While paused, nothing is read and the clipboard isn't even looked at.
+    var paused = false {
+        didSet {
+            guard started, paused != oldValue else { return }
+            if paused { timer?.invalidate(); reading = nil } else { start() }
+        }
+    }
     var onCopy: (Copied) -> Void = { _ in }
 
     init(_ pasteboard: NSPasteboard = .general, idle: @escaping () -> TimeInterval = {
@@ -42,16 +51,31 @@ final class PasteboardWatcher {
         lastChange = pasteboard.changeCount
     }
 
-    /// macOS 15.4+ asks before an app reads the pasteboard without a paste. `.alwaysAllow`
-    /// is what TailClip needs; `.default` means the user hasn't been asked yet.
-    var access: NSPasteboard.AccessBehavior { pb.accessBehavior }
+    /// macOS 15.4+ asks before an app reads the pasteboard without a paste. `.allowed` is
+    /// what TailClip needs, and what every app has on an older macOS.
+    enum Access { case notAsked, asks, allowed, denied }
+
+    var access: Access {
+        guard #available(macOS 15.4, *) else { return .allowed }
+        switch pb.accessBehavior {
+        case .alwaysAllow: return .allowed
+        case .alwaysDeny: return .denied
+        case .ask: return .asks
+        default: return .notAsked
+        }
+    }
 
     func start() {
-        lastChange = pb.changeCount  // what was copied before launch isn't news
+        started = true
+        guard !paused else { return }
+        // What was copied before launch, or while syncing was paused, isn't news.
+        lastChange = pb.changeCount
+        reading = nil
         checkLater()
     }
 
     private func checkLater() {
+        timer?.invalidate()
         let pause = idle() < 5 ? Self.busy : Self.quiet
         let t = Timer(timeInterval: pause, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -64,26 +88,45 @@ final class PasteboardWatcher {
         timer = t
     }
 
-    func stop() { timer?.invalidate() }
+    func stop() {
+        started = false
+        timer?.invalidate()
+    }
 
     private func check() {
         let cc = pb.changeCount
-        guard cc != lastChange else { return }
+        guard cc != lastChange, !paused else { return }
         lastChange = cc
-        guard !paused else { return }
+        reading = cc
         read(cc, tries: 20)
+    }
+
+    /// Goes up with every copy, here or by another device's clip.
+    var changes: Int { pb.changeCount }
+
+    /// Whether nothing was copied since. A password manager that emptied the clipboard doesn't count.
+    func isUnchanged(since count: Int) -> Bool { pb.changeCount == count || (pb.types ?? []).isEmpty }
+
+    /// Whether something was copied here that `onCopy` hasn't had yet. A clip from another
+    /// device has to wait for that, or it would wipe a copy nobody has seen.
+    func isBehind() -> Bool {
+        check()
+        return reading != nil
     }
 
     private func read(_ change: Int, tries: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.settle) { [weak self] in
             MainActor.assumeIsolated {
+                // Read, or not worth reading, unless another try or a newer change follows.
+                guard let self, self.reading == change else { return }
                 // Changed again: the next check finds that.
-                guard let self, self.pb.changeCount == change else { return }
+                guard self.pb.changeCount == change else { self.reading = nil; return }
                 guard let types = self.pb.types, !types.isEmpty else {
                     // Cleared for a copy the app is still preparing, which won't count as a change.
-                    if tries > 0 { self.read(change, tries: tries - 1) }
+                    if tries > 0 { self.read(change, tries: tries - 1) } else { self.reading = nil }
                     return
                 }
+                self.reading = nil
                 // Looked at again after reading, for an app that adds its mark last.
                 if !self.isPrivate, let copied = self.contents(), !self.isPrivate { self.onCopy(copied) }
             }
@@ -92,34 +135,62 @@ final class PasteboardWatcher {
 
     private var isPrivate: Bool { !Self.privateTypes.isDisjoint(with: (pb.types ?? []).map(\.rawValue)) }
 
+    /// Pictures an app can copy, the ones that need no converting first.
+    private static let pictures: [NSPasteboard.PasteboardType] = [.png, .tiff] + [UTType.jpeg, .heic, .gif, .webP].map { .init($0.identifier) }
+
     private func contents() -> Copied? {
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
             return .files(Array(urls.prefix(5)))
         }
-        if let png = pb.data(forType: .png) { return .image(png, isPNG: true) }
-        if let tiff = pb.data(forType: .tiff) { return .image(tiff, isPNG: false) }
-        if let s = pb.string(forType: .string), !s.isEmpty { return .text(s) }
-        return nil
+        let picture = pb.availableType(from: Self.pictures)
+        let text = pb.string(forType: .string).flatMap { $0.isEmpty ? nil : $0 }
+        // Only asked for if it's the one to send: a spreadsheet draws its picture at that moment.
+        if let picture, !Self.prefersText(text), let data = pb.data(forType: picture) { return .image(data, isPNG: picture == .png) }
+        return text.map { .text($0) }
+    }
+
+    /// Whether a copy that carries both a picture and this text is about the text. Spreadsheet
+    /// cells and text on slides come with a picture of themselves. A copied picture can come
+    /// with its address, or with the blank that stands for it in a document.
+    static func prefersText(_ text: String?) -> Bool {
+        guard let text else { return false }
+        let blank = CharacterSet.whitespacesAndNewlines.union(.controlCharacters).union(CharacterSet(charactersIn: "\u{FFFC}\u{FEFF}"))
+        guard let first = text.unicodeScalars.firstIndex(where: { !blank.contains($0) }) else { return false }
+        // An address is short, and a text can be megabytes long.
+        guard text.utf8.count <= 8192 else { return true }
+        let s = text[first...].trimmingCharacters(in: blank)
+        if s.contains(where: \.isNewline) { return true }
+        let isWebAddress = s.range(of: #"^([a-z][a-z0-9+.-]*://|www\.|data:|blob:)\S+$"#, options: [.regularExpression, .caseInsensitive]) != nil
+        // Folder and file names can have spaces. Then only an extension tells a path from words.
+        let isPath = s.range(of: #"^(/|~/|[a-z]:\\|\\\\)[^\s/](\S*|.*\.[a-z0-9]{1,8})$"#, options: [.regularExpression, .caseInsensitive]) != nil
+        return !isWebAddress && !isPath
     }
 
     // MARK: writing clips from other devices
 
-    func write(text: String) {
+    /// `secret` marks it as password managers do, so clipboard managers don't keep it either.
+    func write(text: String, secret: Bool = false) {
         pb.clearContents()
         pb.setString(text, forType: .string)
+        if secret { pb.setString("", forType: .init("org.nspasteboard.ConcealedType")) }
+        written()
+    }
+
+    private func written() {
         lastChange = pb.changeCount
+        reading = nil
     }
 
     func write(png: Data) {
         pb.clearContents()
         pb.setData(png, forType: .png)
-        lastChange = pb.changeCount
+        written()
     }
 
     func write(file url: URL) {
         pb.clearContents()
         pb.writeObjects([url as NSURL])
-        lastChange = pb.changeCount
+        written()
     }
 
     /// Reads the clipboard on purpose (the user chose to). Used to trigger the privacy prompt.

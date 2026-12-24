@@ -1,0 +1,526 @@
+//! X11, for plain X11 desktops and for GNOME on Wayland (through XWayland). XFIXES tells
+//! when another app takes the clipboard. X11 has no place where the contents are kept: the
+//! app that copied hands them to every app that asks, so TailClip answers for what it put
+//! there for as long as it runs. What is too big for one request goes in pieces ("INCR"),
+//! one after another as the other side takes them.
+use super::{is_secret, pick, plain_text, Content, Copied, PATIENCE};
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use std::cell::Cell;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use x11rb::connection::{Connection, RequestConnection};
+use x11rb::errors::{ConnectionError, ReplyError};
+use x11rb::protocol::xfixes::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::{
+    Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux, EventMask, GetPropertyReply, PropMode, Property, SelectionNotifyEvent,
+    SelectionRequestEvent, Window, WindowClass, SELECTION_NOTIFY_EVENT,
+};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
+use x11rb::NONE;
+
+/// A transfer that hasn't moved for this long was given up by the other side.
+const ABANDONED: Duration = Duration::from_secs(60);
+
+x11rb::atom_manager! {
+    Atoms: AtomsCookie {
+        CLIPBOARD,
+        TARGETS,
+        TIMESTAMP,
+        MULTIPLE,
+        INCR,
+        UTF8_STRING,
+        TEXT,
+        TEXT_PLAIN: b"text/plain",
+        TEXT_PLAIN_UTF8: b"text/plain;charset=utf-8",
+        PNG: b"image/png",
+        URI_LIST: b"text/uri-list",
+        GNOME_FILES: b"x-special/gnome-copied-files",
+        // Properties on TailClip's own windows.
+        TAILCLIP_NOW,
+        TAILCLIP_DATA,
+    }
+}
+
+/// One kind of what TailClip put on the clipboard.
+#[derive(Clone)]
+struct Format {
+    target: Atom,
+    /// The type the data is given out as.
+    kind: Atom,
+    data: Arc<[u8]>,
+}
+
+/// What TailClip has on the clipboard, and since when, in the X server's time.
+struct Ours {
+    since: u32,
+    formats: Vec<Format>,
+}
+
+/// Something big on its way to another app.
+struct Transfer {
+    to: Window,
+    property: Atom,
+    format: Format,
+    sent: usize,
+    moved: Instant,
+}
+
+pub struct Clipboard {
+    conn: RustConnection,
+    window: Window,
+    atoms: Atoms,
+    /// Written, but not on the clipboard yet.
+    next: Mutex<Option<Vec<Format>>>,
+    /// The most sent in one piece.
+    piece: usize,
+    /// The SHA-256 of the last password. GNOME keeps the text of a copy when the app it came
+    /// from quits or clears it, and puts it back without its password mark.
+    secret: Mutex<Option<String>>,
+}
+
+/// A connection with a window nobody sees, which hears of changes to the clipboard.
+fn connect() -> Result<(RustConnection, Window, Atoms), Box<dyn std::error::Error>> {
+    let (conn, screen) = x11rb::connect(None)?;
+    let atoms = Atoms::new(&conn)?.reply()?;
+    let window = conn.generate_id()?;
+    let hears = CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+    conn.create_window(0, window, conn.setup().roots[screen].root, 0, 0, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &hears)?;
+    conn.xfixes_query_version(5, 0)?.reply()?;
+    conn.xfixes_select_selection_input(window, atoms.CLIPBOARD, xfixes::SelectionEventMask::SET_SELECTION_OWNER)?.check()?;
+    Ok((conn, window, atoms))
+}
+
+impl Clipboard {
+    pub fn open() -> Result<Clipboard, String> {
+        let (conn, window, atoms) = connect().map_err(|e| format!("no X11: {e}"))?;
+        // What the X server takes, less the request around it. Pieces under 500 KB would be
+        // usual, but GNOME (seen in 51) stops halfway when it has to wait for the next one.
+        // More than 4 MB and xsel cuts off the rest.
+        let piece = (conn.maximum_request_bytes() - 1024).min(4_000_000);
+        Ok(Clipboard { conn, window, atoms, next: Mutex::new(None), piece, secret: Mutex::new(None) })
+    }
+
+    // ------------------------------------------------------------------ writing
+
+    /// Puts `content` on the clipboard, as soon as `run` gets to it.
+    pub fn write(&self, content: Content) {
+        self.offer(self.formats(content));
+    }
+
+    fn formats(&self, content: Content) -> Vec<Format> {
+        let a = &self.atoms;
+        let same = |target: Atom, data: Vec<u8>| Format { target, kind: target, data: data.into() };
+        match content {
+            Content::Text(text) => {
+                // STRING is Latin-1, for the oldest programs.
+                let latin: Vec<u8> = text.chars().map(|c| u8::try_from(c).unwrap_or(b'?')).collect();
+                let string = AtomEnum::STRING.into();
+                let data: Arc<[u8]> = text.into_bytes().into();
+                let utf8 = |target: Atom, kind: Atom| Format { target, kind, data: Arc::clone(&data) };
+                vec![
+                    utf8(a.UTF8_STRING, a.UTF8_STRING),
+                    utf8(a.TEXT_PLAIN_UTF8, a.TEXT_PLAIN_UTF8),
+                    utf8(a.TEXT_PLAIN, a.TEXT_PLAIN),
+                    utf8(a.TEXT, a.UTF8_STRING),
+                    same(string, latin),
+                ]
+            }
+            Content::Png(png) => vec![same(a.PNG, png)],
+            // File managers paste the file itself: uri-list for most, the GNOME format for Nautilus.
+            Content::File(uri) => vec![same(a.URI_LIST, format!("{uri}\r\n").into()), same(a.GNOME_FILES, format!("copy\n{uri}").into())],
+        }
+    }
+
+    fn offer(&self, formats: Vec<Format>) {
+        *self.next.lock().unwrap() = Some(formats);
+        // Taking the clipboard needs the X server's time, which comes with the news of this
+        // change (to nothing). With it, a copy made in another app since then stays.
+        let sent = self.conn.change_property8(PropMode::APPEND, self.window, self.atoms.TAILCLIP_NOW, AtomEnum::STRING, &[]).and_then(|_| self.conn.flush());
+        if let Err(e) = sent {
+            tailclip_core::log(format!("couldn't set the clipboard: {e}"));
+        }
+    }
+
+    /// Follows the clipboard, calls `on_change` whenever another app changes it, and
+    /// answers the apps that paste what TailClip put there.
+    pub fn run(&self, on_change: impl Fn()) -> Result<(), String> {
+        self.serve(on_change).map_err(|e| format!("X11: {e}"))
+    }
+
+    fn serve(&self, on_change: impl Fn()) -> Result<(), ReplyError> {
+        let mut ours: Option<Ours> = None;
+        let mut transfers: Vec<Transfer> = vec![];
+        loop {
+            self.conn.flush()?;
+            match self.conn.wait_for_event()? {
+                Event::XfixesSelectionNotify(e) if e.owner != NONE && e.owner != self.window => on_change(),
+                Event::PropertyNotify(e) if e.window == self.window => {
+                    if e.atom == self.atoms.TAILCLIP_NOW && e.state == Property::NEW_VALUE {
+                        if let Some(formats) = self.next.lock().unwrap().take() {
+                            self.conn.set_selection_owner(self.window, self.atoms.CLIPBOARD, e.time)?;
+                            ours = self.is_mine()?.then_some(Ours { since: e.time, formats });
+                        }
+                    }
+                }
+                // The other side has taken a piece: here is the next one.
+                Event::PropertyNotify(e) if e.state == Property::DELETE => {
+                    if let Some(i) = transfers.iter().position(|t| (t.to, t.property) == (e.window, e.atom)) {
+                        if !self.send_piece(&mut transfers[i])? {
+                            transfers.swap_remove(i);
+                            if !transfers.iter().any(|t| t.to == e.window) {
+                                self.listen_to(e.window, EventMask::NO_EVENT)?;
+                            }
+                        }
+                    }
+                }
+                Event::DestroyNotify(e) => transfers.retain(|t| t.to != e.window),
+                Event::SelectionRequest(e) => {
+                    transfers.retain(|t| t.moved.elapsed() < ABANDONED);
+                    self.answer(&e, ours.as_ref(), &mut transfers)?;
+                }
+                // Asked and not assumed: it may be old news, from before the last write.
+                Event::SelectionClear(_) if !self.is_mine()? => ours = None,
+                // Errors among them: an app that asked and is gone.
+                _ => {}
+            }
+        }
+    }
+
+    fn is_mine(&self) -> Result<bool, ReplyError> {
+        Ok(self.conn.get_selection_owner(self.atoms.CLIPBOARD)?.reply()?.owner == self.window)
+    }
+
+    fn listen_to(&self, window: Window, events: EventMask) -> Result<(), ConnectionError> {
+        self.conn.change_window_attributes(window, &ChangeWindowAttributesAux::new().event_mask(events)).map(drop)
+    }
+
+    fn answer(&self, e: &SelectionRequestEvent, ours: Option<&Ours>, transfers: &mut Vec<Transfer>) -> Result<(), ReplyError> {
+        // Old programs leave the property out and mean the target.
+        let property = if e.property == NONE { e.target } else { e.property };
+        let given = match ours {
+            None => false,
+            Some(ours) if e.target == self.atoms.MULTIPLE => self.give_several(e.requestor, property, ours, transfers)?,
+            Some(ours) => self.give(e.requestor, e.target, property, ours, transfers)?,
+        };
+        let reply = SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: e.time,
+            requestor: e.requestor,
+            selection: e.selection,
+            target: e.target,
+            property: if given { property } else { NONE },
+        };
+        self.conn.send_event(false, e.requestor, EventMask::NO_EVENT, reply)?;
+        Ok(())
+    }
+
+    /// Writes one kind of `ours` into another app's `property`. False if there is no such kind.
+    fn give(&self, to: Window, target: Atom, property: Atom, ours: &Ours, transfers: &mut Vec<Transfer>) -> Result<bool, ConnectionError> {
+        let a = &self.atoms;
+        if target == a.TARGETS {
+            let all: Vec<Atom> = [a.TARGETS, a.TIMESTAMP, a.MULTIPLE].into_iter().chain(ours.formats.iter().map(|f| f.target)).collect();
+            self.conn.change_property32(PropMode::REPLACE, to, property, AtomEnum::ATOM, &all)?;
+            return Ok(true);
+        }
+        if target == a.TIMESTAMP {
+            self.conn.change_property32(PropMode::REPLACE, to, property, AtomEnum::INTEGER, &[ours.since])?;
+            return Ok(true);
+        }
+        let Some(format) = ours.formats.iter().find(|f| f.target == target) else { return Ok(false) };
+        // One that is started over, by an app that gave up on it.
+        transfers.retain(|t| (t.to, t.property) != (to, property));
+        if format.data.len() <= self.piece {
+            self.conn.change_property8(PropMode::REPLACE, to, property, format.kind, &format.data)?;
+        } else {
+            // Before the announcement: the first piece goes out when the app has taken that.
+            self.listen_to(to, EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY)?;
+            self.conn.change_property32(PropMode::REPLACE, to, property, a.INCR, &[format.data.len() as u32])?;
+            transfers.push(Transfer { to, property, format: format.clone(), sent: 0, moved: Instant::now() });
+        }
+        Ok(true)
+    }
+
+    /// Several kinds in one request: `property` lists pairs of a target and where it goes.
+    fn give_several(&self, to: Window, property: Atom, ours: &Ours, transfers: &mut Vec<Transfer>) -> Result<bool, ReplyError> {
+        let pairs = match self.conn.get_property(false, to, property, AtomEnum::ANY, 0, 1024)?.reply() {
+            Ok(list) => list.value32().map(|v| v.collect::<Vec<_>>()).unwrap_or_default(),
+            // The app is gone.
+            Err(ReplyError::X11Error(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let mut answer = vec![];
+        for pair in pairs.as_chunks::<2>().0 {
+            let given = pair[1] != NONE && self.give(to, pair[0], pair[1], ours, transfers)?;
+            answer.extend([pair[0], if given { pair[1] } else { NONE }]);
+        }
+        let kind = self.conn.intern_atom(false, b"ATOM_PAIR")?.reply()?.atom;
+        self.conn.change_property32(PropMode::REPLACE, to, property, kind, &answer)?;
+        Ok(true)
+    }
+
+    /// Sends the next piece. False once everything has been sent: an empty piece says so.
+    fn send_piece(&self, t: &mut Transfer) -> Result<bool, ConnectionError> {
+        let piece = &t.format.data[t.sent..t.format.data.len().min(t.sent + self.piece)];
+        self.conn.change_property8(PropMode::REPLACE, t.to, t.property, t.format.kind, piece)?;
+        t.sent += piece.len();
+        t.moved = Instant::now();
+        Ok(!piece.is_empty())
+    }
+
+    // ------------------------------------------------------------------ reading
+
+    /// What another app has on the clipboard. Waits for that app.
+    pub fn read(&self) -> Option<Copied> {
+        // Its own connection, so what comes in for `run` isn't mixed up with this.
+        let (conn, window, atoms) = connect().ok()?;
+        let from = Reader { conn, window, atoms, over: Cell::new(false) };
+        // Taken back by TailClip in the meantime.
+        if from.owner()? == self.window {
+            return None;
+        }
+        let types = from.types()?;
+        let mut get = |kind: &str| from.get(from.atom(kind)?);
+        let hash = |text: &str| tailclip_core::sha256_hex(text.as_bytes());
+        let mut secret = self.secret.lock().unwrap();
+        if is_secret(&types, &mut get) {
+            *secret = plain_text(&types, &mut get).as_deref().map(hash);
+            return None;
+        }
+        pick(&types, get).filter(|copied| !matches!(copied, Copied::Text(t) if *secret == Some(hash(t))))
+    }
+}
+
+/// Asks the app that copied for one kind after another.
+struct Reader {
+    conn: RustConnection,
+    window: Window,
+    atoms: Atoms,
+    /// Nothing more can be read: the app hangs, or another one has taken the clipboard.
+    over: Cell<bool>,
+}
+
+impl Reader {
+    fn owner(&self) -> Option<Window> {
+        Some(self.conn.get_selection_owner(self.atoms.CLIPBOARD).ok()?.reply().ok()?.owner)
+    }
+
+    fn atom(&self, name: &str) -> Option<Atom> {
+        Some(self.conn.intern_atom(false, name.as_bytes()).ok()?.reply().ok()?.atom)
+    }
+
+    /// The kinds the app offers.
+    fn types(&self) -> Option<Vec<String>> {
+        let Some(list) = self.get(self.atoms.TARGETS) else {
+            // An old program that can't say. The common kinds are worth a try.
+            return (!self.over.get()).then(|| vec!["UTF8_STRING".into(), "STRING".into()]);
+        };
+        let names: Vec<_> = list.as_chunks::<4>().0.iter().filter_map(|a| self.conn.get_atom_name(u32::from_ne_bytes(*a)).ok()).collect();
+        Some(names.into_iter().filter_map(|n| String::from_utf8(n.reply().ok()?.name).ok()).collect())
+    }
+
+    fn get(&self, target: Atom) -> Option<Vec<u8>> {
+        let data = self.atoms.TAILCLIP_DATA;
+        self.conn.convert_selection(self.window, self.atoms.CLIPBOARD, target, data, x11rb::CURRENT_TIME).ok()?;
+        loop {
+            match self.next_event()? {
+                Event::SelectionNotify(e) if e.target == target && e.property == NONE => return None,
+                Event::SelectionNotify(e) if e.target == target => break,
+                _ => {}
+            }
+        }
+        let first = self.take(data)?;
+        if first.type_ != self.atoms.INCR {
+            return Some(first.value);
+        }
+        let mut all = Vec::new();
+        loop {
+            match self.next_event()? {
+                Event::PropertyNotify(e) if e.atom == data && e.state == Property::NEW_VALUE => {
+                    let piece = self.take(data)?;
+                    if piece.type_ != NONE && piece.value.is_empty() {
+                        return Some(all);
+                    }
+                    all.extend(piece.value);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Reads and deletes a property, which asks for the next piece if there is one.
+    fn take(&self, property: Atom) -> Option<GetPropertyReply> {
+        self.conn.get_property(true, self.window, property, AtomEnum::ANY, 0, u32::MAX / 4).ok()?.reply().ok()
+    }
+
+    /// The next event, or None once nothing has come for too long. Also None when another
+    /// app has taken the clipboard: what comes after that is from that app, and its types,
+    /// and so its password mark, haven't been looked at. `run` hears of the new copy too.
+    fn next_event(&self) -> Option<Event> {
+        let event = (!self.over.get()).then(|| self.wait()).flatten();
+        self.over.set(event.is_none());
+        event
+    }
+
+    fn wait(&self) -> Option<Event> {
+        let patience = Timespec::try_from(PATIENCE).ok()?;
+        self.conn.flush().ok()?;
+        loop {
+            match self.conn.poll_for_event().ok()? {
+                Some(Event::XfixesSelectionNotify(_)) => return None,
+                Some(e) => return Some(e),
+                None => {}
+            }
+            match poll(&mut [PollFd::new(self.conn.stream(), PollFlags::IN)], Some(&patience)) {
+                Ok(0) => return None,
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! These need an X server and are passed over without one: `xvfb-run cargo test`.
+    use super::super::SECRET_HINT;
+    use super::*;
+    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::MutexGuard;
+
+    const PIECE: usize = 100_000;
+
+    /// There is one clipboard, so one test at a time.
+    static ONE: Mutex<()> = Mutex::new(());
+
+    struct App {
+        clipboard: Arc<Clipboard>,
+        /// Another app has changed the clipboard.
+        changes: Receiver<()>,
+    }
+
+    impl App {
+        fn start() -> App {
+            let clipboard = Arc::new(Clipboard { piece: PIECE, ..Clipboard::open().unwrap() });
+            let (changed, changes) = channel();
+            let runs = Arc::clone(&clipboard);
+            std::thread::spawn(move || runs.run(|| changed.send(()).unwrap_or_default()));
+            App { clipboard, changes }
+        }
+
+        fn hears_of_a_copy(&self) -> bool {
+            self.changes.recv_timeout(Duration::from_secs(2)).is_ok()
+        }
+
+        fn text(&self) -> Option<String> {
+            match self.clipboard.read() {
+                Some(Copied::Text(t)) => Some(t),
+                _ => None,
+            }
+        }
+
+        /// Copies something with types of its own, like another program does.
+        fn copy(&self, offered: &[(&str, &[u8])]) {
+            let format = |(name, data): &(&str, &[u8])| {
+                let target = self.clipboard.conn.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom;
+                Format { target, kind: target, data: (*data).into() }
+            };
+            self.clipboard.offer(offered.iter().map(format).collect());
+        }
+    }
+
+    fn two_apps() -> Option<(MutexGuard<'static, ()>, App, App)> {
+        if std::env::var_os("DISPLAY").is_none() {
+            eprintln!("no X server, not tested");
+            return None;
+        }
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        Some((one, App::start(), App::start()))
+    }
+
+    #[test]
+    fn a_copy_is_heard_of_and_read_by_others_only() {
+        let Some((_one, a, b)) = two_apps() else { return };
+        for text in ["hello", "Müller 請求書 🎉", "again"] {
+            a.clipboard.write(Content::Text(text.into()));
+            assert!(b.hears_of_a_copy());
+            assert_eq!(b.text().as_deref(), Some(text));
+        }
+        assert!(a.changes.try_recv().is_err(), "its own writes are no news");
+        assert!(a.clipboard.read().is_none());
+        // The other way, and the first app gives up what it had.
+        b.clipboard.write(Content::Text("from b".into()));
+        assert!(a.hears_of_a_copy());
+        assert_eq!(a.text().as_deref(), Some("from b"));
+    }
+
+    #[test]
+    fn files_and_big_pictures_go_to_several_apps_at_once() {
+        let Some((_one, a, b)) = two_apps() else { return };
+        a.clipboard.write(Content::File("file:///tmp/a%20b.pdf".into()));
+        assert!(b.hears_of_a_copy());
+        assert!(matches!(b.clipboard.read(), Some(Copied::Files(f)) if f == [std::path::Path::new("/tmp/a b.pdf")]));
+        // Around the size where one piece ends, and well over it.
+        for size in [PIECE - 1, PIECE, PIECE + 1, 2 * PIECE, 7_000_001] {
+            let png: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();
+            a.clipboard.write(Content::Png(png.clone()));
+            assert!(b.hears_of_a_copy());
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| assert!(matches!(b.clipboard.read(), Some(Copied::Image(got)) if got == png), "{size}"));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn passwords_and_cells_are_told_apart() {
+        let Some((_one, a, b)) = two_apps() else { return };
+        a.copy(&[("UTF8_STRING", b"hunter2"), (SECRET_HINT, b"secret")]);
+        assert!(b.hears_of_a_copy());
+        assert!(b.clipboard.read().is_none());
+        // What GNOME leaves of it once the password manager has quit.
+        a.copy(&[("text/plain;charset=utf-8", b"hunter2")]);
+        assert!(b.hears_of_a_copy());
+        assert!(b.clipboard.read().is_none());
+        a.copy(&[("image/png", b"png"), ("UTF8_STRING", b"1\t2")]);
+        assert!(b.hears_of_a_copy());
+        assert_eq!(b.text().as_deref(), Some("1\t2"));
+    }
+
+    #[test]
+    fn an_app_that_leaves_in_the_middle_holds_up_nobody() {
+        let Some((_one, a, b)) = two_apps() else { return };
+        let png = vec![7; 3_000_000];
+        a.clipboard.write(Content::Png(png.clone()));
+        assert!(b.hears_of_a_copy());
+        {
+            let (conn, window, atoms) = connect().unwrap();
+            conn.convert_selection(window, atoms.CLIPBOARD, atoms.PNG, atoms.TAILCLIP_DATA, x11rb::CURRENT_TIME).unwrap();
+            conn.flush().unwrap();
+            while !matches!(conn.wait_for_event().unwrap(), Event::SelectionNotify(_)) {}
+            // Takes the announcement, so the first piece is on its way, and goes.
+            conn.get_property(true, window, atoms.TAILCLIP_DATA, AtomEnum::ANY, 0, 100).unwrap().reply().unwrap();
+        }
+        assert!(matches!(b.clipboard.read(), Some(Copied::Image(got)) if got == png));
+    }
+
+    #[test]
+    fn several_kinds_in_one_request() {
+        let Some((_one, a, b)) = two_apps() else { return };
+        a.clipboard.write(Content::Text("Müller →".into()));
+        assert!(b.hears_of_a_copy());
+        let (conn, window, atoms) = connect().unwrap();
+        let (one, two, none) = (atoms.TAILCLIP_NOW, atoms.TEXT, atoms.PNG);
+        conn.change_property32(PropMode::REPLACE, window, atoms.TAILCLIP_DATA, AtomEnum::ATOM, &[atoms.UTF8_STRING, one, AtomEnum::STRING.into(), two, atoms.PNG, none]).unwrap();
+        conn.convert_selection(window, atoms.CLIPBOARD, atoms.MULTIPLE, atoms.TAILCLIP_DATA, x11rb::CURRENT_TIME).unwrap();
+        conn.flush().unwrap();
+        while !matches!(conn.wait_for_event().unwrap(), Event::SelectionNotify(e) if e.property == atoms.TAILCLIP_DATA) {}
+        let get = |p: Atom| conn.get_property(false, window, p, AtomEnum::ANY, 0, 100).unwrap().reply().unwrap();
+        assert_eq!(get(one).value, "Müller →".as_bytes());
+        assert_eq!(get(two).value, b"M\xfcller ?");
+        assert_eq!(get(atoms.TAILCLIP_DATA).value32().unwrap().last(), Some(NONE));
+    }
+}

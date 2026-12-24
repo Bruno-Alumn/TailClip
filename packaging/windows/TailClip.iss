@@ -2,12 +2,22 @@
 ; Per-user install: no admin prompt, no firewall change (Tailscale's own
 ; "Tailscale-In" rule already allows inbound traffic on its adapter).
 ;   iscc /DAppVersion=0.4.0 /DSourceExe=..\..\desktop\target\release\TailClip.exe TailClip.iss
+; Add /DArch=arm64 for Windows on ARM. Both share one AppId and folder, so on an ARM PC
+; the arm64 installer replaces the x64 app, which runs there too but emulated.
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\..\desktop\target\release\TailClip.exe"
+#endif
+#ifndef Arch
+  #define Arch "x64"
+#endif
+#if Arch == "arm64"
+  #define RunsOn "arm64"
+#else
+  #define RunsOn "x64compatible"
 #endif
 
 [Setup]
@@ -24,15 +34,15 @@ DisableProgramGroupPage=yes
 DisableReadyPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\..\dist
-OutputBaseFilename=TailClip-Setup-{#AppVersion}-windows-x64
+OutputBaseFilename=TailClip-Setup-{#AppVersion}-windows-{#Arch}
 SetupIconFile=..\..\assets\icon\TailClip.ico
 UninstallDisplayIcon={app}\TailClip.exe
 UninstallDisplayName=TailClip
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#RunsOn}
+ArchitecturesInstallIn64BitMode={#RunsOn}
 ; Updating: close the running app first, start it again afterwards.
 CloseApplications=force
 RestartApplications=no

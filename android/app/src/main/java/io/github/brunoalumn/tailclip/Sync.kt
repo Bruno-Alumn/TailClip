@@ -77,6 +77,18 @@ object Notifications {
         PendingIntent.FLAG_IMMUTABLE,
     )
 
+    /** Android doesn't let syncing start from the background. Takes the place of the status, which then replaces it again. */
+    fun stopped(ctx: Context) {
+        if (!canPost(ctx)) return
+        val n = NotificationCompat.Builder(ctx, STATUS)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(ctx.getString(R.string.status_stopped))
+            .setContentIntent(openApp(ctx))
+            .setSilent(true)
+            .build()
+        ctx.getSystemService(NotificationManager::class.java).notify(STATUS_ID, n)
+    }
+
     fun received(ctx: Context, id: Int, title: String, text: String, open: PendingIntent) {
         if (!canPost(ctx)) return
         val n = NotificationCompat.Builder(ctx, RECEIVED)
@@ -97,7 +109,15 @@ object Incoming {
     private val main = Handler(Looper.getMainLooper())
 
     /** Files saved this session, so opening one again doesn't download a copy. */
-    val saved = java.util.concurrent.ConcurrentHashMap<String, Uri>()
+    private val saved = java.util.concurrent.ConcurrentHashMap<String, Uri>()
+
+    /** By content: a clip that is copied again is a new clip with the same file. */
+    private fun savedAs(clip: Clip) = clip.sha256.ifEmpty { clip.id }
+
+    /** Where this clip was saved, unless the file has been deleted since. */
+    fun saved(ctx: Context, clip: Clip): Uri? = saved[savedAs(clip)]?.takeIf { uri ->
+        runCatching { ctx.contentResolver.openFileDescriptor(uri, "r")!!.close() }.isSuccess
+    }
 
     fun isMine(prefs: Prefs, clip: Clip) = clip.platform == PLATFORM && clip.device == prefs.deviceName
 
@@ -156,7 +176,7 @@ object Incoming {
 
     /** Saves into Download/TailClip. Android renames it ("name (1).pdf") if the name is taken. */
     fun saveToDownloads(ctx: Context, clip: Clip, source: ClipSource): Uri =
-        saved[clip.id] ?: source.read(clip).use { save(ctx, clip, it) }
+        saved(ctx, clip) ?: source.read(clip).use { save(ctx, clip, it) }
 
     private fun save(ctx: Context, clip: Clip, data: InputStream): Uri {
         val cr = ctx.contentResolver
@@ -174,7 +194,7 @@ object Incoming {
             throw e
         }
         cr.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
-        saved[clip.id] = uri
+        saved[savedAs(clip)] = uri
         return uri
     }
 }
@@ -187,7 +207,9 @@ class SyncService : Service() {
     @Volatile private var running = false
     @Volatile private var sleeping = false
     private var worker: Thread? = null
+    @Volatile private var settler: Settler? = null
     private var settling: Thread? = null
+    private val main = Handler(Looper.getMainLooper())
     @Volatile private var conn: HttpURLConnection? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var shownStatus = ""
@@ -205,6 +227,7 @@ class SyncService : Service() {
             // Android won't have it from the background right now. The regular check tries again.
             Log.w(TAG, "can't run in the background: ${e.message}")
             stopSelf()
+            Notifications.stopped(this)
             return START_NOT_STICKY
         }
         val prefs = Prefs(this)
@@ -222,12 +245,20 @@ class SyncService : Service() {
             P2P.onChange = { updateNotification() }
             thread(name = "tailclip-p2p-start") { P2P.start(this) }
             registerReceiver(screenOn, android.content.IntentFilter(Intent.ACTION_SCREEN_ON))
-            if (prefs.needsTailscale) settling = thread(name = "tailclip-settle") { settler(prefs).run() }
+            if (prefs.needsTailscale) settle(prefs)
         }
         return START_STICKY
     }
 
-    private fun settler(prefs: Prefs) = Settler(
+    /** From the main thread. */
+    private fun settle(prefs: Prefs) {
+        settling?.interrupt()
+        val s = newSettler(prefs)
+        settler = s
+        settling = thread(name = "tailclip-settle") { s.run() }
+    }
+
+    private fun newSettler(prefs: Prefs) = Settler(
         tailscaleUp = { P2P.tailscaleIp() != null },
         mayConnect = { prefs.startTailscale && Tailscale.installed(this) && !Tailscale.otherVpnOn(this) },
         connected = { SyncState.status.value.conn == Conn.Connected },
@@ -236,6 +267,7 @@ class SyncService : Service() {
             if (sleeping) worker?.interrupt()
             P2P.catchUp("still looking", always = true)
         },
+        closedSince = { Tailscale.wasClosed(this, it) },
     )
 
     private val screenOn = object : BroadcastReceiver() {
@@ -251,6 +283,7 @@ class SyncService : Service() {
         P2P.onChange = null
         running = false
         alive = false
+        main.removeCallbacks(networkChanged)
         settling?.interrupt()
         conn?.disconnect()
         worker?.interrupt()
@@ -261,14 +294,41 @@ class SyncService : Service() {
 
     /** Retry straight away when a network (or Tailscale) comes up instead of waiting out the backoff. */
     private fun watchNetwork() {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        // Android starts by announcing the network there already is. The start has just asked everyone.
+        val known = cm.activeNetwork
         val cb = object : ConnectivityManager.NetworkCallback() {
+            private var first = true
+
             override fun onAvailable(network: Network) {
+                val news = !first || network != known
+                first = false
+                if (!news) return
                 if (sleeping) worker?.interrupt()
-                thread { Thread.sleep(1_500); P2P.catchUp("network", always = true) }
+                look()
+            }
+
+            // Nothing took its place: the devices that were connected no longer are.
+            override fun onLost(network: Network) = look()
+
+            /** Networks come and go in quick succession. Once, when that has settled. */
+            private fun look() {
+                main.removeCallbacks(networkChanged)
+                main.postDelayed(networkChanged, 1_500)
             }
         }
-        getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(cb)
+        cm.registerDefaultNetworkCallback(cb)
         netCallback = cb
+    }
+
+    private val networkChanged = Runnable {
+        thread {
+            if (settler?.tailscaleWasClosed() == true) {
+                Log.i(TAG, "Tailscale was closed")
+                main.post { if (running) settle(Prefs(this)) }
+            }
+            P2P.catchUp("network", always = true)
+        }
     }
 
     private fun loop() {
@@ -424,7 +484,10 @@ class SyncService : Service() {
 
         /** The same with nobody looking: Android may refuse it, and then the regular check tries again. */
         fun tryStart(ctx: Context) {
-            runCatching { start(ctx) }.onFailure { Log.w(TAG, "couldn't start syncing: ${it.message}") }
+            runCatching { start(ctx) }.onFailure {
+                Log.w(TAG, "couldn't start syncing: ${it.message}")
+                Notifications.stopped(ctx)
+            }
         }
 
         fun stop(ctx: Context) {

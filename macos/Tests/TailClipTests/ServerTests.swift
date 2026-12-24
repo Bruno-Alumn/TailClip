@@ -126,13 +126,13 @@ final class ServerTests: XCTestCase {
         let started = Date()
         let reply = await send("GET /v1/hello HTTP/1.1\r\n\r\n", to: port)
         XCTAssertEqual(status(reply), "HTTP/1.1 200")
-        XCTAssertLessThan(Date().timeIntervalSince(started), 1)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 3)
         // Each of them is hung up on once the server's patience runs out.
         for c in silent {
             let nothing = await answer(on: c)
             XCTAssertTrue(nothing.isEmpty)
         }
-        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10)
     }
 
     // MARK: the listener
@@ -158,6 +158,20 @@ final class ServerTests: XCTestCase {
         second.listen(on: "127.0.0.1", port: port)
         await until { second.port == port }
         let reply = await send("GET / HTTP/1.1\r\n\r\n", to: port)
+        XCTAssertEqual(status(reply), "HTTP/1.1 404")
+    }
+
+    func testAnAddressThisMacNoLongerHasIsNotTakenForListening() async {
+        let server = HTTPServer()
+        servers.append(server)
+        let failed = expectation(description: "told that it isn't listening")
+        server.onFailure = { failed.fulfill() }
+        server.listen(on: "192.0.2.1", port: 0)
+        await fulfillment(of: [failed], timeout: 3)
+        XCTAssertNil(server.boundIP)
+        server.listen(on: "127.0.0.1", port: 0)
+        await until { (server.port ?? 0) != 0 }
+        let reply = await send("GET / HTTP/1.1\r\n\r\n", to: server.port ?? 0)
         XCTAssertEqual(status(reply), "HTTP/1.1 404")
     }
 

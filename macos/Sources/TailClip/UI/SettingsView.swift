@@ -42,15 +42,15 @@ private struct GeneralTab: View {
             Section("Clipboard access") {
                 LabeledContent("Status") {
                     HStack(spacing: 6) {
-                        StatusDot(color: model.access == .alwaysAllow ? .green : .orange)
+                        StatusDot(color: model.access == .allowed ? .green : .orange)
                         Text(accessText)
                     }
                 }
                 Text("macOS asks before an app reads what you copy without you pasting. TailClip needs Always Allow to send your copies; receiving works either way.")
                     .font(.callout).foregroundStyle(.secondary)
-                if model.access != .alwaysAllow {
+                if model.access != .allowed {
                     HStack {
-                        if model.access == .default { Button("Ask Now") { model.askForClipboardAccess() } }
+                        if model.access == .notAsked { Button("Ask Now") { model.askForClipboardAccess() } }
                         Button("Open Privacy Settings") { model.openClipboardSettings() }
                     }
                 }
@@ -62,10 +62,10 @@ private struct GeneralTab: View {
 
     private var accessText: String {
         switch model.access {
-        case .alwaysAllow: return "Always allowed"
-        case .alwaysDeny: return "Denied"
-        case .ask: return "Asks each time"
-        default: return "Not asked yet"
+        case .allowed: return "Always allowed"
+        case .denied: return "Denied"
+        case .asks: return "Asks each time"
+        case .notAsked: return "Not asked yet"
         }
     }
 

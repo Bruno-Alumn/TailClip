@@ -35,8 +35,4 @@ apk=android/app/build/outputs/apk/release/app-release.apk
 
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 cp "$apk" "$tmp/tailclip-android.apk"
-gh release download "$tag" -p SHA256SUMS -D "$tmp"
-grep -v ' tailclip-android.apk$' "$tmp/SHA256SUMS" > "$tmp/sums" || true
-(cd "$tmp" && shasum -a 256 tailclip-android.apk >> sums && mv sums SHA256SUMS && cat SHA256SUMS)
-gh release upload "$tag" "$tmp/tailclip-android.apk" "$tmp/SHA256SUMS" --clobber
-echo "Attached tailclip-android.apk to $tag."
+scripts/attach.sh "$tag" "$tmp/tailclip-android.apk"

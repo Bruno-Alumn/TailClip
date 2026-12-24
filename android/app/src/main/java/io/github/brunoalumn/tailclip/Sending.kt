@@ -17,6 +17,35 @@ import android.webkit.MimeTypeMap
 import android.widget.Toast
 import kotlin.concurrent.thread
 
+/** What to send of a copy or a share that carries more than one thing. */
+enum class Pick {
+    Files, Text, Picture, Nothing;
+
+    companion object {
+        /**
+         * Copied spreadsheet cells and slides carry a picture of themselves next to their text,
+         * and the text is what someone wants to paste. The other way round, browsers add the
+         * address to a copied picture. In a share, the text is the picture's caption.
+         */
+        fun of(files: Boolean, picture: Boolean, text: String?, shared: Boolean = false): Pick = when {
+            files -> Files
+            picture -> if (!shared && saysSomething(text)) Text else Picture
+            text.isNullOrBlank() -> Nothing
+            else -> Text
+        }
+
+        private val ADDRESS = Regex("""(?i)([a-z][a-z0-9+.-]*://|www\.|data:|blob:)\S+""")
+        /** One line that starts like a path. With spaces in it, it has to end like a file name too. */
+        private val PATH = Regex("""(~?/|[A-Za-z]:[\\/]|\\\\)(\S*|[^\r\n]*\.\w{1,5})""")
+
+        /** More than blanks, one web address or one file path. */
+        fun saysSomething(text: String?): Boolean {
+            val t = text?.trim().orEmpty()
+            return t.isNotEmpty() && !ADDRESS.matches(t) && !PATH.matches(t)
+        }
+    }
+}
+
 /** Sends text and files from this phone to its group and hub. Blocking; call off the main thread. */
 object Outgoing {
     class Result(val sent: Int, val error: String?)
@@ -83,6 +112,16 @@ object Outgoing {
         return Result(sent, null)
     }
 
+    /** Sends the part of a copy or a share that says the most. */
+    fun send(ctx: Context, uris: List<Uri>, text: String?, nothing: Int, shared: Boolean = false): Result {
+        val picture = uris.size == 1 && runCatching { ctx.contentResolver.getType(uris[0]) }.getOrNull()?.startsWith("image/") == true
+        return when (Pick.of(files = uris.isNotEmpty() && !picture, picture, text, shared)) {
+            Pick.Files, Pick.Picture -> sendUris(ctx, uris)
+            Pick.Text -> sendText(ctx, text!!)
+            Pick.Nothing -> Result(0, ctx.getString(nothing))
+        }
+    }
+
     fun nameAndSize(ctx: Context, uri: Uri): Pair<String, Long> {
         var name = uri.lastPathSegment?.substringAfterLast('/') ?: "file"
         var size = -1L
@@ -116,19 +155,17 @@ object Outgoing {
         val clip = cm.primaryClip
         if (clip == null || clip.itemCount == 0) { done(ctx.getString(R.string.clipboard_empty)); return }
         if (isSensitive(clip.description)) { done(ctx.getString(R.string.clipboard_sensitive)); return }
-        val item = clip.getItemAt(0)
-        val uri = item.uri
-        val text = item.coerceToText(ctx)?.toString()
-        // What arrived from another device is already everywhere; don't send it back.
-        val prefs = Prefs(ctx)
-        val fromHub = if (uri != null) uri.toString() == prefs.lastReceivedUri
-            else text != null && sha256(text) == prefs.lastSha
-        if (fromHub) { done(ctx.getString(R.string.clipboard_already_synced)); return }
         thread {
-            val r = if (uri != null && uri.scheme == "content") sendUris(ctx, listOf(uri))
-            else if (!text.isNullOrEmpty()) sendText(ctx, text)
-            else Result(0, ctx.getString(R.string.clipboard_empty))
-            done(r.error ?: ctx.getString(R.string.sent_clipboard))
+            val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }.filter { it.scheme == "content" }
+            val item = clip.getItemAt(0)
+            // Asked for the text of a file, Android would read the whole file.
+            val text = (if (uris.isEmpty()) item.coerceToText(ctx) else item.text)?.toString()
+            // What arrived from another device is already everywhere; don't send it back.
+            val prefs = Prefs(ctx)
+            val synced = if (uris.isNotEmpty()) uris.singleOrNull()?.toString() == prefs.lastReceivedUri
+                else !text.isNullOrEmpty() && sha256(text) == prefs.lastSha
+            if (synced) done(ctx.getString(R.string.clipboard_already_synced))
+            else done(send(ctx, uris, text, R.string.clipboard_empty).error ?: ctx.getString(R.string.sent_clipboard))
         }
     }
 }
@@ -158,9 +195,7 @@ class ShareActivity : Activity() {
         Toast.makeText(this, R.string.sending, Toast.LENGTH_SHORT).show()
         val app = applicationContext
         thread {
-            val r = if (uris.isNotEmpty()) Outgoing.sendUris(app, uris)
-            else if (!text.isNullOrBlank()) Outgoing.sendText(app, text)
-            else Outgoing.Result(0, app.getString(R.string.nothing_to_send))
+            val r = Outgoing.send(app, uris, text, R.string.nothing_to_send, shared = true)
             runOnUiThread {
                 toast(app, r.error ?: resources.getQuantityString(R.plurals.sent_items, r.sent, r.sent))
                 // Stay open until here: the app that shared the files can revoke access once we close.

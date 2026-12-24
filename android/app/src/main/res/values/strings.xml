@@ -17,6 +17,7 @@
     <string name="status_connecting">Looking for your devices…</string>
     <string name="status_offline">Can’t reach your devices. Is Tailscale on?</string>
     <string name="status_tailscale_off">Tailscale is off. Tap to turn it on.</string>
+    <string name="status_stopped">Android stopped TailClip. Tap to sync again.</string>
     <string name="status_unauthorized">Pair this phone again to keep syncing</string>
     <string name="notif_image">Image from %s</string>
     <string name="notif_image_text">It’s on your clipboard and in Download/TailClip.</string>
@@ -53,6 +54,7 @@
     <string name="back">Back</string>
     <string name="latest">Latest</string>
     <string name="earlier">Earlier</string>
+    <string name="clear">Clear</string>
     <string name="composer_hint">Type or paste to send…</string>
     <string name="send">Send</string>
     <string name="send_clipboard">Clipboard</string>
@@ -100,6 +102,7 @@
     <string name="err_unauthorized">The hub signed this phone out. Open TailClip to pair again.</string>
     <string name="err_too_large">That file is larger than the hub accepts</string>
     <string name="err_no_peers">None of your devices answered. They’ll get this once they’re back. Is Tailscale on?</string>
+    <string name="err_file_gone">None of the devices online has that file any more</string>
     <string name="err_too_large_peers">Files over 150 MB can’t be sent</string>
     <string name="err_text_too_long">That text is too long to send. Share it as a file instead.</string>
     <string name="err_offline">Couldn’t reach your devices. Is Tailscale on?</string>
@@ -118,7 +121,7 @@
     <string name="set_battery_help">Android may pause TailClip while the screen is off.</string>
     <string name="set_startup">Start with your phone</string>
     <string name="set_ts_start">Turn on Tailscale</string>
-    <string name="set_ts_start_help">If Tailscale is off when this phone or TailClip restarts, TailClip turns it on.</string>
+    <string name="set_ts_start_help">TailClip turns Tailscale on after a restart, or when the phone has closed it. If you turn it off yourself, it stays off until the next restart.</string>
     <string name="set_always_on">Always-on VPN</string>
     <string name="set_always_on_help">Tap the gear next to Tailscale and turn on Always-on VPN. Android then starts Tailscale with the phone.</string>
     <string name="open">Open</string>

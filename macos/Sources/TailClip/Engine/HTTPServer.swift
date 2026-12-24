@@ -67,7 +67,8 @@ final class HTTPServer {
             l.stateUpdateHandler = { [weak self, weak l] s in
                 switch s {
                 case .ready: Log.info("listening on \(ip):\(l?.port?.rawValue ?? port)")
-                case .failed(let e):
+                // `waiting` is what an address that is gone by now gives. It may never recover.
+                case .failed(let e), .waiting(let e):
                     Log.info("listener failed: \(e)")
                     // Forgotten at once, so the next look at the network starts a new one. Not
                     // if it has been replaced already: that one is fine.

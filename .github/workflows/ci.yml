@@ -16,6 +16,16 @@ concurrency:
 permissions:
   contents: read
 
+# Smaller builds: nobody runs what CI builds, and the release workflow builds it all again
+# with the real settings and without any cache. Without LTO and with one panic setting for
+# the app and its tests, the crates are compiled once instead of twice.
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+  CARGO_PROFILE_RELEASE_PANIC: unwind
+
 jobs:
   secrets:
     name: Secret scan
@@ -97,6 +107,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+          cache: gradle
       # The release build shrinks the code and runs lint's fatal checks, which the debug
       # build doesn't: found here, not by the release workflow after the tag is pushed.
       - name: Build (debug and release) and test
@@ -107,7 +118,10 @@ jobs:
 
   macos:
     name: Mac app
-    runs-on: macos-latest
+    # Intel on purpose. GitHub runs out of free arm64 Macs at times and then drops the job
+    # after 15 minutes. This is the same macOS and Xcode as macos-latest from another pool;
+    # the app that ships is built for arm64 on the owner's Mac.
+    runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -123,17 +137,39 @@ jobs:
         run: scripts/protocol-check.sh
 
   desktop:
-    name: Windows app
-    runs-on: windows-latest
+    name: Windows app (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-latest, arch: x64, target: x86_64-pc-windows-msvc }
+          - { runner: windows-11-arm, arch: arm64, target: aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    env:
+      # As in the release: no Visual C++ runtime needed on the PC.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v7
+      - name: System and Rust version, for the cache
+        id: rust
+        shell: bash
+        run: echo "version=$ImageOS-$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            core/target
+            desktop/target
+          key: cargo-windows-${{ matrix.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('core/Cargo.*', 'desktop/Cargo.*') }}
       - name: Test the engine
         working-directory: core
-        run: cargo test --locked
+        run: cargo test --locked --target ${{ matrix.target }}
       - name: Build
         working-directory: desktop
-        run: cargo build --release --locked
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
   desktop-linux:
     name: Linux app
@@ -141,8 +177,19 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+      - name: System and Rust version, for the cache
+        id: rust
+        run: echo "version=$ImageOS-$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            core/target
+            desktop/target
+          key: cargo-linux-${{ steps.rust.outputs.version }}-${{ hashFiles('core/Cargo.*', 'desktop/Cargo.*') }}
       - name: Libraries
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libwayland-dev libfontconfig1-dev libdbus-1-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libwayland-dev libfontconfig1-dev libdbus-1-dev xvfb
       - name: Test the engine
         working-directory: core
         run: cargo test --locked
@@ -150,4 +197,5 @@ jobs:
         working-directory: desktop
         run: |
           cargo build --release --locked
-          cargo test --release --locked
+          # The X11 clipboard tests need a display and skip themselves without one.
+          xvfb-run -a -s "-noreset" cargo test --release --locked

@@ -35,6 +35,10 @@ pub const MAX_TEXT: usize = 8_000_000;
 pub const MAX_BODY: usize = 16 * 1024 * 1024;
 /// How many images and files a device keeps for others to fetch.
 pub const KEEP_BLOBS: usize = 20;
+/// How many clips a device remembers, the newest included, so an older one can be copied again.
+pub const KEEP_RECENT: usize = 10;
+/// The most text those clips hold together. The newest clip stays, whatever its size.
+pub const KEEP_RECENT_TEXT: usize = 4_000_000;
 /// The time between looks around unless a device went missing within the last hour. One that
 /// comes or returns says hello itself; the round only finds what that missed.
 const CALM: Duration = Duration::from_secs(300);
@@ -86,6 +90,22 @@ pub struct Clip {
 }
 
 impl Clip {
+    fn blank() -> Self {
+        Self {
+            id: String::new(),
+            origin: String::new(),
+            origin_name: String::new(),
+            stamp: 0,
+            kind: String::new(),
+            text: None,
+            name: None,
+            mime: None,
+            size: 0,
+            sha256: String::new(),
+            created_at: String::new(),
+        }
+    }
+
     /// Total order across devices: the later stamp wins, ties go to the higher origin ID.
     pub fn is_newer_than(&self, other: Option<&Clip>) -> bool {
         match other {
@@ -399,9 +419,62 @@ pub struct Peer {
 pub struct State {
     pub clock: u64,
     pub newest: Option<Clip>,
+    /// The clips before the newest one, latest first. In memory only, never on disk.
+    older: Vec<Clip>,
     pub peers: HashMap<String, Peer>,
     /// Addresses that answered nothing or weren't TailClip, so discovery doesn't retry them every round.
     pub not_tailclip: HashMap<String, Instant>,
+}
+
+impl State {
+    /// Makes `clip` the newest. The one before joins the recent clips, where each content is
+    /// listed once.
+    fn put(&mut self, clip: Clip) {
+        let length = |c: &Clip| c.text.as_ref().map_or(0, String::len);
+        let mut room = KEEP_RECENT_TEXT.saturating_sub(length(&clip));
+        self.older.retain(|c| c.sha256 != clip.sha256);
+        if let Some(before) = self.newest.take().filter(|c| c.sha256 != clip.sha256) {
+            self.older.insert(0, before);
+        }
+        self.older.truncate(KEEP_RECENT - 1);
+        // Once a text doesn't fit any more, it goes and so does every older one.
+        let mut full = false;
+        self.older.retain(|c| {
+            if c.text.is_some() {
+                full |= length(c) > room;
+                if full {
+                    return false;
+                }
+                room -= length(c);
+            }
+            true
+        });
+        self.newest = Some(clip);
+    }
+}
+
+/// What a list of recent clips shows of one: never the whole text, which can be megabytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recent {
+    /// Tells `Node::recent_clip` which one it is.
+    pub sha256: String,
+    pub kind: String,
+    /// The start of the text on one line, or the file's name.
+    pub line: String,
+    pub origin_name: String,
+    pub created_at: String,
+}
+
+impl From<&Clip> for Recent {
+    fn from(c: &Clip) -> Self {
+        Self {
+            sha256: c.sha256.clone(),
+            kind: c.kind.clone(),
+            line: one_line(c),
+            origin_name: c.origin_name.clone(),
+            created_at: c.created_at.clone(),
+        }
+    }
 }
 
 /// What happened, for the app to show or act on (put the text on the clipboard).
@@ -483,6 +556,7 @@ impl Node {
             state: Mutex::new(State {
                 clock: saved.as_ref().map(|s| s.clock).unwrap_or(0),
                 newest: saved.and_then(|s| s.newest),
+                older: Vec::new(),
                 peers,
                 not_tailclip: HashMap::new(),
             }),
@@ -504,6 +578,23 @@ impl Node {
     /// The newest clip, from any device.
     pub fn newest(&self) -> Option<Clip> {
         self.state.lock().unwrap().newest.clone()
+    }
+
+    /// The clips copied or received lately, the newest one first.
+    pub fn recent(&self) -> Vec<Recent> {
+        let st = self.state.lock().unwrap();
+        st.newest.iter().chain(&st.older).map(Recent::from).collect()
+    }
+
+    /// One of the recent clips, by its SHA-256.
+    pub fn recent_clip(&self, sha: &str) -> Option<Clip> {
+        let st = self.state.lock().unwrap();
+        st.newest.iter().chain(&st.older).find(|c| c.sha256 == sha).cloned()
+    }
+
+    /// Forgets the recent clips, except the newest one.
+    pub fn clear_recent(&self) {
+        self.state.lock().unwrap().older = Vec::new();
     }
 
     /// The next event, for an app's event loop; None once the node is gone. A loop that
@@ -590,7 +681,7 @@ impl Node {
         }
         // A device that never held a clip takes a caught-up one as its starting point.
         let first_ever = st.newest.is_none();
-        st.newest = Some(clip.clone());
+        st.put(clip.clone());
         drop(st);
         let said = format!("{how}: \"{}\" from {} (t={})", preview(&clip), clip.origin_name, clip.stamp);
         // The clipboard first: someone may be waiting to paste. The log and the disk can follow.
@@ -763,26 +854,13 @@ impl Node {
 
     /// Creates a clip from text copied on this device.
     pub fn new_text_clip(&self, text: String) -> Clip {
-        let me = self.me();
-        let mut st = self.state.lock().unwrap();
-        st.clock = tick(st.clock);
-        let clip = Clip {
-            id: uuid::Uuid::new_v4().simple().to_string(),
-            origin: me.id,
-            origin_name: me.name,
-            stamp: st.clock,
+        self.copied_here(Clip {
             kind: "text".into(),
-            name: None,
-            mime: None,
             size: text.len() as u64,
-            sha256: hex::encode(Sha256::digest(text.as_bytes())),
+            sha256: sha256_hex(text.as_bytes()),
             text: Some(text),
-            created_at: chrono::Utc::now().to_rfc3339(),
-        };
-        st.newest = Some(clip.clone());
-        drop(st);
-        self.save();
-        clip
+            ..Clip::blank()
+        })
     }
 
     /// Creates a clip for an image or file copied on this device and keeps the file servable.
@@ -794,26 +872,44 @@ impl Node {
     /// The same for a file whose SHA-256 and size are known already.
     pub fn new_hashed_file_clip(&self, kind: &str, path: &Path, name: String, mime: String, sha: String, size: u64) -> Clip {
         self.keep_blob(&sha, path);
+        self.copied_here(Clip { kind: kind.into(), name: Some(name), mime: Some(mime), size, sha256: sha, ..Clip::blank() })
+    }
+
+    /// Makes the newest clip out of a recent one, as if it had been copied here again now.
+    /// An image or file has to be on this device already, see `fetch_blob`.
+    pub fn new_clip_again(&self, clip: Clip) -> Clip {
+        self.copied_here(clip)
+    }
+
+    /// Makes `clip` one copied on this device now, and the newest.
+    fn copied_here(&self, mut clip: Clip) -> Clip {
         let me = self.me();
         let mut st = self.state.lock().unwrap();
         st.clock = tick(st.clock);
-        let clip = Clip {
-            id: uuid::Uuid::new_v4().simple().to_string(),
-            origin: me.id,
-            origin_name: me.name,
-            stamp: st.clock,
-            kind: kind.into(),
-            text: None,
-            name: Some(name),
-            mime: Some(mime),
-            size,
-            sha256: sha,
-            created_at: chrono::Utc::now().to_rfc3339(),
-        };
-        st.newest = Some(clip.clone());
+        clip.id = uuid::Uuid::new_v4().simple().to_string();
+        clip.origin = me.id;
+        clip.origin_name = me.name;
+        clip.stamp = st.clock;
+        clip.created_at = chrono::Utc::now().to_rfc3339();
+        st.put(clip.clone());
         drop(st);
         self.save();
         clip
+    }
+
+    /// Where a clip's image or file is on this device, if it is still what it was: a file
+    /// copied here may have been changed or deleted since.
+    pub fn local_blob(&self, clip: &Clip, dir: &Path) -> Option<PathBuf> {
+        let same = |p: &Path| p.metadata().is_ok_and(|m| m.is_file() && m.len() == clip.size) && sha256_file(p).is_ok_and(|(sha, _)| sha == clip.sha256);
+        let known = self.blob(&clip.sha256);
+        if let Some(p) = known.iter().chain(&Some(dir.join(&clip.sha256))).find(|p| same(p)) {
+            if known.as_ref() != Some(p) {
+                self.keep_blob(&clip.sha256, p);
+            }
+            return Some(p.clone());
+        }
+        self.blobs.lock().unwrap().retain(|(sha, _)| *sha != clip.sha256);
+        None
     }
 
     /// Fetches an announced image or file into `dir/<sha256>`: from its origin first, then any peer.
@@ -822,7 +918,7 @@ impl Node {
             return None;
         }
         let dest = dir.join(&clip.sha256);
-        if let Some(p) = self.blob(&clip.sha256).filter(|p| p.is_file()) {
+        if let Some(p) = self.local_blob(clip, dir) {
             return Some(p);
         }
         let sources: Vec<String> = {
@@ -839,7 +935,10 @@ impl Node {
                 .agent
                 .get(&url)
                 .config()
-                .timeout_recv_body(Some(Duration::from_secs(900)))
+                // A large file on a slow link may take its time, as long as it keeps coming. A
+                // device that falls asleep partway makes room for the next one that has it.
+                .timeout_recv_body(None)
+                .timeout_per_read(Some(Duration::from_secs(30)))
                 .build()
                 .header("X-TailClip-Key", &self.token)
                 .header("X-TailClip-Peer", &self.peer_header())
@@ -848,7 +947,8 @@ impl Node {
             if !res.status().is_success() {
                 continue;
             }
-            let tmp = dir.join(format!("{}.part", clip.sha256));
+            // A name of its own: the same file may be on its way for two reasons at once.
+            let tmp = dir.join(format!("{}.{}.part", clip.sha256, uuid::Uuid::new_v4().simple()));
             let Ok(mut out) = fs::File::create(&tmp) else { continue };
             let mut reader = res.body_mut().with_config().limit(clip.size.saturating_add(1)).reader();
             let mut hasher = Sha256::new();
@@ -1038,9 +1138,17 @@ pub fn preview(c: &Clip) -> String {
     if rest.next().is_some() { start + "…" } else { start }
 }
 
+/// The start of a clip on one line, for lists and menus; the name of an image or file.
+pub fn one_line(c: &Clip) -> String {
+    let Some(text) = &c.text else { return c.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "File".into()) };
+    let start: String = text.chars().take(2000).collect();
+    let line = start.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() { "Blank text".into() } else { line.chars().take(200).collect() }
+}
+
 /// The address this computer would send from to reach `to`. Asking sends nothing.
 fn sent_from(to: std::net::SocketAddr) -> Option<std::net::IpAddr> {
-    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    let s = std::net::UdpSocket::bind(if to.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).ok()?;
     s.connect(to).ok()?;
     // An address of all zeros is no answer; it counts as not knowing.
     Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified())
@@ -1052,9 +1160,13 @@ fn routes() -> [Option<std::net::IpAddr>; 2] {
     ["100.100.100.100:9", "192.0.2.1:9"].map(|to| sent_from(to.parse().ok()?))
 }
 
-/// Tailscale's addresses, 100.64.0.0/10. A mobile carrier may hand out the same ones.
+/// Tailscale's addresses: 100.64.0.0/10, which a mobile carrier may hand out too, and
+/// fd7a:115c:a1e0::/48.
 fn in_tailscale_range(ip: std::net::IpAddr) -> bool {
-    matches!(ip, std::net::IpAddr::V4(ip) if ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
+    match ip {
+        std::net::IpAddr::V4(ip) => ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64,
+        std::net::IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
 }
 
 /// Whether a call to `addr` stays inside Tailscale, given our own address there ("" if not
@@ -1070,9 +1182,17 @@ fn stays_inside(addr: &str, me: &str, sent_from: impl FnOnce(std::net::SocketAdd
     // Where nothing can be sent at all, nothing leaks either.
     let Some(from) = sent_from(to) else { return true };
     match me.parse::<std::net::SocketAddr>() {
-        Ok(me) => from == me.ip(),
-        Err(_) => in_tailscale_range(from),
+        Ok(me) if me.is_ipv4() == to.is_ipv4() => from == me.ip(),
+        _ => in_tailscale_range(from),
     }
+}
+
+/// The same rule for a 0.x hub, which may also be on the home network: whether `host`, found
+/// at `to`, may be called. A name of Tailscale's (`*.ts.net`) that leads somewhere else is
+/// not that hub. `me` is this device's own address, "" while Tailscale is off.
+pub fn hub_stays_inside(host: &str, to: std::net::SocketAddr, me: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    (in_tailscale_range(to.ip()) || !host.ends_with(".ts.net")) && stays_inside(&to.to_string(), me, sent_from)
 }
 
 pub fn ct_eq(a: &str, b: &str) -> bool {
@@ -1550,6 +1670,121 @@ mod tests {
         assert_eq!(preview(&text(&"é".repeat(40))), "é".repeat(40));
         assert_eq!(preview(&text(&"é".repeat(41))), "é".repeat(40) + "…");
         assert_eq!(preview(&Clip { text: None, ..clip(1, "a") }), "");
+        assert_eq!(one_line(&text(" \n two\t lines \n")), "two lines");
+        assert_eq!(one_line(&text(&"é".repeat(8_000))), "é".repeat(200));
+        assert_eq!(one_line(&text(&" ".repeat(8_000))), "Blank text");
+        assert_eq!(one_line(&Clip { text: None, name: Some("a.png".into()), ..clip(1, "a") }), "a.png");
+        assert_eq!(one_line(&Clip { text: None, ..clip(1, "a") }), "File");
+    }
+
+    /// A node with nobody around, in a folder of its own.
+    fn alone() -> (Arc<Node>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tailclip-test-{}", uuid::Uuid::new_v4()));
+        (Node::open_in(dir.clone(), GroupKey::generate(), "A".into()), dir)
+    }
+
+    #[test]
+    fn recent_clips_are_the_last_ten_each_once() {
+        let (node, dir) = alone();
+        let lines = || node.recent().into_iter().map(|c| c.line).collect::<Vec<_>>();
+        assert!(node.recent().is_empty());
+        for i in 1..=12 {
+            node.new_text_clip(format!("copy {i}"));
+        }
+        assert_eq!(lines(), (3..=12).rev().map(|i| format!("copy {i}")).collect::<Vec<_>>());
+
+        // The same thing again moves to the top, from here or from another device.
+        node.new_text_clip("copy 5".into());
+        assert_eq!(lines()[..3], ["copy 5", "copy 12", "copy 11"]);
+        let theirs = Clip { stamp: u64::MAX / 2, text: Some("copy 11".into()), sha256: sha256_hex(b"copy 11"), ..clip(1, "b") };
+        assert!(node.accept(theirs.clone(), "received"));
+        assert_eq!(lines()[..3], ["copy 11", "copy 5", "copy 12"]);
+        assert_eq!(node.recent()[0].origin_name, "b");
+        // An older clip that arrives late was turned down, so it isn't one of them.
+        assert!(!node.accept(Clip { stamp: 1, text: Some("late".into()), sha256: sha256_hex(b"late"), ..theirs }, "received"));
+        assert_eq!(lines().len(), 10);
+
+        // Copied again, it's the newest everywhere, and this device's.
+        let again = node.new_clip_again(node.recent_clip(&sha256_hex(b"copy 7")).unwrap());
+        assert_eq!((again.text.as_deref(), &again.origin), (Some("copy 7"), &node.me().id));
+        assert!(again.stamp > u64::MAX / 2);
+        assert_eq!(node.newest(), Some(again));
+        assert_eq!(lines()[..2], ["copy 7", "copy 11"]);
+        assert_eq!(lines().len(), 10);
+
+        // Never on disk, and down to the newest when cleared.
+        let state = fs::read_to_string(dir.join("state.json")).unwrap();
+        assert!(state.contains("copy 7") && !state.contains("copy 11"), "{state}");
+        node.clear_recent();
+        assert_eq!(lines(), ["copy 7"]);
+        assert_eq!(node.recent_clip(&sha256_hex(b"copy 11")), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recent_texts_hold_four_megabytes_at_most() {
+        let (node, dir) = alone();
+        let sizes = || {
+            let st = node.state.lock().unwrap();
+            st.newest.iter().chain(&st.older).map(|c| c.size).collect::<Vec<_>>()
+        };
+        let copy = |size: usize| node.new_text_clip("x".repeat(size));
+        node.new_hashed_file_clip("file", &dir.join("f"), "f".into(), String::new(), "ab".repeat(32), 100_000_000);
+        copy(1_000_000);
+        copy(2_000_000);
+        copy(1_000_001);
+        // The oldest text goes; a file's own size is not in memory and doesn't count.
+        assert_eq!(sizes(), [1_000_001, 2_000_000, 100_000_000]);
+        copy(8_000_000);
+        assert_eq!(sizes(), [8_000_000, 100_000_000], "the newest stays, whatever its size");
+        copy(10);
+        assert_eq!(sizes(), [10, 100_000_000], "and is too much once it isn't the newest");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_that_changed_since_is_not_handed_out_as_the_copy() {
+        let (node, dir) = alone();
+        let (file, blobs) = (dir.join("notes.txt"), dir.join("blobs"));
+        fs::write(&file, "first").unwrap();
+        let clip = node.new_file_clip("file", &file, "notes.txt".into(), "text/plain".into()).unwrap();
+        assert_eq!(node.fetch_blob(&clip, &blobs), Some(file.clone()));
+        fs::write(&file, "other").unwrap();
+        assert_eq!(node.fetch_blob(&clip, &blobs), None);
+        assert_eq!(node.blob(&clip.sha256), None, "nor offered to others");
+        // One that is in the blob folder is found there, whatever the list says.
+        fs::create_dir_all(&blobs).unwrap();
+        fs::write(blobs.join(&clip.sha256), "first").unwrap();
+        assert_eq!(node.fetch_blob(&clip, &blobs), Some(blobs.join(&clip.sha256)));
+        assert!(node.blob(&clip.sha256).is_some());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hub_on_tailscale_is_only_called_through_it() {
+        let to = |a: &str| a.parse::<std::net::SocketAddr>().unwrap();
+        // On the home network, by address or name, and on this computer.
+        assert!(hub_stays_inside("192.168.1.5", to("192.168.1.5:8787"), ""));
+        assert!(hub_stays_inside("server.local", to("10.0.0.5:8787"), "100.64.0.1:8788"));
+        assert!(hub_stays_inside("localhost", to("127.0.0.1:8787"), ""));
+        // A Tailscale name that leads elsewhere, as another network's DNS could make it.
+        assert!(!hub_stays_inside("hub.tail1234.ts.net", to("192.168.1.5:8787"), ""));
+        assert!(!hub_stays_inside("HUB.tail1234.TS.net.", to("203.0.113.5:8787"), "100.64.0.1:8788"));
+        // Tailscale's own ranges, and their neighbours.
+        for (ip, tailscale) in [
+            ("100.64.0.1", true),
+            ("100.127.255.255", true),
+            ("100.63.0.1", false),
+            ("100.128.0.1", false),
+            ("fd7a:115c:a1e0::1", true),
+            ("fd7a:115c:a1e1::1", false),
+        ] {
+            assert_eq!(in_tailscale_range(ip.parse().unwrap()), tailscale, "{ip}");
+        }
+        // Over IPv6 our own address isn't known, so the range has to do.
+        let from = |ip: &str| { let ip = ip.parse().unwrap(); move |_| Some(ip) };
+        assert!(stays_inside("[fd7a:115c:a1e0::2]:8787", "100.64.0.1:8788", from("fd7a:115c:a1e0::1")));
+        assert!(!stays_inside("[fd7a:115c:a1e0::2]:8787", "100.64.0.1:8788", from("2001:db8::1")));
     }
 
     #[tokio::test(start_paused = true)]

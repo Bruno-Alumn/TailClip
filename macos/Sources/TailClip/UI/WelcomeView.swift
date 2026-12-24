@@ -1,10 +1,38 @@
 import AppKit
 import SwiftUI
 
+/// The window for the first run. SwiftUI's own windows can only be kept from opening at every
+/// launch since macOS 15, so this is a plain one.
+@MainActor
+enum WelcomeWindow {
+    private static var window: NSWindow?
+
+    static func show() {
+        if window == nil {
+            let w = NSWindow(contentViewController: NSHostingController(rootView: WelcomeView().environment(AppModel.shared)))
+            w.title = "Welcome to TailClip"
+            w.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+            w.titlebarAppearsTransparent = true
+            w.titleVisibility = .hidden
+            w.isMovableByWindowBackground = true
+            w.isReleasedWhenClosed = false
+            w.center()
+            window = w
+        }
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// The next one starts from its first step again.
+    static func close() {
+        window?.close()
+        window = nil
+    }
+}
+
 /// First run: start a group or join one, then allow clipboard access.
 struct WelcomeView: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismissWindow) private var dismissWindow
     @State private var step = 0
     @State private var invite = ""
     @State private var error: String?
@@ -81,24 +109,24 @@ struct WelcomeView: View {
 
     private var access: some View {
         VStack(spacing: 12) {
-            Text(model.access == .alwaysAllow ? "You’re all set" : "One last thing").font(.title2.weight(.semibold)).padding(.top, 14)
-            if model.access != .alwaysAllow {
+            Text(model.access == .allowed ? "You’re all set" : "One last thing").font(.title2.weight(.semibold)).padding(.top, 14)
+            if model.access != .allowed {
                 Text("macOS asks before an app reads what you copy. Choose **Allow**, then set TailClip to **Always Allow** in Privacy & Security so your copies can reach your other devices.")
                     .multilineTextAlignment(.center).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 6) {
-                StatusDot(color: model.access == .alwaysAllow ? .green : .orange)
-                Text(model.access == .alwaysAllow ? "Clipboard access is on" : "Clipboard access isn’t on yet").font(.callout)
+                StatusDot(color: model.access == .allowed ? .green : .orange)
+                Text(model.access == .allowed ? "Clipboard access is on" : "Clipboard access isn’t on yet").font(.callout)
             }
             HStack {
-                if model.access != .alwaysAllow {
+                if model.access != .allowed {
                     Button("Allow Access") {
                         model.askForClipboardAccess()
                         model.openClipboardSettings()
                     }
                 }
                 Spacer()
-                Button("Done") { dismissWindow(id: "welcome") }.keyboardShortcut(.defaultAction)
+                Button("Done") { WelcomeWindow.close() }.keyboardShortcut(.defaultAction)
             }
             .padding(.top, 4)
             Text("TailClip lives in the menu bar. Add your phone and other computers from **Add a Device** there.")

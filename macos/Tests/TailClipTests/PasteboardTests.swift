@@ -108,8 +108,110 @@ final class PasteboardTests: XCTestCase {
             pb.setString("", forType: .init(type))
             try? await Task.sleep(for: .milliseconds(400))
         }
+        watcher.write(text: "tailclip://join?k=…", secret: true)
+        XCTAssertTrue(pb.types?.contains(.init("org.nspasteboard.ConcealedType")) == true)
+        XCTAssertEqual(pb.string(forType: .string), "tailclip://join?k=…")
         watcher.write(text: "from another device")
         try? await Task.sleep(for: .milliseconds(400))
         XCTAssertTrue(copied.isEmpty)
+    }
+
+    // MARK: text or picture
+
+    /// What a copy comes out as, given the types an app puts on the clipboard.
+    private func copy(_ types: [(NSPasteboard.PasteboardType, String?)]) async -> String {
+        let had = copied.count
+        pb.clearContents()
+        let item = NSPasteboardItem()
+        for (type, text) in types {
+            if let text { item.setString(text, forType: type) } else { item.setData(Self.picture(type), forType: type) }
+        }
+        pb.writeObjects([item])
+        await until { copied.count > had }
+        guard copied.count > had else { return "nothing" }
+        switch copied[had] {
+        case .text(let s): return s
+        case .image(let d, let isPNG): return NSBitmapImageRep(data: d) == nil ? "broken" : isPNG ? "png" : "picture"
+        case .files(let f): return f[0].lastPathComponent
+        }
+    }
+
+    private static func picture(_ type: NSPasteboard.PasteboardType) -> Data {
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8, samplesPerPixel: 4,
+                                   hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        switch type {
+        case .png: return rep.representation(using: .png, properties: [:])!
+        case .tiff: return rep.tiffRepresentation!
+        default: return rep.representation(using: .jpeg, properties: [:])!
+        }
+    }
+
+    func testCopiesThatCarryTextAndAPicture() async {
+        watch()
+        let rtf = NSPasteboard.PasteboardType.rtf, html = NSPasteboard.PasteboardType.html
+        let jpeg = NSPasteboard.PasteboardType("public.jpeg"), url = NSPasteboard.PasteboardType.URL, file = NSPasteboard.PasteboardType.fileURL
+        let cases: [(String, [(NSPasteboard.PasteboardType, String?)], String)] = [
+            ("Excel and Numbers cells", [(.string, "1\t2\n3\t4"), (.tabularText, "1\t2\n3\t4"), (html, "<table></table>"), (rtf, "{\\rtf1 1}"), (.pdf, "%PDF"), (.tiff, nil), (.png, nil)], "1\t2\n3\t4"),
+            ("one cell", [(.string, "42"), (.tiff, nil)], "42"),
+            ("a slide's text", [(.png, nil), (.string, "Agenda"), (rtf, "{\\rtf1 Agenda}")], "Agenda"),
+            ("a slide", [(.pdf, "%PDF"), (.tiff, nil), (.png, nil)], "png"),
+            ("empty cells", [(.string, "\t\t\n\t\t"), (.png, nil)], "png"),
+            ("Safari's Copy Image", [(.tiff, nil), (url, "https://example.com/a%20b.png"), (.string, "https://example.com/a%20b.png")], "picture"),
+            ("Chrome's Copy Image", [(.png, nil), (html, "<img src=x>"), (.init("org.chromium.source-url"), "https://example.com")], "png"),
+            ("a picture in a document", [(.string, "\u{FFFC}"), (.tiff, nil)], "picture"),
+            ("a screenshot", [(.png, nil)], "png"),
+            ("a photo as JPEG", [(jpeg, nil)], "picture"),
+            ("a file in Finder", [(file, "file:///usr/share/dict/words"), (.string, "words"), (.tiff, nil)], "words"),
+            ("a link", [(.string, "https://example.com"), (url, "https://example.com")], "https://example.com"),
+        ]
+        for (name, types, expected) in cases {
+            let got = await copy(types)
+            XCTAssertEqual(got, expected, name)
+        }
+    }
+
+    func testTextThatIsMoreThanAnAddressWinsOverAPicture() {
+        for s in ["42", "  Total ", "https://example.com is down", "https://a.example\nhttps://b.example", "/ 5", "and/or", "/approve the second draft", "1:30", "note: read this",
+                  String(repeating: "a", count: 100_000)] {
+            XCTAssertTrue(PasteboardWatcher.prefersText(s), String(s.prefix(40)))
+        }
+        for s in [nil, "", " \n\t", "\u{FFFC}", "\u{200B}\n", "https://example.com/pic.png?w=1#x", " https://example.com \n", "HTTP://EXAMPLE.COM", "www.example.com/a.png", "file:///tmp/a.png",
+                  "data:image/png;base64,AAAA", "blob:https://example.com/1-2", "/Users/me/My Pictures/A cat.png", "~/a.png", "C:\\Users\\me\\My cat.png", "\\\\server\\share\\a.png"] {
+            XCTAssertFalse(PasteboardWatcher.prefersText(s), s ?? "nil")
+        }
+    }
+
+    /// Spreadsheets draw the picture only when somebody asks for it, which can take seconds.
+    func testThePictureOfTextIsNeverAskedFor() async {
+        final class Drawing: NSObject, NSPasteboardItemDataProvider {
+            var asked: [String] = []
+            func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) { asked.append(type.rawValue) }
+        }
+        watch()
+        let drawing = Drawing(), item = NSPasteboardItem()
+        item.setString("1\t2", forType: .string)
+        item.setDataProvider(drawing, forTypes: [.tiff, .png])
+        pb.clearContents()
+        pb.writeObjects([item])
+        await until { !texts.isEmpty }
+        XCTAssertEqual(texts, ["1\t2"])
+        XCTAssertEqual(drawing.asked, [])
+    }
+
+    func testAnUnreadCopyIsKnownAtOnce() async {
+        watch(idle: 3600)
+        XCTAssertFalse(watcher.isBehind())
+        pb.clearContents()
+        pb.setString("just now", forType: .string)
+        XCTAssertTrue(watcher.isBehind())
+        let asked = Date()
+        await until { !watcher.isBehind() }
+        XCTAssertEqual(texts, ["just now"])
+        XCTAssertLessThan(Date().timeIntervalSince(asked), 0.5)
+        // Emptied by a password manager: there is nothing to wait for in the end.
+        pb.clearContents()
+        XCTAssertTrue(watcher.isBehind())
+        await until { !watcher.isBehind() }
+        XCTAssertFalse(watcher.isBehind())
     }
 }

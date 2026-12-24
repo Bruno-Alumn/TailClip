@@ -258,4 +258,80 @@ final class SyncTests: XCTestCase {
         a.lastLook = now.addingTimeInterval(3700)
         XCTAssertFalse(a.isRoundDue(at: now.addingTimeInterval(3760)), "B isn't coming back soon")
     }
+
+    func testRecentClipsAreBothSentAndReceivedAndNeverSaved() async throws {
+        let key = GroupKey.generate(), dir = tempDir()
+        let a = Node(key: key, name: "A", dir: dir), b = await device(key, "B")
+        await a.startLocal()
+        await a.greet(b.me.addr)
+        a.share(kind: "text", text: "sent first")
+        await until { b.newest?.text == "sent first" }
+        b.share(kind: "text", text: "received second")
+        await until { a.newest?.text == "received second" }
+        a.share(kind: "text", text: "sent third")
+        await until { b.newest?.text == "sent third" }
+        for n in [a, b] { XCTAssertEqual(n.recent.compactMap(\.text), ["sent third", "received second", "sent first"]) }
+
+        // Copied again: on top everywhere, and once.
+        a.share(kind: "text", text: "sent first")
+        await until { b.newest?.text == "sent first" }
+        for n in [a, b] { XCTAssertEqual(n.recent.compactMap(\.text), ["sent first", "sent third", "received second"]) }
+
+        a.stop()
+        let saved = try String(contentsOf: dir.appendingPathComponent("state.json"), encoding: .utf8)
+        XCTAssertTrue(saved.contains("sent first"))
+        XCTAssertFalse(saved.contains("received second") || saved.contains("sent third"))
+        XCTAssertEqual(Node(key: key, name: "A", dir: dir).recent.compactMap(\.text), ["sent first"])
+        b.clearRecent()
+        XCTAssertEqual(b.recent.compactMap(\.text), ["sent first"])
+    }
+
+    func testAnAnswerThatComesAfterLeavingBringsNothingBack() async {
+        let key = GroupKey.generate(), dir = tempDir()
+        let a = Node(key: key, name: "A", dir: dir), b = await device(key, "B")
+        await a.startLocal()
+        b.share(kind: "text", text: "of the old group")
+        await a.greet(b.me.addr)
+        XCTAssertEqual(a.newest?.text, "of the old group")
+        a.stop()
+        a.forgetAll()
+        await a.greet(b.me.addr)
+        XCTAssertNil(a.newest)
+        // The next group starts from what is on disk.
+        let next = Node(key: .generate(), name: "A", dir: dir)
+        XCTAssertNil(next.newest)
+        XCTAssertTrue(next.peers.isEmpty && next.recent.isEmpty)
+    }
+
+    func testAfterSleepAMacAsksAgainUntilSomeoneAnswers() async {
+        let (a, b) = await pair(.generate())
+        let port = await sleep(b)
+        await a.catchUp()
+        XCTAssertFalse(sees(a, b))
+        b.share(kind: "text", text: "copied meanwhile")  // can't reach A's app: it only learns by asking
+        a.server.stop()
+        let asking = Task { await a.catchUpIfAlone(after: [0.3, 0.3, 0.3, 5]) }
+        try? await Task.sleep(for: .milliseconds(400))
+        await b.startLocal(port: port)
+        let started = Date()
+        await asking.value
+        XCTAssertTrue(sees(a, b))
+        XCTAssertEqual(a.newest?.text, "copied meanwhile")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 3, "stops asking once someone answered")
+    }
+
+    func testAFileCopiedHereIsFoundUnlessItChanged() async throws {
+        let a = await device(.generate(), "A")
+        let file = tempDir().appendingPathComponent("notes.txt")
+        try Data("one".utf8).write(to: file)
+        let clip = try XCTUnwrap(a.share(kind: "file", file: file, name: "notes.txt", mime: "text/plain"))
+        XCTAssertEqual(a.heldFile(clip.sha256)?.path, file.path)
+        XCTAssertFalse(a.isOwnCopy(file))
+        let got = await a.fetchBlob(clip)
+        XCTAssertEqual(got?.path, file.path)
+        try Data("two".utf8).write(to: file)
+        XCTAssertNil(a.heldFile(clip.sha256))
+        let none = await a.fetchBlob(clip)
+        XCTAssertNil(none)
+    }
 }

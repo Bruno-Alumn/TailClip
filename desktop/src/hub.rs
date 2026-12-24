@@ -3,10 +3,13 @@
 
 use serde::Deserialize;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tailclip_core::Node;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct Item {
@@ -43,13 +46,44 @@ pub fn parse_link(link: &str) -> Option<(String, String)> {
     (token.len() >= 16).then(|| (base.trim_end_matches('/').to_string(), token.to_string()))
 }
 
+/// Finds the hub's address, and refuses one that Tailscale should carry when it doesn't:
+/// with Tailscale off, whoever has that address on this network would get the token and
+/// every copy. A hub on the home network is called as ever.
+struct InsideTailscale(DefaultResolver, Arc<Node>);
+
+impl std::fmt::Debug for InsideTailscale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InsideTailscale")
+    }
+}
+
+impl Resolver for InsideTailscale {
+    fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let found = self.0.resolve(uri, config, timeout)?;
+        let (host, me) = (uri.host().unwrap_or_default(), self.1.me().addr);
+        let mut allowed = self.empty();
+        for to in found.iter().filter(|to| tailclip_core::hub_stays_inside(host, **to, &me)) {
+            allowed.push(*to);
+        }
+        if allowed.is_empty() { Err(ureq::Error::HostNotFound) } else { Ok(allowed) }
+    }
+}
+
 impl Hub {
-    pub fn new(base: String, token: String, device: String) -> Self {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(120)))
+    pub fn new(base: String, token: String, device: String, node: Arc<Node>) -> Self {
+        // No limit on the whole of it: a large file on a slow link takes minutes. What ends a
+        // call is a hub that isn't there or has gone quiet.
+        let config = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_per_read(Some(Duration::from_secs(70)))
+            .timeout_per_write(Some(Duration::from_secs(70)))
+            // Straight to the hub, as for peers: a web proxy has no business seeing what was
+            // copied, and a hub doesn't send anyone elsewhere.
+            .proxy(None)
+            .max_redirects(0)
             .http_status_as_error(false)
-            .build()
-            .into();
+            .build();
+        let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), InsideTailscale(DefaultResolver::default(), node));
         Self { base, token, device, agent, stopped: Arc::default() }
     }
 
@@ -80,8 +114,8 @@ impl Hub {
                     crate::PLATFORM,
                     crate::VERSION
                 );
-                let res = me.get(&path).config().timeout_global(None).timeout_recv_body(Some(Duration::from_secs(70))).build().call();
-                if let Ok(mut r) = res {
+                // The hub says something at least every half minute, so silence means it's gone.
+                if let Ok(mut r) = me.get(&path).call() {
                     if r.status().is_success() {
                         on_state(true);
                         backoff = 1;
@@ -126,7 +160,8 @@ impl Hub {
     }
 
     pub fn send_file(&self, path: &Path, name: &str, mime: &str, kind: &str) {
-        let Ok(data) = std::fs::read(path) else { return };
+        // Sent piece by piece: a file can be 150 MB.
+        let Ok(file) = std::fs::File::open(path) else { return };
         let _ = self
             .agent
             .post(format!("{}/api/clip", self.base))
@@ -136,17 +171,28 @@ impl Hub {
             .header("X-TailClip-Filename", urlencode(name))
             .header("X-TailClip-Kind", kind)
             .content_type(mime)
-            .send(&data[..]);
+            .send(file);
     }
 
-    pub fn download(&self, item: &Item, to: &Path) -> Option<PathBuf> {
+    /// Fetches an image or file. Returns whether all of it is there.
+    pub fn download(&self, item: &Item, to: &Path) -> bool {
+        // Under another name until it is complete and what the hub said it would be.
+        let part = to.with_file_name(format!("{}.part", tailclip_core::safe_file_name(&item.id)));
+        let ok = self.download_to(item, &part).is_some() && std::fs::rename(&part, to).is_ok();
+        if !ok {
+            let _ = std::fs::remove_file(part);
+        }
+        ok
+    }
+
+    fn download_to(&self, item: &Item, part: &Path) -> Option<()> {
         let mut r = self.get(&format!("/api/files/{}", item.id)).call().ok()?;
         if !r.status().is_success() {
             return None;
         }
-        let data = r.body_mut().with_config().limit(200 * 1024 * 1024).read_to_vec().ok()?;
-        std::fs::write(to, data).ok()?;
-        Some(to.to_path_buf())
+        let mut body = r.body_mut().with_config().limit(200 * 1024 * 1024).reader();
+        std::io::copy(&mut body, &mut std::fs::File::create(part).ok()?).ok()?;
+        (tailclip_core::sha256_file(part).ok()?.0 == item.sha256).then_some(())
     }
 }
 

@@ -6,18 +6,23 @@ BUNDLE := dist/$(APP).app
 VERSION := $(shell cat ../VERSION)
 BUILD_NUMBER := $(shell echo $(VERSION) | awk -F. '{print $$1*10000+$$2*100+$$3}')
 DMG := dist/$(APP)-$(VERSION).dmg
+# One app for Apple silicon and Intel. macOS treats an app by the SDK it says it was built
+# with; SwiftPM would write the oldest macOS we support there, so this names the one
+# TailClip was made and tested for.
+RELEASE := swift build -c release --arch arm64 --arch x86_64 \
+	-Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker 15.4
 
 .PHONY: all build bundle dmg test run clean
 
 all: bundle
 
 build:
-	swift build -c release
+	$(RELEASE)
 
 bundle: build
 	rm -rf $(BUNDLE)
 	mkdir -p $(BUNDLE)/Contents/MacOS $(BUNDLE)/Contents/Resources
-	cp .build/release/$(APP) $(BUNDLE)/Contents/MacOS/
+	cp "$$($(RELEASE) --show-bin-path)/$(APP)" $(BUNDLE)/Contents/MacOS/
 	strip -x $(BUNDLE)/Contents/MacOS/$(APP)
 	cp Resources/Info.plist $(BUNDLE)/Contents/
 	/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $(VERSION)" -c "Set :CFBundleVersion $(BUILD_NUMBER)" $(BUNDLE)/Contents/Info.plist

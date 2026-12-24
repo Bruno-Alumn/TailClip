@@ -41,6 +41,7 @@ use uuid::Uuid;
 
 mod assets;
 mod setup;
+mod text_or_picture;
 mod update;
 
 use setup::sync_cli_beside_binary;
@@ -294,6 +295,22 @@ struct SseBroadcast {
     data: String,
 }
 
+/// The most text the history holds in all. Without a limit, 30 long texts (up to 16 MB
+/// each) would stay in memory and be written to disk again on every copy.
+const MAX_HISTORY_TEXT: usize = 32 * 1024 * 1024;
+
+/// Drops the oldest clips over the history's limits. The newest always stays.
+fn trim_history(items: &mut Vec<ClipItem>, max_items: usize, max_text: usize) {
+    items.truncate(max_items);
+    let mut text = 0;
+    let mut first = true;
+    items.retain(|it| {
+        let len = it.text.as_ref().map_or(0, |t| t.len());
+        text += len;
+        std::mem::take(&mut first) || len == 0 || text <= max_text
+    });
+}
+
 struct InnerState {
     items: Vec<ClipItem>,
     peers: HashMap<String, PeerInfo>,
@@ -384,10 +401,8 @@ impl AppState {
                         }
                     }
                     items.push(it);
-                    if items.len() >= max_history {
-                        break;
-                    }
                 }
+                trim_history(&mut items, max_history, MAX_HISTORY_TEXT);
             }
         }
 
@@ -483,9 +498,7 @@ impl AppState {
             }
         }
         g.items.insert(0, item.clone());
-        if g.items.len() > self.max_history {
-            g.items.truncate(self.max_history);
-        }
+        trim_history(&mut g.items, self.max_history, MAX_HISTORY_TEXT);
         self.save_locked(&g.items);
         self.prune_files_locked(&g);
         self.broadcast("clip", &item);
@@ -1182,9 +1195,15 @@ async fn handle_post_clip(
         .unwrap_or(raw_fname);
 
     let fname = if decoded_fname.is_empty() {
-        let ext = mime_guess::get_mime_extensions_str(&ctype)
-            .and_then(|exts| exts.first().copied())
-            .unwrap_or("bin");
+        // The list is alphabetical: the first for text is "asm", for JPEG "jfif".
+        let ext = match ctype.as_str() {
+            "text/plain" => "txt",
+            "text/html" => "html",
+            "image/jpeg" => "jpg",
+            _ => mime_guess::get_mime_extensions_str(&ctype)
+                .and_then(|exts| exts.first().copied())
+                .unwrap_or("bin"),
+        };
         safe_filename(&format!("clip-{}.{}", item_id, ext))
     } else {
         safe_filename(&decoded_fname)
@@ -1464,6 +1483,38 @@ fn apply_remote_item(
     }
 }
 
+/// The Wayland display to use: the one named in `WAYLAND_DISPLAY`, or else the first one
+/// in the session's runtime folder that answers. The hub can start before the desktop
+/// does, and the desktop can come back under another name after a crash or a new login,
+/// leaving its old socket behind. `None` on a machine without a desktop.
+fn wayland_display(runtime_dir: &Path, given: &str) -> Option<String> {
+    let answers = |name: &str| std::os::unix::net::UnixStream::connect(runtime_dir.join(name)).is_ok();
+    if !given.is_empty() && answers(given) {
+        return Some(given.to_string());
+    }
+    let mut names: Vec<String> = fs::read_dir(runtime_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("wayland-") && !n.ends_with(".lock"))
+        .collect();
+    names.sort();
+    names.into_iter().find(|n| answers(n))
+}
+
+const WATCH_RETRY: Duration = Duration::from_secs(2);
+
+/// How long to wait before starting `wl-paste --watch` again. Where it can't work (it isn't
+/// installed, or the desktop doesn't let programs watch the clipboard) it ends at once
+/// every time, so the wait grows to a minute.
+fn next_retry(last: Duration, ran: Duration) -> Duration {
+    if ran < Duration::from_secs(5) {
+        (last * 2).min(Duration::from_secs(60))
+    } else {
+        WATCH_RETRY
+    }
+}
+
 fn start_embedded_agent(state: Arc<AppState>) {
     let device = env::var("TAILCLIP_DEVICE").unwrap_or_else(|_| hostname_str());
     // Override with TAILCLIP_WL_PASTE / TAILCLIP_WL_COPY / TAILCLIP_NOTIFY when the tools
@@ -1528,21 +1579,18 @@ fn start_embedded_agent(state: Arc<AppState>) {
     // 2. Local Wayland clipboard -> Hub task (event-driven `wl-paste --watch`, 0% idle CPU)
     tokio::spawn(async move {
         let max_auto: u64 = 150 * 1024 * 1024;
+        let mut retry = WATCH_RETRY;
         loop {
-            // Wait until Wayland display is active
-            if env::var("WAYLAND_DISPLAY").unwrap_or_default().is_empty() {
-                // Auto-discover wayland-1 in XDG_RUNTIME_DIR if started by systemd before compositor
-                let rt = env::var("XDG_RUNTIME_DIR")
-                    .unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::getuid() }));
-                if let Ok(rd) = fs::read_dir(&rt) {
-                    for e in rd.flatten() {
-                        let nm = e.file_name().to_string_lossy().into_owned();
-                        if nm.starts_with("wayland-") && !nm.ends_with(".lock") {
-                            env::set_var("WAYLAND_DISPLAY", nm);
-                            break;
-                        }
-                    }
-                }
+            let rt = env::var("XDG_RUNTIME_DIR")
+                .unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::getuid() }));
+            let given = env::var("WAYLAND_DISPLAY").unwrap_or_default();
+            // Without a desktop there is no clipboard to watch: look again, start nothing.
+            let Some(display) = wayland_display(Path::new(&rt), &given) else {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            };
+            if display != given {
+                env::set_var("WAYLAND_DISPLAY", display);
             }
 
             let mut cmd = tokio::process::Command::new(&wl_paste);
@@ -1557,6 +1605,7 @@ fn start_embedded_agent(state: Arc<AppState>) {
                     Ok(())
                 });
             }
+            let started = Instant::now();
             let child = cmd.spawn();
 
             match child {
@@ -1567,13 +1616,11 @@ fn start_embedded_agent(state: Arc<AppState>) {
                     if let Some(stdout) = proc.stdout.take() {
                         let mut lines = BufReader::new(stdout).lines();
                         while let Ok(Some(_)) = lines.next_line().await {
-                            let suppressed = {
-                                let g = sync_state.lock().unwrap();
-                                Instant::now() < g.suppress_until
-                            };
-                            if suppressed {
-                                continue;
-                            }
+                            // While a received clip is going onto the clipboard, wait instead of
+                            // skipping: the change may be something copied here just after it.
+                            // The received clip itself is recognized by its hash.
+                            let until = sync_state.lock().unwrap().suppress_until;
+                            tokio::time::sleep_until(until.into()).await;
                             let st_c = Arc::clone(&state);
                             let sync_c = Arc::clone(&sync_state);
                             let wlp = wl_paste.clone();
@@ -1588,9 +1635,19 @@ fn start_embedded_agent(state: Arc<AppState>) {
                 }
                 Err(_) => {}
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            retry = next_retry(retry, started.elapsed());
+            tokio::time::sleep(retry).await;
         }
     });
+}
+
+const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
+
+/// The copied text, if there is any.
+fn wl_get_text(wl_paste: &str, types: &[String]) -> Option<String> {
+    let mime = TEXT_TYPES.into_iter().find(|m| types.iter().any(|t| t == m))?;
+    let raw = wl_get(wl_paste, mime)?;
+    Some(String::from_utf8_lossy(&raw).into_owned()).filter(|t| !t.is_empty())
 }
 
 fn ingest_local_clipboard(
@@ -1690,8 +1747,9 @@ fn ingest_local_clipboard(
         }
     }
 
-    // 2. Copied PNG screenshot/image
-    if types.iter().any(|t| t == "image/png") {
+    // 2. Copied PNG screenshot/image, unless it is only a picture of the copied text
+    let text = wl_get_text(wl_paste, &types);
+    if types.iter().any(|t| t == "image/png") && !text.as_deref().is_some_and(text_or_picture::text_wins) {
         if let Some(raw) = wl_get(wl_paste, "image/png") {
             if (raw.len() as u64) <= max_auto {
                 let sha = hex::encode(Sha256::digest(&raw));
@@ -1729,42 +1787,34 @@ fn ingest_local_clipboard(
     }
 
     // 3. Plain text
-    for mime in ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"] {
-        if types.iter().any(|t| t == mime) {
-            if let Some(raw) = wl_get(wl_paste, mime) {
-                let text = String::from_utf8_lossy(&raw).into_owned();
-                if text.is_empty() {
-                    return;
-                }
-                let sha = hex::encode(Sha256::digest(text.as_bytes()));
-                {
-                    let mut g = sync.lock().unwrap();
-                    if g.last_sha == sha {
-                        return;
-                    }
-                    g.last_sha = sha.clone();
-                }
-                let item_id = Uuid::new_v4().simple().to_string()[..12].to_string();
-                let preview: String = text.chars().take(280).collect();
-                let size = text.len() as u64;
-                state.add_item(ClipItem {
-                    id: item_id,
-                    kind: "text".into(),
-                    text: Some(text),
-                    preview: Some(preview),
-                    filename: None,
-                    file_id: None,
-                    mime: None,
-                    size,
-                    sha256: sha,
-                    device: device.into(),
-                    platform: "linux".into(),
-                    created_at: Utc::now().to_rfc3339(),
-                });
-            }
+    let Some(text) = text else {
+        return;
+    };
+    let sha = hex::encode(Sha256::digest(text.as_bytes()));
+    {
+        let mut g = sync.lock().unwrap();
+        if g.last_sha == sha {
             return;
         }
+        g.last_sha = sha.clone();
     }
+    let item_id = Uuid::new_v4().simple().to_string()[..12].to_string();
+    let preview: String = text.chars().take(280).collect();
+    let size = text.len() as u64;
+    state.add_item(ClipItem {
+        id: item_id,
+        kind: "text".into(),
+        text: Some(text),
+        preview: Some(preview),
+        filename: None,
+        file_id: None,
+        mime: None,
+        size,
+        sha256: sha,
+        device: device.into(),
+        platform: "linux".into(),
+        created_at: Utc::now().to_rfc3339(),
+    });
 }
 
 fn acquire_lock(path: &Path) -> Option<fs::File> {
@@ -2204,6 +2254,18 @@ mod tests {
     }
 
     #[test]
+    fn test_upload_without_a_name_gets_the_usual_extension() {
+        block_on(async {
+            let hub = test_hub().await;
+            for (mime, ext) in [("image/jpeg", ".jpg"), ("text/plain", ".txt"), ("image/png", ".png"), ("application/x-unknown", ".bin")] {
+                let up = request(&hub, "POST", "/api/clip", &[("Content-Type", mime)], mime.as_bytes()).await;
+                let name = up.json()["item"]["filename"].as_str().unwrap().to_string();
+                assert!(name.ends_with(ext), "{mime}: {name}");
+            }
+        });
+    }
+
+    #[test]
     fn test_upload_keeps_its_file_when_clips_arrive_meanwhile() {
         block_on(async {
             let hub = test_hub().await;
@@ -2284,6 +2346,154 @@ mod tests {
             drop(tx);
             assert!(next_clip(&mut rx, &|| Some(clip("head"))).await.is_none());
         });
+    }
+
+    #[test]
+    fn test_history_keeps_the_newest_text_and_a_limited_amount_of_the_rest() {
+        let text = |id: &str, len: usize| ClipItem { text: Some("x".repeat(len)), ..clip(id) };
+        let file = |id: &str| ClipItem { text: None, kind: "file".into(), ..clip(id) };
+        let ids = |items: &[ClipItem]| items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+
+        let mut items = vec![text("a", 6), text("b", 4), file("c"), text("d", 1), file("e")];
+        trim_history(&mut items, 30, 10);
+        assert_eq!(ids(&items), ["a", "b", "c", "e"]);
+        // The newest stays whatever its size.
+        let mut items = vec![text("a", 50), text("b", 1), file("c")];
+        trim_history(&mut items, 30, 10);
+        assert_eq!(ids(&items), ["a", "c"]);
+        let mut items = vec![text("a", 1), text("b", 1), text("c", 1)];
+        trim_history(&mut items, 2, 10);
+        assert_eq!(ids(&items), ["a", "b"]);
+    }
+
+    #[test]
+    fn test_wayland_display_is_one_that_answers() {
+        // A short name: the path of a socket can't be longer than 104 bytes.
+        let dir = std::env::temp_dir().join(format!("tc-{}", &Uuid::new_v4().simple().to_string()[..8]));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(wayland_display(&dir, ""), None);
+        assert_eq!(wayland_display(&dir, "wayland-0"), None);
+        // Left behind by a desktop that crashed: the file is there, nobody answers.
+        drop(std::os::unix::net::UnixListener::bind(dir.join("wayland-0")).unwrap());
+        assert_eq!(wayland_display(&dir, "wayland-0"), None);
+        fs::write(dir.join("wayland-1.lock"), b"").unwrap();
+        let _desktop = std::os::unix::net::UnixListener::bind(dir.join("wayland-1")).unwrap();
+        assert_eq!(wayland_display(&dir, "").as_deref(), Some("wayland-1"));
+        assert_eq!(wayland_display(&dir, "wayland-0").as_deref(), Some("wayland-1"));
+        let _other = std::os::unix::net::UnixListener::bind(dir.join("wayland-2")).unwrap();
+        assert_eq!(wayland_display(&dir, "wayland-2").as_deref(), Some("wayland-2"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Stands in for `wl-paste` and `wl-copy`. The clipboard is a folder with a file per
+    /// type and a `changed` file that gets a byte with every copy.
+    const FAKE_WL: &str = r#"#!/bin/sh
+cd "$(dirname "$0")/clipboard"
+name() { echo "$1" | tr '/;=' '___'; }
+case "$(basename "$0") $1" in
+"wl-paste --watch")
+    old=
+    while [ -d . ] && [ -e changed ]; do
+        new=$(wc -c < changed)
+        [ "$new" = "$old" ] || echo CHANGED
+        old=$new
+        sleep 0.05
+    done ;;
+"wl-paste --list-types") cat types ;;
+"wl-paste --no-newline") cat "$(name "$3")" ;;
+"wl-copy --type") cat > "$(name "$2")"; echo "$2" > types; printf x >> changed ;;
+esac
+"#;
+
+    #[test]
+    fn test_agent_sends_what_is_copied_and_never_what_it_received() {
+        let dir = std::env::temp_dir().join(format!("tc-{}", &Uuid::new_v4().simple().to_string()[..8]));
+        let board = dir.join("clipboard");
+        fs::create_dir_all(&board).unwrap();
+        for tool in ["wl-paste", "wl-copy"] {
+            fs::write(dir.join(tool), FAKE_WL).unwrap();
+            fs::set_permissions(dir.join(tool), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(board.join("types"), "").unwrap();
+        fs::write(board.join("changed"), "").unwrap();
+        let _desktop = std::os::unix::net::UnixListener::bind(dir.join("wayland-1")).unwrap();
+        // Only this test starts the agent, which is what reads these.
+        for (k, v) in [
+            ("TAILCLIP_WL_PASTE", dir.join("wl-paste")),
+            ("TAILCLIP_WL_COPY", dir.join("wl-copy")),
+            ("TAILCLIP_NOTIFY", "true".into()),
+            ("TAILCLIP_DOWNLOAD_DIR", dir.join("downloads")),
+            ("TAILCLIP_DEVICE", "this-one".into()),
+            ("XDG_RUNTIME_DIR", dir.clone()),
+            ("WAYLAND_DISPLAY", "".into()),
+        ] {
+            env::set_var(k, v);
+        }
+        let copy = |parts: &[(&str, &str)]| {
+            for (mime, data) in parts {
+                fs::write(board.join(mime.replace(['/', ';', '='], "_")), data).unwrap();
+            }
+            let types: Vec<&str> = parts.iter().map(|(m, _)| *m).collect();
+            fs::write(board.join("types"), types.join("\n")).unwrap();
+            let mut changed = OpenOptions::new().append(true).open(board.join("changed")).unwrap();
+            changed.write_all(b"x").unwrap();
+        };
+        block_on(async {
+            let hub = test_hub().await;
+            start_embedded_agent(Arc::clone(&hub.state));
+            let newest = || hub.state.inner.lock().unwrap().items.first().cloned();
+            let until = |what: &'static str, ok: Box<dyn Fn() -> bool>| async move {
+                for _ in 0..1000 {
+                    if ok() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("never happened: {what}");
+            };
+            let sent = |text: &'static str| {
+                let state = Arc::clone(&hub.state);
+                Box::new(move || {
+                    let g = state.inner.lock().unwrap();
+                    g.items.first().is_some_and(|i| i.device == "this-one" && i.text.as_deref() == Some(text))
+                }) as Box<dyn Fn() -> bool>
+            };
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            // Cells of a spreadsheet: the text is meant, not the picture of it.
+            copy(&[("image/png", "a picture"), ("text/plain", "Revenue\t2026")]);
+            until("the cells arrive as text", sent("Revenue\t2026")).await;
+
+            // Something copied here right after a clip arrives still goes out.
+            let text = "from the phone";
+            let sha = hex::encode(Sha256::digest(text));
+            hub.state.add_item(ClipItem { text: Some(text.into()), sha256: sha, ..clip("remote") });
+            let changed = board.join("changed");
+            until("the received clip is on the clipboard", Box::new(move || {
+                fs::metadata(&changed).is_ok_and(|m| m.len() == 2)
+            })).await;
+            assert_eq!(fs::read_to_string(board.join("text_plain_charset_utf-8")).unwrap(), text);
+            assert_eq!(newest().unwrap().id, "remote");
+            copy(&[("text/plain", "copied a moment later")]);
+            until("the later copy goes out", sent("copied a moment later")).await;
+
+            // The received clip itself never came back as a copy of this device.
+            let items = hub.state.inner.lock().unwrap().items.clone();
+            assert_eq!(items.iter().filter(|i| i.text.as_deref() == Some(text)).count(), 1);
+            assert_eq!(items.len(), 3);
+        });
+        stop_clipboard_watcher();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_watcher_that_never_works_is_started_less_and_less() {
+        let mut wait = WATCH_RETRY;
+        for _ in 0..10 {
+            wait = next_retry(wait, Duration::from_millis(10));
+        }
+        assert_eq!(wait, Duration::from_secs(60));
+        assert_eq!(next_retry(wait, Duration::from_secs(3600)), WATCH_RETRY);
     }
 
     #[test]
