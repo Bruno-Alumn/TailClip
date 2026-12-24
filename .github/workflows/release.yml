@@ -139,8 +139,10 @@ jobs:
       - name: Installs and syncs
         shell: pwsh
         run: |
+          # Not Start-Process -Wait: it also waits for the app that the installer opens.
           $setup = (Get-ChildItem dist/TailClip-Setup-*.exe).FullName
-          $p = Start-Process $setup '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru -Wait
+          $p = Start-Process $setup '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru
+          if (-not $p.WaitForExit(120000)) { Write-Output "::error::still running after two minutes"; exit 1 }
           if ($p.ExitCode) { Write-Output "::error::the installer ended with $($p.ExitCode)"; exit 1 }
           $app = "$env:LOCALAPPDATA\Programs\TailClip\TailClip.exe"
           if (-not (Test-Path $app)) { Write-Output "::error::nothing was installed"; exit 1 }
@@ -149,7 +151,8 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           python scripts/app-check.py $app core/target/${{ matrix.target }}/debug/tailclipd.exe
           if ($LASTEXITCODE) { exit 1 }
-          $p = Start-Process "$env:LOCALAPPDATA\Programs\TailClip\unins000.exe" '/VERYSILENT','/SUPPRESSMSGBOXES' -PassThru -Wait
+          $p = Start-Process "$env:LOCALAPPDATA\Programs\TailClip\unins000.exe" '/VERYSILENT','/SUPPRESSMSGBOXES' -PassThru
+          if (-not $p.WaitForExit(120000)) { Write-Output "::error::still running after two minutes"; exit 1 }
           Start-Sleep 3
           if ($p.ExitCode -or (Test-Path $app)) { Write-Output "::error::uninstalling left the app behind"; exit 1 }
       - uses: actions/upload-artifact@v7
