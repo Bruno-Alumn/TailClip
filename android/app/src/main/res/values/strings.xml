@@ -129,6 +129,8 @@
     <string name="set_always_on">Always-on VPN</string>
     <string name="set_always_on_help">Tap the gear next to Tailscale and turn on Always-on VPN. Android then starts Tailscale with the phone.</string>
     <string name="open">Open</string>
+    <string name="open_link">Open link</string>
+    <string name="no_browser">No browser on this phone could open it</string>
     <string name="set_oppo">Auto launch</string>
     <string name="set_oppo_help">Under Battery usage, turn on Auto launch and Allow background activity. Do the same in Tailscale’s App info.</string>
     <string name="set_samsung">Sleeping apps</string>

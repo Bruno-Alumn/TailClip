@@ -27,7 +27,15 @@ data class Clip(
     val isText get() = kind == "text"
     val isImage get() = kind == "image" && (mime ?: "").startsWith("image/") && mime != "image/svg+xml"
 
+    /**
+     * The web address this clip consists of, if it's that and nothing else, for a button that
+     * opens it. Only http and https: the text may come from anywhere, and other kinds start apps.
+     */
+    val link: String? get() = text?.takeIf { isText && it.length <= 8192 }?.trim()?.takeIf(LINK::matches)
+
     companion object {
+        private val LINK = Regex("""https?://[\p{L}\p{N}\[][^\s\p{Cc}\p{Z}"<>\\`]*""", RegexOption.IGNORE_CASE)
+
         fun from(o: JSONObject) = Clip(
             id = o.getString("id"),
             kind = o.optString("kind", "text"),

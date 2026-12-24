@@ -160,6 +160,12 @@ final class AppModel {
         }
     }
 
+    /// The same with a link as the latest clip.
+    func loadLinkSampleForSnapshot() {
+        newest = Clip(id: "l", origin: "a", originName: "Galaxy S24 Ultra", stamp: 1, kind: "text", text: "https://example.com/tickets/48213",
+                      size: 33, sha256: "", createdAt: ISO8601DateFormatter.now())
+    }
+
     /// The same with a newer version to install.
     func loadUpdateSampleForSnapshot() {
         let answer = ["tag_name": "v9.0.0", "assets": [["name": "TailClip-9.0.0.dmg", "browser_download_url": Release.home + "download/v9.0.0/TailClip-9.0.0.dmg"]]] as [String: Any]
@@ -543,6 +549,10 @@ final class AppModel {
     func clearRecent() {
         recentNote = nil
         node?.clearRecent()
+    }
+
+    func openLink() {
+        if let link = newest?.link { NSWorkspace.shared.open(link) }
     }
 
     func revealNewest() {

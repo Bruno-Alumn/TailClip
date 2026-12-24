@@ -53,7 +53,13 @@ if has cargo; then
 else
     skip rust "cargo isn't installed"
 fi
-if [ "$(uname)" = Darwin ] && has swift; then check mac 'cd macos && swift build -c release && swift test'; else skip mac "needs a Mac with Xcode"; fi
+if [ "$(uname)" = Darwin ] && has swift; then
+    # Each in a build folder of its own, or one would wait for the other.
+    check mac 'cd macos && swift test'
+    check mac-release 'cd macos && swift build -c release --scratch-path .build/release-check'
+else
+    skip mac "needs a Mac with Xcode"
+fi
 if [ -n "${ANDROID_HOME:-}" ] || [ -f android/local.properties ]; then
     check android 'cd android && ./gradlew --quiet assembleRelease testDebugUnitTest'
 else

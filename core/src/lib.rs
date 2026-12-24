@@ -1146,6 +1146,16 @@ pub fn one_line(c: &Clip) -> String {
     if line.is_empty() { "Blank text".into() } else { line.chars().take(200).collect() }
 }
 
+/// The web address a clip consists of, if it's that and nothing else, for a button that opens
+/// it. Only http and https: the text may come from anywhere, and other kinds start programs.
+pub fn link(c: &Clip) -> Option<&str> {
+    let text = c.text.as_deref().filter(|t| t.len() <= 8192)?.trim();
+    let (scheme, rest) = text.split_once("://")?;
+    let odd = |c: char| c.is_whitespace() || c.is_control() || "\"<>\\`".contains(c);
+    let host = rest.starts_with(|c: char| c.is_alphanumeric() || c == '[');
+    ((scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) && host && !rest.contains(odd)).then_some(text)
+}
+
 /// The address this computer would send from to reach `to`. Asking sends nothing.
 fn sent_from(to: std::net::SocketAddr) -> Option<std::net::IpAddr> {
     let s = std::net::UdpSocket::bind(if to.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).ok()?;
@@ -1685,6 +1695,25 @@ mod tests {
         assert_eq!(one_line(&text(&" ".repeat(8_000))), "Blank text");
         assert_eq!(one_line(&Clip { text: None, name: Some("a.png".into()), ..clip(1, "a") }), "a.png");
         assert_eq!(one_line(&Clip { text: None, ..clip(1, "a") }), "File");
+    }
+
+    /// The Mac and Android tests go through the same lists.
+    #[test]
+    fn only_a_web_address_alone_is_a_link() {
+        let text = |t: &str| Clip { text: Some(t.into()), ..clip(1, "a") };
+        for t in ["https://example.com", "http://example.com:8080/a?b=c&d=%20#e", "HTTPS://Example.com/", "https://münchen.example/straße", "https://[2001:db8::1]/", "https://example.com/a|b"] {
+            assert_eq!(link(&text(t)), Some(t));
+            assert_eq!(link(&text(&format!(" {t}\r\n"))), Some(t));
+        }
+        for t in [
+            "", " ", "https://", "https:///etc", "https://?a", "example.com", "www.example.com", "see https://example.com", "https://example.com and more",
+            "https://example.com\nhttps://example.org", "ftp://example.com", "file:///etc/passwd", "javascript://example.com/%0aalert(1)", "ms-settings://x",
+            "https://example.com/\" --flag", "https://example.com/\"--flag", "https://example.com/<b>", "https://example.com\\x", "https://example.com/\u{0}",
+        ] {
+            assert_eq!(link(&text(t)), None, "{t}");
+        }
+        assert_eq!(link(&text(&format!("https://example.com/{}", "a".repeat(9_000)))), None);
+        assert_eq!(link(&Clip { text: None, name: Some("https://example.com".into()), ..clip(1, "a") }), None);
     }
 
     /// A node with nobody around, in a folder of its own.

@@ -102,7 +102,7 @@ object Updates {
             val installer = app.packageManager.packageInstaller
             var id = -1
             try {
-                val want = checksum(APK_NAME, get(u.sumsUrl).inputStream.use { it.readBytes().toString(Charsets.UTF_8) }) 
+                val want = checksum(APK_NAME, get(u.sumsUrl).inputStream.use { it.readBytes().toString(Charsets.UTF_8) })
                     // Files are added to a release one after another, the list last.
                     ?: throw java.io.IOException("no checksum for the update yet")
                 val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {

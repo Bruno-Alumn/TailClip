@@ -112,6 +112,8 @@ struct InTray {
     status: String,
     paused: bool,
     latest: Option<String>,
+    /// The latest clip is a web address.
+    link: bool,
     /// A problem the user can fix from the menu: (what's wrong, the action).
     fix: Option<(String, String)>,
 }
@@ -199,7 +201,7 @@ fn main() {
         (Some(key), _) => app.start_node(key),
         (None, Some(link)) => app.join_group(link),
         (None, None) => {
-            let _ = app.welcome.show();
+            show_centred(app.welcome.window());
         }
     }
     // After an install or a move, point "Open at login" at this copy of the app.
@@ -236,6 +238,7 @@ impl App {
         g.on_close_panel(|| with_app(|a| {
             let _ = a.flyout.hide();
         }));
+        g.on_open_link(|| with_app(|a| a.open_link()));
         g.on_show_file(|| with_app(|a| a.show_file()));
         g.on_toggle_pause(|| with_app(|a| a.toggle_pause()));
         g.on_open_settings(|tab| with_app(|a| a.open_settings(tab)));
@@ -250,7 +253,7 @@ impl App {
         g.on_leave_group(|| with_app(|a| a.leave_group()));
         g.on_check_updates(|| with_app(|a| a.check_updates(true)));
         g.on_open_source(|| {
-            let _ = open::that(format!("https://github.com/{REPO}"));
+            let _ = open::that_detached(format!("https://github.com/{REPO}"));
         });
         g.on_create_group(|| with_app(|a| a.create_group()));
         g.on_join_group(|t| with_app(|a| a.join_group(t.to_string())));
@@ -348,7 +351,7 @@ impl App {
         let _ = self.flyout.hide();
         self.each(|g| g.set_settings_tab(tab));
         self.before_showing();
-        let _ = self.settings_win.show();
+        show_centred(self.settings_win.window());
     }
 
     /// The app was started again while it runs.
@@ -356,7 +359,7 @@ impl App {
         if self.node.borrow().is_some() {
             self.open_settings(0);
         } else {
-            let _ = self.welcome.show();
+            show_centred(self.welcome.window());
         }
     }
 
@@ -424,6 +427,7 @@ impl App {
             status: if settings.paused { "Paused".into() } else { status.clone() },
             paused: settings.paused,
             latest: newest.as_ref().filter(|c| c.kind == "text" || newest_file.is_some()).map(core::one_line),
+            link: newest.as_ref().is_some_and(|c| core::link(c).is_some()),
             fix: (!notice_action.is_empty()).then(|| (notice_title.to_string(), notice_action.to_string())),
         };
         let mut recent = node.as_ref().map(|n| n.recent()).unwrap_or_default();
@@ -485,6 +489,7 @@ impl App {
             g.set_has_clip(newest.is_some());
             if let Some(c) = &newest {
                 g.set_clip_is_text(c.kind == "text");
+                g.set_clip_is_link(core::link(c).is_some());
                 g.set_clip_text(clip_text.clone());
                 g.set_clip_name(c.name.clone().unwrap_or_default().into());
                 g.set_clip_meta(format!("{} · {}", c.origin_name, relative_time(&c.created_at)).into());
@@ -818,6 +823,17 @@ impl App {
         }
     }
 
+    /// Opens the newest clip in the browser, if it's a web address.
+    pub fn open_link(&self) {
+        let newest = self.node.borrow().as_ref().and_then(|n| n.newest());
+        if let Some(link) = newest.as_ref().and_then(core::link) {
+            let _ = self.flyout.hide();
+            if let Err(e) = open::that_detached(link) {
+                core::log(format!("couldn't open the link: {e}"));
+            }
+        }
+    }
+
     fn show_file(&self) {
         let newest = self.node.borrow().as_ref().and_then(|n| n.newest());
         if let Some(f) = newest.and_then(|c| self.file_of(&c)) {
@@ -945,7 +961,7 @@ impl App {
         } else if self.update.borrow().is_some() {
             self.install_update();
         } else if cfg!(windows) {
-            let _ = open::that("tailscale:");
+            let _ = open::that_detached("tailscale:");
         }
     }
 
@@ -997,7 +1013,7 @@ impl App {
             return;
         }
         if self.update_by_hand.get() {
-            let _ = open::that(&found.url);
+            let _ = open::that_detached(&found.url);
             return;
         }
         self.updating.set(true);
@@ -1343,6 +1359,31 @@ fn open_firewall() -> bool {
     true
 }
 
+/// Shows a window in the middle of the screen, and all of it. Windows would place it where the
+/// one before it was, a bit lower each time, and on a low screen that reaches below the taskbar.
+fn show_centred(window: &slint::Window) {
+    #[cfg(windows)]
+    let opened = !window.is_visible();
+    if let Err(e) = window.show() {
+        core::log(format!("couldn't open a window: {e}"));
+    }
+    #[cfg(windows)]
+    if opened {
+        use slint::winit_030::{winit::dpi, WinitWindowAccessor};
+        let (left, top, right, bottom) = work_area();
+        window.with_winit_window(|w| {
+            let (outer, inner) = (w.outer_size(), w.inner_size());
+            let frame = outer.height.saturating_sub(inner.height);
+            let height = outer.height.min((bottom - top) as u32);
+            if height < outer.height {
+                let _ = w.request_inner_size(dpi::PhysicalSize::new(inner.width, height - frame));
+            }
+            let middle = |from: f64, to: f64, size: u32| (from + (to - from - size as f64) / 2.0).max(from) as i32;
+            w.set_outer_position(dpi::PhysicalPosition::new(middle(left, right, outer.width), middle(top, bottom, height)));
+        });
+    }
+}
+
 #[cfg(windows)]
 fn work_area() -> (f64, f64, f64, f64) {
     use windows_sys::Win32::Foundation::RECT;
@@ -1475,7 +1516,7 @@ fn reveal(path: &std::path::Path) {
     if cfg!(windows) {
         let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
     } else if let Some(dir) = path.parent() {
-        let _ = open::that(dir);
+        let _ = open::that_detached(dir);
     }
 }
 

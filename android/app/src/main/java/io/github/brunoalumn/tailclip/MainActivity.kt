@@ -67,6 +67,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -648,6 +649,12 @@ private suspend fun saveAndOpen(ctx: Context, clip: Clip, say: (String) -> Unit)
     }
 }
 
+private fun openLink(ctx: Context, link: String, say: (String) -> Unit) {
+    // A browser only listens for a lower-case http or https.
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(link).normalizeScheme()).addCategory(Intent.CATEGORY_BROWSABLE)
+    if (!open(ctx, intent)) say(ctx.getString(R.string.no_browser))
+}
+
 @Composable
 private fun clipIcon(clip: Clip): ImageVector = if (clip.isText) Icons.AutoMirrored.Outlined.Notes else Icons.AutoMirrored.Outlined.InsertDriveFile
 
@@ -708,6 +715,12 @@ private fun LatestCard(clip: Clip, say: (String) -> Unit) {
                 Box(Modifier.weight(1f)) { MetaLine(clip) }
                 Spacer(Modifier.width(12.dp))
                 if (clip.isText) {
+                    clip.link?.let { link ->
+                        FilledTonalIconButton(onClick = { openLink(ctx, link, say) }) {
+                            Icon(Icons.Outlined.OpenInNew, stringResource(R.string.open_link), Modifier.size(20.dp))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                    }
                     Button(onClick = { copyText(ctx, clip.text.orEmpty(), say) }) {
                         Icon(Icons.Outlined.ContentCopy, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(stringResource(R.string.copy))
                     }
@@ -743,6 +756,11 @@ private fun ClipRow(clip: Clip, again: Boolean, say: (String) -> Unit) {
                 style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
             MetaLine(clip)
+        }
+        clip.link?.let { link ->
+            IconButton(onClick = { openLink(ctx, link, say) }) {
+                Icon(Icons.Outlined.OpenInNew, stringResource(R.string.open_link), tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+            }
         }
         if (again && !clip.isText) IconButton(onClick = { scope.launch { copyAgain(ctx, clip, say) } }) {
             Icon(Icons.Outlined.ContentCopy, stringResource(R.string.copy), tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))

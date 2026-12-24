@@ -3,6 +3,15 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.8.0] - 2026-12-24
+
+### Added
+- When the latest clip is a web address, every app has a button that opens it. Copy a link on your phone and open it on your computer, or the other way round.
+
+### Changed
+- Windows: Settings opens in the middle of the screen and fits on low screens. It used to reach below the taskbar on some laptops.
+- Windows: links and folders open at once, without starting PowerShell first.
+
 ## [0.7.0] - 2026-12-24
 
 ### Added

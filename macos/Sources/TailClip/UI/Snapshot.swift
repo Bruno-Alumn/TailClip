@@ -15,10 +15,12 @@ enum Snapshot {
             ("settings", AnyView(SettingsView().environment(model)), 500),
             ("welcome", AnyView(WelcomeView().environment(model)), 440),
             ("menu-update", AnyView(MenuView().environment(model).background(.regularMaterial)), 320),
+            ("menu-link", AnyView(MenuView().environment(model).background(.regularMaterial)), 320),
             ("menu-recent", AnyView(MenuView().environment(model).background(.regularMaterial)), 320),
         ]
         for (name, view, width) in screens {
             if name == "menu-update" { model.loadUpdateSampleForSnapshot() }
+            if name == "menu-link" { model.loadLinkSampleForSnapshot() }
             if name == "menu-recent" { model.loadRecentSampleForSnapshot() }
             for (mode, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
                 let host = NSHostingView(rootView: view.frame(width: width))

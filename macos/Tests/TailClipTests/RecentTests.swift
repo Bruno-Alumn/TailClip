@@ -44,4 +44,20 @@ final class RecentTests: XCTestCase {
         XCTAssertLessThanOrEqual(tall.line.unicodeScalars.count, 200)
         XCTAssertLessThan(Date().timeIntervalSince(started), 0.05)
     }
+
+    /// The same lists as in the Rust and Android tests.
+    func testOnlyAWebAddressAloneIsALink() {
+        for t in ["https://example.com", "http://example.com:8080/a?b=c&d=%20#e", "HTTPS://Example.com/", "https://münchen.example/straße", "https://[2001:db8::1]/", "https://example.com/a|b"] {
+            XCTAssertNotNil(clip(t).link, t)
+            XCTAssertEqual(clip(" \(t)\r\n").link, clip(t).link, t)
+        }
+        XCTAssertEqual(clip("http://example.com:8080/a?b=c&d=%20#e").link?.absoluteString, "http://example.com:8080/a?b=c&d=%20#e")
+        for t in ["", " ", "https://", "https:///etc", "https://?a", "example.com", "www.example.com", "see https://example.com", "https://example.com and more",
+                  "https://example.com\nhttps://example.org", "ftp://example.com", "file:///etc/passwd", "javascript://example.com/%0aalert(1)", "ms-settings://x",
+                  "https://example.com/\" --flag", "https://example.com/\"--flag", "https://example.com/<b>", "https://example.com\\x", "https://example.com/\u{0}",
+                  "https://example.com/" + String(repeating: "a", count: 9_000)] {
+            XCTAssertNil(clip(t).link, String(t.prefix(60)))
+        }
+        XCTAssertNil(file("https://example.com").link)
+    }
 }

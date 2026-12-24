@@ -36,5 +36,14 @@ extension Clip {
         return words.isEmpty ? "Blank text" : Self.start(of: words, 200)
     }
 
+    /// The web address this clip consists of, if it's that and nothing else, for a button that
+    /// opens it. Only http and https: the text may come from anywhere, and other kinds start apps.
+    var link: URL? {
+        guard isText, let text, text.utf8.count <= 8192 else { return nil }
+        let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.range(of: #"^https?://[\p{L}\p{N}\[][^\s\p{Cc}"<>\\`]*$"#, options: [.regularExpression, .caseInsensitive]) != nil else { return nil }
+        return URL(string: s)
+    }
+
     static func start(of s: String, _ count: Int) -> String { String(String.UnicodeScalarView(s.unicodeScalars.prefix(count))) }
 }

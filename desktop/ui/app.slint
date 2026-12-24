@@ -25,6 +25,7 @@ export global AppState {
     // newest clip
     in-out property <bool> has-clip;
     in-out property <bool> clip-is-text;
+    in-out property <bool> clip-is-link;
     in-out property <string> clip-text;
     in-out property <string> clip-name;
     in-out property <string> clip-meta;
@@ -61,6 +62,7 @@ export global AppState {
     callback clear-recent();
     callback close-panel();
     callback show-file();
+    callback open-link();
     callback toggle-pause();
     callback open-settings(int);
     callback quit();
@@ -296,6 +298,7 @@ export component Flyout inherits Window {
                             HorizontalLayout {
                                 alignment: end;
                                 spacing: 6px;
+                                if AppState.clip-is-link: Button { text: "Open Link"; clicked => { AppState.open-link(); } }
                                 if !AppState.clip-is-text && AppState.clip-has-file: Button { text: "Show in Folder"; clicked => { AppState.show-file(); } }
                                 Button { text: AppState.clip-is-text ? "Copy" : "Copy File"; primary: true; enabled: AppState.clip-is-text || AppState.clip-has-file; clicked => { AppState.copy-clip(); } }
                             }

@@ -40,9 +40,9 @@ server to keep running.
 - Every file you receive is also saved in `Downloads/TailClip`.
 - On a Mac, a Linux desktop or an Android phone, a notification tells you when an image or file has arrived.
 - On Android, the TailClip app puts text from your computers on the phone's clipboard while it sits in the background, saves images and files to `Download/TailClip`, and adds **TailClip** to the share menu and a **Send clipboard** tile to Quick Settings.
-
 - The last 10 clips are listed in each app, so you can copy an older one again.
 - Cells from a spreadsheet arrive as text you can edit, not as a picture.
+- Copy a web address on one device and open it on another with one click.
 
 **On your own devices**
 
@@ -56,7 +56,7 @@ server to keep running.
 - An app for each device: in the menu bar on a Mac, the notification area on Windows, the system tray on Linux, and a phone app on Android.
 - Add a device by scanning a QR code with the phone, or pasting an invite on a computer. No commands to type.
 - Starts at login and reconnects by itself after sleep or a network change.
-- Each app tells you when a new version is out and links to its installer.
+- Each app tells you when a new version is out and updates itself with one click.
 
 ## Install
 

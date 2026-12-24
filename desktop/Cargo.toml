@@ -20,7 +20,8 @@ ureq = { version = "3", default-features = false, features = ["json"] }
 qrcode = { version = "0.15", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-open = "5"
+# Straight from the app: without the feature, Windows starts PowerShell for each link.
+open = { version = "5", features = ["shellexecute-on-windows"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.28"

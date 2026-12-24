@@ -132,6 +132,9 @@ struct MenuView: View {
                     if !c.isText, model.newestFile != nil {
                         Button("Show in Finder") { model.revealNewest() }.controlSize(.small)
                     }
+                    if c.link != nil {
+                        Button("Open Link") { model.openLink() }.controlSize(.small)
+                    }
                     // An image or file can only be copied once it has arrived here.
                     Button(c.isText ? "Copy" : "Copy File") { model.copyNewest() }.controlSize(.small).keyboardShortcut(.defaultAction)
                         .disabled(!c.isText && model.newestFile == nil)
