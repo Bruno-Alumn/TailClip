@@ -458,6 +458,30 @@ class PeerNode(
         return sha to share(sha, file.length()) { put("kind", kind).put("name", name).put("mime", mime) }
     }
 
+    /** What became of files sent together. */
+    class Together(val file: File, val name: String, val reached: Boolean)
+
+    /** Like `sendFile`, for several files as one clip. Null if they are too much for that; then nothing was sent. */
+    fun sendFiles(files: List<FileBundle.Source>, announcing: (String) -> Unit = {}): Together? {
+        store.blobDir.mkdirs()
+        val part = File.createTempFile("blob", ".part", store.blobDir)
+        try {
+            val name = FileBundle.pack(files, part) ?: return null
+            val digest = MessageDigest.getInstance("SHA-256")
+            part.inputStream().use { from ->
+                val buf = ByteArray(64 * 1024)
+                while (true) digest.update(buf, 0, from.read(buf).also { if (it < 0) break })
+            }
+            val file = keep(part, hex(digest.digest()))
+            announcing(file.name)
+            return Together(file, name, share(file.name, file.length()) {
+                put("kind", "file").put("name", name).put("mime", "application/zip").put("items", files.size)
+            })
+        } finally {
+            part.delete()
+        }
+    }
+
     /**
      * Makes an earlier clip the newest one everywhere, as if it had just been copied here.
      * Blocking; returns whether a device has it, or null if its image or file is nowhere to be found.
@@ -496,18 +520,23 @@ class PeerNode(
             }
             val sha = hex(digest.digest())
             if (expected != null && sha != expected) return null
-            val file = File(store.blobDir, sha)
-            if (!part.renameTo(file)) throw IOException("couldn't keep the file")
-            file.setLastModified(System.currentTimeMillis())
-            // The newest few stay for devices that haven't fetched them yet, and so does all of
-            // an album being shared right now.
-            val recent = System.currentTimeMillis() - KEEP_ALL_MS
-            store.blobDir.listFiles { f -> f != file && !f.name.endsWith(".part") }.orEmpty()
-                .sortedByDescending { it.lastModified() }.drop(KEEP_BLOBS - 1).filter { it.lastModified() < recent }.forEach { it.delete() }
-            return file to sha
+            return keep(part, sha) to sha
         } finally {
             part.delete()
         }
+    }
+
+    /** Gives a finished file its place among those for other devices. */
+    private fun keep(part: File, sha: String): File {
+        val file = File(store.blobDir, sha)
+        if (!part.renameTo(file)) throw IOException("couldn't keep the file")
+        file.setLastModified(System.currentTimeMillis())
+        // The newest few stay for devices that haven't fetched them yet, and so does all of
+        // an album being shared right now.
+        val recent = System.currentTimeMillis() - KEEP_ALL_MS
+        store.blobDir.listFiles { f -> f != file && !f.name.endsWith(".part") }.orEmpty()
+            .sortedByDescending { it.lastModified() }.drop(KEEP_BLOBS - 1).filter { it.lastModified() < recent }.forEach { it.delete() }
+        return file
     }
 
     /** Fetches an announced image or file: from its origin first, then from anyone who has it. */

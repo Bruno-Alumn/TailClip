@@ -25,6 +25,29 @@ class FileBundleTest {
         assertEquals(listOf("first", "1\n2\n3\n", "Zug um 9\n", "second"), b.files.map { e -> b.open(e).use { it.readBytes().decodeToString() } })
     }
 
+    private fun source(name: String, bytes: ByteArray) = FileBundle.Source(name) { bytes.inputStream() }
+
+    @Test
+    fun `files packed here give the same bytes as on a computer`() {
+        val zip = dir.newFile()
+        val files = listOf(source("ä.txt", "first".toByteArray()), source("Ä.txt", "second".toByteArray()), source("x/leer", ByteArray(0)))
+        assertEquals("ä.txt and 2 more.zip", FileBundle.pack(files, zip))
+        // The Rust engine's test has the same files and the same SHA-256.
+        assertEquals("91396efce6ab838cf24081ac3b987e19f2d9974e1eed0f5fc0f6f4004eede494", PeerNode.sha256Hex(zip.readBytes()))
+        val b = FileBundle.of(zip)!!
+        assertEquals(listOf("ä.txt", "Ä (2).txt", "leer"), b.files.map { it.path })
+        assertEquals(listOf("first", "second", ""), b.files.map { e -> b.open(e).use { it.readBytes().decodeToString() } })
+    }
+
+    @Test
+    fun `too much is not packed`() {
+        val zip = dir.newFile()
+        assertNull(FileBundle.pack(emptyList(), zip))
+        assertNull(FileBundle.pack(List(2_001) { source("a", ByteArray(0)) }, zip))
+        val big = ByteArray(75_000_001)
+        assertNull(FileBundle.pack(listOf(source("a", big), source("b", big)), zip))
+    }
+
     @Test
     fun `a damaged bundle is turned down`() {
         var turnedDown = 0

@@ -3,6 +3,12 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.10.0] - 2026-12-24
+
+### Changed
+- Android: photos and files that you share or pick together arrive together, so you can paste all of them at once on a computer, up to 150 MB. Before, they arrived one by one and only the last could be pasted. A device with a version older than 0.9.0 gets a ZIP file.
+- Android: a folder and several files have their own icons in the list of clips.
+
 ## [0.9.0] - 2026-12-24
 
 ### Added

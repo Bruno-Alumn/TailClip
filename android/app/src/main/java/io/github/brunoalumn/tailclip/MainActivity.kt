@@ -56,7 +56,9 @@ import androidx.compose.material.icons.automirrored.outlined.Notes
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.FileCopy
 import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Settings
@@ -656,7 +658,12 @@ private fun openLink(ctx: Context, link: String, say: (String) -> Unit) {
 }
 
 @Composable
-private fun clipIcon(clip: Clip): ImageVector = if (clip.isText) Icons.AutoMirrored.Outlined.Notes else Icons.AutoMirrored.Outlined.InsertDriveFile
+private fun clipIcon(clip: Clip): ImageVector = when {
+    clip.isText -> Icons.AutoMirrored.Outlined.Notes
+    clip.items == 1 -> Icons.Outlined.Folder
+    clip.items > 1 -> Icons.Outlined.FileCopy
+    else -> Icons.AutoMirrored.Outlined.InsertDriveFile
+}
 
 @Composable
 // A row shows another clip once a new one arrives; the picture must not stay behind.
@@ -673,13 +680,13 @@ private fun Thumb(clip: Clip, size: Int) = key(clip.id) {
     ) {
         val b = bmp
         if (b != null) Image(b.asImageBitmap(), null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-        else if (!clip.isText && !clip.isImage) Text(extOf(clip), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.SemiBold)
+        else if (!clip.isText && !clip.isImage && clip.items == 0) Text(extOf(clip), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.SemiBold)
         else Icon(clipIcon(clip), null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
 private fun extOf(clip: Clip): String =
-    if (clip.items > 0) "ZIP" else clip.filename?.substringAfterLast('.', "")?.takeIf { it.length in 1..5 }?.uppercase() ?: "FILE"
+    clip.filename?.substringAfterLast('.', "")?.takeIf { it.length in 1..5 }?.uppercase() ?: "FILE"
 
 @Composable
 private fun MetaLine(clip: Clip) {

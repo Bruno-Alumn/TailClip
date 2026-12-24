@@ -15,6 +15,7 @@ import android.service.quicksettings.TileService
 import android.app.PendingIntent
 import android.webkit.MimeTypeMap
 import android.widget.Toast
+import java.io.IOException
 import kotlin.concurrent.thread
 
 /** What to send of a copy or a share that carries more than one thing. */
@@ -84,6 +85,7 @@ object Outgoing {
         val hub = Prefs(ctx).hub()
         val node = node(ctx)
         if (hub == null && node == null) return Result(0, ctx.getString(R.string.err_not_paired))
+        if (node != null && uris.size > 1) sendTogether(ctx, node, hub, uris)?.let { return it }
         var sent = 0
         for ((i, uri) in uris.withIndex()) {
             progress(i)
@@ -108,6 +110,23 @@ object Outgoing {
             sent++
         }
         return Result(sent, null)
+    }
+
+    /** Sends files as one clip, so that all of them can be pasted at once. Null if they are too much for that. */
+    private fun sendTogether(ctx: Context, node: PeerNode, hub: Hub?, uris: List<Uri>): Result? {
+        val latest = Prefs(ctx).latest
+        var sha = ""
+        val error = try {
+            val files = uris.map { uri -> FileBundle.Source(nameAndSize(ctx, uri).first) { ctx.contentResolver.openInputStream(uri) ?: throw IOException("no such file") } }
+            val sent = node.sendFiles(files) { sha = it; latest.sending(it) } ?: return null
+            // The hub gets the same file: devices that use both can tell that it is one clip.
+            if (hub != null) sent.file.inputStream().use { hub.sendFile(it, sent.name, "application/zip", sent.file.length()) }
+            if (hub != null || sent.reached) null else ctx.getString(R.string.err_no_peers)
+        } catch (e: Exception) {
+            errorText(ctx, e)
+        }
+        if (error != null) latest.notSent(sha)
+        return Result(if (error == null) uris.size else 0, error)
     }
 
     /** Sends the part of a copy or a share that says the most. */

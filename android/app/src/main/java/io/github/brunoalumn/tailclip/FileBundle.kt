@@ -1,5 +1,6 @@
 package io.github.brunoalumn.tailclip
 
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FilterInputStream
 import java.io.IOException
@@ -11,8 +12,8 @@ import java.nio.charset.CharacterCodingException
 import java.util.zip.CRC32
 
 /**
- * Several files, or a folder, that a computer sent as one clip: a ZIP file packed as
- * docs/design/protocol.md says under "Several files and folders". Phones only unpack them.
+ * Several files, or a folder, sent as one clip: a ZIP file packed as docs/design/protocol.md
+ * says under "Several files and folders". Phones send files this way, but no folders.
  */
 class FileBundle private constructor(private val zip: File, val files: List<Entry>) {
     /** A file, by its path from the top of the bundle. */
@@ -53,8 +54,74 @@ class FileBundle private constructor(private val zip: File, val files: List<Entr
         }
     }
 
+    /** A file to pack: its name, and its bytes once they are needed. */
+    class Source(val name: String, val open: () -> InputStream)
+
     companion object {
         private const val MAX_ENTRIES = 2_000
+        /** The most a bundle holds, in bytes of its files together, as for a single file. */
+        private const val MAX_BYTES = 150_000_000L
+
+        /**
+         * Packs files into `to`, in this order, to the same bytes as on a computer. Returns the
+         * bundle's name, like "a.jpg and 2 more.zip", or null if they are too much for one.
+         */
+        fun pack(files: List<Source>, to: File): String? {
+            if (files.size !in 1..MAX_ENTRIES) return null
+            val taken = mutableSetOf<String>()
+            val list = ByteArrayOutputStream()
+            var first = ""
+            var at = 0L
+            var bytes = 0L
+            RandomAccessFile(to, "rw").use { out ->
+                out.setLength(0)
+                for (f in files) {
+                    val clean = PeerNode.safeFileName(f.name)
+                    val name = generateSequence(1) { it + 1 }.map { numbered(clean, it) }.first { taken.add(it.lowercase()) }
+                    first = first.ifEmpty { name }
+                    val path = name.toByteArray()
+                    // The checksum and size are only known once the file has been read.
+                    out.seek(at + 30 + path.size)
+                    val sum = CRC32()
+                    var size = 0L
+                    f.open().use { from ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = from.read(buf)
+                            if (n < 0) break
+                            size += n
+                            if (bytes + size > MAX_BYTES) return null
+                            sum.update(buf, 0, n)
+                            out.write(buf, 0, n)
+                        }
+                    }
+                    bytes += size
+                    // Version 2.0, names in UTF-8, not compressed, and a date that is always the same.
+                    fun head(b: ByteBuffer) = b.putShort(20).putShort(0x0800).putShort(0).putShort(0).putShort(0x0021)
+                        .putInt(sum.value.toInt()).putInt(size.toInt()).putInt(size.toInt()).putShort(path.size.toShort()).putShort(0)
+                    out.seek(at)
+                    out.write(head(little(30).putInt(0x04034B50)).array())
+                    out.write(path)
+                    // Made on a Unix system, as a file that everyone may read.
+                    list.write(head(little(46).putInt(0x02014B50).putShort(0x0314)).putShort(0).putShort(0).putShort(0).putInt(0x81A4 shl 16).putInt(at.toInt()).array())
+                    list.write(path)
+                    at += 30 + path.size + size
+                }
+                out.seek(at)
+                out.write(list.toByteArray())
+                val count = files.size.toShort()
+                out.write(little(22).putInt(0x06054B50).putInt(0).putShort(count).putShort(count).putInt(list.size()).putInt(at.toInt()).putShort(0).array())
+            }
+            return if (files.size == 1) "$first.zip" else "$first and ${files.size - 1} more.zip"
+        }
+
+        private fun little(size: Int) = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
+
+        /** "a.pdf", then "a (2).pdf", "a (3).pdf". */
+        private fun numbered(name: String, n: Int): String {
+            val dot = name.lastIndexOf('.').takeIf { it > 0 } ?: name.length
+            return if (n == 1) name else "${name.take(dot)} ($n)${name.drop(dot)}"
+        }
 
         /** Null if it isn't packed as described: it came from another device. */
         fun of(zip: File): FileBundle? = try {

@@ -76,13 +76,14 @@ again makes a new clip of it.
 
 Several files copied at once, or a folder, travel as one clip of kind `file`: a ZIP
 file, called a bundle here. `items` says how many files and folders were copied. A
-version that doesn't know `items` ignores it and saves the ZIP. Computers send
-bundles; every device unpacks them.
+version that doesn't know `items` ignores it and saves the ZIP. Every device sends
+and unpacks bundles; phones send files, but no folders.
 
 - **Name:** `Photos.zip` for one folder, `a.pdf and 2 more.zip` for several items.
   Apps show it without `.zip`.
 - **Limits:** 150,000,000 bytes of files and 2,000 files and folders. If there is
-  more, only the first file is sent, if it fits.
+  more, a computer sends only the first file, if it fits, and a phone sends the files
+  one by one.
 - **Packing:** the same files give the same bytes on every device, so a copy can be
   told apart from the one before by its SHA-256.
   - Entries aren't compressed, have no extra fields or comments, and follow one
@@ -92,7 +93,7 @@ bundles; every device unpacks them.
     1980-01-01, mode 0644 for files and 0755 for folders.
   - macOS stores an "ü" as two characters; Macs send it as one (NFC), like the
     others. Names are otherwise sent as they are.
-  - What was copied comes in the order the system gives, and what is in a folder in
+  - What was copied or shared comes in the order the system gives, and what is in a folder in
     the order of the names' UTF-8 bytes. A folder is an entry of its own, in front
     of what is in it.
   - A second item with the same name, whatever its case, becomes `a (2).txt`.

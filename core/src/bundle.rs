@@ -414,6 +414,15 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_packs_the_same_bytes() {
+        let (from, to) = (Dir::new(), Dir::new());
+        let files = [from.put("1/ä.txt", b"first"), from.put("2/Ä.txt", b"second"), from.put("leer", b"")];
+        let p = pack(&files, &to.0).unwrap().unwrap();
+        // Android's test has the same files and the same SHA-256.
+        assert_eq!((p.name.as_str(), p.sha256.as_str()), ("ä.txt and 2 more.zip", "91396efce6ab838cf24081ac3b987e19f2d9974e1eed0f5fc0f6f4004eede494"));
+    }
+
+    #[test]
     fn files_and_folders_arrive_as_they_were() {
         let (from, blobs, to) = (Dir::new(), Dir::new(), Dir::new());
         let zip = pack(&sample(&from), &blobs.0).unwrap().unwrap().path;

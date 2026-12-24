@@ -64,6 +64,12 @@ class PeerCheckTest {
             assertEquals(listOf("from rust.png", "Ordner/in/ünten.bin"), bundle.files.map { it.path })
             assertArrayEquals(data.copyOf(300_000), bundle.open(bundle.files[1]).use { it.readBytes() })
 
+            // And from the phone, which the daemon unpacks into its folder.
+            val sent = phone.node.sendFiles(listOf("eins.bin", "zwei.bin").map { n -> FileBundle.Source(n) { (n.toByteArray() + data).inputStream() } })!!
+            assertTrue(sent.reached)
+            val there = File(System.getenv("TAILCLIP_P2P_DIR"), "files")
+            until("the daemon has both files") { listOf("eins.bin", "zwei.bin").all { n -> File(there, n).let { it.isFile && it.readBytes().contentEquals(n.toByteArray() + data) } } }
+
             // What the phone missed while asleep comes to it, without the phone asking.
             phone.sleep()
             ask("/local/send", JSONObject().put("text", "while the phone slept"))
