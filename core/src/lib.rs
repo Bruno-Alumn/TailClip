@@ -112,6 +112,21 @@ impl Clip {
         }
     }
 
+    /// Text to send, see `Node::new_clip_since`.
+    pub fn text(text: String) -> Self {
+        Self { kind: "text".into(), size: text.len() as u64, sha256: sha256_hex(text.as_bytes()), text: Some(text), ..Self::blank() }
+    }
+
+    /// An image or file to send.
+    pub fn file(kind: &str, name: String, mime: String, sha256: String, size: u64) -> Self {
+        Self { kind: kind.into(), name: Some(name), mime: Some(mime), size, sha256, ..Self::blank() }
+    }
+
+    /// Several files or a folder to send, packed by `bundle::pack`.
+    pub fn bundle(b: &bundle::Packed) -> Self {
+        Self { items: Some(b.items), ..Self::file("file", b.name.clone(), "application/zip".into(), b.sha256.clone(), b.size) }
+    }
+
     /// An image or file's name to show. A bundle is called what was copied, not the ZIP file it
     /// travels as.
     pub fn title(&self) -> &str {
@@ -865,15 +880,36 @@ impl Node {
         }
     }
 
+    /// The stamp of something that is copied right now, for `new_clip_since`: reading and
+    /// packing it can take a while.
+    pub fn stamp_now(&self) -> u64 {
+        let mut st = self.state.lock().unwrap();
+        st.clock = tick(st.clock);
+        st.clock
+    }
+
+    /// Makes `clip` the newest one, as copied here at `stamp`. None if another device's clip has
+    /// come after that: then it is only listed among the recent ones. `file` is where its image
+    /// or file is.
+    pub fn new_clip_since(&self, stamp: u64, clip: Clip, file: Option<&Path>) -> Option<Clip> {
+        if let Some(file) = file {
+            self.keep_blob(&clip.sha256, file);
+        }
+        let clip = Clip { stamp, origin: self.me().id, ..clip };
+        let mut st = self.state.lock().unwrap();
+        match st.newest.clone().filter(|n| !clip.is_newer_than(Some(n))) {
+            None => Some(self.add_copied(st, clip)),
+            Some(newer) => {
+                st.put(self.signed(clip));
+                st.put(newer);
+                None
+            }
+        }
+    }
+
     /// Creates a clip from text copied on this device.
     pub fn new_text_clip(&self, text: String) -> Clip {
-        self.copied_here(Clip {
-            kind: "text".into(),
-            size: text.len() as u64,
-            sha256: sha256_hex(text.as_bytes()),
-            text: Some(text),
-            ..Clip::blank()
-        })
+        self.copied_here(Clip::text(text))
     }
 
     /// Creates a clip for an image or file copied on this device and keeps the file servable.
@@ -885,21 +921,7 @@ impl Node {
     /// The same for a file whose SHA-256 and size are known already.
     pub fn new_hashed_file_clip(&self, kind: &str, path: &Path, name: String, mime: String, sha: String, size: u64) -> Clip {
         self.keep_blob(&sha, path);
-        self.copied_here(Clip { kind: kind.into(), name: Some(name), mime: Some(mime), size, sha256: sha, ..Clip::blank() })
-    }
-
-    /// Creates a clip for several files or a folder, packed by `bundle::pack`.
-    pub fn new_bundle_clip(&self, b: bundle::Packed) -> Clip {
-        self.keep_blob(&b.sha256, &b.path);
-        self.copied_here(Clip {
-            kind: "file".into(),
-            name: Some(b.name),
-            mime: Some("application/zip".into()),
-            size: b.size,
-            sha256: b.sha256,
-            items: Some(b.items),
-            ..Clip::blank()
-        })
+        self.copied_here(Clip::file(kind, name, mime, sha, size))
     }
 
     /// Makes the newest clip out of a recent one, as if it had been copied here again now.
@@ -909,15 +931,21 @@ impl Node {
     }
 
     /// Makes `clip` one copied on this device now, and the newest.
-    fn copied_here(&self, mut clip: Clip) -> Clip {
+    fn copied_here(&self, clip: Clip) -> Clip {
+        let st = self.state.lock().unwrap();
+        let stamp = tick(st.clock);
+        self.add_copied(st, Clip { stamp, ..clip })
+    }
+
+    /// A clip as one of this device.
+    fn signed(&self, clip: Clip) -> Clip {
         let me = self.me();
-        let mut st = self.state.lock().unwrap();
-        st.clock = tick(st.clock);
-        clip.id = uuid::Uuid::new_v4().simple().to_string();
-        clip.origin = me.id;
-        clip.origin_name = me.name;
-        clip.stamp = st.clock;
-        clip.created_at = chrono::Utc::now().to_rfc3339();
+        Clip { id: uuid::Uuid::new_v4().simple().to_string(), origin: me.id, origin_name: me.name, created_at: chrono::Utc::now().to_rfc3339(), ..clip }
+    }
+
+    fn add_copied(&self, mut st: std::sync::MutexGuard<State>, clip: Clip) -> Clip {
+        let clip = self.signed(clip);
+        st.clock = st.clock.max(clip.stamp);
         st.put(clip.clone());
         drop(st);
         self.save();
@@ -1472,10 +1500,14 @@ pub mod server {
         if !remote.ip().is_loopback() {
             return StatusCode::UNAUTHORIZED.into_response();
         }
+        let copied = node.stamp_now();
         let clip = match (r.text, r.path) {
             (Some(text), _) => node.new_text_clip(text),
             _ if !r.paths.is_empty() => match bundle::pack(&r.paths, &config_dir().join("blobs")) {
-                Ok(Some(b)) => node.new_bundle_clip(b),
+                Ok(Some(b)) => match node.new_clip_since(copied, Clip::bundle(&b), Some(&b.path)) {
+                    Some(c) => c,
+                    None => return (StatusCode::CONFLICT, "another device copied something meanwhile").into_response(),
+                },
                 Ok(None) => return (StatusCode::BAD_REQUEST, "nothing to send, or too much").into_response(),
                 Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
             },
@@ -1793,6 +1825,22 @@ mod tests {
         node.clear_recent();
         assert_eq!(lines(), ["copy 7"]);
         assert_eq!(node.recent_clip(&sha256_hex(b"copy 11")), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_took_long_to_pack_is_as_old_as_its_copy() {
+        let (node, dir) = alone();
+        let copied = node.stamp_now();
+        assert!(node.accept(clip(node.stamp_now(), "phone"), "received"), "copied there meanwhile");
+        assert_eq!(node.new_clip_since(copied, Clip::text("old".into()), None), None);
+        assert_eq!(node.newest().unwrap().origin, "phone");
+        assert_eq!(node.recent()[1].line, "old", "not lost");
+        // Another device's clock may be far ahead of this one's.
+        assert!(node.accept(clip(tick(0) + 3_600_000, "phone"), "received"));
+        let copied = node.stamp_now();
+        let c = node.new_clip_since(copied, Clip::text("new".into()), None).unwrap();
+        assert_eq!((c.stamp, node.newest()), (copied, Some(c)));
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -58,12 +58,7 @@ object P2P {
         val n = node ?: try {
             PeerNode(
                 Store(ctx, prefs),
-                onClip = { c ->
-                    kotlin.concurrent.thread(name = "tailclip-incoming") {
-                        // Of two clips at once, only the newer one belongs on the clipboard.
-                        if (node?.newest?.optString("id") == c.optString("id")) Incoming.apply(ctx, prefs, c.toClip(prefs.p2pId), source(c, RETRIES_MS))
-                    }
-                },
+                onClip = { take(ctx, prefs, it) },
                 onChange = { publish(prefs) },
                 recent = recent,
             )
@@ -72,11 +67,27 @@ object P2P {
             Log.w("TailClipP2P", "can't use the saved group key: ${e.message}")
             return null
         }
+        val new = node == null
         node = n
         n.listen()
+        if (new) {
+            Incoming.tidy(ctx)
+            // Cut off when Android ended the app, or the phone was switched off.
+            n.newest?.takeIf { it.optString("id") == prefs.awaited }?.let { take(ctx, prefs, it, again = true) }
+        }
         asked = SystemClock.elapsedRealtime()
         n.catchUp("start")
         return n
+    }
+
+    private fun take(ctx: Context, prefs: Prefs, c: JSONObject, again: Boolean = false) {
+        val id = c.optString("id")
+        kotlin.concurrent.thread(name = "tailclip-incoming") {
+            // Of two clips at once, only the newer one belongs on the clipboard.
+            if (node?.newest?.optString("id") != id) return@thread
+            if (c.optString("kind") != "text") prefs.awaited = id
+            if (Incoming.apply(ctx, prefs, c.toClip(prefs.p2pId), source(c, RETRIES_MS), again) && prefs.awaited == id) prefs.awaited = ""
+        }
     }
 
     /**

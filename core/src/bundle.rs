@@ -4,12 +4,12 @@
 //! like any other file.
 
 use crate::{safe_file_name, sha256_file};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-/// The most a bundle holds, in bytes of its files together, as for a single file.
+/// The most a bundle takes up, in bytes, as for a single file.
 pub const MAX_BYTES: u64 = 150_000_000;
 /// The most files and folders in it.
 pub const MAX_ENTRIES: usize = 2_000;
@@ -24,6 +24,8 @@ pub struct Packed {
     pub name: String,
     /// How many files and folders were copied, not counting what is in the folders.
     pub items: u32,
+    /// How many files and folders were left out because they can't be read.
+    pub unreadable: usize,
 }
 
 /// One file or folder of a bundle.
@@ -38,13 +40,13 @@ struct Entry {
 /// Packs files and folders into `dir`, under the SHA-256 of the result. None if there is
 /// nothing to pack or too much of it.
 pub fn pack(paths: &[PathBuf], dir: &Path) -> io::Result<Option<Packed>> {
-    let Some((names, entries)) = collect(paths) else { return Ok(None) };
+    let Some(Collected { names, entries, unreadable, .. }) = collect(paths) else { return Ok(None) };
     fs::create_dir_all(dir)?;
     let part = dir.join(format!("{}.part", uuid::Uuid::new_v4().simple()));
     let made = write_zip(&part, &entries).and_then(|()| sha256_file(&part)).and_then(|(sha256, size)| {
         let path = dir.join(&sha256);
         fs::rename(&part, &path)?;
-        Ok(Packed { path, sha256, size, name: format!("{}.zip", title(&names)), items: names.len() as u32 })
+        Ok(Packed { path, sha256, size, name: format!("{}.zip", title(&names)), items: names.len() as u32, unreadable })
     });
     if made.is_err() {
         let _ = fs::remove_file(&part);
@@ -65,50 +67,104 @@ type Source = (Entry, PathBuf);
 /// One in a bundle, where its bytes start there, and their checksum.
 type Stored = (Entry, u64, u32);
 
-/// The names at the top, and everything to pack with where it is on this computer. None if
-/// there is nothing, or too much.
-fn collect(paths: &[PathBuf]) -> Option<(Vec<String>, Vec<Source>)> {
-    let (mut names, mut entries, mut bytes) = (Vec::new(), Vec::new(), 0);
+#[derive(Default)]
+struct Collected {
+    /// The names at the top.
+    names: Vec<String>,
+    /// Everything to pack, with where it is on this computer.
+    entries: Vec<Source>,
+    /// What the ZIP file takes up.
+    bytes: u64,
+    unreadable: usize,
+}
+
+/// None if there is nothing to pack, or too much.
+fn collect(paths: &[PathBuf]) -> Option<Collected> {
+    let mut all = Collected { bytes: 22, ..Default::default() };
     let mut taken = HashSet::new();
     for path in paths {
         let (Some(name), Ok(meta)) = (path.file_name(), path.metadata()) else { continue };
-        let name = name.to_string_lossy();
+        if !all.can_read(path, &meta) {
+            continue;
+        }
         // Two files of one name, from different folders.
-        let name = (1..).map(|n| numbered(&name, n, meta.is_dir())).find(|n| taken.insert(n.to_lowercase()))?;
-        if add(&mut entries, &mut bytes, name.clone(), path, &meta)? {
-            names.push(name);
+        let name = free_name(&name.to_string_lossy(), meta.is_dir(), &mut taken);
+        if all.add(name.clone(), path, &meta)? {
+            all.names.push(name);
         }
     }
-    (!names.is_empty()).then_some((names, entries))
+    (!all.names.is_empty()).then_some(all)
 }
 
-/// Adds a file or a folder with what is in it. Whether it was added; None if it gets too much.
-fn add(entries: &mut Vec<Source>, bytes: &mut u64, name: String, path: &Path, meta: &fs::Metadata) -> Option<bool> {
-    let folder = meta.is_dir();
-    if !folder && !meta.is_file() {
-        return Some(false);
+impl Collected {
+    /// One file that is locked or belongs to someone else must not keep back all the others.
+    fn can_read(&mut self, path: &Path, meta: &fs::Metadata) -> bool {
+        let ok = if meta.is_dir() { fs::read_dir(path).is_ok() } else { !meta.is_file() || File::open(path).is_ok() };
+        self.unreadable += usize::from(!ok);
+        ok
     }
-    let size = if folder { 0 } else { meta.len() };
-    *bytes += size;
-    if *bytes > MAX_BYTES || entries.len() >= MAX_ENTRIES || name.len() > 4_000 {
-        return None;
-    }
-    entries.push((Entry { name: name.clone(), folder, size }, path.to_path_buf()));
-    if folder {
-        // In a fixed order, whatever the file system's is.
-        let mut inside = BTreeMap::new();
-        for e in fs::read_dir(path).into_iter().flatten().flatten() {
-            let own = e.file_name().to_string_lossy().into_owned();
-            // Not what a link points to: it may lead back here, or anywhere.
-            if let Some(m) = e.metadata().ok().filter(|_| !CLUTTER.contains(&own.as_str())) {
-                inside.insert(own, (e.path(), m));
+
+    /// Adds a file or a folder with what is in it. Whether it was added; None if it gets too much.
+    fn add(&mut self, name: String, path: &Path, meta: &fs::Metadata) -> Option<bool> {
+        let folder = meta.is_dir();
+        if !folder && !meta.is_file() {
+            return Some(false);
+        }
+        let size = if folder { 0 } else { meta.len() };
+        // With its two headers, which carry its name.
+        self.bytes += size + 76 + 2 * (name.len() as u64 + u64::from(folder));
+        if self.bytes > MAX_BYTES || self.entries.len() >= MAX_ENTRIES || name.len() > 4_000 {
+            return None;
+        }
+        self.entries.push((Entry { name: name.clone(), folder, size }, path.to_path_buf()));
+        if folder {
+            let mut taken = HashSet::new();
+            for (own, path, meta) in inside(path) {
+                if self.can_read(&path, &meta) {
+                    // Linux can have an "a" next to an "A", or names that aren't text and look the same once they are.
+                    let own = free_name(&own, meta.is_dir(), &mut taken);
+                    self.add(format!("{name}/{own}"), &path, &meta)?;
+                }
             }
         }
-        for (own, (path, meta)) in inside {
-            add(entries, bytes, format!("{name}/{own}"), &path, &meta)?;
+        Some(true)
+    }
+}
+
+/// What is in a folder, in a fixed order, whatever the file system's is.
+fn inside(folder: &Path) -> Vec<(String, PathBuf, fs::Metadata)> {
+    let mut found: Vec<_> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        // Not what a link points to: it may lead back here, or anywhere.
+        .filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), e.path(), e.metadata().ok()?)))
+        .filter(|(name, ..)| !CLUTTER.contains(&name.as_str()))
+        .collect();
+    found.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    found
+}
+
+/// Tells whether files and folders are still what they were: what is there, how large, and when
+/// it was last changed. None if one of them is gone.
+pub fn state_of(paths: &[PathBuf]) -> Option<Vec<(PathBuf, u64, std::time::SystemTime)>> {
+    let mut found = Vec::new();
+    let mut waiting: Vec<_> = paths.iter().map(|p| Some((p.clone(), fs::symlink_metadata(p).ok()?))).collect::<Option<_>>()?;
+    while let Some((path, meta)) = waiting.pop() {
+        if meta.is_dir() {
+            // Not when the folder itself was changed: looking into it can be enough for that.
+            waiting.extend(inside(&path).into_iter().map(|(_, p, m)| (p, m)));
+            found.push((path, 0, std::time::UNIX_EPOCH));
+        } else {
+            found.push((path, meta.len(), meta.modified().ok()?));
         }
     }
-    Some(true)
+    Some(found)
+}
+
+/// The name, or the next of "a (2).pdf", "a (3).pdf" that isn't taken, whatever its case.
+fn free_name(name: &str, folder: bool, taken: &mut HashSet<String>) -> String {
+    (1..).map(|n| numbered(name, n, folder)).find(|n| taken.insert(n.to_lowercase())).unwrap_or_default()
 }
 
 /// "a.pdf", then "a (2).pdf", "a (3).pdf".
@@ -275,7 +331,7 @@ fn place(zip: &mut (impl Read + Seek), tops: &[Vec<Stored>], dir: &Path, aside: 
         found.push(to);
     }
     for (i, (from, to)) in moves.iter().enumerate() {
-        if fs::rename(from, to).is_err() {
+        if move_new(from, to).is_err() {
             for (from, to) in &moves[..i] {
                 let _ = fs::rename(to, from);
             }
@@ -283,6 +339,43 @@ fn place(zip: &mut (impl Read + Seek), tops: &[Vec<Stored>], dir: &Path, aside: 
         }
     }
     Some(found)
+}
+
+/// Moves a file or folder to where nothing is. A rename would replace a file that has come to
+/// be there since it was looked for.
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    if from.is_file() {
+        match fs::hard_link(from, to) {
+            Ok(()) => return fs::remove_file(from),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+            // Not every file system has links, and FAT, on a memory card, doesn't.
+            Err(_) => {}
+        }
+    }
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(from, to)
+}
+
+/// Whether a ZIP file was packed by TailClip, for one that comes without `Clip::items`: from a
+/// hub. Its first header is always the same, down to the date.
+pub fn is_ours(zip: &Path) -> bool {
+    let mut head = [0u8; 14];
+    File::open(zip).and_then(|mut f| f.read_exact(&mut head)).is_ok() && &head == b"PK\x03\x04\x14\0\0\x08\0\0\0\0\x21\0"
+}
+
+/// Removes what unpacking left in `dir` when the computer or the app ended in the middle of it.
+pub fn tidy(dir: &Path) {
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let ours = name.to_str().and_then(|n| n.strip_prefix('.')?.strip_suffix(".part")).is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+        // Another copy of the app may be at it right now.
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 3600));
+        if ours && old {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 fn copy_out(zip: &mut (impl Read + Seek), at: u64, size: u64, crc: u32, to: &Path) -> Option<()> {
@@ -305,12 +398,12 @@ fn holds(path: &Path, top: &[Stored]) -> bool {
     if meta.is_dir() != top[0].0.folder || (!meta.is_dir() && (!meta.is_file() || meta.len() != top[0].0.size)) {
         return false;
     }
-    let (mut there, mut bytes) = (Vec::new(), 0);
-    if add(&mut there, &mut bytes, top[0].0.name.clone(), path, &meta) != Some(true) || there.len() != top.len() {
+    let mut there = Collected::default();
+    if there.add(top[0].0.name.clone(), path, &meta) != Some(true) || there.entries.len() != top.len() {
         return false;
     }
-    let want: BTreeMap<&str, _> = top.iter().map(|(e, _, crc)| (e.name.as_str(), (e, crc))).collect();
-    there.iter().all(|(e, path)| want.get(e.name.as_str()).is_some_and(|(w, crc)| *w == e && (e.folder || crc_of(path).is_ok_and(|c| c == **crc))))
+    let want: HashMap<&str, _> = top.iter().map(|(e, _, crc)| (e.name.as_str(), (e, crc))).collect();
+    there.entries.iter().all(|(e, path)| want.get(e.name.as_str()).is_some_and(|(w, crc)| *w == e && (e.folder || crc_of(path).is_ok_and(|c| c == **crc))))
 }
 
 fn crc_of(path: &Path) -> io::Result<u32> {
@@ -456,13 +549,109 @@ mod tests {
         assert_eq!(numbered(".env", 2, false), ".env (2)");
 
         assert!(pack(&[from.0.join("gone")], &to.0).unwrap().is_none());
-        File::create(from.0.join("v1.2/big")).unwrap().set_len(MAX_BYTES).unwrap();
+        // What is around the files counts too: whoever gets it goes by the size of the ZIP.
+        let around = p.size - 1 + 76 + 2 * "v1.2/big".len() as u64;
+        let big = File::create(from.0.join("v1.2/big")).unwrap();
+        big.set_len(MAX_BYTES - around).unwrap();
         assert!(pack(&[from.0.join("v1.2")], &to.0).unwrap().is_none());
+        big.set_len(MAX_BYTES - around - 1).unwrap();
+        assert_eq!(pack(&[from.0.join("v1.2")], &to.0).unwrap().unwrap().size, MAX_BYTES);
         fs::remove_file(from.0.join("v1.2/big")).unwrap();
         for i in 0..MAX_ENTRIES {
             from.put(&format!("v1.2/{i}"), b"");
         }
         assert!(pack(&[from.0.join("v1.2")], &to.0).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_cannot_be_read_is_left_out_and_counted() {
+        use std::os::unix::fs::PermissionsExt;
+        let (from, to, out) = (Dir::new(), Dir::new(), Dir::new());
+        let files = [from.put("a", b"x"), from.put("b", b"y"), from.put("d/c", b"z")];
+        from.put("d/locked/e", b"e");
+        for p in [&files[0], &files[2], &from.0.join("d/locked")] {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o0)).unwrap();
+        }
+        if File::open(&files[0]).is_ok() {
+            return; // Root reads everything.
+        }
+        let p = pack(&[files[0].clone(), files[1].clone(), from.0.join("d")], &to.0).unwrap().unwrap();
+        assert_eq!((p.name.as_str(), p.items, p.unreadable), ("b and 1 more.zip", 2, 3));
+        assert_eq!(unpack(&p.path, &out.0, true).unwrap().len(), 2);
+        assert!(pack(&files[..1], &to.0).unwrap().is_none());
+        fs::set_permissions(from.0.join("d/locked"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_only_linux_tells_apart_all_arrive() {
+        use std::os::unix::ffi::OsStrExt;
+        let (from, to, out) = (Dir::new(), Dir::new(), Dir::new());
+        from.put("d/A.txt", b"1");
+        from.put("d/a.txt", b"2");
+        for name in [&b"x\xff"[..], b"x\xfe"] {
+            fs::write(from.0.join("d").join(std::ffi::OsStr::from_bytes(name)), name).unwrap();
+        }
+        let p = pack(&[from.0.join("d")], &to.0).unwrap().unwrap();
+        unpack(&p.path, &out.0, true).unwrap();
+        assert_eq!(Dir(out.0.join("d")).names(), ["A.txt", "a (2).txt", "x\u{fffd}", "x\u{fffd} (2)"]);
+    }
+
+    #[test]
+    fn a_file_that_turned_up_meanwhile_is_not_replaced() {
+        let d = Dir::new();
+        let (from, to) = (d.put("from", b"new"), d.put("to", b"old"));
+        assert!(move_new(&from, &to).is_err());
+        assert_eq!((fs::read(&from).unwrap(), fs::read(&to).unwrap()), (b"new".to_vec(), b"old".to_vec()));
+        fs::remove_file(&to).unwrap();
+        move_new(&from, &to).unwrap();
+        assert_eq!((d.names(), fs::read(&to).unwrap()), (vec!["to".to_string()], b"new".to_vec()));
+    }
+
+    #[test]
+    fn a_change_shows() {
+        let d = Dir::new();
+        d.put("d/a", b"1");
+        let paths = [d.0.join("d")];
+        let was = state_of(&paths).unwrap();
+        d.put("d/.DS_Store", b"looked at");
+        assert_eq!(state_of(&paths).unwrap(), was);
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        File::options().write(true).open(d.0.join("d/a")).unwrap().set_modified(later).unwrap();
+        assert_ne!(state_of(&paths).unwrap(), was);
+        let was = state_of(&paths).unwrap();
+        d.put("d/b", b"");
+        assert_ne!(state_of(&paths).unwrap(), was);
+        assert_eq!(state_of(&[d.0.join("gone")]), None);
+    }
+
+    #[test]
+    fn a_bundle_is_known_by_its_first_bytes() {
+        let d = Dir::new();
+        assert!(is_ours(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/design/bundle.zip"))));
+        assert!(!is_ours(&d.put("other.zip", b"PK\x03\x04\x14\0\0\0\x08\0\0\0\x21\0 and so on")));
+        assert!(!is_ours(&d.put("empty", b"")));
+    }
+
+    #[test]
+    fn only_old_leftovers_are_removed() {
+        let d = Dir::new();
+        // As the computers' apps and the Mac's write it.
+        let left = [format!(".{}.part", uuid::Uuid::new_v4().simple()), format!(".{}.part", uuid::Uuid::new_v4().to_string().to_uppercase())];
+        for name in left.iter().map(String::as_str).chain([".mine.part", "a"]) {
+            d.put(&format!("{name}/x"), b"");
+        }
+        tidy(&d.0);
+        assert_eq!(d.names().len(), 4, "they may be in use");
+        #[cfg(unix)]
+        {
+            for name in d.names() {
+                File::open(d.0.join(name)).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200)).unwrap();
+            }
+            tidy(&d.0);
+            assert_eq!(d.names(), [".mine.part", "a"]);
+        }
     }
 
     #[cfg(unix)]

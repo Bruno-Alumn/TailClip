@@ -110,6 +110,12 @@
     <string name="err_unauthorized">The hub signed this phone out. Open TailClip to pair again.</string>
     <string name="err_too_large">That file is larger than the hub accepts</string>
     <string name="err_no_peers">None of your devices answered. They’ll get this once they’re back. Is Tailscale on?</string>
+    <string name="err_unreadable">That file couldn’t be read. If it’s only in the cloud, download it first.</string>
+    <!-- How many were sent, how many weren't. -->
+    <plurals name="err_partly">
+        <item quantity="one">Sent %1$d. %2$d file couldn’t be read.</item>
+        <item quantity="other">Sent %1$d. %2$d files couldn’t be read.</item>
+    </plurals>
     <string name="err_file_gone">None of the devices online has that file any more</string>
     <string name="err_too_large_peers">Files over 150 MB can’t be sent</string>
     <string name="err_text_too_long">That text is too long to send. Share it as a file instead.</string>

@@ -102,7 +102,8 @@ enum Storage {
     /// A file name from another device, made safe to save under: its last path component,
     /// short enough for the disk.
     static func safeFileName(_ name: String) -> String {
-        var s = String(name.split(separator: "/", omittingEmptySubsequences: false).last ?? "")
+        // As Unicode scalars: Swift takes a "/" with an accent on it for another character.
+        var s = name.unicodeScalars.split(separator: "/", omittingEmptySubsequences: false).last.map { String($0) } ?? ""
         s = String(String.UnicodeScalarView(s.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? "_" : $0 }))
         if s.utf8.count > 200 {
             let ext = (s as NSString).pathExtension

@@ -15,7 +15,8 @@ import android.service.quicksettings.TileService
 import android.app.PendingIntent
 import android.webkit.MimeTypeMap
 import android.widget.Toast
-import java.io.IOException
+import java.io.FilterInputStream
+import java.io.InputStream
 import kotlin.concurrent.thread
 
 /** What to send of a copy or a share that carries more than one thing. */
@@ -60,7 +61,7 @@ object Outgoing {
         return P2P.start(ctx)
     }
 
-    fun sendText(ctx: Context, text: String): Result {
+    fun sendText(ctx: Context, text: String): Result = Busy.during {
         val latest = Prefs(ctx).latest
         val hub = Prefs(ctx).hub()
         val node = node(ctx)
@@ -80,13 +81,14 @@ object Outgoing {
         return Result(if (error == null) 1 else 0, error)
     }
 
-    fun sendUris(ctx: Context, uris: List<Uri>, progress: (Int) -> Unit = {}): Result {
+    fun sendUris(ctx: Context, uris: List<Uri>, progress: (Int) -> Unit = {}): Result = Busy.during {
         val latest = Prefs(ctx).latest
         val hub = Prefs(ctx).hub()
         val node = node(ctx)
         if (hub == null && node == null) return Result(0, ctx.getString(R.string.err_not_paired))
         if (node != null && uris.size > 1) sendTogether(ctx, node, hub, uris)?.let { return it }
         var sent = 0
+        var unreadable = 0
         for ((i, uri) in uris.withIndex()) {
             progress(i)
             // Not known until the whole file has been read.
@@ -97,36 +99,57 @@ object Outgoing {
                 val mime = ctx.contentResolver.getType(uri)
                     ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
                     ?: "application/octet-stream"
-                val reached = node != null && ctx.contentResolver.openInputStream(uri)!!.use { node.sendFile(it, name, mime, sending) }.second
+                val reached = node != null && open(ctx, uri).use { node.sendFile(it, name, mime, sending) }.second
                 if (hub != null) {
-                    val clip = ctx.contentResolver.openInputStream(uri)!!.use { hub.sendFile(it, name, mime, size) }
+                    val clip = open(ctx, uri).use { hub.sendFile(it, name, mime, size) }
                     if (node == null) sending(clip.sha256)
                     null
                 } else if (reached) null else ctx.getString(R.string.err_no_peers)
+            } catch (_: FileBundle.Unreadable) {
+                // It must not keep back the others.
+                unreadable++
+                continue
             } catch (e: Exception) {
                 errorText(ctx, e)
             }
             if (error != null) { latest.notSent(sha); return Result(sent, error) }
             sent++
         }
-        return Result(sent, null)
+        return Result(sent, leftOut(ctx, sent, unreadable))
+    }
+
+    /** The bytes of something another app shared. That app decides what goes wrong, and how. */
+    private fun open(ctx: Context, uri: Uri): InputStream {
+        val from = FileBundle.reading { ctx.contentResolver.openInputStream(uri) } ?: throw FileBundle.Unreadable()
+        return object : FilterInputStream(from) {
+            override fun read(b: ByteArray, off: Int, len: Int) = FileBundle.reading { super.read(b, off, len) } ?: throw FileBundle.Unreadable()
+        }
+    }
+
+    /** What to say about files that couldn't be read; null if there are none. */
+    private fun leftOut(ctx: Context, sent: Int, unreadable: Int): String? = when {
+        unreadable == 0 -> null
+        sent == 0 -> ctx.getString(R.string.err_unreadable)
+        else -> ctx.resources.getQuantityString(R.plurals.err_partly, unreadable, sent, unreadable)
     }
 
     /** Sends files as one clip, so that all of them can be pasted at once. Null if they are too much for that. */
     private fun sendTogether(ctx: Context, node: PeerNode, hub: Hub?, uris: List<Uri>): Result? {
         val latest = Prefs(ctx).latest
         var sha = ""
+        var packed = FileBundle.Packed("", 0, 0)
         val error = try {
-            val files = uris.map { uri -> FileBundle.Source(nameAndSize(ctx, uri).first) { ctx.contentResolver.openInputStream(uri) ?: throw IOException("no such file") } }
+            val files = uris.map { uri -> FileBundle.Source(nameAndSize(ctx, uri).first) { open(ctx, uri) } }
             val sent = node.sendFiles(files) { sha = it; latest.sending(it) } ?: return null
+            packed = sent.packed
             // The hub gets the same file: devices that use both can tell that it is one clip.
-            if (hub != null) sent.file.inputStream().use { hub.sendFile(it, sent.name, "application/zip", sent.file.length()) }
+            if (hub != null) sent.file.inputStream().use { hub.sendFile(it, packed.name, "application/zip", sent.file.length()) }
             if (hub != null || sent.reached) null else ctx.getString(R.string.err_no_peers)
         } catch (e: Exception) {
             errorText(ctx, e)
         }
-        if (error != null) latest.notSent(sha)
-        return Result(if (error == null) uris.size else 0, error)
+        if (error != null) { latest.notSent(sha); return Result(0, error) }
+        return Result(packed.items, leftOut(ctx, packed.items, packed.unreadable))
     }
 
     /** Sends the part of a copy or a share that says the most. */
@@ -142,10 +165,13 @@ object Outgoing {
     fun nameAndSize(ctx: Context, uri: Uri): Pair<String, Long> {
         var name = uri.lastPathSegment?.substringAfterLast('/') ?: "file"
         var size = -1L
-        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
-            if (c.moveToFirst()) {
-                c.getString(0)?.let { name = it }
-                if (!c.isNull(1)) size = c.getLong(1)
+        // A file that is gone, or not ours to read, says so when it is opened.
+        FileBundle.reading {
+            ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    c.getString(0)?.let { name = it }
+                    if (!c.isNull(1)) size = c.getLong(1)
+                }
             }
         }
         return name to size
@@ -154,6 +180,7 @@ object Outgoing {
     fun errorText(ctx: Context, e: Exception): String = when {
         e is HubError && e.status == 401 -> ctx.getString(R.string.err_unauthorized)
         e is HubError && e.status == 413 -> ctx.getString(R.string.err_too_large)
+        e is FileBundle.Unreadable -> ctx.getString(R.string.err_unreadable)
         e is PeerNode.TooLarge -> ctx.getString(R.string.err_too_large_peers)
         else -> ctx.getString(R.string.err_offline)
     }

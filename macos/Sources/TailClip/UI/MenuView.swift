@@ -112,7 +112,7 @@ struct MenuView: View {
                 HStack {
                     Text("Latest").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                     Spacer()
-                    Text("\(c.originName) · \(relativeTime(c.created))").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    Text("\(c.originName) · \(relativeTime(c.created))\(model.leftOut(of: c))").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 if c.isText {
                     // Laying out megabytes of text to show six lines would freeze the app.

@@ -61,9 +61,12 @@ fn usr_is_read_only(mounts: &str) -> bool {
 }
 
 /// Downloads, checks and installs `found`. When it returns Ok, this process should end: the
-/// new version is about to start.
-pub fn install(found: &Found) -> Result<(), Failed> {
-    run_installer(&download(found, &download_dir())?)
+/// new version is about to start. `ready` is called before the installer runs, and can wait for
+/// a good moment.
+pub fn install(found: &Found, ready: impl Fn()) -> Result<(), Failed> {
+    let file = download(found, &download_dir())?;
+    ready();
+    run_installer(&file)
 }
 
 /// Fetches the installer into `dir`, which is emptied first, and compares it with the release's

@@ -57,45 +57,62 @@ class FileBundle private constructor(private val zip: File, val files: List<Entr
     /** A file to pack: its name, and its bytes once they are needed. */
     class Source(val name: String, val open: () -> InputStream)
 
+    /** What `pack` made: its name, like "a.jpg and 2 more.zip", how many files are in it, and how many couldn't be read. */
+    data class Packed(val name: String, val items: Int, val unreadable: Int)
+
+    /** Not one of the files could be read. */
+    class Unreadable : IOException("can't read what was shared")
+
     companion object {
         private const val MAX_ENTRIES = 2_000
-        /** The most a bundle holds, in bytes of its files together, as for a single file. */
+        /** The most a bundle takes up, in bytes, as for a single file. */
         private const val MAX_BYTES = 150_000_000L
 
         /**
-         * Packs files into `to`, in this order, to the same bytes as on a computer. Returns the
-         * bundle's name, like "a.jpg and 2 more.zip", or null if they are too much for one.
+         * Packs files into `to`, in this order, to the same bytes as on a computer. Null if they
+         * are too much for one bundle. A file that can't be read is left out: a photo that is only
+         * in the cloud, for one. Throws [Unreadable] if that is all of them.
          */
-        fun pack(files: List<Source>, to: File): String? {
+        fun pack(files: List<Source>, to: File): Packed? {
             if (files.size !in 1..MAX_ENTRIES) return null
             val taken = mutableSetOf<String>()
             val list = ByteArrayOutputStream()
             var first = ""
             var at = 0L
-            var bytes = 0L
+            var bytes = 22L
+            var count = 0
             RandomAccessFile(to, "rw").use { out ->
                 out.setLength(0)
                 for (f in files) {
                     val clean = PeerNode.safeFileName(f.name)
-                    val name = generateSequence(1) { it + 1 }.map { numbered(clean, it) }.first { taken.add(it.lowercase()) }
-                    first = first.ifEmpty { name }
+                    val name = generateSequence(1) { it + 1 }.map { numbered(clean, it) }.first { it.lowercase() !in taken }
                     val path = name.toByteArray()
+                    // With its two headers, which carry its name.
+                    val around = 76L + 2 * path.size
                     // The checksum and size are only known once the file has been read.
                     out.seek(at + 30 + path.size)
                     val sum = CRC32()
                     var size = 0L
-                    f.open().use { from ->
+                    val from = reading(f.open) ?: continue
+                    val whole = from.use {
                         val buf = ByteArray(64 * 1024)
                         while (true) {
-                            val n = from.read(buf)
+                            val n = reading { from.read(buf) } ?: return@use false
                             if (n < 0) break
                             size += n
-                            if (bytes + size > MAX_BYTES) return null
+                            if (bytes + around + size > MAX_BYTES) return null
                             sum.update(buf, 0, n)
                             out.write(buf, 0, n)
                         }
+                        true
                     }
-                    bytes += size
+                    // The next file takes its place.
+                    if (!whole) continue
+                    if (bytes + around > MAX_BYTES) return null
+                    bytes += around + size
+                    count++
+                    taken += name.lowercase()
+                    first = first.ifEmpty { name }
                     // Version 2.0, names in UTF-8, not compressed, and a date that is always the same.
                     fun head(b: ByteBuffer) = b.putShort(20).putShort(0x0800).putShort(0).putShort(0).putShort(0x0021)
                         .putInt(sum.value.toInt()).putInt(size.toInt()).putInt(size.toInt()).putShort(path.size.toShort()).putShort(0)
@@ -109,10 +126,29 @@ class FileBundle private constructor(private val zip: File, val files: List<Entr
                 }
                 out.seek(at)
                 out.write(list.toByteArray())
-                val count = files.size.toShort()
-                out.write(little(22).putInt(0x06054B50).putInt(0).putShort(count).putShort(count).putInt(list.size()).putInt(at.toInt()).putShort(0).array())
+                out.write(little(22).putInt(0x06054B50).putInt(0).putShort(count.toShort()).putShort(count.toShort()).putInt(list.size()).putInt(at.toInt()).putShort(0).array())
+                out.setLength(out.filePointer)
             }
-            return if (files.size == 1) "$first.zip" else "$first and ${files.size - 1} more.zip"
+            if (count == 0) throw Unreadable()
+            return Packed(if (count == 1) "$first.zip" else "$first and ${count - 1} more.zip", count, files.size - count)
+        }
+
+        /** Null if the app that shared a file fails to hand it over, in whatever way. */
+        fun <T : Any> reading(what: () -> T?): T? = try {
+            what()
+        } catch (_: IOException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
+
+        /**
+         * Whether a ZIP file was packed by TailClip, for one that comes without a clip's `items`:
+         * from a hub. Its first header is always the same, down to the date.
+         */
+        fun isOurs(zip: File): Boolean = zip.inputStream().use { f ->
+            val head = ByteArray(14)
+            f.read(head) == head.size && ByteBuffer.wrap(head) == little(14).putInt(0x04034B50).putShort(20).putShort(0x0800).putShort(0).putShort(0).putShort(0x0021).flip()
         }
 
         private fun little(size: Int) = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)

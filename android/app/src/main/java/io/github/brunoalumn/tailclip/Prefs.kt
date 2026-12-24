@@ -84,6 +84,11 @@ class Prefs(context: Context) {
         set(v) = sp.edit().putString("last_sha", v).apply()
     val latest = Latest(this::lastSha)
 
+    /** The ID of the group's image or file that is on its way here, so that a restart doesn't lose it. */
+    var awaited: String
+        get() = sp.getString("awaited", "") ?: ""
+        set(v) = sp.edit().putString("awaited", v).apply()
+
     /** The ID of the newest clip the hub has told this phone about. */
     var hubLatest: String?
         get() = sp.getString("hub_latest", null)

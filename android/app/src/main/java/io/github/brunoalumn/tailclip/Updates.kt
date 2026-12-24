@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
@@ -33,6 +34,7 @@ object Updates {
     private const val API = BuildConfig.UPDATE_API
     private const val HOME = BuildConfig.UPDATE_HOME
     private const val EVERY_MS = 6L * 60 * 60 * 1000
+    private const val AGAIN_MS = 60L * 60 * 1000
     private const val MAX_BYTES = 200L * 1024 * 1024
     private const val TAG = "TailClip"
 
@@ -46,6 +48,8 @@ object Updates {
 
     /** Not kept for the next start: what was found then would be forgotten, and not looked for. */
     @Volatile private var checkedAt: Long? = null
+    /** When an update last couldn't be downloaded. */
+    @Volatile private var brokeOffAt: Long? = null
 
     fun check(ctx: Context, force: Boolean = false) {
         if (!force && checkedAt?.let { SystemClock.elapsedRealtime() - it < EVERY_MS } == true) return
@@ -103,13 +107,19 @@ object Updates {
         val u = available.value ?: return
         if (byHand.value || u.sumsUrl == null || installing.value != null || prefs.autoTried == u.version) return
         if (inFront || ctx.getSystemService(PowerManager::class.java).isInteractive) return
+        if (brokeOffAt?.let { SystemClock.elapsedRealtime() - it < AGAIN_MS } == true) return
+        // As for files from other devices: someone pays for this connection by the megabyte.
+        if (ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered && !prefs.downloadOnMobile) return
         // Before it starts: the update ends this app.
         prefs.autoTried = u.version
-        install(ctx)
+        install(ctx, alone = true)
     }
 
-    /** Downloads the update and hands it to Android, which asks the user where it has to. */
-    fun install(ctx: Context) {
+    /**
+     * Downloads the update and hands it to Android, which asks the user where it has to. One that
+     * starts by itself (`alone`) waits until no clip is on its way.
+     */
+    fun install(ctx: Context, alone: Boolean = false) {
         val app = ctx.applicationContext
         val u = available.value ?: return
         if (byHand.value || u.sumsUrl == null) {
@@ -152,13 +162,17 @@ object Updates {
                         session.fsync(out)
                     }
                     if (sha.digest().joinToString("") { "%02x".format(it) } != want) throw SecurityException("the update arrived damaged")
+                    while (alone && Busy.now) Thread.sleep(1_000)
                     val answer = Intent(app, UpdateReceiver::class.java)
                     val flags = PendingIntent.FLAG_UPDATE_CURRENT or if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
                     session.commit(PendingIntent.getBroadcast(app, id, answer, flags).intentSender)
                 }
             } catch (e: Exception) {
                 if (id >= 0) runCatching { installer.abandonSession(id) }
-                if (e is java.io.IOException) Prefs(app).autoTried = ""
+                if (e is java.io.IOException) {
+                    Prefs(app).autoTried = ""
+                    brokeOffAt = SystemClock.elapsedRealtime()
+                }
                 // Without a connection the browser couldn't download it either.
                 failed(app, e.toString(), again = e is java.io.IOException)
             }

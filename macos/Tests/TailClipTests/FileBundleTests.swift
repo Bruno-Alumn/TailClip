@@ -84,6 +84,60 @@ final class FileBundleTests: XCTestCase {
         let big = try FileHandle(forWritingTo: folder.appendingPathComponent("big"))
         try big.truncate(atOffset: FileBundle.maxBytes)
         XCTAssertNil(FileBundle.pack([folder], into: blobs), "with the byte in a, one too many")
+        // What is around the files counts too: whoever gets it goes by the size of the ZIP.
+        let around = p.contents.size - 1 + 76 + 2 * UInt64("v1.2/big".utf8.count)
+        try big.truncate(atOffset: FileBundle.maxBytes - around)
+        XCTAssertNil(FileBundle.pack([folder], into: blobs))
+        try big.truncate(atOffset: FileBundle.maxBytes - around - 1)
+        XCTAssertEqual(FileBundle.pack([folder], into: blobs)?.contents.size, FileBundle.maxBytes)
+    }
+
+    func testWhatCannotBeReadIsLeftOutAndCounted() throws {
+        let (a, b) = (try put("a", "x"), try put("b", "y"))
+        let c = try put("d/c", "z"), locked = try put("d/locked/e", "e").deletingLastPathComponent()
+        for u in [a, c, locked] { try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: u.path) }
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path) }
+        let p = try XCTUnwrap(FileBundle.pack([a, b, from.appendingPathComponent("d")], into: blobs))
+        XCTAssertEqual(p.name, "b and 1 more.zip")
+        XCTAssertEqual(p.items, 2)
+        XCTAssertEqual(p.unreadable, 3)
+        XCTAssertEqual(FileBundle.unpack(p.file, into: to)?.count, 2)
+        XCTAssertNil(FileBundle.pack([a], into: blobs))
+    }
+
+    func testABundleIsKnownByItsFirstBytes() throws {
+        XCTAssertTrue(FileBundle.isOurs(known))
+        var other = try Data(contentsOf: known)
+        other[8] = 8
+        let f = root.appendingPathComponent("other")
+        try other.write(to: f)
+        XCTAssertFalse(FileBundle.isOurs(f))
+        XCTAssertFalse(FileBundle.isOurs(root.appendingPathComponent("gone")))
+    }
+
+    func testOnlyOldLeftoversAreRemoved() throws {
+        let old = [".\(UUID().uuidString).part", ".mine.part", "a"], new = ".\(UUID().uuidString).part"
+        for n in old { try put("\(n)/x", "x", in: to) }
+        for n in old { try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -7200)], ofItemAtPath: to.appendingPathComponent(n).path) }
+        try put("\(new)/x", "x", in: to)
+        FileBundle.tidy(to)
+        XCTAssertEqual(names(to), [new, ".mine.part", "a"].sorted())
+    }
+
+    func testAnAccentDoesNotHideAFolder() throws {
+        // To Swift, "/" and this one character after it are a single other character.
+        let accent = "/\u{301}"
+        XCTAssertEqual(Storage.safeFileName("..\(accent)x"), "\u{301}x")
+        let zip = try Data(contentsOf: known)
+        for other in ["Trip/..\(accent)/", "Trip\(accent)emp/"] {
+            var bad = zip
+            XCTAssertEqual(other.utf8.count, "Trip/empty/".utf8.count)
+            while let r = bad.range(of: Data("Trip/empty/".utf8)) { bad.replaceSubrange(r, with: Data(other.utf8)) }
+            let f = root.appendingPathComponent("bad")
+            try bad.write(to: f)
+            XCTAssertNil(FileBundle.unpack(f, into: to), other)
+            XCTAssertEqual(names(to), [], other)
+        }
     }
 
     func testADamagedBundleIsTurnedDown() throws {

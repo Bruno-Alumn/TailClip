@@ -91,6 +91,10 @@ final class AppModel {
     /// The copy being shared. The next one waits for it, so they go out in order.
     private var sharing: Task<Void, Never>?
     private var copiesUnderWay = 0
+    /// Clips on their way here or to the hub. An update that starts by itself waits for them.
+    @ObservationIgnored private var underWay = 0
+    /// Files that were left out of a clip made here because they can't be read.
+    private var unreadable: (sha: String, count: Int) = ("", 0)
     /// The image or file that goes on the clipboard once it is here, and how the clipboard was
     /// when we heard of it.
     private var awaited: Awaited?
@@ -258,10 +262,13 @@ final class AppModel {
         watch()
     }
 
-    /// After a restart, the newest image or file may still be on this Mac.
-    private func findNewestFile(_ n: Node) {
+    /// After a restart, the newest image or file may still be on this Mac, or on its way here.
+    func findNewestFile(_ n: Node) {
+        Task { await aside { FileBundle.tidy(Storage.downloadsDir) } }
         guard let c = n.newest, !c.isText else { return }
         Task {
+            // Cut off when the Mac or the app was switched off. An older one nobody waits for any more.
+            if c.origin != n.me.id, c.created.timeIntervalSinceNow > -86_400, await aside({ n.heldFile(c.sha256) == nil }) { return received(c) }
             let found: [URL]? = await aside {
                 guard let held = n.heldFile(c.sha256) else { return nil }
                 if !n.isOwnCopy(held) { return [held] }
@@ -332,12 +339,12 @@ final class AppModel {
 
     private func copiedHere(_ c: PasteboardWatcher.Copied) {
         access = watcher.access
-        guard node != nil, !paused else { return }
-        let before = sharing
+        guard let node, !paused else { return }
+        let before = sharing, copied = node.stampNow()
         copiesUnderWay += 1
         sharing = Task {
             await before?.value
-            await share(c)
+            await share(c, copied)
             copiesUnderWay -= 1
         }
     }
@@ -360,15 +367,24 @@ final class AppModel {
     /// Runs slow work (reading, hashing, converting) off the main thread, which draws the panel.
     private func aside<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T { await Task.detached(operation: work).value }
 
-    private func share(_ c: PasteboardWatcher.Copied) async {
+    /// Runs work that an update must not cut off.
+    private func work(_ work: @escaping @MainActor () async -> Void) {
+        underWay += 1
+        Task {
+            await work()
+            underWay -= 1
+        }
+    }
+
+    /// `copied` is when, as the clip's stamp.
+    private func share(_ c: PasteboardWatcher.Copied, _ copied: UInt64) async {
         switch c {
         case .text(let s):
             guard s.utf8.count <= maxText else { return }
             let contents = await aside { Node.Contents(s) }
-            guard let node, contents.sha != lastSha else { return }
+            guard let node, contents.sha != lastSha, node.share(kind: "text", text: s, contents: contents, copied: copied) != nil else { return }
             (lastSha, awaited) = (contents.sha, nil)
-            node.share(kind: "text", text: s, contents: contents)
-            if let hub { Task { await hub.sendText(s) } }
+            if let hub { work { await hub.sendText(s) } }
         case .image(let data, let isPNG):
             guard syncFiles else { return }
             let made: (URL, Node.Contents)? = await aside {
@@ -378,7 +394,7 @@ final class AppModel {
                 return (try? png.write(to: url)).map { (url, contents) }
             }
             guard let node, let (url, contents) = made, contents.sha != lastSha else { return }
-            send(url, contents, name: Self.screenshotName(), mime: "image/png", kind: "image", node)
+            send(url, contents, name: Self.screenshotName(), mime: "image/png", kind: "image", node, copied: copied)
         case .files(let urls):
             guard syncFiles else { return }
             // Several, or a folder, go together. If they are too much for that, the first file
@@ -388,7 +404,9 @@ final class AppModel {
                 guard let node, b.contents.sha != lastSha else { return }
                 bundled = bundled.filter { sha, _ in node.recent.contains { $0.sha256 == sha } }
                 bundled[b.contents.sha] = urls
-                return send(b.file, b.contents, name: b.name, mime: "application/zip", kind: "file", node, items: b.items, files: urls)
+                guard send(b.file, b.contents, name: b.name, mime: "application/zip", kind: "file", node, items: b.items, files: urls, copied: copied), b.unreadable > 0 else { return }
+                unreadable = (b.contents.sha, b.unreadable)
+                return notify(b.unreadable == 1 ? "One item wasn’t sent" : "\(b.unreadable) items weren’t sent", "TailClip isn’t allowed to read them. The rest is on your other devices.")
             }
             let found: (URL, Node.Contents)? = await aside {
                 let url = urls.first { u in (1...150_000_000).contains((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
@@ -396,16 +414,22 @@ final class AppModel {
             }
             guard let node, let (url, contents) = found, contents.sha != lastSha else { return }
             let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-            send(url, contents, name: url.lastPathComponent, mime: mime, kind: mime.hasPrefix("image/") ? "image" : "file", node)
+            send(url, contents, name: url.lastPathComponent, mime: mime, kind: mime.hasPrefix("image/") ? "image" : "file", node, copied: copied)
         }
     }
 
-    private func send(_ file: URL, _ contents: Node.Contents, name: String, mime: String, kind: String, _ node: Node, items: UInt32? = nil, files: [URL]? = nil) {
+    /// Whether it was sent: not if another device's clip has come after `copied`.
+    @discardableResult
+    private func send(_ file: URL, _ contents: Node.Contents, name: String, mime: String, kind: String, _ node: Node, items: UInt32? = nil, files: [URL]? = nil, copied: UInt64? = nil) -> Bool {
+        guard node.share(kind: kind, file: file, name: name, mime: mime, contents: contents, items: items, copied: copied) != nil else { return false }
         (lastSha, awaited) = (contents.sha, nil)
         (newestFiles, newestFileSha) = (files ?? [file], contents.sha)
-        node.share(kind: kind, file: file, name: name, mime: mime, contents: contents, items: items)
-        if let hub { Task { await hub.sendFile(file, name: name, mime: mime, kind: kind) } }
+        if let hub { work { await hub.sendFile(file, name: name, mime: mime, kind: kind) } }
+        return true
     }
+
+    /// What the panel adds to a clip that isn't everything that was copied.
+    func leftOut(of c: Clip) -> String { unreadable.sha == c.sha256 && unreadable.count > 0 ? " · \(unreadable.count) couldn’t be read" : "" }
 
     private static func isFolder(_ url: URL) -> Bool { (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
 
@@ -425,7 +449,7 @@ final class AppModel {
         // Pass it on to hub-only devices too (the hub drops it if it already has it).
         if c.isText, let t = c.text {
             write(text: t, sha: c.sha256)
-            if let hub { Task { await hub.sendText(t) } }
+            if let hub { work { await hub.sendText(t) } }
             return
         }
         let mine = expect(c.sha256)
@@ -435,7 +459,7 @@ final class AppModel {
             giveUp(mine)
             return notify("\(c.title ?? "A file") from \(c.originName)", "Too large to download automatically.")
         }
-        Task {
+        work { [self] in
             // The device that has it may have gone to sleep right after the copy.
             guard let blob = await node.fetchBlob(c, retryingAfter: [5, 15, 60, 300, 900]) else { return giveUp(mine) }
             let files = await download(blob, as: c)
@@ -521,19 +545,26 @@ final class AppModel {
         }
         let mine = expect(item.sha256)
         guard syncFiles else { return giveUp(mine) }
-        Task {
+        let copied = node.stampNow()
+        work { [self] in
             guard let hub, let tmp = await hub.download(item) else { return giveUp(mine) }
             let name = item.filename ?? "clip"
-            let dest = await aside {
+            let (dest, files, items): (URL, [URL], UInt32?) = await aside {
+                // A hub doesn't say so when a file is several, packed by another of the apps.
+                if FileBundle.isOurs(tmp), let sha = Node.Contents(tmp)?.sha, let files = FileBundle.unpack(tmp, into: Storage.downloadsDir) {
+                    let blob = Storage.blobDir.appendingPathComponent(sha)
+                    try? FileManager.default.moveItem(at: tmp, to: blob)
+                    return (blob, files, UInt32(files.count))
+                }
                 let (dest, exists) = Storage.uniqueDownload(name: name, sha: item.sha256)
                 if !exists { try? FileManager.default.moveItem(at: tmp, to: dest) }
-                return dest
+                return (dest, [dest], nil)
             }
-            let outcome = await put([dest], mine, asPicture: item.kind == "image" && item.mime == "image/png")
+            let outcome = await put(files, mine, asPicture: item.kind == "image" && item.mime == "image/png")
             if outcome == .done {
-                notify("\(item.kind == "image" ? "Image" : name) from \(item.device)", item.kind == "image" ? "It’s on your clipboard." : "Saved to Downloads/TailClip.")
+                notify("\(item.kind == "image" ? "Image" : items != nil && name.hasSuffix(".zip") ? String(name.dropLast(4)) : name) from \(item.device)", item.kind == "image" ? "It’s on your clipboard." : "Saved to Downloads/TailClip.")
             }
-            if !fromPeer, outcome != .overtaken { await aside { _ = node.share(kind: item.kind, file: dest, name: name, mime: item.mime ?? "application/octet-stream") } }
+            if !fromPeer, outcome != .overtaken { await aside { _ = node.share(kind: item.kind, file: dest, name: name, mime: item.mime ?? "application/octet-stream", items: items, copied: copied) } }
         }
     }
 
@@ -666,11 +697,15 @@ final class AppModel {
         guard Updater.mayStartAlone(release.version, tried: tried, offline: updateOffline.map { Date().timeIntervalSince($0) }, unused: unused) else { return }
         // Before it starts, so that one that doesn't work isn't tried again after a restart.
         UserDefaults.standard.set(release.version, forKey: "autoTried")
-        installUpdate()
+        // Someone may be waiting for a file at another device.
+        installUpdate { [self] in
+            while underWay + copiesUnderWay > 0 { try? await Task.sleep(for: .seconds(1)) }
+        }
     }
 
     /// Installs the update and starts it. Where that doesn't work, the next click downloads it.
-    func installUpdate() {
+    /// `ready` waits for the moment to do it.
+    func installUpdate(when ready: @escaping @MainActor @Sendable () async -> Void = {}) {
         guard let release = update, !updating else { return }
         guard !updateByHand, let updater = Updater.own() else {
             NSWorkspace.shared.open(release.dmg)
@@ -680,7 +715,7 @@ final class AppModel {
         updateNote = nil
         Task {
             do {
-                try await updater.install(release)
+                try await updater.install(release, ready: ready)
                 updater.restart()
                 updateNote = "The update is installed. Quit TailClip and open it again."
             } catch {

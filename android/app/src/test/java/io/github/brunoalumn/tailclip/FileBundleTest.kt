@@ -31,12 +31,31 @@ class FileBundleTest {
     fun `files packed here give the same bytes as on a computer`() {
         val zip = dir.newFile()
         val files = listOf(source("ä.txt", "first".toByteArray()), source("Ä.txt", "second".toByteArray()), source("x/leer", ByteArray(0)))
-        assertEquals("ä.txt and 2 more.zip", FileBundle.pack(files, zip))
+        assertEquals(FileBundle.Packed("ä.txt and 2 more.zip", 3, 0), FileBundle.pack(files, zip))
         // The Rust engine's test has the same files and the same SHA-256.
         assertEquals("91396efce6ab838cf24081ac3b987e19f2d9974e1eed0f5fc0f6f4004eede494", PeerNode.sha256Hex(zip.readBytes()))
         val b = FileBundle.of(zip)!!
         assertEquals(listOf("ä.txt", "Ä (2).txt", "leer"), b.files.map { it.path })
         assertEquals(listOf("first", "second", ""), b.files.map { e -> b.open(e).use { it.readBytes().decodeToString() } })
+    }
+
+    @Test
+    fun `a file that cannot be read is left out`() {
+        val gone = FileBundle.Source("a.txt") { throw java.io.FileNotFoundException() }
+        val forbidden = FileBundle.Source("b.txt") { throw SecurityException() }
+        val cut = FileBundle.Source("a.txt") { java.io.SequenceInputStream("a longer start".byteInputStream(), object : java.io.InputStream() { override fun read() = throw java.io.IOException() }) }
+        val (one, two) = dir.newFile() to dir.newFile()
+        assertEquals(FileBundle.Packed("a.txt and 1 more.zip", 2, 3), FileBundle.pack(listOf(gone, source("a.txt", byteArrayOf(1)), forbidden, source("c", byteArrayOf(2)), cut), one))
+        FileBundle.pack(listOf(source("a.txt", byteArrayOf(1)), source("c", byteArrayOf(2))), two)
+        assertTrue("as if they had never been there", one.readBytes().contentEquals(two.readBytes()))
+        assertTrue(runCatching { FileBundle.pack(listOf(gone, cut), one) }.exceptionOrNull() is FileBundle.Unreadable)
+    }
+
+    @Test
+    fun `a bundle is known by its first bytes`() {
+        assertTrue(FileBundle.isOurs(File("../../docs/design/bundle.zip")))
+        val other = known.copyOf().also { it[8] = 8 }
+        assertTrue(!FileBundle.isOurs(dir.newFile().apply { writeBytes(other) }) && !FileBundle.isOurs(dir.newFile()))
     }
 
     @Test
@@ -46,6 +65,11 @@ class FileBundleTest {
         assertNull(FileBundle.pack(List(2_001) { source("a", ByteArray(0)) }, zip))
         val big = ByteArray(75_000_001)
         assertNull(FileBundle.pack(listOf(source("a", big), source("b", big)), zip))
+        // What is around the files counts too: whoever gets it goes by the size of the ZIP.
+        val most = 150_000_000 - 22 - 76 - 2
+        assertNull(FileBundle.pack(listOf(source("a", ByteArray(most + 1))), zip))
+        FileBundle.pack(listOf(source("a", ByteArray(most))), zip)
+        assertEquals(150_000_000L, zip.length())
     }
 
     @Test

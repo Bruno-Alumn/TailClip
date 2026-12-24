@@ -174,13 +174,19 @@ object Incoming {
 
     fun isMine(prefs: Prefs, clip: Clip) = clip.platform == PLATFORM && clip.device == prefs.deviceName
 
-    fun apply(ctx: Context, prefs: Prefs, clip: Clip, source: ClipSource) {
-        if (isMine(prefs, clip) || clip.sha256.isEmpty()) return
-        if (!prefs.latest.take(clip.sha256, prefs.hubPaired)) return
+    /**
+     * False if the clip's file couldn't be fetched. `again` is for one that was cut off the last
+     * time: it counts as taken already.
+     */
+    fun apply(ctx: Context, prefs: Prefs, clip: Clip, source: ClipSource, again: Boolean = false): Boolean = Busy.during { take(ctx, prefs, clip, source, again) }
+
+    private fun take(ctx: Context, prefs: Prefs, clip: Clip, source: ClipSource, again: Boolean): Boolean {
+        if (isMine(prefs, clip) || clip.sha256.isEmpty()) return true
+        if (!(again && clip.sha256 == prefs.lastSha) && !prefs.latest.take(clip.sha256, prefs.hubPaired)) return true
         if (clip.isText) {
-            val text = clip.text ?: return
+            val text = clip.text ?: return true
             if (prefs.autoCopy) main.post { setClipboard(ctx, ClipData.newPlainText("TailClip", text)) }
-            return
+            return true
         }
         val unmetered = !ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
         val cap = if (unmetered || prefs.downloadOnMobile) AUTO_DOWNLOAD_MAX else AUTO_DOWNLOAD_MOBILE
@@ -190,13 +196,13 @@ object Incoming {
                 ctx, clip.id.hashCode(), ctx.getString(R.string.notif_file_waiting, name, clip.device),
                 ctx.getString(R.string.notif_file_waiting_text), Notifications.openApp(ctx),
             )
-            return
+            return true
         }
         val uris = try {
             saveToDownloads(ctx, clip, source)
         } catch (e: Exception) {
             Log.w(TAG, "download failed: ${e.message}")
-            return
+            return false
         }
         val open = PendingIntent.getActivity(
             ctx, clip.id.hashCode(),
@@ -211,6 +217,7 @@ object Incoming {
         } else {
             Notifications.received(ctx, clip.id.hashCode(), ctx.getString(R.string.notif_file, name, clip.device), ctx.getString(R.string.notif_file_text), open)
         }
+        return true
     }
 
     /** Android refuses clipboard text of about half a million characters and up, by throwing. */
@@ -228,37 +235,48 @@ object Incoming {
      */
     fun saveToDownloads(ctx: Context, clip: Clip, source: ClipSource): List<Uri> {
         saved(ctx, clip)?.let { return it }
-        val uris = (if (clip.items > 0) unpack(ctx, clip, source) else null)
-            ?: listOf(source.read(clip).use { save(ctx, clip.filename ?: "clip-${clip.id}", clip.mime ?: "application/octet-stream", "", it) })
+        fun whole(from: InputStream) = listOf(from.use { save(ctx, clip.filename ?: "clip-${clip.id}", clip.mime ?: "application/octet-stream", "", it) })
+        val uris = if (clip.items == 0 && clip.mime != "application/zip") whole(source.read(clip)) else {
+            val zip = File.createTempFile(TEMPORARY, ".zip", ctx.cacheDir)
+            try {
+                source.read(clip).use { from -> zip.outputStream().use { from.copyTo(it) } }
+                // A hub doesn't say so when a file is several, packed by another of the apps.
+                (if (clip.items > 0 || FileBundle.isOurs(zip)) unpack(ctx, zip) else null) ?: whole(zip.inputStream())
+            } finally {
+                zip.delete()
+            }
+        }
         saved[savedAs(clip)] = uris
         return uris
     }
 
+    private const val TEMPORARY = "bundle"
+
+    /** Removes what was left behind when Android ended the app in the middle of unpacking. */
+    fun tidy(ctx: Context) {
+        val old = System.currentTimeMillis() - 3_600_000
+        ctx.cacheDir.listFiles { f -> f.name.startsWith(TEMPORARY) && f.name.endsWith(".zip") && f.lastModified() < old }?.forEach { it.delete() }
+    }
+
     /** Null if it isn't a bundle after all, or is one with nothing but empty folders. Then it's saved as the ZIP it is. */
-    private fun unpack(ctx: Context, clip: Clip, source: ClipSource): List<Uri>? {
-        val zip = File.createTempFile("bundle", ".zip", ctx.cacheDir)
+    private fun unpack(ctx: Context, zip: File): List<Uri>? {
+        val bundle = FileBundle.of(zip)?.takeIf { it.files.isNotEmpty() } ?: return null
+        // A folder keeps its name, or gets a new one if there is one of that name: its files
+        // must not end up between others.
+        val folders = bundle.files.mapNotNull { it.folder.substringBefore('/').ifEmpty { null } }.distinct().associateWith { freeFolder(ctx, it) }
+        val done = mutableListOf<Uri>()
         try {
-            source.read(clip).use { from -> zip.outputStream().use { from.copyTo(it) } }
-            val bundle = FileBundle.of(zip)?.takeIf { it.files.isNotEmpty() } ?: return null
-            // A folder keeps its name, or gets a new one if there is one of that name: its files
-            // must not end up between others.
-            val folders = bundle.files.mapNotNull { it.folder.substringBefore('/').ifEmpty { null } }.distinct().associateWith { freeFolder(ctx, it) }
-            val done = mutableListOf<Uri>()
-            try {
-                for (f in bundle.files) {
-                    val top = f.folder.substringBefore('/')
-                    val folder = if (top.isEmpty()) "" else "/" + folders[top] + f.folder.removePrefix(top)
-                    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
-                    done += bundle.open(f).use { save(ctx, f.name, mime, folder, it) }
-                }
-            } catch (e: Exception) {
-                done.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
-                throw e
+            for (f in bundle.files) {
+                val top = f.folder.substringBefore('/')
+                val folder = if (top.isEmpty()) "" else "/" + folders[top] + f.folder.removePrefix(top)
+                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
+                done += bundle.open(f).use { save(ctx, f.name, mime, folder, it) }
             }
-            return done
-        } finally {
-            zip.delete()
+        } catch (e: Exception) {
+            done.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
+            throw e
         }
+        return done
     }
 
     /** "Photos", or "Photos (2)" if this app saved a folder of that name before. */

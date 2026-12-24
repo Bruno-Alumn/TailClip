@@ -237,6 +237,67 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(mac.newest?.id, id)
     }
 
+    func testACopyThatTookLongToPackDoesNotReplaceANewerOne() async throws {
+        let first = mac.stampNow()
+        try await Task.sleep(for: .milliseconds(5))
+        phone.share(kind: "text", text: "newer")
+        await until { self.mac.newest?.text == "newer" }
+        XCTAssertNil(mac.share(kind: "text", text: "older", copied: first))
+        await until { self.app.recent.first?.line == "older" }
+        XCTAssertEqual(app.recent.first?.line, "older", "not lost")
+        XCTAssertEqual([mac.newest?.text, phone.newest?.text], ["newer", "newer"])
+        XCTAssertEqual(mac.share(kind: "text", text: "newest", copied: mac.stampNow())?.text, "newest")
+        await until { self.phone.newest?.text == "newest" }
+        XCTAssertEqual(phone.newest?.text, "newest")
+    }
+
+    func testAFileThatWasCutOffByARestartStillArrives() async throws {
+        let file = dir.appendingPathComponent("notes.txt")
+        try Data("notes".utf8).write(to: file)
+        mac.onReceived = { _ in }  // The app ends before it can do anything about it.
+        phone.share(kind: "file", file: file, name: "notes.txt", mime: "text/plain")
+        await until { self.mac.newest?.name == "notes.txt" }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(mac.heldFile(phone.newest!.sha256))
+        app.connect(mac)
+        app.findNewestFile(mac)
+        await until { self.filesOnClipboard.first?.lastPathComponent == "notes.txt" }
+        XCTAssertEqual(filesOnClipboard.map(\.path), [Storage.downloadsDir.appendingPathComponent("notes.txt").standardizedFileURL.path])
+        // Once it was here, a restart leaves the clipboard alone.
+        copy("later")
+        await until { self.phone.newest?.text == "later" }
+        phone.share(kind: "file", file: file, name: "notes.txt", mime: "text/plain")
+        await until { self.filesOnClipboard.first?.lastPathComponent == "notes.txt" }
+        pb.clearContents()
+        pb.setString("secret", forType: .string)
+        pb.setString("", forType: .init("org.nspasteboard.ConcealedType"))
+        app.findNewestFile(mac)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(onClipboard, "secret")
+    }
+
+    func testAHubsBundleIsUnpacked() async throws {
+        let zip = try Data(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../docs/design/bundle.zip").standardizedFileURL)
+        let sha = zip.sha256Hex, h = HTTPServer()
+        var told = false
+        h.handler = { r in
+            if r.path.hasPrefix("/api/files/") { return .init(status: 200, contentType: "application/zip", body: zip) }
+            guard r.path.hasPrefix("/api/events"), !told else { return .json(["ok": true]) }
+            told = true
+            let item = #"{"id":"1","kind":"file","filename":"a.txt and 2 more.zip","mime":"application/zip","size":1,"sha256":"\#(sha)","device":"Old PC","platform":"windows"}"#
+            return .init(status: 200, contentType: "text/event-stream", body: Data("event: clip\ndata: \(item)\n\n".utf8))
+        }
+        h.listen(on: "127.0.0.1", port: 0)
+        await until { (h.port ?? 0) != 0 }
+        hub = h
+        app.startHub(base: "http://127.0.0.1:\(h.port!)", token: "aaaaaaaaaaaaaaaa")
+        await until { self.phone.newest?.items == 3 }
+        XCTAssertEqual(phone.newest?.items, 3, "the group gets it as several too")
+        XCTAssertEqual(phone.newest?.sha256, sha)
+        XCTAssertEqual(filesOnClipboard.map(\.lastPathComponent), ["a.txt", "Trip", "a (2).txt"])
+        XCTAssertNotNil(mac.heldFile(sha))
+    }
+
     func testWhilePausedAnOlderClipStaysOnThisMac() async {
         copy("later")
         await until { self.phone.newest?.text == "later" && self.app.recent.count == 1 }

@@ -3,6 +3,23 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.12.0] - 2026-12-25
+
+### Fixed
+- Windows and Linux: change a folder or files that came from another device and copy them again, and the change is sent. Before, nothing happened.
+- An image or file that was on its way when your computer or phone restarted, or when TailClip updated itself, still arrives after the restart.
+- An update that installs itself waits until files on their way have arrived.
+- Copying a large folder no longer replaces something newer that you copied on another device while the folder was being packed.
+- A file that TailClip can't read no longer keeps back the others you copied or shared with it. TailClip says how many it left out, and Android no longer blames your connection for it.
+- Several files and folders that come through a hub are unpacked instead of being saved as a ZIP file.
+- Files close to the limit of 150 MB together were sent but turned down by the other devices. They now count the same way on both sides.
+- Android: updates that install themselves don't use mobile data, unless you allowed downloads on mobile data, and wait an hour after a download that broke off.
+- Linux: folders with names that differ only in upper and lower case arrive as a folder, not as a ZIP file.
+
+### Security
+- Mac: a file name made up on another of your devices could put a file one folder above Downloads/TailClip.
+- Windows and Linux: unpacking can't replace a file that appears under the same name in that moment.
+
 ## [0.11.0] - 2026-12-24
 
 ### Added

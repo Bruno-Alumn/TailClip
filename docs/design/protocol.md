@@ -66,6 +66,10 @@ Clips are ordered by `(stamp, origin)`; the greater pair is newer.
 - **Making a clip:** each device keeps `clock`, the largest stamp it has
   seen. A new local clip gets `stamp = max(now in ms, clock + 1)`, and `clock`
   becomes that stamp.
+- **What takes long to read:** a computer takes the stamp when something is copied, before
+  it reads and packs it. If another device's clip is newer by the time it is ready, the
+  copy isn't sent, and only shows up in the list of recent clips. What someone shares
+  from a phone gets its stamp when it is sent.
 - **Receiving a clip:** `clock = max(clock, clip.stamp)`.
 
 A device keeps exactly one clip, the newest. The apps also list the last few clips
@@ -81,9 +85,10 @@ and unpacks bundles; phones send files, but no folders.
 
 - **Name:** `Photos.zip` for one folder, `a.pdf and 2 more.zip` for several items.
   Apps show it without `.zip`.
-- **Limits:** 150,000,000 bytes of files and 2,000 files and folders. If there is
+- **Limits:** 150,000,000 bytes for the whole ZIP file, and 2,000 files and folders. If there is
   more, a computer sends only the first file, if it fits, and a phone sends the files
   one by one.
+- **What can't be read** is left out, and the sending device says so.
 - **Packing:** the same files give the same bytes on every device, so a copy can be
   told apart from the one before by its SHA-256.
   - Entries aren't compressed, have no extra fields or comments, and follow one
@@ -96,13 +101,16 @@ and unpacks bundles; phones send files, but no folders.
   - What was copied or shared comes in the order the system gives, and what is in a folder in
     the order of the names' UTF-8 bytes. A folder is an entry of its own, in front
     of what is in it.
-  - A second item with the same name, whatever its case, becomes `a (2).txt`.
+  - A second item with the same name, whatever its case, becomes `a (2).txt`, at the top
+    and inside folders.
   - Links inside folders, `.DS_Store`, `Thumbs.db` and `desktop.ini` are left out.
 - **Unpacking:** turn down anything packed differently, and save the ZIP as it is
   instead. Clean each part of a name as for a single file, and turn down two entries
   that end up with one name, or one whose folder isn't listed before it. Never
   overwrite; give the item at the top a new name (`Photos (2)`), and use what an
   earlier unpacking left if it is still the same.
+- **Through a 0.x hub** `items` gets lost. A ZIP file that starts with the 14 bytes every
+  bundle starts with (`50 4b 03 04 14 00 00 08 00 00 00 00 21 00`) is unpacked too.
 - `bundle.zip` next to this file is an example. The tests of all three engines use it.
 
 ## Endpoints

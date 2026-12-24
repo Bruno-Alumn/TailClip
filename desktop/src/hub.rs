@@ -155,6 +155,7 @@ impl Hub {
                 continue;
             }
             sent = stamp;
+            let _busy = crate::Busy::new();
             let overtaken = || self.newest.load(Ordering::SeqCst) > stamp || self.stopped.load(Ordering::Relaxed);
             let ok = match what {
                 What::Text(text) => self.send_text(&text),

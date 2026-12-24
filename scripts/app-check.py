@@ -196,10 +196,13 @@ class Check:
         self.app_env.pop("WAYLAND_DISPLAY", None)
         self.app_log = open(self.path("app.log"), "w+")
         started = time.monotonic()
-        self.app = subprocess.Popen([self.app_path, "--join", invite], env=self.app_env, stderr=self.app_log, stdout=self.app_log)
-        self.running.append(self.app)
+        self.start_app("--join", invite)
         until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
         print(f"   connected {time.monotonic() - started:.1f} s after starting the app")
+
+    def start_app(self, *args):
+        self.app = subprocess.Popen([self.app_path, *args], env=self.app_env, stderr=self.app_log, stdout=self.app_log)
+        self.running.append(self.app)
 
     def key(self):
         if not self.token:
@@ -369,6 +372,35 @@ class Check:
         self.clip.set_files(got[1:2])
         self.copied_here("a folder alone leaves too", kind="file", items=1, name=os.path.basename(got[1]) + ".zip")
 
+    def edited_files_leave(self):
+        """Received, changed and copied again: the others want the change."""
+        paths, _ = self.several("editing")
+        self.send(paths=paths)
+        got = until("all of it is on the clipboard", lambda: (lambda f: len(f) == 3 and f[0] not in paths and f)(self.clip.files()))
+        with open(os.path.join(got[1], "Tag 1", "eins.bin"), "ab") as f:
+            f.write(b"one more line")
+        self.clip.set_files(got)
+        self.copied_here("the daemon has the change", kind="file", items=3, origin_name=self.name())
+
+    def cut_off_file_arrives_after_a_restart(self):
+        """The app ended after it heard of a file and before it had it."""
+        self.app.kill()
+        self.app.wait()
+        path = self.path("cut off.bin")
+        with open(path, "wb") as f:
+            f.write(os.urandom(500_000))
+        self.call(DAEMON, "/local/send", {"path": path})
+        clip = self.copied_here("the daemon's own clip", name="cut off.bin")
+        file = self.path("app", "state.json")
+        with open(file, encoding="utf-8") as f:
+            state = json.load(f)
+        with open(file, "w", encoding="utf-8") as f:
+            json.dump(dict(state, newest=clip, clock=clip["stamp"]), f)
+        self.start_app()
+        until("the file is on the clipboard", lambda: [os.path.basename(f) for f in self.clip.files()] == ["cut off.bin"], 30)
+        # Back to where the other checks begin.
+        until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
+
     def password_stays(self):
         before = self.newest().get("id")
         self.clip.set_secret("a password")
@@ -431,7 +463,7 @@ class Check:
     def run(self):
         checks = [self.text_arrives, self.text_leaves, self.copy_right_after_a_clip, self.received_text_is_not_sent_back,
                   self.picture_arrives, self.picture_leaves, self.file_arrives, self.file_leaves, self.several_files_leave,
-                  self.several_files_arrive, self.long_text]
+                  self.several_files_arrive, self.edited_files_leave, self.cut_off_file_arrives_after_a_restart, self.long_text]
         if self.clip.set_secret:
             checks += [self.password_stays, self.cells_are_text]
         checks += [self.second_start_shows_the_window, self.rests]

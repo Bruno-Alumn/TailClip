@@ -24,6 +24,7 @@ import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -81,6 +82,20 @@ class Recent {
         /** All texts together. The newest stays, however long it is. */
         const val MAX_TEXT_BYTES = 4_000_000
     }
+}
+
+/** Clips on their way here or to other devices. An update that starts by itself waits for them. */
+object Busy {
+    private val count = AtomicInteger()
+    val now get() = count.get() > 0
+
+    inline fun <T> during(work: () -> T): T {
+        begin()
+        try { return work() } finally { end() }
+    }
+
+    fun begin() { count.incrementAndGet() }
+    fun end() { count.decrementAndGet() }
 }
 
 /**
@@ -267,7 +282,7 @@ class PeerNode(
         val head = "HTTP/1.1 ${r.status} $reason\r\nContent-Type: ${r.mime}\r\nContent-Length: $length\r\nConnection: close\r\n\r\n".toByteArray()
         // In two parts, or without this, the second would wait for the other side to confirm the first.
         s.tcpNoDelay = true
-        if (r.file != null) { out.write(head); r.file.inputStream().use { it.copyTo(out, 64 * 1024) } } else out.write(head + json)
+        if (r.file != null) Busy.during { out.write(head); r.file.inputStream().use { it.copyTo(out, 64 * 1024) } } else out.write(head + json)
         out.flush()
     }
 
@@ -459,14 +474,14 @@ class PeerNode(
     }
 
     /** What became of files sent together. */
-    class Together(val file: File, val name: String, val reached: Boolean)
+    class Together(val file: File, val packed: FileBundle.Packed, val reached: Boolean)
 
     /** Like `sendFile`, for several files as one clip. Null if they are too much for that; then nothing was sent. */
     fun sendFiles(files: List<FileBundle.Source>, announcing: (String) -> Unit = {}): Together? {
         store.blobDir.mkdirs()
         val part = File.createTempFile("blob", ".part", store.blobDir)
         try {
-            val name = FileBundle.pack(files, part) ?: return null
+            val packed = FileBundle.pack(files, part) ?: return null
             val digest = MessageDigest.getInstance("SHA-256")
             part.inputStream().use { from ->
                 val buf = ByteArray(64 * 1024)
@@ -474,8 +489,8 @@ class PeerNode(
             }
             val file = keep(part, hex(digest.digest()))
             announcing(file.name)
-            return Together(file, name, share(file.name, file.length()) {
-                put("kind", "file").put("name", name).put("mime", "application/zip").put("items", files.size)
+            return Together(file, packed, share(file.name, file.length()) {
+                put("kind", "file").put("name", packed.name).put("mime", "application/zip").put("items", packed.items)
             })
         } finally {
             part.delete()

@@ -407,24 +407,38 @@ final class Node {
         }
     }
 
+    /// The stamp of something that is copied right now, for `share`: reading and packing it can
+    /// take a while.
+    func stampNow() -> UInt64 {
+        q.sync {
+            clock = tick(clock)
+            return clock
+        }
+    }
+
     /// Makes a clip from something copied on this Mac and pushes it to every peer. Quick if
-    /// `contents` is known already.
+    /// `contents` is known already. Nil if another device's clip has come after `copied`: then
+    /// it is only listed among the recent ones.
     @discardableResult
-    func share(kind: String, text: String? = nil, file: URL? = nil, name: String? = nil, mime: String? = nil, contents: Contents? = nil, items: UInt32? = nil) -> Clip? {
+    func share(kind: String, text: String? = nil, file: URL? = nil, name: String? = nil, mime: String? = nil, contents: Contents? = nil, items: UInt32? = nil, copied: UInt64? = nil) -> Clip? {
         guard let contents = contents ?? text.map(Contents.init) ?? file.flatMap(Contents.init) else { return nil }
         let (sha, size) = (contents.sha, contents.size)
         if let file { keepBlob(sha, file) }
         let made: Clip? = q.sync {
             guard !left else { return nil }
-            clock = tick(clock)
+            if copied == nil { clock = tick(clock) }
             let c = Clip(id: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), origin: myself.id, originName: myself.name,
-                         stamp: clock, kind: kind, text: text, name: name, mime: mime, size: size, sha256: sha, createdAt: ISO8601DateFormatter.now(), items: items)
-            newestClip = c
+                         stamp: copied ?? clock, kind: kind, text: text, name: name, mime: mime, size: size, sha256: sha, createdAt: ISO8601DateFormatter.now(), items: items)
             recents.add(c)
+            if let newer = newestClip, !c.isNewer(than: newer) {
+                recents.add(newer)
+                return nil
+            }
+            newestClip = c
             return c
         }
-        guard let clip = made else { return nil }
         changed()
+        guard let clip = made else { return nil }
         Task.detached { await self.push(clip) }
         disk.async { self.save() }
         return clip
