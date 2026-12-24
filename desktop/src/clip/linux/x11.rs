@@ -132,7 +132,7 @@ impl Clipboard {
             }
             Content::Png(png) => vec![same(a.PNG, png)],
             // File managers paste the file itself: uri-list for most, the GNOME format for Nautilus.
-            Content::File(uri) => vec![same(a.URI_LIST, format!("{uri}\r\n").into()), same(a.GNOME_FILES, format!("copy\n{uri}").into())],
+            Content::Files(uris) => vec![same(a.URI_LIST, (uris.join("\r\n") + "\r\n").into()), same(a.GNOME_FILES, format!("copy\n{}", uris.join("\n")).into())],
         }
     }
 
@@ -483,9 +483,9 @@ mod tests {
     #[test]
     fn files_and_big_pictures_go_to_several_apps_at_once() {
         let Some((_one, a, b)) = two_apps() else { return };
-        a.clipboard.write(Content::File("file:///tmp/a%20b.pdf".into()));
+        a.clipboard.write(Content::Files(vec!["file:///tmp/a%20b.pdf".into(), "file:///tmp/c".into()]));
         assert!(b.hears_of_a_copy());
-        assert!(matches!(b.clipboard.read(), Some(Copied::Files(f)) if f == [std::path::Path::new("/tmp/a b.pdf")]));
+        assert!(matches!(b.clipboard.read(), Some(Copied::Files(f)) if f == [std::path::Path::new("/tmp/a b.pdf"), std::path::Path::new("/tmp/c")]));
         // Around the size where one piece ends, and well over it.
         for size in [PIECE - 1, PIECE, PIECE + 1, 2 * PIECE, 7_000_001] {
             let png: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();

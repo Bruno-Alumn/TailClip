@@ -46,7 +46,9 @@ if has cargo; then
     # One after another: they share a target folder and would only wait for each other.
     check engine 'cd core && cargo test --locked && cargo clippy --locked --all-targets -- -D warnings'
     if rustup target list --installed 2>/dev/null | grep -q x86_64-pc-windows-msvc; then
-        check windows-types 'cd core && CARGO_TARGET_DIR=target/windows cargo check --locked --target x86_64-pc-windows-msvc'
+        # The app and the engine it uses, with their tests; only compiled, since nothing here can run them.
+        check windows-types 'export CARGO_TARGET_DIR=$PWD/desktop/target/windows
+            for d in core desktop; do (cd $d && cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings) || exit 1; done'
     else
         skip windows-types "rustup target add x86_64-pc-windows-msvc"
     fi

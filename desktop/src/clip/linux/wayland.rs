@@ -162,7 +162,7 @@ pub fn write(content: Content) {
         // of the picture every other time. A picture of ours is recognised by its hash.
         Content::Png(png) => vec![one("image/png", png)],
         // File managers paste the file itself: uri-list for most, the GNOME format for Nautilus.
-        Content::File(uri) => vec![one("text/uri-list", format!("{uri}\r\n").into()), one("x-special/gnome-copied-files", format!("copy\n{uri}").into()), mark()],
+        Content::Files(uris) => vec![one("text/uri-list", (uris.join("\r\n") + "\r\n").into()), one("x-special/gnome-copied-files", format!("copy\n{}", uris.join("\n")).into()), mark()],
     };
     // Served from a background thread until another app takes the clipboard.
     if let Err(e) = copy::Options::new().copy_multi(sources) {

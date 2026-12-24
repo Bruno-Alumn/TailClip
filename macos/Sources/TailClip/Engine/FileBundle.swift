@@ -1,0 +1,262 @@
+import Foundation
+import zlib
+
+/// Several files, or a folder, as one clip: a ZIP file that every device can open, packed so
+/// simply that each app reads and writes it without help (docs/design/protocol.md, "Several
+/// files and folders"). The same as `core/src/bundle.rs`: the same files give the same bytes.
+enum FileBundle {
+    /// The most a bundle holds, in bytes of its files together, as for a single file.
+    static let maxBytes: UInt64 = 150_000_000
+    /// The most files and folders in it.
+    static let maxEntries = 2_000
+    /// Files that systems leave in folders for themselves.
+    private static let clutter: Set = [".DS_Store", "Thumbs.db", "desktop.ini"]
+
+    struct Packed {
+        var file: URL
+        var contents: Node.Contents
+        /// "Photos.zip", or "a.pdf and 2 more.zip".
+        var name: String
+        /// How many files and folders were copied, not counting what is in the folders.
+        var items: UInt32
+    }
+
+    /// One file or folder of a bundle, by its path from the top, with "/" between folders.
+    private struct Entry: Equatable {
+        var name: String
+        var folder: Bool
+        var size: UInt64
+    }
+
+    private struct Stored {
+        var entry: Entry
+        var at: UInt64
+        var crc: UInt32
+    }
+
+    private struct TooMuch: Error {}
+    private struct Damaged: Error {}
+
+    // MARK: packing
+
+    /// Packs files and folders into `dir`, under the SHA-256 of the result. Nil if there is
+    /// nothing to pack, too much of it, or something can't be read.
+    static func pack(_ urls: [URL], into dir: URL) -> Packed? {
+        guard let (names, entries) = try? collect(urls), !names.isEmpty else { return nil }
+        let part = dir.appendingPathComponent("\(UUID().uuidString).part")
+        defer { try? FileManager.default.removeItem(at: part) }
+        guard (try? write(entries, to: part)) != nil, let contents = Node.Contents(part) else { return nil }
+        let file = dir.appendingPathComponent(contents.sha)
+        try? FileManager.default.removeItem(at: file)
+        guard (try? FileManager.default.moveItem(at: part, to: file)) != nil else { return nil }
+        let title = names.count == 1 ? names[0] : "\(names[0]) and \(names.count - 1) more"
+        return Packed(file: file, contents: contents, name: title + ".zip", items: UInt32(names.count))
+    }
+
+    private static func collect(_ urls: [URL]) throws -> (names: [String], entries: [(Entry, URL)]) {
+        var names: [String] = [], entries: [(Entry, URL)] = [], bytes: UInt64 = 0, taken: Set<String> = []
+        for url in urls {
+            // What a link at the top points to was copied, but links inside folders are left out.
+            let file = url.resolvingSymlinksInPath()
+            // An app without its links and permissions wouldn't start.
+            guard let kind = kind(of: file), !(kind.folder && file.pathExtension == "app") else { continue }
+            let own = url.lastPathComponent.precomposedStringWithCanonicalMapping
+            // Two files of one name, from different folders.
+            var n = 1
+            while !taken.insert(numbered(own, n, folder: kind.folder).lowercased()).inserted { n += 1 }
+            let name = numbered(own, n, folder: kind.folder)
+            try add(name, file, kind, to: &entries, &bytes)
+            names.append(name)
+        }
+        return (names, entries)
+    }
+
+    /// Nil for what is neither a file nor a folder: a link, for one.
+    private static func kind(of url: URL) -> (folder: Bool, size: UInt64)? {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        switch a[.type] as? FileAttributeType {
+        case .typeDirectory: return (true, 0)
+        case .typeRegular: return (false, (a[.size] as? NSNumber)?.uint64Value ?? 0)
+        default: return nil
+        }
+    }
+
+    private static func add(_ name: String, _ url: URL, _ kind: (folder: Bool, size: UInt64), to entries: inout [(Entry, URL)], _ bytes: inout UInt64) throws {
+        bytes += kind.size
+        guard bytes <= maxBytes, entries.count < maxEntries, name.utf8.count <= 4_000 else { throw TooMuch() }
+        entries.append((Entry(name: name, folder: kind.folder, size: kind.size), url))
+        guard kind.folder else { return }
+        // In a fixed order, whatever the file system's is.
+        let inside = ((try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? []).filter { !clutter.contains($0) }
+            .map { (own: $0, name: $0.precomposedStringWithCanonicalMapping) }.sorted { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) }
+        for (own, called) in inside {
+            let child = url.appendingPathComponent(own)
+            if let kind = self.kind(of: child) { try add("\(name)/\(called)", child, kind, to: &entries, &bytes) }
+        }
+    }
+
+    /// "a.pdf", then "a (2).pdf", "a (3).pdf".
+    static func numbered(_ name: String, _ n: Int, folder: Bool) -> String {
+        guard n > 1 else { return name }
+        guard !folder, let dot = name.lastIndex(of: "."), dot > name.startIndex else { return "\(name) (\(n))" }
+        return "\(name[..<dot]) (\(n))\(name[dot...])"
+    }
+
+    private static func write(_ entries: [(Entry, URL)], to file: URL) throws {
+        guard FileManager.default.createFile(atPath: file.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+        let out = try FileHandle(forWritingTo: file)
+        defer { try? out.close() }
+        var at: UInt64 = 0, list = Data()
+        for (e, url) in entries {
+            let name = Data((e.folder ? e.name + "/" : e.name).utf8)
+            func head(_ crc: UInt32, _ size: UInt32) -> Data {
+                // Version 2.0, names in UTF-8, not compressed, and a date that is always the same.
+                var h = Data()
+                for v in [20, 0x0800, 0, 0, 0x0021] as [UInt16] { h.append(v) }
+                for v in [crc, size, size] { h.append(v) }
+                h.append(UInt16(name.count))
+                h.append(0 as UInt16)
+                return h
+            }
+            try out.write(contentsOf: Data("PK\u{3}\u{4}".utf8) + head(0, 0) + name)
+            var crc: UInt32 = 0, size: UInt64 = 0
+            if !e.folder {
+                try pieces(of: url) { piece in
+                    size += UInt64(piece.count)
+                    guard size <= maxBytes else { throw TooMuch() } // It grew while it was packed.
+                    crc = checksum(piece, from: crc)
+                    try out.write(contentsOf: piece)
+                }
+                try out.seek(toOffset: at + 4)
+                try out.write(contentsOf: head(crc, UInt32(size)))
+                try out.seekToEnd()
+            }
+            list += Data("PK\u{1}\u{2}".utf8)
+            list.append(0x0314 as UInt16) // Made on a Unix system, for the modes below.
+            list += head(crc, UInt32(size)) + Data(count: 6)
+            list.append((e.folder ? 0o40755 << 16 | 0x10 : 0o100644 << 16) as UInt32)
+            list.append(UInt32(at))
+            list += name
+            at += 30 + UInt64(name.count) + size
+        }
+        var end = list + Data("PK\u{5}\u{6}\0\0\0\0".utf8)
+        for _ in 0..<2 { end.append(UInt16(entries.count)) }
+        end.append(UInt32(list.count))
+        end.append(UInt32(at))
+        end.append(0 as UInt16)
+        try out.write(contentsOf: end)
+    }
+
+    private static func pieces(of url: URL, _ use: (Data) throws -> Void) throws {
+        let from = try FileHandle(forReadingFrom: url)
+        defer { try? from.close() }
+        while try autoreleasepool(invoking: {
+            guard let piece = try from.read(upToCount: 1 << 20), !piece.isEmpty else { return false }
+            try use(piece)
+            return true
+        }) {}
+    }
+
+    private static func checksum(_ d: Data, from crc: UInt32 = 0) -> UInt32 {
+        d.withUnsafeBytes { UInt32(truncatingIfNeeded: crc32(uLong(crc), $0.bindMemory(to: Bytef.self).baseAddress, uInt($0.count))) }
+    }
+
+    // MARK: unpacking
+
+    /// What a bundle holds. Throws if it isn't packed as described: it came from another device.
+    private static func read(_ zip: Data) throws -> [Stored] {
+        guard zip.count >= 22 else { throw Damaged() }
+        let end = zip.count - 22
+        let count = Int(zip.u16(end + 10)), length = Int(zip.u32(end + 12)), start = Int(zip.u32(end + 16))
+        guard zip.u32(end) == 0x0605_4B50, start + length == end, (1...maxEntries).contains(count) else { throw Damaged() }
+        var found: [Stored] = [], names: Set<String> = [], folders: Set<String> = [], i = start, at = 0
+        for _ in 0..<count {
+            guard i + 46 <= end, zip.u32(i) == 0x0201_4B50 else { throw Damaged() }
+            let size = Int(zip.u32(i + 20)), long = Int(zip.u16(i + 28))
+            // Not compressed, nothing extra, and one after the other: so what comes out is never
+            // more than what came in.
+            guard zip.u16(i + 10) == 0, zip.u32(i + 24) == size, zip.u16(i + 30) == 0, zip.u16(i + 32) == 0, zip.u32(i + 42) == at, i + 46 + long <= end,
+                  let name = String(bytes: zip[zip.startIndex + i + 46 ..< zip.startIndex + i + 46 + long], encoding: .utf8) else { throw Damaged() }
+            let folder = name.hasSuffix("/")
+            let parts = (folder ? String(name.dropLast()) : name).split(separator: "/", omittingEmptySubsequences: false)
+            guard !parts.contains("") else { throw Damaged() }
+            let clean = parts.map { Storage.safeFileName(String($0)) }.joined(separator: "/")
+            // Every folder is listed before what is in it.
+            guard !(folder && size != 0), names.insert(clean.lowercased()).inserted, parts.count == 1 || folders.contains((clean as NSString).deletingLastPathComponent) else { throw Damaged() }
+            if folder { folders.insert(clean) }
+            found.append(Stored(entry: Entry(name: clean, folder: folder, size: UInt64(size)), at: UInt64(at + 30 + long), crc: zip.u32(i + 16)))
+            i += 46 + long
+            at += 30 + long + size
+            guard at <= start else { throw Damaged() }
+        }
+        guard at == start, i == end else { throw Damaged() }
+        return found
+    }
+
+    /// Puts what a bundle holds into `dir`, next to what is there: nothing is overwritten, and
+    /// what an earlier unpacking left and is still the same is used again. Returns the files and
+    /// folders at its top. Without `save` only finds them. Nil if the bundle is damaged or
+    /// something can't be saved; then nothing is left behind.
+    static func unpack(_ file: URL, into dir: URL, save: Bool = true) -> [URL]? {
+        guard let zip = try? Data(contentsOf: file, options: .mappedIfSafe), let entries = try? read(zip) else { return nil }
+        var tops: [[Stored]] = []
+        for e in entries {
+            if let top = tops.last?.first, e.entry.name.hasPrefix(top.entry.name + "/") { tops[tops.count - 1].append(e) }
+            else if e.entry.name.contains("/") { return nil }
+            else { tops.append([e]) }
+        }
+        // Everything is unpacked aside first, so a full disk leaves no half of it.
+        let aside = dir.appendingPathComponent(".\(UUID().uuidString).part"), files = FileManager.default
+        defer { try? files.removeItem(at: aside) }
+        var found: [URL] = [], moves: [(from: URL, to: URL)] = []
+        for (i, top) in tops.enumerated() {
+            let (name, folder) = (top[0].entry.name, top[0].entry.folder)
+            let there = { (u: URL) in (try? files.attributesOfItem(atPath: u.path)) != nil }
+            guard let to = (1..<1_000).lazy.map({ dir.appendingPathComponent(numbered(name, $0, folder: folder), isDirectory: folder) })
+                .first(where: { !found.contains($0) && (!there($0) || holds($0, top)) }) else { return nil }
+            if !there(to) {
+                guard save else { return nil }
+                let from = aside.appendingPathComponent("\(i)")
+                do {
+                    try files.createDirectory(at: aside, withIntermediateDirectories: true)
+                    for e in top { try put(e, from: zip, at: URL(fileURLWithPath: from.path + e.entry.name.dropFirst(name.count))) }
+                } catch { return nil }
+                moves.append((from, to))
+            }
+            found.append(to)
+        }
+        for (i, move) in moves.enumerated() where (try? files.moveItem(at: move.from, to: move.to)) == nil {
+            for done in moves[..<i] { try? files.removeItem(at: done.to) }
+            return nil
+        }
+        return found
+    }
+
+    private static func put(_ e: Stored, from zip: Data, at url: URL) throws {
+        if e.entry.folder { return try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false) }
+        let from = zip.startIndex + Int(e.at)
+        let bytes = zip[from ..< from + Int(e.entry.size)]
+        guard checksum(bytes) == e.crc else { throw Damaged() }
+        try bytes.write(to: url, options: .withoutOverwriting)
+    }
+
+    /// Whether a file or folder is just what the bundle holds under this name.
+    private static func holds(_ url: URL, _ top: [Stored]) -> Bool {
+        guard let kind = kind(of: url), kind.folder == top[0].entry.folder, kind.size == top[0].entry.size else { return false }
+        var there: [(Entry, URL)] = [], bytes: UInt64 = 0
+        guard (try? add(top[0].entry.name, url, kind, to: &there, &bytes)) != nil, there.count == top.count else { return false }
+        let want = Dictionary(top.map { ($0.entry.name, $0) }, uniquingKeysWith: { a, _ in a })
+        return there.allSatisfy { e, url in
+            guard let w = want[e.name], w.entry == e else { return false }
+            if e.folder { return true }
+            var crc: UInt32 = 0
+            return (try? pieces(of: url) { crc = checksum($0, from: crc) }) != nil && crc == w.crc
+        }
+    }
+}
+
+private extension Data {
+    mutating func append<T: FixedWidthInteger>(_ v: T) { Swift.withUnsafeBytes(of: v.littleEndian) { append(contentsOf: $0) } }
+    func u16(_ i: Int) -> UInt16 { UInt16(self[startIndex + i]) | UInt16(self[startIndex + i + 1]) << 8 }
+    func u32(_ i: Int) -> UInt32 { UInt32(u16(i)) | UInt32(u16(i + 2)) << 16 }
+}

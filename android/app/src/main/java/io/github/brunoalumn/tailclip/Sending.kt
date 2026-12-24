@@ -160,7 +160,7 @@ object Outgoing {
             val text = (if (uris.isEmpty()) item.coerceToText(ctx) else item.text)?.toString()
             // What arrived from another device is already everywhere; don't send it back.
             val prefs = Prefs(ctx)
-            val synced = if (uris.isNotEmpty()) uris.singleOrNull()?.toString() == prefs.lastReceivedUri
+            val synced = if (uris.isNotEmpty()) uris.joinToString("\n") == prefs.lastReceivedUri
                 else !text.isNullOrEmpty() && sha256(text) == prefs.lastSha
             if (synced) done(ctx.getString(R.string.clipboard_already_synced))
             else done(send(ctx, uris, text, R.string.clipboard_empty).error ?: ctx.getString(R.string.sent_clipboard))

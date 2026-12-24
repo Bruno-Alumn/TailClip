@@ -164,6 +164,26 @@ jobs:
           if (-not $p.WaitForExit(120000)) { Write-Output "::error::still running after two minutes"; exit 1 }
           Start-Sleep 3
           if ($p.ExitCode -or (Test-Path $app)) { Write-Output "::error::uninstalling left the app behind"; exit 1 }
+      # A click on "Update and restart" in this app, which calls itself 0.0.1 for the occasion:
+      # it installs the latest release from GitHub and starts it.
+      - name: Updates itself
+        shell: pwsh
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          Set-Content VERSION 0.0.1
+          cargo build --release --locked --manifest-path desktop/Cargo.toml --target ${{ matrix.target }}
+          if ($LASTEXITCODE) { exit 1 }
+          git checkout VERSION
+          scripts/update-check.ps1 (Get-ChildItem dist/TailClip-Setup-*.exe).FullName "$PWD/desktop/target/${{ matrix.target }}/release/TailClip.exe" shots
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: screenshots-update-${{ matrix.arch }}
+          path: shots
+          if-no-files-found: ignore
+          retention-days: 7
       - uses: actions/upload-artifact@v7
         with:
           name: windows-installer-${{ matrix.arch }}

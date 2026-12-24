@@ -20,7 +20,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use tailclip_core::{self as core, Clip, Event, GroupKey, Node};
+use tailclip_core::{self as core, bundle, Clip, Event, GroupKey, Node};
 
 slint::include_modules!();
 
@@ -76,7 +76,7 @@ struct App {
     /// To the thread that reads what was copied here.
     copied: mpsc::Sender<CopiedHere>,
     /// Where the recent clips' files are on this computer, by the clips' SHA-256.
-    files: RefCell<HashMap<String, PathBuf>>,
+    files: RefCell<HashMap<String, Vec<PathBuf>>>,
     /// The clips before the newest one, as the panel shows them.
     recent: Rc<VecModel<RecentRow>>,
     /// What became of a recent clip that had to be fetched: (its SHA-256, what to show).
@@ -394,7 +394,7 @@ impl App {
             None => (vec![], None),
         };
         // None while the newest clip's file is still on its way, or was never fetched.
-        let newest_file = newest.as_ref().and_then(|c| self.file_of(c));
+        let newest_file = newest.as_ref().and_then(|c| self.files_of(c));
         let online = peers.iter().filter(|p| p.online).count();
         let listening = me.as_ref().is_some_and(|m| !m.addr.is_empty());
         let status = if node.is_none() {
@@ -467,7 +467,7 @@ impl App {
         let thumb = newest
             .as_ref()
             .filter(|c| c.kind == "image")
-            .and(newest_file.as_ref())
+            .and(newest_file.as_ref().and_then(|f| f.first()))
             .and_then(|p| cached(&self.thumb, p, |p| thumbnail(p)));
         let invite = node.as_ref().map(|n| core::invite_link(&n.key, &n.me().addr));
         let qr = invite.as_ref().and_then(|i| cached(&self.qr, i, |i| qr_image(i)));
@@ -491,7 +491,8 @@ impl App {
                 g.set_clip_is_text(c.kind == "text");
                 g.set_clip_is_link(core::link(c).is_some());
                 g.set_clip_text(clip_text.clone());
-                g.set_clip_name(c.name.clone().unwrap_or_default().into());
+                g.set_clip_name(c.title().into());
+                g.set_clip_is_several(c.items.is_some_and(|n| n > 1));
                 g.set_clip_meta(format!("{} · {}", c.origin_name, relative_time(&c.created_at)).into());
                 g.set_clip_has_file(newest_file.is_some());
             }
@@ -540,7 +541,7 @@ impl App {
             let Some(c) = n.newest().filter(|c| c.kind != "text") else { return };
             if let Some(path) = n.local_blob(&c, &settings::blob_dir()).and_then(|b| pasteable(&c, b, false)) {
                 on_ui(move |a| {
-                    a.keep_file(&c.sha256, path);
+                    a.keep_files(&c.sha256, path);
                     a.refresh();
                 });
             }
@@ -680,14 +681,14 @@ impl App {
             tokio::task::spawn_blocking(move || {
                 let Some(dest) = save_download(&c, &blob) else { return };
                 // Not for the hub either once something newer was copied.
-                if !put_file(&dest, is_png(&c), &c.sha256, &last_sha) {
+                if !put_files(&dest, is_png(&c), &c.sha256, &last_sha) {
                     return;
                 }
                 if let Some(h) = hub {
-                    h.send(c.clone(), Some(dest.clone()));
+                    h.send(c.clone(), Some(if c.items.is_some() { blob } else { dest[0].clone() }));
                 }
                 on_ui(move |a| {
-                    a.keep_file(&c.sha256, dest);
+                    a.keep_files(&c.sha256, dest);
                     notify_received(&c);
                     a.refresh();
                 });
@@ -744,7 +745,7 @@ impl App {
             }
             let mime = item.mime.clone().unwrap_or_else(|| "application/octet-stream".into());
             let kind = if item.kind == "image" { "image" } else { "file" };
-            if !put_file(&dest, kind == "image" && mime == "image/png", &item.sha256, &last_sha) {
+            if !put_files(std::slice::from_ref(&dest), kind == "image" && mime == "image/png", &item.sha256, &last_sha) {
                 return;
             }
             let size = dest.metadata().map(|m| m.len()).unwrap_or_default();
@@ -755,7 +756,7 @@ impl App {
                 (!from_peer && (last.is_empty() || *last == item.sha256)).then(|| node.new_hashed_file_clip(kind, &dest, name, mime, item.sha256.clone(), size))
             };
             on_ui(move |a| {
-                a.keep_file(&item.sha256, dest);
+                a.keep_files(&item.sha256, vec![dest]);
                 a.refresh();
             });
             if let Some(c) = clip {
@@ -817,9 +818,9 @@ impl App {
         self.last_sha.lock().unwrap().clone_from(&c.sha256);
         if c.kind == "text" {
             clip::write_text(&c.text.unwrap_or_default());
-        } else if let Some(f) = self.file_of(&c) {
+        } else if let Some(f) = self.files_of(&c) {
             let last_sha = Arc::clone(&self.last_sha);
-            self.rt.spawn_blocking(move || put_file(&f, is_png(&c), &c.sha256, &last_sha));
+            self.rt.spawn_blocking(move || put_files(&f, is_png(&c), &c.sha256, &last_sha));
         }
     }
 
@@ -836,8 +837,8 @@ impl App {
 
     fn show_file(&self) {
         let newest = self.node.borrow().as_ref().and_then(|n| n.newest());
-        if let Some(f) = newest.and_then(|c| self.file_of(&c)) {
-            reveal(&f);
+        if let Some(f) = newest.and_then(|c| self.files_of(&c)) {
+            reveal(&f[0]);
         }
     }
 
@@ -866,12 +867,17 @@ impl App {
         }
         *self.recent_note.borrow_mut() = Some((c.sha256.clone(), FETCHING));
         self.refresh();
-        let (known, last_sha) = (self.file_of(&c), Arc::clone(&self.last_sha));
+        let (known, last_sha) = (self.files_of(&c), Arc::clone(&self.last_sha));
         let (last_then, changes) = (last_sha.lock().unwrap().clone(), CHANGES.load(Ordering::SeqCst));
         self.rt.spawn_blocking(move || {
-            let same = |p: &PathBuf| core::sha256_file(p).is_ok_and(|(s, _)| s == c.sha256);
-            let path = known.filter(same).or_else(|| pasteable(&c, to.node.fetch_blob(&c, &settings::blob_dir())?, true));
-            let Some(path) = path else {
+            let same = |p: &Vec<PathBuf>| match c.items {
+                // Packed again, they give the same bytes if nothing in them has changed.
+                Some(_) => bundle::pack(p, &settings::blob_dir()).is_ok_and(|b| b.is_some_and(|b| b.sha256 == c.sha256)),
+                None => core::sha256_file(&p[0]).is_ok_and(|(s, _)| s == c.sha256),
+            };
+            let blob = to.node.fetch_blob(&c, &settings::blob_dir());
+            let files = known.filter(same).or_else(|| pasteable(&c, blob.clone()?, true));
+            let Some(files) = files else {
                 on_ui(move |a| {
                     notify_gone(&c);
                     *a.recent_note.borrow_mut() = Some((c.sha256, "None of your devices that are on has it any more"));
@@ -879,7 +885,7 @@ impl App {
                 });
                 return;
             };
-            let picture = is_png(&c).then(|| clip::picture(&path)).flatten();
+            let picture = is_png(&c).then(|| clip::picture(&files[0])).flatten();
             let mut last = last_sha.lock().unwrap();
             // Something newer came while it was fetched, or was copied here, a password even:
             // that stays.
@@ -888,18 +894,19 @@ impl App {
                 last.clone_from(&c.sha256);
                 match picture {
                     Some(p) => clip::write_picture(p),
-                    None => clip::write_file(&path),
+                    None => write_files(&files, &c.sha256),
                 }
             }
             let sha = c.sha256.clone();
             if current && !paused {
-                send_everywhere(to.node.new_clip_again(c), Some(path.clone()), to);
+                let path = blob.filter(|_| c.items.is_some()).unwrap_or_else(|| files[0].clone());
+                send_everywhere(to.node.new_clip_again(c), Some((path, files.clone())), to);
             }
             drop(last);
             on_ui(move |a| {
                 // Unless another one is being fetched by now.
                 a.recent_note.borrow_mut().take_if(|(s, _)| *s == sha);
-                a.keep_file(&sha, path);
+                a.keep_files(&sha, files);
                 if current {
                     let _ = a.flyout.hide();
                 }
@@ -917,17 +924,17 @@ impl App {
         self.refresh();
     }
 
-    /// Where a clip's file is on this computer, once it was copied or fetched here. No other
-    /// clip's file stands in for one that hasn't arrived.
-    fn file_of(&self, c: &Clip) -> Option<PathBuf> {
+    /// Where a clip's file is on this computer, or its files, once it was copied or fetched
+    /// here. No other clip's file stands in for one that hasn't arrived. Never an empty list.
+    fn files_of(&self, c: &Clip) -> Option<Vec<PathBuf>> {
         self.files.borrow().get(&c.sha256).cloned()
     }
 
-    /// Remembers where a clip's file is, for as long as the clip is one of the recent ones.
-    fn keep_file(&self, sha: &str, path: PathBuf) {
+    /// Remembers where a clip's files are, for as long as the clip is one of the recent ones.
+    fn keep_files(&self, sha: &str, paths: Vec<PathBuf>) {
         let recent = self.node.borrow().as_ref().map(|n| n.recent()).unwrap_or_default();
         let mut files = self.files.borrow_mut();
-        files.insert(sha.to_string(), path);
+        files.insert(sha.to_string(), paths);
         files.retain(|s, _| recent.iter().any(|c| c.sha256 == *s));
     }
 
@@ -1069,9 +1076,24 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
         })
     };
     let file = |path: PathBuf, kind: &str, name: String, mime: String, sha: String, size: u64| {
-        (to.node.new_hashed_file_clip(kind, &path, name, mime, sha, size), Some(path))
+        (to.node.new_hashed_file_clip(kind, &path, name, mime, sha, size), Some((path.clone(), vec![path])))
     };
-    let (clip, path) = match clip::read() {
+    let copied = clip::read();
+    // Several files, or a folder, go together. If they are too much for that, the first file
+    // still goes, as from versions that never sent more.
+    let bundle = match &copied {
+        Some(clip::Copied::Files(files)) if to.sync_files && (files.len() > 1 || files[0].is_dir()) => {
+            if are_ours(files, &last_sha.lock().unwrap()) {
+                return;
+            }
+            bundle::pack(files, &settings::blob_dir()).unwrap_or_else(|e| {
+                core::log(format!("couldn't pack what was copied: {e}"));
+                None
+            })
+        }
+        _ => None,
+    };
+    let (clip, path) = match copied {
         Some(clip::Copied::Text(t)) => {
             if t.len() > core::MAX_TEXT {
                 return not_ours_to_send();
@@ -1091,6 +1113,13 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
             file(path, "image", name, "image/png".into(), sha, png.len() as u64)
         }
         Some(clip::Copied::Files(files)) if to.sync_files => {
+            if let Some(b) = bundle {
+                let Some(_last) = is_news(&b.sha256) else { return };
+                core::prune_blobs(&settings::blob_dir(), Some(&b.sha256));
+                let path = b.path.clone();
+                let clip = to.node.new_bundle_clip(b);
+                return send_everywhere(clip, Some((path, files)), to);
+            }
             let Some(f) = files.into_iter().find(|f| f.metadata().is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= 150_000_000)) else { return not_ours_to_send() };
             let Ok((sha, size)) = core::sha256_file(&f) else { return };
             let Some(_last) = is_news(&sha) else { return };
@@ -1105,40 +1134,63 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
 }
 
 /// Sends a clip to the other devices and the hub, and shows it here.
-fn send_everywhere(clip: Clip, path: Option<PathBuf>, to: CopiedHere) {
+/// `file` is what the hub gets, and where the clip's files are on this computer.
+fn send_everywhere(clip: Clip, file: Option<(PathBuf, Vec<PathBuf>)>, to: CopiedHere) {
     // At the same time, so a hub or a device that doesn't answer holds up nobody else.
     if let Some(h) = to.hub {
-        h.send(clip.clone(), path.clone());
+        h.send(clip.clone(), file.as_ref().map(|(path, _)| path.clone()));
     }
     let node = to.node;
-    let file = path.map(|p| (clip.sha256.clone(), p));
+    let file = file.map(|(_, files)| (clip.sha256.clone(), files));
     std::thread::spawn(move || node.push_all(&clip));
     on_ui(move |a| {
-        if let Some((sha, path)) = file {
-            a.keep_file(&sha, path);
+        if let Some((sha, files)) = file {
+            a.keep_files(&sha, files);
         }
         a.refresh();
     });
 }
 
-/// Saves a clip's file from TailClip's own folder in Downloads, under the clip's name.
-fn save_download(c: &Clip, blob: &std::path::Path) -> Option<PathBuf> {
+/// The files TailClip put on the clipboard last, and the clip they came with.
+static PUT: Mutex<(String, Vec<PathBuf>)> = Mutex::new((String::new(), Vec::new()));
+
+fn write_files(paths: &[PathBuf], sha: &str) {
+    *PUT.lock().unwrap() = (sha.to_string(), paths.to_vec());
+    clip::write_files(paths);
+}
+
+/// Whether these are the files of the last clip, as TailClip put them there. Packed again they
+/// may differ from what arrived: one of them is "a (2).pdf" here if there was an "a.pdf".
+fn are_ours(files: &[PathBuf], last_sha: &str) -> bool {
+    let put = PUT.lock().unwrap();
+    put.0 == last_sha && put.1 == files
+}
+
+/// Saves a clip's file from TailClip's own folder in Downloads, under the clip's name, or the
+/// files that were copied together. A bundle that can't be unpacked is saved as the ZIP it is.
+fn save_download(c: &Clip, blob: &std::path::Path) -> Option<Vec<PathBuf>> {
+    if let Some(files) = c.items.and_then(|_| bundle::unpack(blob, &settings::downloads_dir(), true)) {
+        return Some(files);
+    }
     let (dest, exists) = settings::unique_download(c.name.as_deref().unwrap_or("clip"), &c.sha256);
-    (exists || std::fs::copy(blob, &dest).is_ok()).then_some(dest)
+    (exists || std::fs::copy(blob, &dest).is_ok()).then(|| vec![dest])
 }
 
 /// A clip's file where it can be pasted from. TailClip's own folder names files by their
 /// hash, which is fine for a picture's contents but not for a file someone pastes; that one
 /// has to be in Downloads, and is put there if `save`.
-fn pasteable(c: &Clip, blob: PathBuf, save: bool) -> Option<PathBuf> {
+fn pasteable(c: &Clip, blob: PathBuf, save: bool) -> Option<Vec<PathBuf>> {
     if is_png(c) || !blob.starts_with(settings::blob_dir()) {
-        return Some(blob);
+        return Some(vec![blob]);
     }
     if save {
         return save_download(c, &blob);
     }
+    if let Some(files) = c.items.and_then(|_| bundle::unpack(&blob, &settings::downloads_dir(), false)) {
+        return Some(files);
+    }
     let (dest, exists) = settings::unique_download(c.name.as_deref().unwrap_or("clip"), &c.sha256);
-    exists.then_some(dest)
+    exists.then(|| vec![dest])
 }
 
 /// Brings a list in the panel up to date. Only rows that changed are touched, so the one
@@ -1157,19 +1209,19 @@ fn show_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) 
     }
 }
 
-/// Puts a file from another device on the clipboard, unless something newer was copied
+/// Puts files from another device on the clipboard, unless something newer was copied
 /// while it was on its way. Returns whether it is still the newest clip for the others: a
 /// password copied here since keeps it off this clipboard (`last_sha` is empty then), but
 /// the other devices never hear of that one and still want the file.
-fn put_file(path: &std::path::Path, as_picture: bool, sha: &str, last_sha: &Mutex<String>) -> bool {
-    let picture = as_picture.then(|| clip::picture(path)).flatten();
+fn put_files(paths: &[PathBuf], as_picture: bool, sha: &str, last_sha: &Mutex<String>) -> bool {
+    let picture = as_picture.then(|| clip::picture(&paths[0])).flatten();
     let last = last_sha.lock().unwrap();
     if *last != sha {
         return last.is_empty();
     }
     match picture {
         Some(p) => clip::write_picture(p),
-        None => clip::write_file(path),
+        None => write_files(paths, sha),
     }
     true
 }
@@ -1471,7 +1523,7 @@ fn set_login_item(on: bool) {
 /// panel to say it in.
 #[cfg(not(windows))]
 fn notify_gone(c: &Clip) {
-    let name = c.name.as_deref().map(core::safe_file_name).unwrap_or_default();
+    let name = core::safe_file_name(c.title());
     notify(format!("Couldn’t copy {name}"), "None of your devices that are on has it any more.");
 }
 
@@ -1481,7 +1533,7 @@ fn notify_gone(_: &Clip) {}
 /// Says that an image or file has arrived, as the desktop's own notification.
 #[cfg(not(windows))]
 fn notify_received(c: &Clip) {
-    let name = c.name.as_deref().map(core::safe_file_name).unwrap_or_default();
+    let name = core::safe_file_name(c.title());
     let (title, body) = if is_png(c) {
         (format!("Image from {}", c.origin_name), "It’s on your clipboard, ready to paste.")
     } else {
@@ -1535,6 +1587,7 @@ mod tests {
             name: Some(name.into()),
             mime: Some(mime.into()),
             size: 1,
+            items: None,
             sha256: String::new(),
             created_at: String::new(),
         }

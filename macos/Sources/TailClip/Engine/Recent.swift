@@ -31,7 +31,7 @@ extension Clip {
     /// The clip in one line, for a list. Looks only at the start: a text can be megabytes long,
     /// and a single character of it too, so this counts Unicode scalars.
     var line: String {
-        guard isText else { return name.map { Self.start(of: $0, 200) }.flatMap { $0.isEmpty ? nil : $0 } ?? "File" }
+        guard isText else { return title.map { Self.start(of: $0, 200) }.flatMap { $0.isEmpty ? nil : $0 } ?? "File" }
         let words = Self.start(of: text ?? "", 2000).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return words.isEmpty ? "Blank text" : Self.start(of: words, 200)
     }

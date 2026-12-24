@@ -208,7 +208,7 @@ object Thumbs {
         if (hub == null) {
             P2P.node?.blob(clip.sha256)?.path?.let { path -> return decode(clip, sizePx) { BitmapFactory.decodeFile(path, it) } }
             // Only the latest few are kept for other devices; what arrived is in Downloads too.
-            val uri = Incoming.saved(ctx, clip) ?: return null
+            val uri = Incoming.saved(ctx, clip)?.first() ?: return null
             return decode(clip, sizePx) { o -> runCatching { ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) } }.getOrNull() }
         }
         val bytes = try { hub.fileBytes(clip) } catch (_: Exception) { return null }

@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.DownloadManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
@@ -23,11 +24,13 @@ import android.os.IBinder
 import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
+import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import org.json.JSONObject
+import java.io.File
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URLEncoder
@@ -144,15 +147,25 @@ object Incoming {
     private val main = Handler(Looper.getMainLooper())
 
     /** Files saved this session, so opening one again doesn't download a copy. */
-    private val saved = java.util.concurrent.ConcurrentHashMap<String, Uri>()
+    private val saved = java.util.concurrent.ConcurrentHashMap<String, List<Uri>>()
 
     /** By content: a clip that is copied again is a new clip with the same file. */
     private fun savedAs(clip: Clip) = clip.sha256.ifEmpty { clip.id }
 
-    /** Where this clip was saved, unless the file has been deleted since. */
-    fun saved(ctx: Context, clip: Clip): Uri? = saved[savedAs(clip)]?.takeIf { uri ->
-        runCatching { ctx.contentResolver.openFileDescriptor(uri, "r")!!.close() }.isSuccess
+    /** Where this clip's files were saved, unless one has been deleted since. */
+    fun saved(ctx: Context, clip: Clip): List<Uri>? = saved[savedAs(clip)]?.takeIf { uris ->
+        uris.all { runCatching { ctx.contentResolver.openFileDescriptor(it, "r")!!.close() }.isSuccess }
     }
+
+    /** Opens what was saved: the file, or the phone's list of downloads if there are several. */
+    fun viewer(ctx: Context, clip: Clip, uris: List<Uri>): Intent {
+        val one = uris.singleOrNull() ?: return Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)
+        val mime = if (clip.items > 0) ctx.contentResolver.getType(one) else clip.mime
+        return Intent(Intent.ACTION_VIEW).setDataAndType(one, mime ?: "*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+
+    fun clipData(ctx: Context, label: String, uris: List<Uri>): ClipData =
+        ClipData.newUri(ctx.contentResolver, label, uris[0]).apply { uris.drop(1).forEach { addItem(ctx.contentResolver, ClipData.Item(it)) } }
 
     fun isMine(prefs: Prefs, clip: Clip) = clip.platform == PLATFORM && clip.device == prefs.deviceName
 
@@ -166,7 +179,7 @@ object Incoming {
         }
         val unmetered = !ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
         val cap = if (unmetered || prefs.downloadOnMobile) AUTO_DOWNLOAD_MAX else AUTO_DOWNLOAD_MOBILE
-        val name = clip.filename ?: "clip-${clip.id}"
+        val name = clip.title
         if (clip.size > cap) {
             Notifications.received(
                 ctx, clip.id.hashCode(), ctx.getString(R.string.notif_file_waiting, name, clip.device),
@@ -174,7 +187,7 @@ object Incoming {
             )
             return
         }
-        val uri = try {
+        val uris = try {
             saveToDownloads(ctx, clip, source)
         } catch (e: Exception) {
             Log.w(TAG, "download failed: ${e.message}")
@@ -182,14 +195,13 @@ object Incoming {
         }
         val open = PendingIntent.getActivity(
             ctx, clip.id.hashCode(),
-            Intent(Intent.ACTION_VIEW).setDataAndType(uri, clip.mime ?: "*/*")
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
+            viewer(ctx, clip, uris).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             PendingIntent.FLAG_IMMUTABLE,
         )
         // An image that took a while must not replace something newer on the clipboard.
         if (clip.isImage && clip.sha256 == prefs.lastSha) {
-            prefs.lastReceivedUri = uri.toString()
-            main.post { setClipboard(ctx, ClipData.newUri(ctx.contentResolver, name, uri)) }
+            prefs.lastReceivedUri = uris[0].toString()
+            main.post { setClipboard(ctx, clipData(ctx, name, uris)) }
             Notifications.received(ctx, clip.id.hashCode(), ctx.getString(R.string.notif_image, clip.device), ctx.getString(R.string.notif_image_text), open)
         } else {
             Notifications.received(ctx, clip.id.hashCode(), ctx.getString(R.string.notif_file, name, clip.device), ctx.getString(R.string.notif_file_text), open)
@@ -205,16 +217,62 @@ object Incoming {
         false
     }
 
-    /** Saves into Download/TailClip. Android renames it ("name (1).pdf") if the name is taken. */
-    fun saveToDownloads(ctx: Context, clip: Clip, source: ClipSource): Uri =
-        saved(ctx, clip) ?: source.read(clip).use { save(ctx, clip, it) }
+    /**
+     * Saves into Download/TailClip, and unpacks what was copied together. Android renames a file
+     * ("name (1).pdf") if the name is taken. Never returns an empty list.
+     */
+    fun saveToDownloads(ctx: Context, clip: Clip, source: ClipSource): List<Uri> {
+        saved(ctx, clip)?.let { return it }
+        val uris = (if (clip.items > 0) unpack(ctx, clip, source) else null)
+            ?: listOf(source.read(clip).use { save(ctx, clip.filename ?: "clip-${clip.id}", clip.mime ?: "application/octet-stream", "", it) })
+        saved[savedAs(clip)] = uris
+        return uris
+    }
 
-    private fun save(ctx: Context, clip: Clip, data: InputStream): Uri {
+    /** Null if it isn't a bundle after all, or is one with nothing but empty folders. Then it's saved as the ZIP it is. */
+    private fun unpack(ctx: Context, clip: Clip, source: ClipSource): List<Uri>? {
+        val zip = File.createTempFile("bundle", ".zip", ctx.cacheDir)
+        try {
+            source.read(clip).use { from -> zip.outputStream().use { from.copyTo(it) } }
+            val bundle = FileBundle.of(zip)?.takeIf { it.files.isNotEmpty() } ?: return null
+            // A folder keeps its name, or gets a new one if there is one of that name: its files
+            // must not end up between others.
+            val folders = bundle.files.mapNotNull { it.folder.substringBefore('/').ifEmpty { null } }.distinct().associateWith { freeFolder(ctx, it) }
+            val done = mutableListOf<Uri>()
+            try {
+                for (f in bundle.files) {
+                    val top = f.folder.substringBefore('/')
+                    val folder = if (top.isEmpty()) "" else "/" + folders[top] + f.folder.removePrefix(top)
+                    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
+                    done += bundle.open(f).use { save(ctx, f.name, mime, folder, it) }
+                }
+            } catch (e: Exception) {
+                done.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
+                throw e
+            }
+            return done
+        } finally {
+            zip.delete()
+        }
+    }
+
+    /** "Photos", or "Photos (2)" if this app saved a folder of that name before. */
+    private fun freeFolder(ctx: Context, name: String): String = (1..999).map { if (it == 1) name else "$name ($it)" }.first { n ->
+        ctx.contentResolver.query(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.Downloads._ID),
+            // Compared as a range: a name can hold the signs that LIKE takes for something else.
+            "${MediaStore.Downloads.RELATIVE_PATH} >= ? AND ${MediaStore.Downloads.RELATIVE_PATH} < ?",
+            arrayOf("${Environment.DIRECTORY_DOWNLOADS}/TailClip/$n/", "${Environment.DIRECTORY_DOWNLOADS}/TailClip/${n}0"), null,
+        )?.use { it.count == 0 } ?: true
+    }
+
+    /** `folder` is "" or a path that starts with "/", inside Download/TailClip. */
+    private fun save(ctx: Context, name: String, mime: String, folder: String, data: InputStream): Uri {
         val cr = ctx.contentResolver
         val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, clip.filename?.let(PeerNode::safeFileName) ?: "clip-${clip.id}")
-            put(MediaStore.Downloads.MIME_TYPE, clip.mime ?: "application/octet-stream")
-            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/TailClip")
+            put(MediaStore.Downloads.DISPLAY_NAME, PeerNode.safeFileName(name))
+            put(MediaStore.Downloads.MIME_TYPE, mime)
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/TailClip" + folder)
             put(MediaStore.Downloads.IS_PENDING, 1)
         }
         val uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: error("couldn't create the file")
@@ -225,7 +283,6 @@ object Incoming {
             throw e
         }
         cr.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
-        saved[savedAs(clip)] = uri
         return uri
     }
 }

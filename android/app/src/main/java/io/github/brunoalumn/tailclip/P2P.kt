@@ -18,6 +18,7 @@ fun JSONObject.toClip(myId: String) = Clip(
     filename = optStringOrNull("name"), mime = optStringOrNull("mime"), size = optLong("size"),
     sha256 = optString("sha256"), device = optString("origin_name"),
     platform = if (optString("origin") == myId) PLATFORM else "", createdAt = optString("created_at"),
+    items = optInt("items"),
 )
 
 /** The phone's single peer node, alive while the sync service runs, and its ties to Android. */

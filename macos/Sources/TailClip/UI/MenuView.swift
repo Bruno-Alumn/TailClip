@@ -122,7 +122,7 @@ struct MenuView: View {
                     HStack(spacing: 10) {
                         thumb(c).frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(c.name ?? "File").font(.system(size: 12.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                            Text(c.title ?? "File").font(.system(size: 12.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
                             Text(fileSize(c.size)).font(.system(size: 11)).foregroundStyle(.secondary)
                         }
                     }
@@ -136,7 +136,7 @@ struct MenuView: View {
                         Button("Open Link") { model.openLink() }.controlSize(.small)
                     }
                     // An image or file can only be copied once it has arrived here.
-                    Button(c.isText ? "Copy" : "Copy File") { model.copyNewest() }.controlSize(.small).keyboardShortcut(.defaultAction)
+                    Button(c.isText ? "Copy" : (c.items ?? 1) > 1 ? "Copy Files" : "Copy File") { model.copyNewest() }.controlSize(.small).keyboardShortcut(.defaultAction)
                         .disabled(!c.isText && model.newestFile == nil)
                 }
             }

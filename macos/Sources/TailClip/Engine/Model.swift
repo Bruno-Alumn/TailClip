@@ -20,9 +20,11 @@ struct Clip: Codable, Equatable, Identifiable {
     var size: UInt64
     var sha256: String
     var createdAt: String
+    /// Set if the file is a bundle: how many files and folders were copied together.
+    var items: UInt32? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, origin, stamp, kind, text, name, mime, size, sha256
+        case id, origin, stamp, kind, text, name, mime, size, sha256, items
         case originName = "origin_name"
         case createdAt = "created_at"
     }
@@ -37,6 +39,9 @@ struct Clip: Codable, Equatable, Identifiable {
     var isImage: Bool { kind == "image" }
     /// Goes on the clipboard as a picture; other image types go as a file.
     var isPNG: Bool { isImage && (mime == "image/png" || name?.lowercased().hasSuffix(".png") == true) }
+    /// An image or file's name to show. A bundle is called what was copied, not the ZIP file it
+    /// travels as.
+    var title: String? { items != nil && name?.hasSuffix(".zip") == true ? name.map { String($0.dropLast(4)) } : name }
     var created: Date { ISO8601DateFormatter.lenient(createdAt) ?? Date() }
 }
 

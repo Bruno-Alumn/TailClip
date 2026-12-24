@@ -15,7 +15,7 @@ final class PeerCheckTests: XCTestCase {
         await node.startLocal()
         let port = node.server.port!
 
-        func ask(_ path: String, _ body: [String: String]? = nil) async throws -> (Int, Data) {
+        func ask(_ path: String, _ body: (any Encodable)? = nil) async throws -> (Int, Data) {
             var r = URLRequest(url: URL(string: "http://\(daemon)\(path)")!)
             r.setValue(key.requestToken, forHTTPHeaderField: "X-TailClip-Key")
             if let body {
@@ -57,6 +57,18 @@ final class PeerCheckTests: XCTestCase {
         try await until("the Mac has the image clip") { node.newest?.kind == "image" && node.newest?.name == "from rust.png" }
         let got = await node.fetchBlob(try XCTUnwrap(node.newest))
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(got)), Data(data.dropFirst()))
+
+        // Several files together, there and back.
+        let folder = dir.appendingPathComponent("Ordner/in")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try data.prefix(300_000).write(to: folder.appendingPathComponent("unten.bin"))
+        let packed = try XCTUnwrap(FileBundle.pack([theirs, folder.deletingLastPathComponent()], into: dir))
+        node.share(kind: "file", file: packed.file, name: packed.name, mime: "application/zip", contents: packed.contents, items: packed.items)
+        try await until("the daemon has the bundle") { try await ask("/v1/blob/\(packed.contents.sha)").1.sha256Hex == packed.contents.sha }
+        _ = try await ask("/local/send", ["paths": [theirs.path, folder.deletingLastPathComponent().path]])
+        try await until("the Mac has the bundle's clip") { node.newest?.items == 2 && node.newest?.originName != "Swift" }
+        XCTAssertEqual(node.newest?.sha256, packed.contents.sha, "both pack the same files alike")
+        XCTAssertEqual(node.newest?.title, "from rust.png and 1 more")
 
         // What the Mac missed while asleep comes to it, without the Mac asking.
         node.server.stop()

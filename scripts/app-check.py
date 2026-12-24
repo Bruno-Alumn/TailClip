@@ -94,10 +94,13 @@ class WindowsClipboard:
         return tuple(map(int, out.split())) if out else None
 
     def set_file(self, path):
-        self.run("$l=New-Object Collections.Specialized.StringCollection; [void]$l.Add($env:V_path); $D.SetFileDropList($l);" + self.PUT, path=path)
+        self.set_files([path])
 
-    def file(self):
-        return self.run("[Console]::Write(($C::GetFileDropList()|Select-Object -First 1))")
+    def set_files(self, paths):
+        self.run("$l=New-Object Collections.Specialized.StringCollection; $env:V_paths.Split('|')|%{[void]$l.Add($_)}; $D.SetFileDropList($l);" + self.PUT, paths="|".join(paths))
+
+    def files(self):
+        return [f for f in self.run("[Console]::Write(($C::GetFileDropList() -join '|'))").split("|") if f]
 
     def screenshot(self, path):
         self.run("$b=[Windows.Forms.Screen]::PrimaryScreen.Bounds; $i=New-Object Drawing.Bitmap $b.Width,$b.Height;"
@@ -131,11 +134,14 @@ class X11Clipboard:
         return png_size(self.get("image/png"))
 
     def set_file(self, path):
-        self.put("text/uri-list", f"file://{path}\r\n".encode())
+        self.set_files([path])
 
-    def file(self):
-        first = self.get("text/uri-list").decode("utf-8", "replace").split("\r\n")[0].split("\n")[0]
-        return urllib.request.url2pathname(first[len("file://"):]) if first.startswith("file://") else ""
+    def set_files(self, paths):
+        self.put("text/uri-list", "".join(f"file://{urllib.request.pathname2url(p)}\r\n" for p in paths).encode())
+
+    def files(self):
+        lines = self.get("text/uri-list").decode("utf-8", "replace").splitlines()
+        return [urllib.request.url2pathname(line[len("file://"):]) for line in lines if line.startswith("file://")]
 
     def screenshot(self, path):
         if shutil.which("import"):
@@ -296,8 +302,8 @@ class Check:
         self.send(path=path)
 
         def there():
-            got = self.clip.file()
-            return got and os.path.isfile(got) and got != path and got
+            got = (self.clip.files() or [""])[0]
+            return os.path.isfile(got) and got != path and got
         got = until("the file is on the clipboard", there)
         with open(path, "rb") as a, open(got, "rb") as b:
             if a.read() != b.read():
@@ -314,6 +320,54 @@ class Check:
         clip = self.copied_here("the daemon has the file", kind="file", name="report 1.bin")
         if self.call(APP, f"/v1/blob/{clip['sha256']}", raw=True) != data:
             raise Failed("the app doesn't hand out the file it announced")
+
+    def several(self, folder):
+        """Two files and a folder with a file of 200 kB in a folder of its own."""
+        data = os.urandom(200_000)
+        paths = [self.path(folder, "notes für dich.txt"), self.path(folder, "Photos"), self.path(folder, "b.bin")]
+        with open(paths[0], "wb") as f:
+            f.write(folder.encode())
+        with open(self.path(folder, "Photos", "Tag 1", "eins.bin"), "wb") as f:
+            f.write(data)
+        with open(paths[2], "wb") as f:
+            f.write(b"")
+        return paths, data
+
+    def folder_holds(self, folder, data):
+        inside = os.path.join(folder, "Tag 1", "eins.bin")
+        if not os.path.isfile(inside):
+            raise Failed(f"{folder} came without what was in it")
+        with open(inside, "rb") as f:
+            if f.read() != data:
+                raise Failed("a file in the folder arrived damaged")
+
+    def several_files_leave(self):
+        paths, data = self.several("leaving")
+        self.clip.set_files(paths)
+        self.copied_here("the daemon has all of it", kind="file", items=3, name="notes für dich.txt and 2 more.zip")
+        there = os.path.join(self.dir, "daemon", "files")
+        until("the daemon has unpacked it", lambda: os.path.isfile(os.path.join(there, "b.bin")))
+        self.folder_holds(os.path.join(there, "Photos"), data)
+
+    def several_files_arrive(self):
+        paths, data = self.several("arriving")
+        clip = self.send(paths=paths)
+
+        def there():
+            got = self.clip.files()
+            return len(got) == 3 and got[0] not in paths and got
+        got = until("all of it is on the clipboard", there)
+        # An earlier check left a file of the first one's name, which has to stay.
+        with open(got[0], "rb") as f:
+            if f.read() != b"arriving" or not re.fullmatch(r"notes für dich \(\d+\)\.txt", os.path.basename(got[0])):
+                raise Failed(f"the first file is {got[0]}")
+        self.folder_holds(got[1], data)
+        time.sleep(1.5)
+        if self.newest().get("id") != clip["id"]:
+            raise Failed("the app sent back what it had just received")
+        # From here on it's a copy like any other.
+        self.clip.set_files(got[1:2])
+        self.copied_here("a folder alone leaves too", kind="file", items=1, name=os.path.basename(got[1]) + ".zip")
 
     def password_stays(self):
         before = self.newest().get("id")
@@ -376,7 +430,8 @@ class Check:
 
     def run(self):
         checks = [self.text_arrives, self.text_leaves, self.copy_right_after_a_clip, self.received_text_is_not_sent_back,
-                  self.picture_arrives, self.picture_leaves, self.file_arrives, self.file_leaves, self.long_text]
+                  self.picture_arrives, self.picture_leaves, self.file_arrives, self.file_leaves, self.several_files_leave,
+                  self.several_files_arrive, self.long_text]
         if self.clip.set_secret:
             checks += [self.password_stays, self.cells_are_text]
         checks += [self.second_start_shows_the_window, self.rests]

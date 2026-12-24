@@ -468,7 +468,7 @@ class PeerNode(
         val file = fetchBlob(clip) ?: return null
         // As good as new: the clean-up goes by age.
         file.setLastModified(System.currentTimeMillis())
-        return share(file.name, file.length()) { put("kind", kind).put("name", clip.optString("name")).put("mime", clip.optString("mime")) }
+        return share(file.name, file.length()) { put("kind", kind).put("name", clip.optString("name")).put("mime", clip.optString("mime")).putOpt("items", clip.opt("items")) }
     }
 
     // ------------------------------------------------------------------ images and files

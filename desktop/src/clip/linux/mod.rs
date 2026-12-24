@@ -21,8 +21,8 @@ const SECRET_HINT: &str = "x-kde-passwordManagerHint";
 enum Content {
     Text(String),
     Png(Vec<u8>),
-    /// A file, as a `file://` link.
-    File(String),
+    /// Files and folders, as `file://` links.
+    Files(Vec<String>),
 }
 
 /// The way to the clipboard on this desktop.
@@ -119,8 +119,8 @@ pub fn write_picture(p: Picture) {
     write(Content::Png(p.0));
 }
 
-pub fn write_file(path: &Path) {
-    write(Content::File(format!("file://{}", encode_path(path))));
+pub fn write_files(paths: &[PathBuf]) {
+    write(Content::Files(paths.iter().map(|p| format!("file://{}", encode_path(p))).collect()));
 }
 
 /// Whether an app marks what it offers (`types`) as a password. `get` reads one of the types.
@@ -174,7 +174,7 @@ fn files_in(uri_list: &[u8]) -> Vec<PathBuf> {
         .filter_map(|l| l.trim().strip_prefix("file://"))
         // Some apps name the computer first: file://localhost/home/me.
         .filter_map(|l| l.find('/').map(|root| decode_uri(&l[root..])))
-        .take(5)
+        .take(super::MOST_FILES)
         .collect()
 }
 

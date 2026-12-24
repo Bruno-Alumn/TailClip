@@ -201,6 +201,42 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(app.fetching)
     }
 
+    private var filesOnClipboard: [URL] { ((pb.readObjects(forClasses: [NSURL.self]) as? [URL]) ?? []).map(\.standardizedFileURL) }
+
+    func testSeveralFilesAndFoldersGoTogether() async throws {
+        let files = FileManager.default, from = dir.appendingPathComponent("from").standardizedFileURL
+        try files.createDirectory(at: from.appendingPathComponent("Photos"), withIntermediateDirectories: true)
+        let (a, photos) = (from.appendingPathComponent("a.txt"), from.appendingPathComponent("Photos", isDirectory: true))
+        try Data("a".utf8).write(to: a)
+        try Data("b".utf8).write(to: photos.appendingPathComponent("b.txt"))
+        pb.clearContents()
+        pb.writeObjects([a as NSURL, photos as NSURL])
+        await until { self.phone.newest?.items == 2 }
+        let sent = try XCTUnwrap(phone.newest)
+        XCTAssertEqual([sent.name, sent.title, sent.kind], ["a.txt and 1 more.zip", "a.txt and 1 more", "file"])
+        XCTAssertEqual(app.newestFiles.map(\.standardizedFileURL.path), [a.path, photos.path])
+
+        // Copied again, it's the files themselves that are pasted, as long as they are the same.
+        copy("later")
+        await until { self.phone.newest?.text == "later" && self.app.recent.first?.line == "a.txt and 1 more" }
+        app.copyAgain(app.recent[0].id)
+        await until { self.phone.newest?.items == 2 }
+        XCTAssertEqual(filesOnClipboard.map(\.path), [a.path, photos.path])
+
+        // The other way: they arrive in Downloads, and all of them can be pasted.
+        try Data("changed".utf8).write(to: a)
+        let packed = try XCTUnwrap(FileBundle.pack([a, photos], into: dir))
+        phone.share(kind: "file", file: packed.file, name: packed.name, mime: "application/zip", contents: packed.contents, items: packed.items)
+        await until { self.filesOnClipboard.first?.path.hasPrefix(Storage.downloadsDir.standardizedFileURL.path) == true }
+        XCTAssertEqual(filesOnClipboard.map(\.lastPathComponent), ["a.txt", "Photos"])
+        XCTAssertEqual(try String(contentsOf: XCTUnwrap(filesOnClipboard.first), encoding: .utf8), "changed")
+        XCTAssertEqual(try String(contentsOf: XCTUnwrap(filesOnClipboard.last).appendingPathComponent("b.txt"), encoding: .utf8), "b")
+        // Our own write is no copy.
+        let id = mac.newest?.id
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(mac.newest?.id, id)
+    }
+
     func testWhilePausedAnOlderClipStaysOnThisMac() async {
         copy("later")
         await until { self.phone.newest?.text == "later" && self.app.recent.count == 1 }

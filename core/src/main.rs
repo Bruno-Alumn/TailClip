@@ -7,6 +7,7 @@
 //!   tailclipd run             run the node (finds peers, receives and serves clips)
 //!   tailclipd send <text>     copy text "on this device" and push it to every peer
 //!   tailclipd send-file <path>  the same with an image or file
+//!   tailclipd send-files <path>...  the same with several files, or folders
 //!   tailclipd status          show peers and the newest clip
 
 use std::sync::Arc;
@@ -82,10 +83,13 @@ fn main() {
             save_key(&key).expect("can't save the group key");
             println!("Joined. Peer to start from: {}", peer.unwrap_or_else(|| "(none, discovery finds them)".into()));
         }
-        Some(cmd @ ("send" | "send-file")) => {
+        Some(cmd @ ("send" | "send-file" | "send-files")) => {
             let rest = args[2..].join(" ");
             let body = if cmd == "send" {
                 serde_json::json!({ "text": rest })
+            } else if cmd == "send-files" {
+                let paths: Vec<_> = args[2..].iter().map(|p| std::path::absolute(p).expect("not a path")).collect();
+                serde_json::json!({ "paths": paths })
             } else {
                 serde_json::json!({ "path": std::path::absolute(&rest).expect("not a path") })
             };
@@ -125,7 +129,7 @@ fn main() {
         }
         Some("run") => run(),
         _ => {
-            eprintln!("usage: tailclipd init | join <link> | invite | run | send <text> | send-file <path> | status");
+            eprintln!("usage: tailclipd init | join <link> | invite | run | send <text> | send-file <path> | send-files <path>... | status");
             std::process::exit(2)
         }
     }
@@ -151,7 +155,14 @@ async fn run() {
             match e {
                 Event::Received(c) if c.kind == "text" => log(format!("→ newest is now \"{}\"", preview(&c))),
                 Event::Received(c) => match n.fetch_blob_retrying(&c, &config_dir().join("blobs"), &[Duration::from_secs(5)]).await {
-                    Some(path) => log(format!("→ fetched {} to {}", c.name.as_deref().unwrap_or("a file"), path.display())),
+                    Some(path) => {
+                        log(format!("→ fetched {} to {}", c.title(), path.display()));
+                        if c.items.is_some() {
+                            let dir = config_dir().join("files");
+                            let _ = std::fs::create_dir_all(&dir);
+                            log(format!("→ unpacked {:?}", bundle::unpack(&path, &dir, true)));
+                        }
+                    }
                     None => log("→ couldn't fetch the file"),
                 },
                 Event::PeersChanged => {}

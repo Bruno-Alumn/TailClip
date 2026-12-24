@@ -618,19 +618,19 @@ private suspend fun copyAgain(ctx: Context, clip: Clip, say: (String) -> Unit) {
         return
     }
     // Other apps can only paste a file they can open, and Downloads is where they can.
-    val uri = save(ctx, clip)
-    if (uri == null) { say(whyMissing(ctx)); return }
-    Incoming.setClipboard(ctx, ClipData.newUri(ctx.contentResolver, clip.filename, uri))
+    val uris = save(ctx, clip)
+    if (uris == null) { say(whyMissing(ctx)); return }
+    Incoming.setClipboard(ctx, Incoming.clipData(ctx, clip.title, uris))
     say(ctx.getString(R.string.copied))
     // The copy kept for other devices may be gone while the one in Downloads is still there.
     withContext(Dispatchers.IO) {
-        val reached = P2P.sendAgain(prefs, clip) ?: (Outgoing.sendUris(ctx, listOf(uri)).error == null)
+        val reached = P2P.sendAgain(prefs, clip) ?: (Outgoing.sendUris(ctx, uris).error == null)
         // Only then does the Clipboard button have nothing left to send.
-        if (reached) prefs.lastReceivedUri = uri.toString()
+        if (reached) prefs.lastReceivedUri = uris.joinToString("\n")
     }
 }
 
-private suspend fun save(ctx: Context, clip: Clip): Uri? = withContext(Dispatchers.IO) {
+private suspend fun save(ctx: Context, clip: Clip): List<Uri>? = withContext(Dispatchers.IO) {
     (Prefs(ctx).hub() ?: P2P.source(clip))?.let { runCatching { Incoming.saveToDownloads(ctx, clip, it) }.getOrNull() }
 }
 
@@ -640,11 +640,11 @@ private fun whyMissing(ctx: Context) =
 
 /** Saves a file clip into Download/TailClip and opens it. */
 private suspend fun saveAndOpen(ctx: Context, clip: Clip, say: (String) -> Unit) {
-    val uri = save(ctx, clip)
-    if (uri == null) { say(whyMissing(ctx)); return }
+    val uris = save(ctx, clip)
+    if (uris == null) { say(whyMissing(ctx)); return }
     say(ctx.getString(R.string.saved_to_downloads))
     try {
-        ctx.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, clip.mime ?: "*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+        ctx.startActivity(Incoming.viewer(ctx, clip, uris))
     } catch (_: Exception) {
     }
 }
@@ -679,7 +679,7 @@ private fun Thumb(clip: Clip, size: Int) = key(clip.id) {
 }
 
 private fun extOf(clip: Clip): String =
-    clip.filename?.substringAfterLast('.', "")?.takeIf { it.length in 1..5 }?.uppercase() ?: "FILE"
+    if (clip.items > 0) "ZIP" else clip.filename?.substringAfterLast('.', "")?.takeIf { it.length in 1..5 }?.uppercase() ?: "FILE"
 
 @Composable
 private fun MetaLine(clip: Clip) {
@@ -708,7 +708,7 @@ private fun LatestCard(clip: Clip, say: (String) -> Unit) {
             } else Row(verticalAlignment = Alignment.CenterVertically) {
                 Thumb(clip, if (clip.isImage) 72 else 52)
                 Spacer(Modifier.width(14.dp))
-                Text(clip.filename ?: clip.kind, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(clip.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             Spacer(Modifier.height(14.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -752,7 +752,7 @@ private fun ClipRow(clip: Clip, again: Boolean, say: (String) -> Unit) {
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
-                if (clip.isText) clip.text.orEmpty().take(500).trim().replace('\n', ' ') else clip.filename ?: clip.kind,
+                if (clip.isText) clip.text.orEmpty().take(500).trim().replace('\n', ' ') else clip.title,
                 style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
             MetaLine(clip)

@@ -51,7 +51,9 @@ Clip {
   mime?: string,         "image" and "file"
   size: u64,             bytes of the text (UTF-8) or of the file
   sha256: string,        lowercase hex of the text (UTF-8) or of the file
-  created_at: string     RFC 3339, for display only, never for ordering
+  created_at: string,    RFC 3339, for display only, never for ordering
+  items?: u32            how many files and folders were copied together, if the
+                         file is a bundle, see "Several files and folders"
 }
 
 Hello { me: PeerInfo, clock: u64, newest: Clip|null, peers: [PeerInfo] }
@@ -69,6 +71,38 @@ Clips are ordered by `(stamp, origin)`; the greater pair is newer.
 A device keeps exactly one clip, the newest. The apps also list the last few clips
 they sent or received, in memory only; that list never travels. Copying one of them
 again makes a new clip of it.
+
+## Several files and folders
+
+Several files copied at once, or a folder, travel as one clip of kind `file`: a ZIP
+file, called a bundle here. `items` says how many files and folders were copied. A
+version that doesn't know `items` ignores it and saves the ZIP. Computers send
+bundles; every device unpacks them.
+
+- **Name:** `Photos.zip` for one folder, `a.pdf and 2 more.zip` for several items.
+  Apps show it without `.zip`.
+- **Limits:** 150,000,000 bytes of files and 2,000 files and folders. If there is
+  more, only the first file is sent, if it fits.
+- **Packing:** the same files give the same bytes on every device, so a copy can be
+  told apart from the one before by its SHA-256.
+  - Entries aren't compressed, have no extra fields or comments, and follow one
+    another without gaps; so does the list at the end. Sizes and checksums are in the
+    headers in front of the bytes.
+  - Version 2.0, made by 3.20 (Unix), flags `0x0800` (names in UTF-8), time 0, date
+    1980-01-01, mode 0644 for files and 0755 for folders.
+  - macOS stores an "ü" as two characters; Macs send it as one (NFC), like the
+    others. Names are otherwise sent as they are.
+  - What was copied comes in the order the system gives, and what is in a folder in
+    the order of the names' UTF-8 bytes. A folder is an entry of its own, in front
+    of what is in it.
+  - A second item with the same name, whatever its case, becomes `a (2).txt`.
+  - Links inside folders, `.DS_Store`, `Thumbs.db` and `desktop.ini` are left out.
+- **Unpacking:** turn down anything packed differently, and save the ZIP as it is
+  instead. Clean each part of a name as for a single file, and turn down two entries
+  that end up with one name, or one whose folder isn't listed before it. Never
+  overwrite; give the item at the top a new name (`Photos (2)`), and use what an
+  earlier unpacking left if it is still the same.
+- `bundle.zip` next to this file is an example. The tests of all three engines use it.
 
 ## Endpoints
 

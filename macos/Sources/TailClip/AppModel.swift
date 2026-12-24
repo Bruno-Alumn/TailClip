@@ -28,7 +28,8 @@ final class AppModel {
     private(set) var peers: [Node.PeerState] = []
     private(set) var newest: Clip?
     /// The newest clip's image or file, once it is on this Mac.
-    private(set) var newestFile: URL?
+    private(set) var newestFiles: [URL] = []
+    var newestFile: URL? { newestFiles.first }
     /// The clips before the newest one, for the panel's list.
     private(set) var recent: [Recent] = []
     /// The older image or file that is on its way back to the clipboard.
@@ -72,7 +73,9 @@ final class AppModel {
     private var updateChecked: Date?
     /// SHA-256 of the last clip put on (or taken from) this Mac's clipboard, so nothing echoes.
     private var lastSha = ""
-    /// SHA-256 of `newestFile`, to tell whose file it is.
+    /// Where the files are that were copied here together, by the SHA-256 of their bundle.
+    @ObservationIgnored private var bundled: [String: [URL]] = [:]
+    /// SHA-256 of `newestFiles`, to tell whose files they are.
     private var newestFileSha = ""
     /// The copy being shared. The next one waits for it, so they go out in order.
     private var sharing: Task<Void, Never>?
@@ -201,7 +204,7 @@ final class AppModel {
         Storage.deleteKey()
         peers = []
         (newest, recent, fetching, recentNote) = (nil, [], nil, nil)
-        (newestFile, newestFileSha) = (nil, "")
+        (newestFiles, newestFileSha) = ([], "")
         (lastSha, awaited) = ("", nil)
         phase = .welcome
     }
@@ -247,13 +250,14 @@ final class AppModel {
     private func findNewestFile(_ n: Node) {
         guard let c = n.newest, !c.isText else { return }
         Task {
-            let found: URL? = await aside {
+            let found: [URL]? = await aside {
                 guard let held = n.heldFile(c.sha256) else { return nil }
-                if !n.isOwnCopy(held) { return held }
+                if !n.isOwnCopy(held) { return [held] }
+                if c.items != nil, let files = FileBundle.unpack(held, into: Storage.downloadsDir, save: false) { return files }
                 let (saved, exists) = Storage.uniqueDownload(name: c.name ?? "clip", sha: c.sha256)
-                return exists ? saved : c.isPNG ? held : nil
+                return exists ? [saved] : c.isPNG ? [held] : nil
             }
-            if let found, node === n, newestFile == nil, n.newest?.sha256 == c.sha256 { (newestFile, newestFileSha) = (found, c.sha256) }
+            if let found, node === n, newestFile == nil, n.newest?.sha256 == c.sha256 { (newestFiles, newestFileSha) = (found, c.sha256) }
         }
     }
 
@@ -266,7 +270,7 @@ final class AppModel {
         if clip?.id != newest?.id {
             newest = clip
             // The last clip's file isn't this one's: it must not be shown or copied as if it were.
-            if clip?.sha256 != newestFileSha { newestFile = nil }
+            if clip?.sha256 != newestFileSha { newestFiles = [] }
         }
         let older = node.recent.dropFirst()
         if !older.map(\.id).elementsEqual(recent.map(\.id)) { recent = older.map(Recent.init) }
@@ -365,6 +369,15 @@ final class AppModel {
             send(url, contents, name: Self.screenshotName(), mime: "image/png", kind: "image", node)
         case .files(let urls):
             guard syncFiles else { return }
+            // Several, or a folder, go together. If they are too much for that, the first file
+            // still goes, as from versions that never sent more.
+            if urls.count > 1 || urls.first.map(Self.isFolder) == true,
+               let b = await aside({ FileBundle.pack(urls, into: Storage.blobDir) }) {
+                guard let node, b.contents.sha != lastSha else { return }
+                bundled = bundled.filter { sha, _ in node.recent.contains { $0.sha256 == sha } }
+                bundled[b.contents.sha] = urls
+                return send(b.file, b.contents, name: b.name, mime: "application/zip", kind: "file", node, items: b.items, files: urls)
+            }
             let found: (URL, Node.Contents)? = await aside {
                 let url = urls.first { u in (1...150_000_000).contains((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
                 return url.flatMap { u in Node.Contents(u).map { (u, $0) } }
@@ -375,12 +388,14 @@ final class AppModel {
         }
     }
 
-    private func send(_ file: URL, _ contents: Node.Contents, name: String, mime: String, kind: String, _ node: Node) {
+    private func send(_ file: URL, _ contents: Node.Contents, name: String, mime: String, kind: String, _ node: Node, items: UInt32? = nil, files: [URL]? = nil) {
         (lastSha, awaited) = (contents.sha, nil)
-        (newestFile, newestFileSha) = (file, contents.sha)
-        node.share(kind: kind, file: file, name: name, mime: mime, contents: contents)
+        (newestFiles, newestFileSha) = (files ?? [file], contents.sha)
+        node.share(kind: kind, file: file, name: name, mime: mime, contents: contents, items: items)
         if let hub { Task { await hub.sendFile(file, name: name, mime: mime, kind: kind) } }
     }
+
+    private static func isFolder(_ url: URL) -> Bool { (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
 
     static func screenshotName() -> String {
         let f = DateFormatter()
@@ -406,31 +421,36 @@ final class AppModel {
         guard syncFiles else { return giveUp(mine) }
         guard c.size <= 150_000_000 else {
             giveUp(mine)
-            return notify("\(c.name ?? "A file") from \(c.originName)", "Too large to download automatically.")
+            return notify("\(c.title ?? "A file") from \(c.originName)", "Too large to download automatically.")
         }
         Task {
             // The device that has it may have gone to sleep right after the copy.
             guard let blob = await node.fetchBlob(c, retryingAfter: [5, 15, 60, 300, 900]) else { return giveUp(mine) }
-            let dest = await download(blob, as: c)
-            let outcome = await put(dest, mine, asPicture: c.isPNG)
+            let files = await download(blob, as: c)
+            let outcome = await put(files, mine, asPicture: c.isPNG)
             if outcome == .done {
                 if c.isPNG {
                     notify("Image from \(c.originName)", "It’s on your clipboard. Press ⌘V to paste.")
                 } else {
-                    notify("\(dest.lastPathComponent) from \(c.originName)", "Saved to Downloads/TailClip. Press ⌘V in Finder to paste it.")
+                    notify("\(c.items == nil ? files[0].lastPathComponent : c.title ?? "Files") from \(c.originName)", "Saved to Downloads/TailClip. Press ⌘V in Finder to paste \((c.items ?? 1) > 1 ? "them" : "it").")
                 }
             }
             // Last: a hub that is slow or off mustn't hold up the paste.
-            if outcome != .overtaken, let hub { await hub.sendFile(dest, name: dest.lastPathComponent, mime: c.mime ?? "application/octet-stream", kind: c.kind) }
+            if outcome != .overtaken, let hub {
+                let (file, name) = c.items == nil ? (files[0], files[0].lastPathComponent) : (blob, c.name ?? "Files.zip")
+                await hub.sendFile(file, name: name, mime: c.mime ?? "application/octet-stream", kind: c.kind)
+            }
         }
     }
 
-    /// Copies what another device sent to Downloads, under the name it has there.
-    private func download(_ blob: URL, as c: Clip) async -> URL {
+    /// Copies what another device sent to Downloads, under the name it has there. A bundle that
+    /// can't be unpacked is saved as the ZIP it is.
+    private func download(_ blob: URL, as c: Clip) async -> [URL] {
         await aside {
+            if c.items != nil, let files = FileBundle.unpack(blob, into: Storage.downloadsDir) { return files }
             let (dest, exists) = Storage.uniqueDownload(name: c.name ?? "clip", sha: c.sha256)
             if !exists { try? FileManager.default.copyItem(at: blob, to: dest) }
-            return dest
+            return [dest]
         }
     }
 
@@ -460,17 +480,17 @@ final class AppModel {
         case overtaken
     }
 
-    /// Puts a file from another device on the clipboard, unless something newer was copied
+    /// Puts files from another device on the clipboard, unless something newer was copied
     /// while it was on its way.
-    private func put(_ file: URL, _ mine: Awaited, asPicture: Bool) async -> Outcome {
-        let png = asPicture ? await aside { try? Data(contentsOf: file) } : nil
+    private func put(_ files: [URL], _ mine: Awaited, asPicture: Bool) async -> Outcome {
+        let png = asPicture ? await aside { try? Data(contentsOf: files[0]) } : nil
         // The panel can offer it either way.
-        if node?.newest?.sha256 == mine.sha { (newestFile, newestFileSha) = (file, mine.sha) }
+        if node?.newest?.sha256 == mine.sha { (newestFiles, newestFileSha) = (files, mine.sha) }
         guard awaited == mine else { return .overtaken }
         awaited = nil
         guard watcher.isUnchanged(since: mine.changes) else { return .clipboardInUse }
         lastSha = mine.sha
-        if let png { watcher.write(png: png) } else { watcher.write(file: file) }
+        if let png { watcher.write(png: png) } else { watcher.write(files: files) }
         return .done
     }
 
@@ -497,7 +517,7 @@ final class AppModel {
                 if !exists { try? FileManager.default.moveItem(at: tmp, to: dest) }
                 return dest
             }
-            let outcome = await put(dest, mine, asPicture: item.kind == "image" && item.mime == "image/png")
+            let outcome = await put([dest], mine, asPicture: item.kind == "image" && item.mime == "image/png")
             if outcome == .done {
                 notify("\(item.kind == "image" ? "Image" : name) from \(item.device)", item.kind == "image" ? "It’s on your clipboard." : "Saved to Downloads/TailClip.")
             }
@@ -510,9 +530,9 @@ final class AppModel {
     func copyNewest() {
         guard let c = newest else { return }
         if c.isText, let t = c.text { write(text: t, sha: c.sha256) }
-        else if let f = newestFile {
-            let mine = expect(c.sha256)
-            Task { _ = await put(f, mine, asPicture: c.isPNG) }
+        else if !newestFiles.isEmpty {
+            let mine = expect(c.sha256), files = newestFiles
+            Task { _ = await put(files, mine, asPicture: c.isPNG) }
         }
     }
 
@@ -538,11 +558,13 @@ final class AppModel {
             }
             // What was copied here is still where it was, or is a picture without a file.
             let ours = c.origin == node.me.id && c.isPNG
-            let file = node.isOwnCopy(held) && !ours ? await download(held, as: c) : held
-            guard await put(file, mine, asPicture: c.isPNG) == .done, self.node === node else { return }
+            var files = [held]
+            if let from = bundled[c.sha256], await aside({ FileBundle.pack(from, into: Storage.blobDir)?.contents.sha == c.sha256 }) { files = from }
+            else if node.isOwnCopy(held), !ours { files = await download(held, as: c) }
+            guard await put(files, mine, asPicture: c.isPNG) == .done, self.node === node else { return }
             guard !paused else { lastSha = ""; return }
             guard syncFiles else { return }
-            send(file, Node.Contents(c), name: c.name ?? file.lastPathComponent, mime: c.mime ?? "application/octet-stream", kind: c.kind, node)
+            send(c.items == nil ? files[0] : held, Node.Contents(c), name: c.name ?? files[0].lastPathComponent, mime: c.mime ?? "application/octet-stream", kind: c.kind, node, items: c.items, files: files)
         }
     }
 
@@ -556,7 +578,7 @@ final class AppModel {
     }
 
     func revealNewest() {
-        if let f = newestFile { NSWorkspace.shared.activateFileViewerSelecting([f]) }
+        if !newestFiles.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(newestFiles) }
     }
 
     /// Reads the clipboard once, on purpose, so macOS shows its permission prompt now

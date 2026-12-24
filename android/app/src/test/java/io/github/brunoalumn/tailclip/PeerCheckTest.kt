@@ -55,6 +55,15 @@ class PeerCheckTest {
             assertEquals("image", phone.node.newest!!.getString("kind"))
             assertArrayEquals(theirs.readBytes(), phone.node.fetchBlob(phone.node.newest!!)?.readBytes())
 
+            // Several files together.
+            val folder = File(phone.dir, "Ordner/in").apply { mkdirs() }
+            File(folder, "ünten.bin").writeBytes(data.copyOf(300_000))
+            ask("/local/send", JSONObject().put("paths", org.json.JSONArray(listOf(theirs.path, folder.parent))))
+            until("the phone has the bundle's clip") { phone.node.newest?.optInt("items") == 2 }
+            val bundle = FileBundle.of(phone.node.fetchBlob(phone.node.newest!!)!!)!!
+            assertEquals(listOf("from rust.png", "Ordner/in/ünten.bin"), bundle.files.map { it.path })
+            assertArrayEquals(data.copyOf(300_000), bundle.open(bundle.files[1]).use { it.readBytes() })
+
             // What the phone missed while asleep comes to it, without the phone asking.
             phone.sleep()
             ask("/local/send", JSONObject().put("text", "while the phone slept"))

@@ -16,6 +16,8 @@
 //! stamp this device has seen) plus the origin device's ID. With synced clocks the most
 //! recent copy wins; a device whose clock is behind still orders after what it has seen.
 
+pub mod bundle;
+
 use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
@@ -87,6 +89,9 @@ pub struct Clip {
     pub size: u64,
     pub sha256: String,
     pub created_at: String,
+    /// Set if the file is a bundle: how many files and folders were copied together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<u32>,
 }
 
 impl Clip {
@@ -103,7 +108,15 @@ impl Clip {
             size: 0,
             sha256: String::new(),
             created_at: String::new(),
+            items: None,
         }
+    }
+
+    /// An image or file's name to show. A bundle is called what was copied, not the ZIP file it
+    /// travels as.
+    pub fn title(&self) -> &str {
+        let name = self.name.as_deref().unwrap_or_default();
+        self.items.and_then(|_| name.strip_suffix(".zip")).unwrap_or(name)
     }
 
     /// Total order across devices: the later stamp wins, ties go to the higher origin ID.
@@ -875,6 +888,20 @@ impl Node {
         self.copied_here(Clip { kind: kind.into(), name: Some(name), mime: Some(mime), size, sha256: sha, ..Clip::blank() })
     }
 
+    /// Creates a clip for several files or a folder, packed by `bundle::pack`.
+    pub fn new_bundle_clip(&self, b: bundle::Packed) -> Clip {
+        self.keep_blob(&b.sha256, &b.path);
+        self.copied_here(Clip {
+            kind: "file".into(),
+            name: Some(b.name),
+            mime: Some("application/zip".into()),
+            size: b.size,
+            sha256: b.sha256,
+            items: Some(b.items),
+            ..Clip::blank()
+        })
+    }
+
     /// Makes the newest clip out of a recent one, as if it had been copied here again now.
     /// An image or file has to be on this device already, see `fetch_blob`.
     pub fn new_clip_again(&self, clip: Clip) -> Clip {
@@ -1140,7 +1167,7 @@ pub fn preview(c: &Clip) -> String {
 
 /// The start of a clip on one line, for lists and menus; the name of an image or file.
 pub fn one_line(c: &Clip) -> String {
-    let Some(text) = &c.text else { return c.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "File".into()) };
+    let Some(text) = &c.text else { return Some(c.title().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "File".into()) };
     let start: String = text.chars().take(2000).collect();
     let line = start.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() { "Blank text".into() } else { line.chars().take(200).collect() }
@@ -1431,6 +1458,9 @@ pub mod server {
         text: Option<String>,
         /// An image or file on this computer, instead of text.
         path: Option<PathBuf>,
+        /// Several of them, or folders, to go together.
+        #[serde(default)]
+        paths: Vec<PathBuf>,
     }
 
     /// Local control for the CLI and tests: copy text or a file "on this device".
@@ -1444,6 +1474,11 @@ pub mod server {
         }
         let clip = match (r.text, r.path) {
             (Some(text), _) => node.new_text_clip(text),
+            _ if !r.paths.is_empty() => match bundle::pack(&r.paths, &config_dir().join("blobs")) {
+                Ok(Some(b)) => node.new_bundle_clip(b),
+                Ok(None) => return (StatusCode::BAD_REQUEST, "nothing to send, or too much").into_response(),
+                Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+            },
             (None, Some(path)) => {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
                 let (kind, mime) = if name.ends_with(".png") { ("image", "image/png") } else { ("file", "application/octet-stream") };
@@ -1631,6 +1666,7 @@ mod tests {
             size: 1,
             sha256: String::new(),
             created_at: String::new(),
+            items: None,
         }
     }
 

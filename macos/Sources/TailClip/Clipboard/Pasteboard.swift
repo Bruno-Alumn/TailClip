@@ -140,7 +140,8 @@ final class PasteboardWatcher {
 
     private func contents() -> Copied? {
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
-            return .files(Array(urls.prefix(5)))
+            // More than that are too many to send.
+            return .files(Array(urls.prefix(FileBundle.maxEntries + 1)))
         }
         let picture = pb.availableType(from: Self.pictures)
         let text = pb.string(forType: .string).flatMap { $0.isEmpty ? nil : $0 }
@@ -187,9 +188,9 @@ final class PasteboardWatcher {
         written()
     }
 
-    func write(file url: URL) {
+    func write(files urls: [URL]) {
         pb.clearContents()
-        pb.writeObjects([url as NSURL])
+        pb.writeObjects(urls.map { $0 as NSURL })
         written()
     }
 

@@ -23,9 +23,14 @@ data class Clip(
     val device: String,
     val platform: String,
     val createdAt: String,
+    /** Above 0 if the file is a bundle: how many files and folders were copied together. */
+    val items: Int = 0,
 ) {
     val isText get() = kind == "text"
     val isImage get() = kind == "image" && (mime ?: "").startsWith("image/") && mime != "image/svg+xml"
+
+    /** An image or file's name to show. A bundle is called what was copied, not the ZIP file it travels as. */
+    val title: String get() = (if (items > 0) filename?.removeSuffix(".zip") else filename) ?: kind
 
     /**
      * The web address this clip consists of, if it's that and nothing else, for a button that

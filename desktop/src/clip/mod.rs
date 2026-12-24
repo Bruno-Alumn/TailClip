@@ -4,6 +4,9 @@
 
 use std::path::PathBuf;
 
+/// How many copied files and folders are looked at. More than that are too many to send.
+const MOST_FILES: usize = tailclip_core::bundle::MAX_ENTRIES + 1;
+
 pub enum Copied {
     Text(String),
     /// PNG bytes.

@@ -93,7 +93,7 @@ pub fn read() -> Option<Copied> {
     if clipboard_win::is_format_avail(formats::CF_HDROP) {
         let files: Vec<String> = get(formats::FileList).unwrap_or_default();
         if !files.is_empty() {
-            return Some(Copied::Files(files.into_iter().take(5).map(PathBuf::from).collect()));
+            return Some(Copied::Files(files.into_iter().take(super::MOST_FILES).map(PathBuf::from).collect()));
         }
     }
     let text = get::<String, _>(formats::Unicode).ok().filter(|t| !t.is_empty());
@@ -157,12 +157,11 @@ pub fn write_picture(p: Picture) {
     }
 }
 
-/// Puts a file on the clipboard so Explorer pastes the file itself.
-pub fn write_file(path: &Path) {
-    let p = path.to_string_lossy().to_string();
+/// Puts files and folders on the clipboard so Explorer pastes the files themselves.
+pub fn write_files(paths: &[PathBuf]) {
+    let files: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
     if let Ok(_clip) = Clipboard::new_attempts(TRIES) {
         let _ = raw::empty();
-        let files = [p.as_str()];
         let _ = formats::FileList.write_clipboard(&files[..]);
         mark_own_write();
     }

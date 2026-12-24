@@ -410,7 +410,7 @@ final class Node {
     /// Makes a clip from something copied on this Mac and pushes it to every peer. Quick if
     /// `contents` is known already.
     @discardableResult
-    func share(kind: String, text: String? = nil, file: URL? = nil, name: String? = nil, mime: String? = nil, contents: Contents? = nil) -> Clip? {
+    func share(kind: String, text: String? = nil, file: URL? = nil, name: String? = nil, mime: String? = nil, contents: Contents? = nil, items: UInt32? = nil) -> Clip? {
         guard let contents = contents ?? text.map(Contents.init) ?? file.flatMap(Contents.init) else { return nil }
         let (sha, size) = (contents.sha, contents.size)
         if let file { keepBlob(sha, file) }
@@ -418,7 +418,7 @@ final class Node {
             guard !left else { return nil }
             clock = tick(clock)
             let c = Clip(id: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), origin: myself.id, originName: myself.name,
-                         stamp: clock, kind: kind, text: text, name: name, mime: mime, size: size, sha256: sha, createdAt: ISO8601DateFormatter.now())
+                         stamp: clock, kind: kind, text: text, name: name, mime: mime, size: size, sha256: sha, createdAt: ISO8601DateFormatter.now(), items: items)
             newestClip = c
             recents.add(c)
             return c

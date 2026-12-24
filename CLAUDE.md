@@ -56,7 +56,8 @@ clone with `git config core.hooksPath .githooks`.
   service `tailclip.service` (graphical-session.target) when the session has one.
 - `core/` is the Rust engine for Windows and Linux plus `tailclipd`, a headless
   node for testing. Keep `core/`, `macos/` and `android/` in step with
-  `docs/design/protocol.md`; the HMAC test vector is shared.
+  `docs/design/protocol.md`; the HMAC test vector and `docs/design/bundle.zip` (several
+  files as one clip: `bundle.rs`, `FileBundle.swift`, `FileBundle.kt`) are shared.
 - `web/` is the web app and PWA; `web/icons/` its icons. `assets/icon/` holds the
   master icon and the macOS/Windows icon files.
 
@@ -99,7 +100,8 @@ clone with `git config core.hooksPath .githooks`.
 - `scripts/check-all.sh` runs everything below side by side, with the right compiler and JDK.
 - `scripts/app-check.py` runs the real Windows or Linux app against `tailclipd` through the
   system's clipboard. CI runs it on Windows (x64 and ARM) and Linux, and keeps screenshots;
-  the release workflow runs it on the app its Windows installer installed.
+  the release workflow runs it on the app its Windows installer installed, and there
+  `scripts/update-check.ps1` clicks "Update and restart" and waits for the new version.
 - `cd hub-rust && cargo test`. On a Mac with a shimmed `cc`, add
   `CC=/usr/bin/cc CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/usr/bin/cc`.
 - After changing how the apps sync: `cargo test` in `core/`, `swift test` in

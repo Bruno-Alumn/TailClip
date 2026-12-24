@@ -3,6 +3,11 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.9.0] - 2026-12-24
+
+### Added
+- Copy several files, or a whole folder, on a Mac, Windows or Linux computer and paste all of it on another one. Up to 150 MB together. Phones save the files to Download/TailClip. Before, only the first file was sent, and folders not at all. A device with an older version of TailClip gets a ZIP file.
+
 ## [0.8.0] - 2026-12-24
 
 ### Added
