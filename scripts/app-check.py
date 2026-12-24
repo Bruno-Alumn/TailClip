@@ -134,7 +134,7 @@ class X11Clipboard:
         self.put("text/uri-list", f"file://{path}\r\n".encode())
 
     def file(self):
-        first = self.get("text/uri-list").decode().split("\r\n")[0].split("\n")[0]
+        first = self.get("text/uri-list").decode("utf-8", "replace").split("\r\n")[0].split("\n")[0]
         return urllib.request.url2pathname(first[len("file://"):]) if first.startswith("file://") else ""
 
     def screenshot(self, path):
