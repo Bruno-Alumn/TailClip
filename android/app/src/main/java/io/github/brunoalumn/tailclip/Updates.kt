@@ -1,57 +1,185 @@
 package io.github.brunoalumn.tailclip
 
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
+import android.os.SystemClock
+import android.util.Log
 import android.util.LruCache
+import androidx.core.content.IntentCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import kotlin.concurrent.thread
 
-/** Checks TailClip's GitHub releases for a newer app. Installing stays a tap the user makes. */
+/**
+ * Checks TailClip's GitHub releases for a newer app, and installs it when the user taps
+ * Update. The download is checked against the release's own checksums, and Android only
+ * replaces an app with one signed with the same key.
+ */
 object Updates {
-    data class Available(val version: String, val apkUrl: String, val pageUrl: String)
+    data class Available(val version: String, val apkUrl: String, val sumsUrl: String?)
 
     const val APK_NAME = "tailclip-android.apk"
-    private const val API = "https://api.github.com/repos/Bruno-Alumn/TailClip/releases/latest"
+    private const val API = BuildConfig.UPDATE_API
+    private const val HOME = BuildConfig.UPDATE_HOME
     private const val EVERY_MS = 6L * 60 * 60 * 1000
+    private const val MAX_BYTES = 200L * 1024 * 1024
+    private const val TAG = "TailClip"
 
     val available = MutableStateFlow<Available?>(null)
     val checking = MutableStateFlow(false)
     val lastResult = MutableStateFlow<String?>(null)
+    /** How much of the update has arrived, in percent, while it is being installed. */
+    val installing = MutableStateFlow<Int?>(null)
+    /** Installing didn't work, so the next tap opens the download in the browser. */
+    val byHand = MutableStateFlow(false)
+
+    /** Not kept for the next start: what was found then would be forgotten, and not looked for. */
+    @Volatile private var checkedAt: Long? = null
 
     fun check(ctx: Context, force: Boolean = false) {
-        val prefs = Prefs(ctx)
-        if (!force && System.currentTimeMillis() - prefs.lastUpdateCheck < EVERY_MS) return
+        if (!force && checkedAt?.let { SystemClock.elapsedRealtime() - it < EVERY_MS } == true) return
         if (checking.value) return
         checking.value = true
         thread {
             try {
-                val c = URL(API).openConnection() as HttpURLConnection
-                c.connectTimeout = 10_000
-                c.readTimeout = 15_000
-                c.setRequestProperty("Accept", "application/vnd.github+json")
-                c.setRequestProperty("User-Agent", "TailClip-Android/${BuildConfig.VERSION_NAME}")
-                val o = c.inputStream.use { JSONObject(it.readBytes().toString(Charsets.UTF_8)) }
-                val tag = o.getString("tag_name").removePrefix("v")
-                val assets = o.optJSONArray("assets")
-                val apk = (0 until (assets?.length() ?: 0)).map { assets!!.getJSONObject(it) }
-                    .firstOrNull { it.optString("name") == APK_NAME }?.optString("browser_download_url")
-                prefs.lastUpdateCheck = System.currentTimeMillis()
-                if (apk != null && compareVersions(tag, BuildConfig.VERSION_NAME) > 0) {
-                    available.value = Available(tag, apk, o.optString("html_url"))
-                    lastResult.value = null
-                } else {
-                    available.value = null
-                    lastResult.value = ctx.getString(R.string.up_to_date)
-                }
+                val found = read(JSONObject(get(API).inputStream.use { it.readBytes().toString(Charsets.UTF_8) }))
+                checkedAt = SystemClock.elapsedRealtime()
+                val newer = found?.takeIf { compareVersions(it.version, BuildConfig.VERSION_NAME) > 0 }
+                // One that couldn't be installed gets another chance.
+                byHand.value = false
+                available.value = newer
+                lastResult.value = if (newer != null) null else ctx.getString(R.string.up_to_date)
             } catch (_: Exception) {
                 lastResult.value = ctx.getString(R.string.update_check_failed)
             } finally {
                 checking.value = false
             }
+        }
+    }
+
+    /** The release in GitHub's answer; null while it has no Android app. Only this project's downloads count. */
+    fun read(o: JSONObject): Available? {
+        val assets = o.optJSONArray("assets") ?: return null
+        fun url(name: String) = (0 until assets.length()).map { assets.getJSONObject(it) }
+            .firstOrNull { it.optString("name") == name }?.optString("browser_download_url")?.takeIf { it.startsWith(HOME) }
+        return Available(o.getString("tag_name").removePrefix("v"), url(APK_NAME) ?: return null, url("SHA256SUMS"))
+    }
+
+    /** [name]'s SHA-256 in a SHA256SUMS file. */
+    fun checksum(name: String, list: String): String? = list.lineSequence()
+        .map { it.trim().split(Regex("\\s+\\*?"), 2) }
+        .firstOrNull { it.size == 2 && it[1] == name && it[0].length == 64 }?.get(0)?.lowercase()
+
+    private fun get(url: String): HttpURLConnection = (URL(url).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 10_000
+        readTimeout = 15_000
+        setRequestProperty("User-Agent", "TailClip-Android/${BuildConfig.VERSION_NAME}")
+        if (url == API) setRequestProperty("Accept", "application/vnd.github+json")
+        if (responseCode != 200) throw java.io.IOException("status $responseCode")
+    }
+
+    /** Downloads the update and hands it to Android, which asks the user where it has to. */
+    fun install(ctx: Context) {
+        val app = ctx.applicationContext
+        val u = available.value ?: return
+        if (byHand.value || u.sumsUrl == null) {
+            runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u.apkUrl))) }
+            return
+        }
+        if (!installing.compareAndSet(null, 0)) return
+        lastResult.value = null
+        thread {
+            val installer = app.packageManager.packageInstaller
+            var id = -1
+            try {
+                val want = checksum(APK_NAME, get(u.sumsUrl).inputStream.use { it.readBytes().toString(Charsets.UTF_8) }) 
+                    // Files are added to a release one after another, the list last.
+                    ?: throw java.io.IOException("no checksum for the update yet")
+                val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                    setAppPackageName(app.packageName)
+                    // An app that installed itself before may update itself without another question.
+                    if (Build.VERSION.SDK_INT >= 31) setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+                }
+                id = installer.createSession(params)
+                installer.openSession(id).use { session ->
+                    val c = get(u.apkUrl)
+                    val size = c.contentLengthLong
+                    val sha = MessageDigest.getInstance("SHA-256")
+                    session.openWrite(APK_NAME, 0, size).use { out ->
+                        c.inputStream.use { from ->
+                            val part = ByteArray(1 shl 16)
+                            var got = 0L
+                            while (true) {
+                                val n = from.read(part)
+                                if (n < 0) break
+                                got += n
+                                if (got > MAX_BYTES) throw SecurityException("the update is too large")
+                                sha.update(part, 0, n)
+                                out.write(part, 0, n)
+                                if (size > 0) installing.value = (got * 100 / size).toInt().coerceIn(0, 100)
+                            }
+                        }
+                        session.fsync(out)
+                    }
+                    if (sha.digest().joinToString("") { "%02x".format(it) } != want) throw SecurityException("the update arrived damaged")
+                    val answer = Intent(app, UpdateReceiver::class.java)
+                    val flags = PendingIntent.FLAG_UPDATE_CURRENT or if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+                    session.commit(PendingIntent.getBroadcast(app, id, answer, flags).intentSender)
+                }
+            } catch (e: Exception) {
+                if (id >= 0) runCatching { installer.abandonSession(id) }
+                // Without a connection the browser couldn't download it either.
+                failed(app, e.toString(), again = e is java.io.IOException)
+            }
+        }
+    }
+
+    /** Android's question whether to install, for when the user is back: from the background nothing may open. */
+    private var question: Intent? = null
+    private var inFront = false
+
+    /** The app came to the front, or left it. Both, and [ask], on the main thread. */
+    fun shown(ctx: Context, inFront: Boolean) {
+        this.inFront = inFront
+        if (inFront) question?.let { ask(ctx, it) }
+    }
+
+    fun ask(ctx: Context, what: Intent) {
+        question = what.takeUnless { inFront }
+        if (!inFront) return
+        // The question can be left unanswered, so the button works again.
+        installing.value = null
+        if (runCatching { ctx.startActivity(what.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isFailure) failed(ctx, "can't ask to install", again = false)
+    }
+
+    fun failed(ctx: Context, why: String, again: Boolean) {
+        Log.w(TAG, "update: $why")
+        if (!again) byHand.value = true
+        lastResult.value = ctx.getString(R.string.update_failed)
+        installing.value = null
+    }
+}
+
+/** What Android says about the update being installed. When it worked, this app is replaced and started again by [BootReceiver]. */
+class UpdateReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        when (val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                val question = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java)
+                if (question == null) Updates.failed(context, "no question to install", again = false) else Updates.ask(context, question)
+            }
+            PackageInstaller.STATUS_SUCCESS, PackageInstaller.STATUS_FAILURE_ABORTED -> Updates.installing.value = null
+            else -> Updates.failed(context, "status $status, ${intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)}", again = false)
         }
     }
 }

@@ -100,7 +100,9 @@ struct MenuView: View {
         }
         if let u = model.update {
             Notice(symbol: "arrow.down.circle", title: "TailClip \(u.version) is available",
-                   message: "Download it and drag it to Applications to update.", action: "Download") { NSWorkspace.shared.open(u.url) }
+                   message: model.updateByHand ? "Download it and drag it to Applications to update." : model.updateNote ?? "It takes a few seconds, and your settings stay as they are.",
+                   action: model.updateAction) { model.installUpdate() }
+                .disabled(model.updating)
         }
     }
 

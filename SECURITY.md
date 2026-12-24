@@ -68,9 +68,17 @@ matters more than most small projects'.
   against a damaged download, not against someone who controls this
   repository's releases. Releases are built by GitHub Actions from tagged
   commits.
-- The Android app checks the same GitHub release every 6 hours and links to the
-  new APK. Android's installer verifies the signature, so a tampered APK can't
-  replace the installed app.
+- The apps check the same GitHub release every 6 hours, and download and install it
+  only when the user presses **Update**. Downloads come only from this repository's
+  releases, over HTTPS, and have to match the release's `SHA256SUMS`. On top of that:
+  - Android's installer and the Mac app itself verify the signature, so only an
+    app signed with the owner's key replaces the installed one. The Mac app also
+    refuses a version older than its own.
+  - The Windows installer and the Linux packages aren't signed. For them the
+    checksums protect against a damaged download, as for the hub. On Linux root
+    takes its own copy of the package, reads the checksums from GitHub itself and
+    installs only a newer release, so other programs of the user can't put something
+    else behind TailClip's password dialog.
 - Agents update from your hub, not from the internet: they fetch their new file
   from the hub with the token, check it against the SHA-256 the hub announced,
   make sure it parses, keep the old file as `.bak`, and restart. Set

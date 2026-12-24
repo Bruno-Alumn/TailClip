@@ -50,6 +50,8 @@ export global AppState {
     in-out property <string> version;
     in-out property <string> update-note;
     in-out property <bool> update-available;
+    in-out property <string> update-action;
+    in-out property <bool> updating;
     in-out property <string> welcome-error;
     in-out property <int> settings-tab;
     in-out property <string> tray-hint: "TailClip lives in the notification area, next to the clock. Click its icon to see the latest clip, or to add your phone and other computers.";
@@ -514,7 +516,7 @@ export component SettingsWindow inherits Window {
                 Text { text: "Version " + AppState.version; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.6); }
                 HorizontalLayout {
                     alignment: center;
-                    Button { text: AppState.update-available ? "Download update" : "Check for updates"; primary: AppState.update-available; clicked => { AppState.check-updates(); } }
+                    Button { text: AppState.update-available ? AppState.update-action : "Check for updates"; primary: AppState.update-available; enabled: !AppState.updating; clicked => { AppState.check-updates(); } }
                 }
                 if AppState.update-note != "": Text { text: AppState.update-note; horizontal-alignment: center; font-size: 12px; color: Palette.foreground.with-alpha(0.6); }
                 HorizontalLayout {

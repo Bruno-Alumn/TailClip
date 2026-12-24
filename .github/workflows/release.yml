@@ -151,6 +151,15 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           python scripts/app-check.py $app core/target/${{ matrix.target }}/debug/tailclipd.exe
           if ($LASTEXITCODE) { exit 1 }
+          # An update as the app does it: the installer runs by itself while the app is open,
+          # and the app is back afterwards. It has no group, so it shows its welcome window.
+          $old = Start-Process $app -PassThru
+          Start-Sleep 3
+          $p = Start-Process $setup '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru
+          if (-not $p.WaitForExit(120000)) { Write-Output "::error::still running after two minutes"; exit 1 }
+          Start-Sleep 5
+          $new = Get-Process TailClip -ErrorAction SilentlyContinue
+          if ($p.ExitCode -or -not $old.HasExited -or @($new).Count -ne 1) { Write-Output "::error::after an update: installer $($p.ExitCode), old one gone $($old.HasExited), now running $(@($new).Count)"; exit 1 }
           $p = Start-Process "$env:LOCALAPPDATA\Programs\TailClip\unins000.exe" '/VERYSILENT','/SUPPRESSMSGBOXES' -PassThru
           if (-not $p.WaitForExit(120000)) { Write-Output "::error::still running after two minutes"; exit 1 }
           Start-Sleep 3
@@ -243,7 +252,7 @@ jobs:
       - name: Only what's released
         run: rm -f dist/tailclip-app-*
       # Hubs and the Windows and Linux apps find their update by these names
-      # (asset_name() in hub-rust/src/update.rs, installer_suffix() in desktop/src/main.rs).
+      # (asset_name() in hub-rust/src/update.rs, installer_suffix() in desktop/src/update.rs).
       - name: Every file an update looks for is there
         working-directory: dist
         run: |

@@ -56,6 +56,27 @@ Name: "{userprograms}\TailClip"; Filename: "{app}\TailClip.exe"
 [Run]
 Filename: "{app}\TailClip.exe"; Description: "Open TailClip"; Flags: nowait postinstall
 
+[Code]
+var
+  Done: Boolean;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then Done := True;
+end;
+
+{ An update the app started by itself has closed the app. If it then fails, the version that is
+  still there has to come back: nobody is looking at an installer that could say so. }
+procedure DeinitializeSetup();
+var
+  App: String;
+  Code: Integer;
+begin
+  App := ExpandConstant('{localappdata}\Programs\TailClip\TailClip.exe');
+  if WizardSilent and not Done and FileExists(App) then
+    Exec(App, '--background', '', SW_SHOWNORMAL, ewNoWait, Code);
+end;
+
 [UninstallRun]
 Filename: "{cmd}"; Parameters: "/c taskkill /f /im TailClip.exe"; Flags: runhidden; RunOnceId: "StopTailClip"
 

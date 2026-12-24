@@ -135,6 +135,11 @@ class MainActivity : ComponentActivity() {
         setContent { TailClipTheme { App() } }
     }
 
+    override fun onPause() {
+        Updates.shown(this, false)
+        super.onPause()
+    }
+
     override fun onResume() {
         super.onResume()
         if (Prefs(this).paired) {
@@ -143,6 +148,7 @@ class MainActivity : ComponentActivity() {
             thread { P2P.catchUp("opened") }
         }
         Updates.check(this)
+        Updates.shown(this, true)
     }
 }
 
@@ -278,6 +284,14 @@ private fun PairScreen(onPaired: () -> Unit) {
     }
 }
 
+/** What the button for an update says. While it downloads, a tap does nothing. */
+@Composable
+private fun updateAction(installing: Int?, byHand: Boolean): String = when {
+    installing != null -> stringResource(R.string.update_installing, installing)
+    byHand -> stringResource(R.string.update_download)
+    else -> stringResource(R.string.update_install)
+}
+
 // ---------------------------------------------------------------------------- home
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -286,6 +300,9 @@ private fun HomeScreen(onSettings: () -> Unit, onPairAgain: () -> Unit) {
     val ctx = LocalContext.current
     val status by SyncState.status.collectAsStateWithLifecycle()
     val update by Updates.available.collectAsStateWithLifecycle()
+    val updateResult by Updates.lastResult.collectAsStateWithLifecycle()
+    val installing by Updates.installing.collectAsStateWithLifecycle()
+    val byHand by Updates.byHand.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val prefs = remember { Prefs(ctx) }
@@ -315,9 +332,8 @@ private fun HomeScreen(onSettings: () -> Unit, onPairAgain: () -> Unit) {
             }
             update?.let { u ->
                 item {
-                    Notice(stringResource(R.string.update_title, u.version), stringResource(R.string.update_body), stringResource(R.string.update_download)) {
-                        open(ctx, Intent(Intent.ACTION_VIEW, Uri.parse(u.apkUrl)))
-                    }
+                    val body = updateResult ?: stringResource(if (byHand) R.string.update_body_by_hand else R.string.update_body)
+                    Notice(stringResource(R.string.update_title, u.version), body, updateAction(installing, byHand)) { Updates.install(ctx) }
                 }
             }
             item { SetupHints(onSettings) }
@@ -776,6 +792,8 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
     val checking by Updates.checking.collectAsStateWithLifecycle()
     val result by Updates.lastResult.collectAsStateWithLifecycle()
     val update by Updates.available.collectAsStateWithLifecycle()
+    val installing by Updates.installing.collectAsStateWithLifecycle()
+    val byHand by Updates.byHand.collectAsStateWithLifecycle()
     var tick by remember { mutableIntStateOf(0) }
     LifecycleResumed { tick++ }
 
@@ -847,14 +865,11 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
                     stringResource(R.string.version, BuildConfig.VERSION_NAME),
                     when {
                         checking -> stringResource(R.string.checking)
-                        update != null -> stringResource(R.string.update_title, update!!.version)
+                        update != null -> result ?: stringResource(R.string.update_title, update!!.version)
                         else -> result ?: stringResource(R.string.set_about_help)
                     },
-                    if (update != null) stringResource(R.string.update_download) else stringResource(R.string.check),
-                ) {
-                    val u = update
-                    if (u != null) open(ctx, Intent(Intent.ACTION_VIEW, Uri.parse(u.apkUrl))) else Updates.check(ctx, force = true)
-                }
+                    if (update != null) updateAction(installing, byHand) else stringResource(R.string.check),
+                ) { if (update != null) Updates.install(ctx) else Updates.check(ctx, force = true) }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Row(
                     Modifier.fillMaxWidth().clickable { open(ctx, Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Bruno-Alumn/TailClip"))) }.padding(16.dp),

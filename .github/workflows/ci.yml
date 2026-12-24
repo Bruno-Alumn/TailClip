@@ -169,7 +169,10 @@ jobs:
         run: cargo test --locked --target ${{ matrix.target }}
       - name: Build
         working-directory: desktop
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          if ($LASTEXITCODE) { exit 1 }
+          cargo test --release --locked --target ${{ matrix.target }} -- --include-ignored
       # The real app, with the system's clipboard, against a second device.
       - name: Copies and pastes
         run: |
@@ -210,7 +213,7 @@ jobs:
         run: |
           cargo build --release --locked
           # The X11 clipboard tests need a display and skip themselves without one.
-          xvfb-run -a -s "-noreset" cargo test --release --locked
+          xvfb-run -a -s "-noreset" cargo test --release --locked -- --include-ignored
       # The app as its package installs it, with the libraries the package asks for, and the
       # system's clipboard, against a second device.
       - name: Copies and pastes
@@ -221,6 +224,29 @@ jobs:
           xvfb-run -a -s "-noreset -screen 0 1280x900x24" dbus-run-session -- sh -c '
             openbox & sleep 1
             python3 scripts/app-check.py /usr/bin/tailclip-app core/target/debug/tailclipd shots'
+      # What "Update and restart" runs as root. An app that calls itself 0.0.1 is updated to the
+      # real 0.6.0; anything that isn't a newer release is turned down.
+      - name: Installs an update
+        run: |
+          helper=/usr/lib/tailclip/install-update
+          installed() { dpkg-query -W -f '${Version}' tailclip; }
+          refuses() { if sudo $helper "$1"; then echo "::error::installed $1"; exit 1; fi; }
+          mkdir new && cd new
+          real=TailClip-0.6.0-linux-amd64.deb
+          curl -fsSLO "https://github.com/Bruno-Alumn/TailClip/releases/download/v0.6.0/$real"
+          refuses "$PWD/$real" # Older than this version.
+          ../packaging/linux/package.sh deb ../desktop/target/release/TailClip 0.0.1 amd64
+          sudo dpkg -i ../dist/TailClip-0.0.1-linux-amd64.deb
+          mkdir fake && cp ../dist/TailClip-0.0.1-linux-amd64.deb "fake/$real"
+          refuses "$PWD/fake/$real"
+          cp "$real" TailClip-99.0.0-linux-amd64.deb
+          refuses "$PWD/TailClip-99.0.0-linux-amd64.deb"
+          cp "$real" other.deb
+          refuses "$PWD/other.deb"
+          [ "$(installed)" = 0.0.1 ]
+          sudo $helper "$PWD/$real"
+          [ "$(installed)" = 0.6.0 ]
+          [ -z "$(ls -d /var/tmp/tailclip-update.* /run/tailclip-update 2>/dev/null)" ]
       - uses: actions/upload-artifact@v7
         if: always()
         with:

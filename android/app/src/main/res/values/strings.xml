@@ -71,7 +71,11 @@
     <string name="unauth_title">This phone was signed out</string>
     <string name="unauth_body">The hub’s token changed. Pair again with the new QR code to keep syncing.</string>
     <string name="update_title">TailClip %s is available</string>
-    <string name="update_body">Download it and open the file to install. Your settings stay as they are.</string>
+    <string name="update_body">It takes a moment, and your settings stay as they are.</string>
+    <string name="update_body_by_hand">Download it and open the file to install. Your settings stay as they are.</string>
+    <string name="update_install">Update</string>
+    <string name="update_installing">Updating… %d%%</string>
+    <string name="update_failed">Couldn’t install the update.</string>
     <string name="update_download">Download</string>
     <string name="hint_notif_title">Show when files arrive</string>
     <string name="hint_notif_body">TailClip tells you when an image or file from another device is ready.</string>

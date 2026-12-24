@@ -3,6 +3,14 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.7.0] - 2026-12-24
+
+### Added
+- One click updates TailClip on every system. The app downloads the new version, checks it and restarts itself. On Android the phone may ask first, and on Linux the system asks for your password. This works from this version on, so install this one yourself.
+
+### Fixed
+- A new version is still offered after the app restarts. The notice used to be gone for up to 6 hours.
+
 ## [0.6.0] - 2026-12-24
 
 Windows and Linux: earlier versions couldn't check for updates, so download this one yourself once.

@@ -25,7 +25,7 @@ sha2 = "0.11"
 subtle = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal", "fs", "io-util"] }
 ureq = { version = "3", default-features = false, features = ["json"] }
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 uuid = { version = "1", features = ["v4"] }
 getrandom = "0.3"
 

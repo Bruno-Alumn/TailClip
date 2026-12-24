@@ -91,7 +91,7 @@ clone with `git config core.hooksPath .githooks`.
   `.rpm` (x86_64, aarch64) and an Arch `.pkg.tar.zst` (x86_64). Their install scripts open TCP 8788 to
   100.64.0.0/10 in firewalld or ufw, and remove it again on uninstall.
 - The desktop apps' update check picks the installer whose name ends with its
-  platform's suffix (`installer_suffix()` in `desktop/src/main.rs`); keep the
+  platform's suffix (`installer_suffix()` in `desktop/src/update.rs`); keep the
   file names in step.
 
 ## Checks before committing

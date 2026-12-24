@@ -42,7 +42,10 @@ final class AppModel {
     private(set) var hubConnected = false
     private(set) var hubAddress: String?
     private(set) var access = PasteboardWatcher.Access.notAsked
-    private(set) var update: (version: String, url: URL)?
+    private(set) var update: Release?
+    private(set) var updating = false
+    /// The update couldn't be installed, so it is offered as a download.
+    private(set) var updateByHand = false
     private(set) var checkingUpdate = false
     private(set) var updateNote: String?
     var paused: Bool {
@@ -65,6 +68,8 @@ final class AppModel {
     private(set) var hub: HubBridge?
     private let watcher: PasteboardWatcher
     private var updateTimer: Timer?
+    /// Not kept for the next start: what was found then would be forgotten, and not looked for.
+    private var updateChecked: Date?
     /// SHA-256 of the last clip put on (or taken from) this Mac's clipboard, so nothing echoes.
     private var lastSha = ""
     /// SHA-256 of `newestFile`, to tell whose file it is.
@@ -153,6 +158,12 @@ final class AppModel {
             return Recent(Clip(id: "r\(i)", origin: "", originName: c.from, stamp: 0, kind: c.kind, text: c.kind == "text" ? c.contents : nil,
                                name: c.kind == "text" ? nil : c.contents, size: 0, sha256: "", createdAt: when))
         }
+    }
+
+    /// The same with a newer version to install.
+    func loadUpdateSampleForSnapshot() {
+        let answer = ["tag_name": "v9.0.0", "assets": [["name": "TailClip-9.0.0.dmg", "browser_download_url": Release.home + "download/v9.0.0/TailClip-9.0.0.dmg"]]] as [String: Any]
+        update = (try? JSONSerialization.data(withJSONObject: answer)).flatMap { Release(github: $0) }
     }
 
     // MARK: group
@@ -566,31 +577,56 @@ final class AppModel {
     // MARK: updates
 
     func checkForUpdate(force: Bool) {
-        let last = UserDefaults.standard.double(forKey: "lastUpdateCheck")
-        guard force || Date().timeIntervalSince1970 - last > 6 * 3600, !checkingUpdate else { return }
+        guard !updating, force || updateChecked.map({ Date().timeIntervalSince($0) > 6 * 3600 }) ?? true, !checkingUpdate else { return }
         checkingUpdate = true
         updateNote = nil
         Task {
             defer { checkingUpdate = false }
-            var r = URLRequest(url: URL(string: "https://api.github.com/repos/Bruno-Alumn/TailClip/releases/latest")!)
+            var r = URLRequest(url: Release.latest)
             r.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             r.setValue("TailClip-macOS/\(appVersion)", forHTTPHeaderField: "User-Agent")
-            guard let (d, _) = try? await URLSession.shared.data(for: r),
-                  let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                  let tag = (o["tag_name"] as? String)?.replacingOccurrences(of: "v", with: "") else {
+            guard let (d, answer) = try? await URLSession.shared.data(for: r), (answer as? HTTPURLResponse)?.statusCode == 200 else {
                 updateNote = "Couldn’t check for updates."
                 return
             }
-            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "lastUpdateCheck")
-            let dmg = (o["assets"] as? [[String: Any]])?.first { ($0["name"] as? String)?.hasSuffix(".dmg") == true }
-            if let s = dmg?["browser_download_url"] as? String, let url = URL(string: s), tag.compare(appVersion, options: .numeric) == .orderedDescending {
-                update = (tag, url)
+            updateChecked = Date()
+            if let found = Release(github: d), found.isNewer(than: appVersion) {
+                // One that couldn't be installed gets another chance.
+                updateByHand = Updater.own() == nil
+                update = found
             } else {
                 update = nil
                 updateNote = "You’re on the latest version."
             }
         }
     }
+
+    /// Installs the update and starts it. Where that doesn't work, the next click downloads it.
+    func installUpdate() {
+        guard let release = update, !updating else { return }
+        guard !updateByHand, let updater = Updater.own() else {
+            NSWorkspace.shared.open(release.dmg)
+            return
+        }
+        updating = true
+        updateNote = nil
+        Task {
+            do {
+                try await updater.install(release)
+                updater.restart()
+                updateNote = "The update is installed. Quit TailClip and open it again."
+            } catch {
+                NSLog("TailClip: update to %@ failed: %@", release.version, String(describing: error))
+                // Trying again may help, and without a connection a browser wouldn't.
+                if case Updater.Problem.download = error {} else { updateByHand = true }
+                updateNote = "Couldn’t install the update."
+                updating = false
+            }
+        }
+    }
+
+    /// What the button for the update says.
+    var updateAction: String { updating ? "Updating…" : updateByHand ? "Download" : "Update and Restart" }
 }
 
 extension Storage {

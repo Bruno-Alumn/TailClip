@@ -17,8 +17,6 @@ pub struct Settings {
     pub hub_token: Option<String>,
     #[serde(default)]
     pub login_offered: bool,
-    #[serde(default)]
-    pub last_update_check: i64,
 }
 
 fn yes() -> bool {

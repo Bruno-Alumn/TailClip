@@ -20,6 +20,11 @@ android {
         targetSdk = 36
         versionName = tailclipVersion
         versionCode = versionParts[0] * 10000 + versionParts[1] * 100 + versionParts[2]
+        // Where updates come from. -Ptailclip.releases=http://10.0.2.2:8000/ tries one out on an
+        // emulator, from a folder with a made-up "latest" and its files.
+        val releases = providers.gradleProperty("tailclip.releases").orNull
+        buildConfigField("String", "UPDATE_API", "\"${releases?.plus("latest") ?: "https://api.github.com/repos/Bruno-Alumn/TailClip/releases/latest"}\"")
+        buildConfigField("String", "UPDATE_HOME", "\"${releases ?: "https://github.com/Bruno-Alumn/TailClip/releases/"}\"")
     }
 
     // Release builds are signed only when CI (or you) provide the key through the

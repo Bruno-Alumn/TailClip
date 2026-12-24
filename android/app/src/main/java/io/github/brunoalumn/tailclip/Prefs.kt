@@ -84,9 +84,6 @@ class Prefs(context: Context) {
         get() = sp.getString("last_received_uri", "") ?: ""
         set(v) = sp.edit().putString("last_received_uri", v).apply()
 
-    var lastUpdateCheck: Long
-        get() = sp.getLong("last_update_check", 0)
-        set(v) = sp.edit().putLong("last_update_check", v).apply()
 
     // The peer group (see P2P.kt). The group key is as secret as the hub token.
     var p2pKey: String?

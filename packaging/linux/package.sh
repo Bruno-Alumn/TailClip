@@ -23,6 +23,10 @@ stage() {  # lays out the files under $1
     for s in 64 128 256 512; do
         install -Dm644 "$root/assets/icon/tailclip-$s.png" "$1/usr/share/icons/hicolor/${s}x${s}/apps/tailclip.png"
     done
+    install -d "$1/usr/lib/tailclip"
+    sed "s/@VERSION@/$version/" "$here/install-update.sh" >"$1/usr/lib/tailclip/install-update"
+    chmod 755 "$1/usr/lib/tailclip/install-update"
+    install -Dm644 "$here/tailclip.policy" "$1/usr/share/polkit-1/actions/io.github.brunoalumn.tailclip.policy"
     install -Dm644 "$root/LICENSE" "$1/usr/share/licenses/tailclip/LICENSE"
 }
 
@@ -113,6 +117,9 @@ cp -a "$work/files/." "%{buildroot}/"
 %files
 /usr/bin/tailclip-app
 /usr/share/applications/tailclip.desktop
+%dir /usr/lib/tailclip
+/usr/lib/tailclip/install-update
+/usr/share/polkit-1/actions/io.github.brunoalumn.tailclip.policy
 /usr/share/icons/hicolor/*/apps/tailclip.png
 %dir /usr/share/licenses/tailclip
 %license /usr/share/licenses/tailclip/LICENSE

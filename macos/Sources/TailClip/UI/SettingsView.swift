@@ -171,12 +171,13 @@ private struct AboutTab: View {
             Text("TailClip").font(.title2.weight(.semibold))
             Text("Version \(appVersion)").foregroundStyle(.secondary)
             if let u = model.update {
-                Button("Download TailClip \(u.version)") { NSWorkspace.shared.open(u.url) }.buttonStyle(.borderedProminent)
+                Text("TailClip \(u.version) is available.").font(.callout)
+                Button(model.updateAction) { model.installUpdate() }.buttonStyle(.borderedProminent).disabled(model.updating)
             } else {
                 Button(model.checkingUpdate ? "Checking…" : "Check for Updates") { model.checkForUpdate(force: true) }
                     .disabled(model.checkingUpdate)
-                if let note = model.updateNote { Text(note).font(.callout).foregroundStyle(.secondary) }
             }
+            if let note = model.updateNote { Text(note).font(.callout).foregroundStyle(.secondary) }
             Link("Source code and help", destination: URL(string: "https://github.com/Bruno-Alumn/TailClip")!).font(.callout)
         }
         .padding(28)

@@ -88,8 +88,12 @@ again from your apps to bring up its window.
 ### Updates
 
 Each app checks this repository's releases every 6 hours and shows when a
-newer version is out, with a link to its installer. Installing over the old
-version keeps your devices, settings and pairing.
+newer version is out. **Update and Restart** downloads it, checks it against the
+release's checksums and installs it; your devices, settings and pairing stay.
+Android asks once to let TailClip install apps, and Linux asks for your password.
+Where the app can't replace itself, it links to the installer instead: a Mac app
+outside a folder you can change, or a Linux system built from images, such as
+Fedora Silverblue. Versions before 0.7 have to be updated by hand once.
 
 > **About signing:** the Mac app is signed with a Developer ID and notarized by
 > Apple, and the Android app is signed with one key held by the owner, so only

@@ -9,6 +9,7 @@ mod hypr;
 mod hub;
 mod settings;
 mod tray;
+mod update;
 
 use settings::Settings;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -27,7 +28,7 @@ pub const VERSION: &str = env!("TAILCLIP_VERSION");
 pub const PLATFORM: &str = if cfg!(windows) { "windows" } else { "linux" };
 /// What a recent clip says while its file is on its way.
 const FETCHING: &str = "Fetching…";
-const REPO: &str = "Bruno-Alumn/TailClip";
+pub const REPO: &str = "Bruno-Alumn/TailClip";
 /// Apps can write one copy in several steps. It's read once nothing has changed for this long.
 const SETTLE: Duration = Duration::from_millis(50);
 /// How often to look for devices that are away. Asking Tailscale starts a program on Windows.
@@ -82,9 +83,16 @@ struct App {
     recent_note: RefCell<Option<(String, &'static str)>>,
     hub: RefCell<Option<hub::Hub>>,
     hub_ok: Cell<bool>,
-    update_url: RefCell<Option<String>>,
+    update: RefCell<Option<update::Found>>,
+    /// The update is being downloaded or installed.
+    updating: Cell<bool>,
+    /// The update can't be installed from here, so it is offered as a download.
+    update_by_hand: Cell<bool>,
     /// When this run last looked for an update, whether or not it got an answer.
     update_tried: Cell<Option<Instant>>,
+    /// The time of the last answer, 0 for none. Not kept for the next start: what was found
+    /// then would be forgotten, and not looked for.
+    update_answered: Cell<i64>,
     /// The newest image's thumbnail and the invite's QR code, by what they show: the panel
     /// refreshes every 30 s, and decoding a screenshot that often is real work.
     thumb: RefCell<Option<(PathBuf, Option<slint::Image>)>>,
@@ -150,8 +158,11 @@ fn main() {
         recent_note: RefCell::new(None),
         hub: RefCell::new(None),
         hub_ok: Cell::new(false),
-        update_url: RefCell::new(None),
+        update: RefCell::new(None),
+        updating: Cell::new(false),
+        update_by_hand: Cell::new(false),
         update_tried: Cell::new(None),
+        update_answered: Cell::new(0),
         thumb: RefCell::new(None),
         qr: RefCell::new(None),
         flyout_hidden_at: Cell::new(None),
@@ -398,8 +409,14 @@ impl App {
             ("Tailscale is off", "Turn it on and TailClip reconnects by itself.", if cfg!(windows) { "Open Tailscale" } else { "" })
         } else if self.firewall_blocked.get() {
             ("Your other devices can’t reach this computer", "The firewall blocks TailClip, so this computer can send but not receive. Allow it once and TailClip works both ways.", "Allow…")
-        } else if self.update_url.borrow().is_some() {
-            ("An update is available", "Download it and run it to update TailClip.", "Download")
+        } else if self.updating.get() {
+            ("Updating TailClip", "It starts again by itself in a moment.", "")
+        } else if self.update.borrow().is_some() {
+            if self.update_by_hand.get() {
+                ("An update is available", "Download it and run it to update TailClip.", "Download")
+            } else {
+                ("An update is available", "It takes a few seconds, and your settings stay as they are.", "Update and restart")
+            }
         } else {
             ("", "", "")
         };
@@ -489,7 +506,9 @@ impl App {
             }
             g.set_hub_status(hub_status.clone().into());
             g.set_version(VERSION.into());
-            g.set_update_available(self.update_url.borrow().is_some());
+            g.set_update_available(self.update.borrow().is_some());
+            g.set_update_action(if self.updating.get() { "Updating…" } else if self.update_by_hand.get() { "Download update" } else { "Update and restart" }.into());
+            g.set_updating(self.updating.get());
         });
     }
 
@@ -923,41 +942,87 @@ impl App {
                     a.refresh();
                 });
             });
-        } else if let Some(url) = self.update_url.borrow().clone() {
-            let _ = open::that(url);
+        } else if self.update.borrow().is_some() {
+            self.install_update();
         } else if cfg!(windows) {
             let _ = open::that("tailscale:");
         }
     }
 
     fn check_updates(&self, by_user: bool) {
-        if let Some(url) = self.update_url.borrow().clone() {
-            // Known already. The user's click opens it; the timer has nothing to add.
-            if by_user {
-                let _ = open::that(url);
-            }
+        if self.updating.get() {
             return;
         }
+        // Known already: the user's click installs it. The timer goes on looking, for a newer
+        // one still, and so that one that couldn't be installed gets another chance.
+        if by_user && self.update.borrow().is_some() {
+            return self.install_update();
+        }
         let now = chrono::Utc::now().timestamp();
-        if !by_user && !update_check_due(now - self.settings.borrow().last_update_check, self.update_tried.get().map(|t| t.elapsed())) {
+        if !by_user && !update::check_due(now - self.update_answered.get(), self.update_tried.get().map(|t| t.elapsed())) {
             return;
         }
         self.update_tried.set(Some(Instant::now()));
-        self.each(|g| g.set_update_note("Checking…".into()));
+        if self.update.borrow().is_none() {
+            self.each(|g| g.set_update_note("Checking…".into()));
+        }
         self.rt.spawn_blocking(move || {
-            let found = latest_release();
+            let found = update::latest();
             on_ui(move |a| {
+                if a.updating.get() || (found.is_err() && a.update.borrow().is_some()) {
+                    return;
+                }
                 let note = match &found {
                     Ok(Some(_)) => "",
                     Ok(None) => "You’re on the latest version.",
                     Err(_) => "Couldn’t check for updates.",
                 };
                 if found.is_ok() {
-                    a.settings.borrow_mut().last_update_check = now;
-                    a.settings.borrow().save();
+                    a.update_answered.set(now);
                 }
-                *a.update_url.borrow_mut() = found.ok().flatten();
+                let found = found.ok().flatten();
+                a.update_by_hand.set(found.as_ref().is_some_and(|f| !f.installable()));
+                *a.update.borrow_mut() = found;
                 a.each(|g| g.set_update_note(note.into()));
+                a.refresh();
+            });
+        });
+    }
+
+    /// Installs the update that was found and starts it. If that doesn't work, the next click
+    /// opens the download in the browser.
+    fn install_update(&self) {
+        let Some(found) = self.update.borrow().clone() else { return };
+        if self.updating.get() {
+            return;
+        }
+        if self.update_by_hand.get() {
+            let _ = open::that(&found.url);
+            return;
+        }
+        self.updating.set(true);
+        self.each(|g| g.set_update_note("".into()));
+        self.refresh();
+        self.rt.spawn_blocking(move || {
+            let done = update::install(&found);
+            on_ui(move |a| {
+                match done {
+                    Ok(()) => {
+                        let _ = slint::quit_event_loop();
+                        return;
+                    }
+                    Err(update::Failed::Cancelled) => {}
+                    Err(update::Failed::Offline(e)) => {
+                        core::log(format!("update: {e}"));
+                        a.each(|g| g.set_update_note("Couldn’t download the update.".into()));
+                    }
+                    Err(update::Failed::Other(e)) => {
+                        core::log(format!("update: {e}"));
+                        a.update_by_hand.set(true);
+                        a.each(|g| g.set_update_note("Couldn’t install the update.".into()));
+                    }
+                }
+                a.updating.set(false);
                 a.refresh();
             });
         });
@@ -1177,83 +1242,6 @@ fn qr_image(text: &str) -> Option<slint::Image> {
         *p = slint::Rgba8Pixel { r: v, g: v, b: v, a: 255 };
     }
     Some(slint::Image::from_rgba8(buf))
-}
-
-/// GitHub's latest release: the download URL of this platform's build, if it's newer.
-fn latest_release() -> Result<Option<String>, String> {
-    let answer = get_https(&format!("https://api.github.com/repos/{REPO}/releases/latest"))?;
-    let release = serde_json::from_slice(&answer).map_err(|e| e.to_string())?;
-    Ok(newer_release(&release, VERSION, &installer_suffix()))
-}
-
-/// Whether to look for an update: 6 hours after the last answer, `answered` seconds ago, but
-/// not within 5 minutes of the last try. At login the network is often not there yet.
-fn update_check_due(answered: i64, tried: Option<Duration>) -> bool {
-    // An answer from the future came while the clock was wrong.
-    !(0..6 * 3600).contains(&answered) && tried.is_none_or(|t| t >= Duration::from_secs(300))
-}
-
-/// Fetches a page with curl, which comes with Windows 10 and later and with most Linux
-/// systems, as the hub does. The app's own HTTP client has no encryption built in: between
-/// devices, Tailscale does that.
-fn get_https(url: &str) -> Result<Vec<u8>, String> {
-    let mut cmd = std::process::Command::new(if cfg!(windows) { r"C:\Windows\System32\curl.exe" } else { "curl" });
-    cmd.args(["-fsSL", "--proto", "=https", "--max-time", "15", "--max-filesize", "4000000", "-H", "Accept: application/vnd.github+json", "-A"]);
-    cmd.arg(format!("TailClip-{PLATFORM}/{VERSION}")).arg(url).stdin(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let out = cmd.output().map_err(|e| format!("curl: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    Ok(out.stdout)
-}
-
-/// Where to download `v`, a release as GitHub describes it, if it's newer than `current`:
-/// the installer whose name ends with `want`. Only ever a page of this project.
-fn newer_release(v: &serde_json::Value, current: &str, want: &str) -> Option<String> {
-    let tag = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v');
-    let newer = {
-        let p = |s: &str| s.split('.').map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-        p(tag) > p(current)
-    };
-    let asset = v["assets"].as_array().and_then(|a| {
-        a.iter().find_map(|x| {
-            let name = x["name"].as_str()?;
-            (name.starts_with("TailClip-") && name.ends_with(want)).then(|| x["browser_download_url"].as_str().filter(|u| is_our_page(u)).map(str::to_string)).flatten()
-        })
-    });
-    // No installer of this kind in the release: send the user to the release page.
-    let page = v["html_url"].as_str().filter(|u| is_our_page(u)).map(str::to_string);
-    newer.then(|| asset.or(page).unwrap_or_else(|| format!("https://github.com/{REPO}/releases/latest")))
-}
-
-/// Whether an address the browser will open is on this project's pages on GitHub.
-fn is_our_page(url: &str) -> bool {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "-._~+/".contains(c);
-    url.strip_prefix("https://github.com/").and_then(|u| u.strip_prefix(REPO)).and_then(|u| u.strip_prefix('/')).is_some_and(|rest| rest.chars().all(plain) && !rest.contains(".."))
-}
-
-/// The end of the installer's file name for this computer, e.g. "windows-x64.exe",
-/// "linux-amd64.deb", "linux-x86_64.rpm" or "linux-x86_64.pkg.tar.zst" (see packaging/).
-fn installer_suffix() -> String {
-    let arm = cfg!(target_arch = "aarch64");
-    if cfg!(windows) {
-        return if arm { "windows-arm64.exe" } else { "windows-x64.exe" }.into();
-    }
-    let has = |p: &str| std::path::Path::new(p).exists();
-    let cpu = if arm { "aarch64" } else { "x86_64" };
-    if has("/usr/bin/pacman") {
-        format!("linux-{cpu}.pkg.tar.zst")
-    } else if has("/usr/bin/rpm") && !has("/etc/debian_version") {
-        // Debian and Ubuntu can have the rpm tool installed too.
-        format!("linux-{cpu}.rpm")
-    } else {
-        format!("linux-{}.deb", if arm { "arm64" } else { "amd64" })
-    }
 }
 
 // ---------------------------------------------------------------------- per-platform bits
@@ -1526,56 +1514,6 @@ mod tests {
         let thumb = thumbnail(&path);
         let _ = std::fs::remove_file(&path);
         assert!(thumb.is_some());
-    }
-
-    #[test]
-    fn a_newer_release_leads_to_this_systems_installer() {
-        let ours = |p: &str| format!("https://github.com/{REPO}/releases/{p}");
-        let release = |page: String, x64: String| {
-            serde_json::json!({
-                "tag_name": "v1.10.0",
-                "html_url": page,
-                "assets": [
-                    { "name": "tailclip-x86_64", "browser_download_url": ours("download/v1.10.0/tailclip-x86_64") },
-                    { "name": "TailClip-Setup-1.10.0-windows-x64.exe", "browser_download_url": x64 },
-                ],
-            })
-        };
-        let (page, x64) = (ours("tag/v1.10.0"), ours("download/v1.10.0/TailClip-Setup-1.10.0-windows-x64.exe"));
-        let v = release(page.clone(), x64.clone());
-        let found = |current, want| newer_release(&v, current, want);
-        assert_eq!(found("1.9.3", "windows-x64.exe"), Some(x64));
-        assert_eq!(found("1.9.3", "windows-arm64.exe"), Some(page.clone()));
-        assert_eq!(found("1.10.0", "windows-x64.exe"), None);
-        assert_eq!(found("2.0.0", "windows-x64.exe"), None);
-        assert_eq!(newer_release(&serde_json::json!({ "message": "rate limited" }), "1.0.0", "windows-x64.exe"), None);
-
-        // A link that leads anywhere else is never opened.
-        let elsewhere = [
-            "https://example.com/TailClip.exe".to_string(),
-            format!("http://github.com/{REPO}/releases/x.exe"),
-            format!("https://github.com/{REPO}-fake/releases/x.exe"),
-            format!("https://github.com/{REPO}/../../someone/else/x.exe"),
-            format!("https://github.com/{REPO}/%2e%2e/%2e%2e/someone/else/x.exe"),
-            format!("https://github.com/{REPO}\\..\\x.exe"),
-            "file:///C:/Windows/System32/calc.exe".to_string(),
-        ];
-        for bad in elsewhere {
-            assert_eq!(newer_release(&release(page.clone(), bad.clone()), "1.0.0", "windows-x64.exe"), Some(page.clone()), "{bad}");
-            assert_eq!(newer_release(&release(bad.clone(), bad), "1.0.0", "windows-x64.exe"), Some(ours("latest")));
-        }
-    }
-
-    #[test]
-    fn a_failed_update_check_is_tried_again_soon() {
-        let (hour, min) = (3600, |m: u64| Some(Duration::from_secs(m * 60)));
-        assert!(update_check_due(1_800_000_000, None), "never answered");
-        assert!(!update_check_due(1_800_000_000, min(4)));
-        assert!(update_check_due(1_800_000_000, min(5)), "no network at login, for one");
-        assert!(!update_check_due(5 * hour, None));
-        assert!(!update_check_due(5 * hour, min(300)));
-        assert!(update_check_due(6 * hour, min(360)));
-        assert!(update_check_due(-hour, None), "answered while the clock was ahead");
     }
 
     #[test]

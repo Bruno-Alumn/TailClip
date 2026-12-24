@@ -11,6 +11,11 @@ if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: a
     ufw allow from 100.64.0.0/10 to any port 8788 proto tcp comment TailClip >/dev/null
 fi
 
+# Installed by the app itself (install-update.sh): it restarts itself when all is done. Doing it
+# here would end the package tool's connection to it halfway through.
+updater=$(cat /run/tailclip-update 2>/dev/null)
+[ -z "$updater" ] || ! kill -0 "$updater" 2>/dev/null || exit 0
+
 # An upgrade leaves the old version running until the next login. Restarted is only the
 # user service that "Open at login" sets up, and only if it runs the file just replaced
 # and nothing else: a browser that TailClip opened is part of the service and would be
