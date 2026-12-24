@@ -1329,12 +1329,22 @@ pub mod server {
         }
     }
 
-    /// Turns away anything without the group's key, or longer than a device accepts, before
-    /// reading its body.
+    /// Closing a connection with something still unread on it can take the answer down with it
+    /// (on Windows nearly always): the caller sees a broken connection instead of "wrong key".
+    /// A body up to this long is read to its end, and thrown away, before turning it down.
+    const POLITE: u64 = 64 * 1024;
+
+    /// Turns away anything without the group's key, or longer than a device accepts, without
+    /// keeping any of its body.
     async fn authed(AxState(node): AxState<Arc<Node>>, req: Request, next: Next) -> Response {
         let ok = req.headers().get("x-tailclip-key").and_then(|v| v.to_str().ok()).is_some_and(|t| ct_eq(t, &node.token));
         let length = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
         let mut res = if !ok {
+            if length.is_some_and(|n| n <= POLITE) {
+                use futures_util::StreamExt;
+                let mut body = req.into_body().into_data_stream();
+                while let Some(Ok(_)) = body.next().await {}
+            }
             StatusCode::UNAUTHORIZED.into_response()
         } else if length.is_some_and(|n| n > MAX_BODY as u64) {
             StatusCode::PAYLOAD_TOO_LARGE.into_response()

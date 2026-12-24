@@ -35,6 +35,7 @@ Windows and Linux: earlier versions couldn't check for updates, so download this
 - Mac, Windows and Linux: **Copy File** works after a restart.
 - Windows and Linux: when a device stops partway through sending a file, another one that has it is asked after 30 seconds.
 - Windows and Linux: the connection to a hub no longer drops every 70 seconds, and large files no longer fill the memory on their way to or from it.
+- Windows: a device that was removed from the group is told so. It used to look like a broken connection.
 - Windows: the app no longer needs the Visual C++ runtime to be installed.
 - Mac: an image or file that didn't arrive can be copied again on its device, and one that arrives late no longer replaces something newer on your other devices.
 - Android: something copied again on another device reaches the phone's clipboard even if the phone had received it before.

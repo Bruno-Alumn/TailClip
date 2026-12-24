@@ -96,6 +96,10 @@ clone with `git config core.hooksPath .githooks`.
 
 ## Checks before committing
 
+- `scripts/check-all.sh` runs everything below side by side, with the right compiler and JDK.
+- `scripts/app-check.py` runs the real Windows or Linux app against `tailclipd` through the
+  system's clipboard. CI runs it on Windows (x64 and ARM) and Linux, and keeps screenshots;
+  the release workflow runs it on the app its Windows installer installed.
 - `cd hub-rust && cargo test`. On a Mac with a shimmed `cc`, add
   `CC=/usr/bin/cc CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/usr/bin/cc`.
 - After changing how the apps sync: `cargo test` in `core/`, `swift test` in
