@@ -211,13 +211,16 @@ jobs:
           cargo build --release --locked
           # The X11 clipboard tests need a display and skip themselves without one.
           xvfb-run -a -s "-noreset" cargo test --release --locked
-      # The real app, with the system's clipboard, against a second device.
+      # The app as its package installs it, with the libraries the package asks for, and the
+      # system's clipboard, against a second device.
       - name: Copies and pastes
         run: |
           cargo build --locked --manifest-path core/Cargo.toml
+          packaging/linux/package.sh deb desktop/target/release/TailClip "$(cat VERSION)" amd64
+          sudo apt-get install -y -qq --no-install-recommends ./dist/TailClip-*.deb
           xvfb-run -a -s "-noreset -screen 0 1280x900x24" dbus-run-session -- sh -c '
             openbox & sleep 1
-            python3 scripts/app-check.py desktop/target/release/TailClip core/target/debug/tailclipd shots'
+            python3 scripts/app-check.py /usr/bin/tailclip-app core/target/debug/tailclipd shots'
       - uses: actions/upload-artifact@v7
         if: always()
         with:
