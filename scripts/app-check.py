@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Runs the real Windows or Linux app against a second device (tailclipd) and copies and
+pastes through the system's clipboard, as a person would.
+
+    python3 scripts/app-check.py <TailClip app> <tailclipd> [folder for screenshots]
+
+Everything stays on this computer: the app gets the address 127.0.0.2 and the daemon
+127.0.0.1, with a made-up Tailscale status, a throwaway group and folders of their own.
+It REPLACES WHAT IS ON THE CLIPBOARD, so it only runs in CI, or with TAILCLIP_APP_CHECK=1.
+Windows needs nothing else; Linux needs an X server with a window manager, and xclip.
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import zlib
+
+WINDOWS = os.name == "nt"
+DAEMON = "http://127.0.0.1:8788"
+APP = "http://127.0.0.2:8788"
+
+
+def png(width, height, rgb):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = (b"\0" + bytes(rgb) * width) * height
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def png_size(data):
+    return struct.unpack(">II", data[16:24]) if data[:8] == b"\x89PNG\r\n\x1a\n" else None
+
+
+class Failed(Exception):
+    pass
+
+
+def until(what, done, seconds=15):
+    end = time.monotonic() + seconds
+    last = None
+    while time.monotonic() < end:
+        last = done()
+        if last:
+            return last
+        time.sleep(0.1)
+    raise Failed(f"never happened: {what}")
+
+
+# ------------------------------------------------------------------ the system's clipboard
+
+class WindowsClipboard:
+    """Through PowerShell and .NET: another program than TailClip, like any app."""
+
+    def run(self, script, **values):
+        env = dict(os.environ, **{f"V_{k}": str(v) for k, v in values.items()})
+        head = ("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+                "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
+                "$C=[Windows.Forms.Clipboard]; $D=New-Object Windows.Forms.DataObject;")
+        r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", head + script],
+                           env=env, capture_output=True, timeout=60)
+        if r.returncode:
+            raise Failed("PowerShell: " + r.stderr.decode("utf-8", "replace"))
+        return r.stdout.decode("utf-8").rstrip("\r\n")
+
+    PUT = "$C::SetDataObject($D,$true,20,100)"
+
+    def text(self):
+        return self.run("[Console]::Write($C::GetText())").replace("\r\n", "\n")
+
+    def set_text(self, text):
+        self.run("$D.SetText($env:V_text);" + self.PUT, text=text)
+
+    def set_secret(self, text):
+        self.run("$D.SetText($env:V_text);$D.SetData('ExcludeClipboardContentFromMonitorProcessing',$true);" + self.PUT, text=text)
+
+    def set_cells(self, text, path):
+        self.run("$D.SetText($env:V_text);$D.SetImage([Drawing.Image]::FromFile($env:V_path));" + self.PUT, text=text, path=path)
+
+    def set_picture(self, path):
+        self.run("$D.SetImage([Drawing.Image]::FromFile($env:V_path));" + self.PUT, path=path)
+
+    def picture_size(self):
+        out = self.run("$i=$C::GetImage(); if($i){[Console]::Write(\"$($i.Width) $($i.Height)\")}")
+        return tuple(map(int, out.split())) if out else None
+
+    def set_file(self, path):
+        self.run("$l=New-Object Collections.Specialized.StringCollection; [void]$l.Add($env:V_path); $D.SetFileDropList($l);" + self.PUT, path=path)
+
+    def file(self):
+        return self.run("[Console]::Write(($C::GetFileDropList()|Select-Object -First 1))")
+
+    def screenshot(self, path):
+        self.run("$b=[Windows.Forms.Screen]::PrimaryScreen.Bounds; $i=New-Object Drawing.Bitmap $b.Width,$b.Height;"
+                 "[Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location,[Drawing.Point]::Empty,$b.Size);"
+                 "$i.Save($env:V_path)", path=path)
+
+
+class X11Clipboard:
+    def get(self, target):
+        r = subprocess.run(["xclip", "-selection", "clipboard", "-o", "-t", target], capture_output=True, timeout=10)
+        return r.stdout if r.returncode == 0 else b""
+
+    def put(self, target, data):
+        # xclip stays in the background as the clipboard's owner and would keep a pipe open.
+        subprocess.run(["xclip", "-selection", "clipboard", "-i", "-t", target], input=data, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+
+    def text(self):
+        return self.get("UTF8_STRING").decode("utf-8", "replace")
+
+    def set_text(self, text):
+        self.put("UTF8_STRING", text.encode())
+
+    set_secret = set_cells = None  # xclip offers one format at a time.
+
+    def set_picture(self, path):
+        with open(path, "rb") as f:
+            self.put("image/png", f.read())
+
+    def picture_size(self):
+        return png_size(self.get("image/png"))
+
+    def set_file(self, path):
+        self.put("text/uri-list", f"file://{path}\r\n".encode())
+
+    def file(self):
+        first = self.get("text/uri-list").decode().split("\r\n")[0].split("\n")[0]
+        return urllib.request.url2pathname(first[len("file://"):]) if first.startswith("file://") else ""
+
+    def screenshot(self, path):
+        if shutil.which("import"):
+            subprocess.run(["import", "-window", "root", path], timeout=20)
+
+
+# ------------------------------------------------------------------ the two devices
+
+class Check:
+    def __init__(self, app, daemon, shots):
+        self.app_path, self.daemon_path, self.shots = os.path.abspath(app), os.path.abspath(daemon), shots
+        self.dir = tempfile.mkdtemp(prefix="tailclip-app-check-")
+        self.clip = WindowsClipboard() if WINDOWS else X11Clipboard()
+        self.running = []
+        self.token = ""
+
+    def path(self, *parts):
+        p = os.path.join(self.dir, *parts)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        return p
+
+    def tailscale(self):
+        """A stand-in for `tailscale status --json`, as the app's computer would see it."""
+        status = {"Self": {"UserID": 1, "HostName": "App", "TailscaleIPs": ["127.0.0.2"]},
+                  "Peer": {"a": {"UserID": 1, "HostName": "Daemon", "Online": True, "TailscaleIPs": ["127.0.0.1"]}}}
+        with open(self.path("status.json"), "w") as f:
+            json.dump(status, f)
+        fake = self.path("tailscale.cmd" if WINDOWS else "tailscale")
+        with open(fake, "w") as f:
+            f.write('@type "%~dp0status.json"\n' if WINDOWS else '#!/bin/sh\ncat "$(dirname "$0")/status.json"\n')
+        os.chmod(fake, 0o755)
+        return fake
+
+    def daemon(self, *args):
+        env = dict(os.environ, TAILCLIP_P2P_DIR=self.path("daemon", ""), TAILCLIP_TAILSCALE="false",
+                   TAILCLIP_NAME="Daemon", TAILCLIP_DISCOVER_SECS="1")
+        return [self.daemon_path, *args], env
+
+    def start(self):
+        cmd, env = self.daemon("init")
+        invite = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True).stdout.strip()
+        cmd, env = self.daemon("run")
+        self.daemon_log = open(self.path("daemon.log"), "w+")
+        self.running.append(subprocess.Popen(cmd, env=env, stderr=self.daemon_log, stdout=self.daemon_log))
+        until("the daemon answers", lambda: self.call(DAEMON, "/v1/hello") is not None)
+
+        self.app_env = dict(os.environ, TAILCLIP_P2P_DIR=self.path("app", ""), TAILCLIP_TAILSCALE=self.tailscale(),
+                            APPDATA=self.path("roaming", ""), LOCALAPPDATA=self.path("local", ""),
+                            XDG_CONFIG_HOME=self.path("config", ""), XDG_CACHE_HOME=self.path("cache", ""),
+                            XDG_RUNTIME_DIR=self.path("run", ""))
+        os.chmod(self.app_env["XDG_RUNTIME_DIR"], 0o700)
+        self.app_env.pop("WAYLAND_DISPLAY", None)
+        self.app_log = open(self.path("app.log"), "w+")
+        started = time.monotonic()
+        self.app = subprocess.Popen([self.app_path, "--join", invite], env=self.app_env, stderr=self.app_log, stdout=self.app_log)
+        self.running.append(self.app)
+        until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
+        print(f"   connected {time.monotonic() - started:.1f} s after starting the app")
+
+    def key(self):
+        if not self.token:
+            with open(os.path.join(self.dir, "daemon", "group.key")) as f:
+                raw = f.read().strip()
+            key = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+            self.token = hmac.new(key, b"tailclip-p2p-v1 request", hashlib.sha256).hexdigest()
+        return self.token
+
+    def call(self, base, path, body=None, raw=False):
+        req = urllib.request.Request(base + path, headers={"X-TailClip-Key": self.key()})
+        if body is not None:
+            req.data = json.dumps(body).encode()
+            req.add_header("Content-Type", "application/json")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=10) as r:
+                data = r.read()
+        except OSError:
+            return None
+        return data if raw else json.loads(data or b"null") if data[:1] in b"{[n" else data
+
+    def status(self):
+        return self.call(DAEMON, "/local/status") or {"peers": [], "newest": None}
+
+    def newest(self):
+        return self.status()["newest"] or {}
+
+    def send(self, **body):
+        sent = self.call(DAEMON, "/local/send", body)
+        if not sent or not any(r["ok"] for r in sent["results"]):
+            raise Failed(f"the app didn't take the clip: {sent}")
+        return sent["clip"]
+
+    def copied_here(self, what, **like):
+        return until(what, lambda: (lambda n: all(n.get(k) == v for k, v in like.items()) and n)(self.newest()))
+
+    def screenshot(self, name):
+        if self.shots:
+            os.makedirs(self.shots, exist_ok=True)
+            try:
+                self.clip.screenshot(os.path.join(os.path.abspath(self.shots), name + ".png"))
+            except (Failed, OSError, subprocess.SubprocessError) as e:
+                print(f"   no screenshot: {e}")
+
+    def stop(self):
+        for p in reversed(self.running):
+            p.kill()
+            p.wait()
+
+    # -------------------------------------------------------------- what is checked
+
+    def text_arrives(self):
+        text = "from the daemon, ünïcode ✓ 🐾\nsecond line"
+        self.send(text=text)
+        until("the text is on the clipboard", lambda: self.clip.text() == text)
+
+    def text_leaves(self):
+        text = "from the app, ünïcode ✓ 🐾"
+        self.clip.set_text(text)
+        self.copied_here("the daemon has the text", kind="text", text=text)
+
+    def copy_right_after_a_clip(self):
+        """What is copied just as a clip arrives is newer than it, and has to win everywhere."""
+        for i in range(3):
+            self.send(text=f"arriving {i}")
+            self.clip.set_text(f"copied here {i}")
+            self.copied_here("the copy made here is the newest", text=f"copied here {i}")
+        time.sleep(1)
+        if self.clip.text() != "copied here 2":
+            raise Failed(f"the clipboard went back to {self.clip.text()!r}")
+
+    def received_text_is_not_sent_back(self):
+        clip = self.send(text="only once")
+        until("the text is on the clipboard", lambda: self.clip.text() == "only once")
+        time.sleep(1)
+        if self.newest().get("id") != clip["id"]:
+            raise Failed("the app sent back what it had just received")
+
+    def picture_arrives(self):
+        path = self.path("from daemon.png")
+        with open(path, "wb") as f:
+            f.write(png(64, 48, (200, 30, 90)))
+        self.send(path=path)
+        until("the picture is on the clipboard", lambda: self.clip.picture_size() == (64, 48))
+
+    def picture_leaves(self):
+        path = self.path("from app.png")
+        with open(path, "wb") as f:
+            f.write(png(80, 60, (20, 130, 90)))
+        self.clip.set_picture(path)
+        clip = self.copied_here("the daemon has the picture", kind="image", origin_name=self.name())
+        if png_size(self.call(APP, f"/v1/blob/{clip['sha256']}", raw=True) or b"") != (80, 60):
+            raise Failed("the app doesn't hand out the picture it announced")
+
+    def file_arrives(self):
+        path = self.path("notes für dich.txt")
+        with open(path, "wb") as f:
+            f.write(os.urandom(3_000_000))
+        self.send(path=path)
+
+        def there():
+            got = self.clip.file()
+            return got and os.path.isfile(got) and got != path and got
+        got = until("the file is on the clipboard", there)
+        with open(path, "rb") as a, open(got, "rb") as b:
+            if a.read() != b.read():
+                raise Failed("the file arrived damaged")
+        if os.path.basename(got) != os.path.basename(path):
+            raise Failed(f"the file is called {got}")
+
+    def file_leaves(self):
+        path = self.path("report 1.bin")
+        data = os.urandom(200_000)
+        with open(path, "wb") as f:
+            f.write(data)
+        self.clip.set_file(path)
+        clip = self.copied_here("the daemon has the file", kind="file", name="report 1.bin")
+        if self.call(APP, f"/v1/blob/{clip['sha256']}", raw=True) != data:
+            raise Failed("the app doesn't hand out the file it announced")
+
+    def password_stays(self):
+        before = self.newest().get("id")
+        self.clip.set_secret("a password")
+        time.sleep(2)
+        if self.newest().get("id") != before:
+            raise Failed("something marked as private was sent")
+
+    def cells_are_text(self):
+        path = self.path("cells.png")
+        with open(path, "wb") as f:
+            f.write(png(90, 20, (255, 255, 255)))
+        self.clip.set_cells("Total\t42", path)
+        self.copied_here("cells copied with a picture arrive as text", kind="text", text="Total\t42")
+
+    def long_text(self):
+        text = "0123456789abcdef" * 200_000  # 3.2 MB
+        self.send(text=text)
+        until("a long text is on the clipboard", lambda: self.clip.text() == text, 30)
+
+    def second_start_shows_the_window(self):
+        again = subprocess.run([self.app_path], env=self.app_env, timeout=20)
+        if again.returncode or self.app.poll() is not None:
+            raise Failed("starting the app again didn't leave the first one running")
+        time.sleep(3)
+        self.screenshot("settings")
+
+    def rests(self):
+        """Nothing is copied: the app should cost next to nothing. Reported, and a limit far
+        above what is normal, for a loop that never ends."""
+        used = self.cpu_seconds()
+        time.sleep(15)
+        used = self.cpu_seconds() - used
+        print(f"   {used:.2f} s of processor time in 15 s, {self.memory_mb():.0f} MB")
+        if used > 3:
+            raise Failed("the app is busy while nothing happens")
+
+    def name(self):
+        return self.call(APP, "/v1/hello")["name"]
+
+    def process(self, windows, linux):
+        if WINDOWS:
+            r = subprocess.run(["powershell", "-NoProfile", "-Command", f"[Console]::Write((Get-Process -Id {self.app.pid}).{windows})"],
+                               capture_output=True, text=True, check=True)
+            return float(r.stdout.replace(",", "."))
+        return linux()
+
+    def cpu_seconds(self):
+        def linux():
+            with open(f"/proc/{self.app.pid}/stat") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+        return self.process("TotalProcessorTime.TotalSeconds", linux)
+
+    def memory_mb(self):
+        def linux():
+            with open(f"/proc/{self.app.pid}/status") as f:
+                return int(re.search(r"VmRSS:\s+(\d+)", f.read()).group(1)) * 1024
+        return self.process("WorkingSet64", linux) / 1e6
+
+    def run(self):
+        checks = [self.text_arrives, self.text_leaves, self.copy_right_after_a_clip, self.received_text_is_not_sent_back,
+                  self.picture_arrives, self.picture_leaves, self.file_arrives, self.file_leaves, self.long_text]
+        if self.clip.set_secret:
+            checks += [self.password_stays, self.cells_are_text]
+        checks += [self.second_start_shows_the_window, self.rests]
+        bad = 0
+        try:
+            print("== connects", flush=True)
+            self.start()
+            for check in checks:
+                print("== " + check.__name__.replace("_", " "), flush=True)
+                try:
+                    check()
+                    print("   ok", flush=True)
+                except Failed as e:
+                    bad += 1
+                    print(f"::error::app-check: {check.__name__}: {e}", flush=True)
+                    self.screenshot("failed-" + check.__name__)
+                if self.app.poll() is not None:
+                    raise Failed(f"the app ended with code {self.app.returncode}")
+        except Failed as e:
+            bad += 1
+            print(f"::error::app-check: {e}")
+            self.screenshot("failed")
+        finally:
+            self.stop()
+            if bad:
+                for name in ("daemon.log", "app.log"):
+                    if os.path.exists(self.path(name)):
+                        with open(self.path(name), errors="replace") as f:
+                            print(f"-- {name}\n{f.read()[-4000:]}")
+            shutil.rmtree(self.dir, ignore_errors=True)
+        return bad
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 3:
+        sys.exit(__doc__)
+    if not (os.environ.get("CI") or os.environ.get("TAILCLIP_APP_CHECK")):
+        sys.exit("app-check: this replaces what is on your clipboard. Set TAILCLIP_APP_CHECK=1 to run it anyway.")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    failed = Check(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None).run()
+    print("app-check: " + (f"{failed} failed" if failed else "all ok"))
+    sys.exit(1 if failed else 0)

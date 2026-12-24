@@ -134,6 +134,24 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$v" /DArch=${{ matrix.arch }} "/DSourceExe=..\..\desktop\target\${{ matrix.target }}\release\TailClip.exe" TailClip.iss
           if ($LASTEXITCODE) { exit 1 }
           Get-ChildItem ../../dist
+      # What people get: installed by the installer, then copying and pasting with a second
+      # device through the real clipboard.
+      - name: Installs and syncs
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem dist/TailClip-Setup-*.exe).FullName
+          $p = Start-Process $setup '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru -Wait
+          if ($p.ExitCode) { Write-Output "::error::the installer ended with $($p.ExitCode)"; exit 1 }
+          $app = "$env:LOCALAPPDATA\Programs\TailClip\TailClip.exe"
+          if (-not (Test-Path $app)) { Write-Output "::error::nothing was installed"; exit 1 }
+          Stop-Process -Name TailClip -Force -ErrorAction SilentlyContinue
+          cargo build --locked --manifest-path core/Cargo.toml --target ${{ matrix.target }}
+          if ($LASTEXITCODE) { exit 1 }
+          python scripts/app-check.py $app core/target/${{ matrix.target }}/debug/tailclipd.exe
+          if ($LASTEXITCODE) { exit 1 }
+          $p = Start-Process "$env:LOCALAPPDATA\Programs\TailClip\unins000.exe" '/VERYSILENT','/SUPPRESSMSGBOXES' -PassThru -Wait
+          Start-Sleep 3
+          if ($p.ExitCode -or (Test-Path $app)) { Write-Output "::error::uninstalling left the app behind"; exit 1 }
       - uses: actions/upload-artifact@v7
         with:
           name: windows-installer-${{ matrix.arch }}

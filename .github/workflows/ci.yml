@@ -170,6 +170,18 @@ jobs:
       - name: Build
         working-directory: desktop
         run: cargo build --release --locked --target ${{ matrix.target }}
+      # The real app, with the system's clipboard, against a second device.
+      - name: Copies and pastes
+        run: |
+          cargo build --locked --manifest-path core/Cargo.toml --target ${{ matrix.target }}
+          python scripts/app-check.py desktop/target/${{ matrix.target }}/release/TailClip.exe core/target/${{ matrix.target }}/debug/tailclipd.exe shots
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshots-windows-${{ matrix.arch }}
+          path: shots
+          if-no-files-found: ignore
+          retention-days: 7
 
   desktop-linux:
     name: Linux app
@@ -189,7 +201,7 @@ jobs:
             desktop/target
           key: cargo-linux-${{ steps.rust.outputs.version }}-${{ hashFiles('core/Cargo.*', 'desktop/Cargo.*') }}
       - name: Libraries
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libwayland-dev libfontconfig1-dev libdbus-1-dev xvfb
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libwayland-dev libfontconfig1-dev libdbus-1-dev xvfb xclip openbox imagemagick
       - name: Test the engine
         working-directory: core
         run: cargo test --locked
@@ -199,3 +211,17 @@ jobs:
           cargo build --release --locked
           # The X11 clipboard tests need a display and skip themselves without one.
           xvfb-run -a -s "-noreset" cargo test --release --locked
+      # The real app, with the system's clipboard, against a second device.
+      - name: Copies and pastes
+        run: |
+          cargo build --locked --manifest-path core/Cargo.toml
+          xvfb-run -a -s "-noreset -screen 0 1280x900x24" dbus-run-session -- sh -c '
+            openbox & sleep 1
+            python3 scripts/app-check.py desktop/target/release/TailClip core/target/debug/tailclipd shots'
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshots-linux
+          path: shots
+          if-no-files-found: ignore
+          retention-days: 7
