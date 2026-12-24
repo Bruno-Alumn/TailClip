@@ -3,7 +3,7 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-24
 
 Windows and Linux: earlier versions couldn't check for updates, so download this one yourself once.
 
