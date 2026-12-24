@@ -193,9 +193,12 @@ export component Flyout inherits Window {
     always-on-top: true;
     width: 340px;
     // Flipped before each opening on Linux, so the window's size limits count as changed
-    // and are sent again (see toggle_flyout_here). The panel is never this tall.
+    // and are sent again (see toggle_flyout_here). The pixel doesn't show.
     in-out property <bool> reopened;
-    max-height: reopened ? 4000px : 4001px;
+    // As tall as what is in it. A window that was hidden comes back at its old height, and only
+    // these limits make it fit: without them a taller clip is squeezed and a shorter one stretched.
+    min-height: content.preferred-height;
+    max-height: content.preferred-height + (reopened ? 0px : 1px);
     background: Palette.background;
     default-font-size: 13px;
     forward-focus: panel-keys;
@@ -214,7 +217,7 @@ export component Flyout inherits Window {
                 return reject;
             }
 
-            VerticalLayout {
+            content := VerticalLayout {
                 padding: 6px;
                 spacing: 0px;
 
@@ -268,9 +271,10 @@ export component Flyout inherits Window {
                                 text: AppState.clip-text;
                                 wrap: word-wrap;
                                 overflow: elide;
-                                // Six lines. A text asks for all of its height at the least
-                                // unless told otherwise, and then the limit means nothing.
-                                min-height: 0px;
+                                // Six lines or so. A text asks for all of its height at the
+                                // least, and then the limit means nothing: ask for no more
+                                // than the limit, but no less either, or it is squeezed out.
+                                min-height: min(self.preferred-height, 6 * 18px);
                                 max-height: 6 * 18px;
                                 color: Palette.foreground;
                             }

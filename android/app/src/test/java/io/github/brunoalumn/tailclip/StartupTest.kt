@@ -10,9 +10,10 @@ class StartupTest {
     private var may = true
     private var connected = false
     private var closed = false
+    private var off = false
     private var asks = 0
     private var looks = 0
-    private val settler = Settler({ up }, { may }, { connected }, { asks++ }, { looks++ }, { closed })
+    private val settler = Settler({ up }, { may }, { connected }, { asks++ }, { looks++ }, { closed }, { off = it })
 
     @Test
     fun `after a reboot Tailscale is asked to connect, then devices are looked for until one answers`() {
@@ -47,22 +48,69 @@ class StartupTest {
     fun `Tailscale closed by the phone is a new start, switched off by a person is not`() {
         // Not on yet: nothing was closed.
         closed = true
-        assertFalse(settler.tailscaleWasClosed())
+        assertEquals(Settler.Loss.None, settler.networkChanged())
         up = true
-        assertFalse(settler.tailscaleWasClosed())
+        assertEquals(Settler.Loss.None, settler.networkChanged())
         up = false
-        assertTrue(settler.tailscaleWasClosed())
-        assertFalse("once", settler.tailscaleWasClosed())
+        assertEquals(Settler.Loss.Closed, settler.networkChanged())
+        assertEquals("once", Settler.Loss.None, settler.networkChanged())
 
         // Switched off, and closed by the phone only later: it stays off.
         up = true; closed = false
-        assertFalse(settler.tailscaleWasClosed())
+        assertEquals(Settler.Loss.None, settler.networkChanged())
         up = false
-        assertFalse(settler.tailscaleWasClosed())
+        assertEquals(Settler.Loss.MaybeSwitchedOff, settler.networkChanged())
         closed = true
-        assertFalse(settler.tailscaleWasClosed())
+        assertEquals(Settler.Loss.None, settler.networkChanged())
         assertTrue(settler.step())
         assertEquals(0, asks)
+    }
+
+    /** Tailscale was on, went off, and is off still when it's time to be sure. */
+    private fun goesOffForGood() {
+        up = true; settler.networkChanged()
+        up = false; settler.networkChanged()
+        assertFalse("not yet: the phone may be closing TailClip too", off)
+        settler.stillOff()
+    }
+
+    @Test
+    fun `switched off by a person is remembered until Tailscale is on again`() {
+        goesOffForGood()
+        assertTrue(off)
+        settler.networkChanged(); settler.stillOff()
+        assertTrue(off)
+        up = true
+        settler.networkChanged()
+        assertFalse(off)
+        goesOffForGood()
+        assertTrue(off)
+        // The regular look sees it as well.
+        up = true
+        settler.step()
+        assertFalse(off)
+    }
+
+    @Test
+    fun `what isn't a person's choice is not remembered`() {
+        // Never seen on since TailClip started: both may have been closed together.
+        settler.networkChanged(); settler.stillOff()
+        assertFalse(off)
+        // Back within the wait, as when Tailscale reconnects.
+        up = true; settler.networkChanged()
+        up = false; assertEquals(Settler.Loss.MaybeSwitchedOff, settler.networkChanged())
+        up = true; settler.stillOff()
+        up = false; settler.stillOff()
+        assertFalse(off)
+        // Closed by the phone, noticed at once or only later.
+        closed = true
+        goesOffForGood()
+        assertFalse(off)
+        closed = false
+        up = true; settler.networkChanged()
+        up = false; settler.networkChanged()
+        closed = true; settler.stillOff()
+        assertFalse(off)
     }
 
     @Test
@@ -70,7 +118,7 @@ class StartupTest {
         assertFalse(settler.step())
         up = true
         // The network says so before the next look.
-        assertFalse(settler.tailscaleWasClosed())
+        assertEquals(Settler.Loss.None, settler.networkChanged())
         up = false
         assertTrue(settler.step())
         assertEquals(1, asks)
@@ -98,8 +146,8 @@ class StartupTest {
 
     @Test
     fun `only hubs on the tailnet need Tailscale`() {
-        for (url in listOf("http://100.64.0.1:8787", "http://100.127.1.2", "https://hub.example.ts.net", "http://hub:8787")) assertTrue(url, Hub.onTailnet(url))
-        for (url in listOf("", "http://192.168.1.5:8787", "http://100.128.0.1", "http://100.63.0.1", "https://hub.example.com/x", "http://localhost:8787")) assertFalse(url, Hub.onTailnet(url))
+        for (url in listOf("http://100.64.0.1:8787", "http://100.127.1.2", "https://hub.example.ts.net")) assertTrue(url, Hub.onTailnet(url))
+        for (url in listOf("", "http://192.168.1.5:8787", "http://100.128.0.1", "http://100.63.0.1", "https://hub.example.com/x", "http://localhost:8787", "http://raspberrypi:8787")) assertFalse(url, Hub.onTailnet(url))
     }
 
     @Test

@@ -60,54 +60,52 @@ object Outgoing {
     }
 
     fun sendText(ctx: Context, text: String): Result {
+        val latest = Prefs(ctx).latest
         val hub = Prefs(ctx).hub()
         val node = node(ctx)
         if (text.length > PeerNode.MAX_TEXT) return Result(0, ctx.getString(R.string.err_text_too_long))
-        if (hub == null) {
-            if (node == null) return Result(0, ctx.getString(R.string.err_not_paired))
-            return try {
-                if (!node.sendText(text)) return Result(0, ctx.getString(R.string.err_no_peers))
-                Prefs(ctx).lastSha = sha256(text)
-                Result(1, null)
-            } catch (_: PeerNode.TooLarge) {
-                Result(0, ctx.getString(R.string.err_text_too_long))
-            }
+        if (hub == null && node == null) return Result(0, ctx.getString(R.string.err_not_paired))
+        val sha = sha256(text)
+        latest.sending(sha)
+        val error = if (hub == null) try {
+            if (node!!.sendText(text)) null else ctx.getString(R.string.err_no_peers)
+        } catch (_: PeerNode.TooLarge) {
+            ctx.getString(R.string.err_text_too_long)
+        } else {
+            node?.let { n -> thread { runCatching { n.sendText(text) } } }
+            try { hub.sendText(text); null } catch (e: Exception) { errorText(ctx, e) }
         }
-        node?.let { n -> thread { runCatching { n.sendText(text) } } }
-        return try {
-            val clip = hub.sendText(text)
-            Prefs(ctx).lastSha = clip.sha256
-            Result(1, null)
-        } catch (e: Exception) {
-            Result(0, errorText(ctx, e))
-        }
+        if (error != null) latest.notSent(sha)
+        return Result(if (error == null) 1 else 0, error)
     }
 
     fun sendUris(ctx: Context, uris: List<Uri>, progress: (Int) -> Unit = {}): Result {
-        val prefs = Prefs(ctx)
-        val hub = prefs.hub()
+        val latest = Prefs(ctx).latest
+        val hub = Prefs(ctx).hub()
         val node = node(ctx)
         if (hub == null && node == null) return Result(0, ctx.getString(R.string.err_not_paired))
         var sent = 0
         for ((i, uri) in uris.withIndex()) {
             progress(i)
-            try {
+            // Not known until the whole file has been read.
+            var sha = ""
+            val sending = { s: String -> sha = s; latest.sending(s) }
+            val error = try {
                 val (name, size) = nameAndSize(ctx, uri)
                 val mime = ctx.contentResolver.getType(uri)
                     ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
                     ?: "application/octet-stream"
-                var reached = false
-                if (node != null) {
-                    val (sha, took) = ctx.contentResolver.openInputStream(uri)!!.use { node.sendFile(it, name, mime) }
-                    prefs.lastSha = sha
-                    reached = took
-                }
-                if (hub != null) prefs.lastSha = ctx.contentResolver.openInputStream(uri)!!.use { hub.sendFile(it, name, mime, size) }.sha256
-                else if (!reached) return Result(sent, ctx.getString(R.string.err_no_peers))
-                sent++
+                val reached = node != null && ctx.contentResolver.openInputStream(uri)!!.use { node.sendFile(it, name, mime, sending) }.second
+                if (hub != null) {
+                    val clip = ctx.contentResolver.openInputStream(uri)!!.use { hub.sendFile(it, name, mime, size) }
+                    if (node == null) sending(clip.sha256)
+                    null
+                } else if (reached) null else ctx.getString(R.string.err_no_peers)
             } catch (e: Exception) {
-                return Result(sent, errorText(ctx, e))
+                errorText(ctx, e)
             }
+            if (error != null) { latest.notSent(sha); return Result(sent, error) }
+            sent++
         }
         return Result(sent, null)
     }

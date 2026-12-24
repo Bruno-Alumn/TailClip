@@ -130,7 +130,7 @@ pub fn read() -> Option<Copied> {
     if is_secret(&mime_types, &mut get) {
         return None;
     }
-    pick(&mime_types, get)
+    pick(&mime_types, get).map(|(copied, _)| copied)
 }
 
 /// Reads what another app sends, giving up once nothing has come for as long as `patience`.

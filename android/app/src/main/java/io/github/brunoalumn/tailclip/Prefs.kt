@@ -47,6 +47,19 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("start_tailscale", true)
         set(v) = sp.edit().putBoolean("start_tailscale", v).apply()
 
+    /**
+     * Someone switched Tailscale off, and the phone hasn't restarted since. Kept as the number
+     * of the restart, so that the next one ends it by itself.
+     */
+    var tailscaleSwitchedOff: Boolean
+        get() = boots().let { it > 0 && sp.getInt("tailscale_off_boot", 0) == it }
+        set(v) {
+            val boot = if (v) boots() else 0
+            if (sp.getInt("tailscale_off_boot", 0) != boot) sp.edit().putInt("tailscale_off_boot", boot).apply()
+        }
+
+    private fun boots() = Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, 0)
+
     /** The start-up settings have been shown once. */
     var sawStartup: Boolean
         get() = sp.getBoolean("saw_startup", false)
@@ -55,10 +68,16 @@ class Prefs(context: Context) {
     /** The peer group lives on the tailnet; a hub can also be on the home network. */
     val needsTailscale: Boolean get() = p2pKey != null || (hubPaired && Hub.onTailnet(hubUrl.orEmpty()))
 
-    /** SHA-256 of the last clip this phone received or sent, so nothing is applied twice. */
+    /** See [Latest], which is how to change it. */
     var lastSha: String
         get() = sp.getString("last_sha", "") ?: ""
         set(v) = sp.edit().putString("last_sha", v).apply()
+    val latest = Latest(this::lastSha)
+
+    /** The ID of the newest clip the hub has told this phone about. */
+    var hubLatest: String?
+        get() = sp.getString("hub_latest", null)
+        set(v) = sp.edit().putString("hub_latest", v).apply()
 
     /** The file this phone last put on its clipboard from another device. */
     var lastReceivedUri: String
@@ -119,7 +138,7 @@ class Prefs(context: Context) {
 
     /** Forgets the hub. The phone stays in its peer group. */
     fun unpairHub() {
-        sp.edit().remove("hub_url").remove("token").remove("last_sha").apply()
+        sp.edit().remove("hub_url").remove("token").remove("last_sha").remove("hub_latest").apply()
     }
 
     private fun defaultDeviceName(): String =

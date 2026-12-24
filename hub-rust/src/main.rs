@@ -1317,10 +1317,14 @@ async fn handle_post_clip(
 // ============================================================================
 // Built-in Linux Wayland Clipboard Sync Agent (Zero-overhead in-process!)
 // ============================================================================
+/// What the agent knows about this computer's clipboard. Locked while a received clip is
+/// put on it, and while something copied here becomes a clip, so neither can overtake the
+/// other. When both locks are needed, this one is taken before `AppState::inner`.
 struct AgentSyncState {
+    /// SHA-256 of what is on the clipboard: put there by the agent, or copied here and sent.
     last_sha: String,
-    suppress_until: Instant,
-    active_copy: Option<std::process::Child>,
+    /// Goes up with every clip put on the clipboard. What was read before is then outdated.
+    writes: u64,
 }
 
 fn wl_list_types(wl_paste: &str) -> Vec<String> {
@@ -1351,27 +1355,58 @@ fn wl_get(wl_paste: &str, mime: &str) -> Option<Vec<u8>> {
     }
 }
 
-fn wl_set(sync: &Mutex<AgentSyncState>, wl_copy: &str, mime: &str, data: &[u8]) {
-    let mut g = sync.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(ref mut prev) = g.active_copy.take() {
-        let _ = prev.kill();
-        let _ = prev.wait();
-    }
-    if let Ok(mut child) = Command::new(wl_copy)
+/// Runs `wl-copy` and waits until the clipboard has the data: it goes to the background
+/// once the compositor has confirmed that.
+fn wl_set(wl_copy: &str, mime: &str, data: &[u8]) {
+    let Ok(mut child) = Command::new(wl_copy)
         .args(["--type", mime])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(data);
-        }
-        // Reap wl-copy wrapper immediately in background (wl-copy forks itself; prevents <defunct> zombie!)
-        std::thread::spawn(move || {
-            let _ = child.wait();
+    else {
+        return;
+    };
+    let stdin = child.stdin.take();
+    std::thread::scope(|s| {
+        // On a thread: writing more than a pipe holds waits for as long as nobody reads.
+        s.spawn(move || {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(data);
+            }
         });
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(5) {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Stuck: don't hold up the clipboard for it. This ends the writing too.
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+}
+
+/// Puts a received clip on the clipboard, unless a newer clip exists by now: that one is
+/// there already (copied here) or about to be (received). Returns whether it did.
+fn put_received(
+    state: &AppState,
+    sync: &Mutex<AgentSyncState>,
+    wl_copy: &str,
+    item: (&str, &str),
+    mime: &str,
+    data: &[u8],
+) -> bool {
+    let (id, sha) = item;
+    let mut g = sync.lock().unwrap_or_else(|e| e.into_inner());
+    if state.inner.lock().unwrap().items.iter().position(|i| i.id == id).is_some_and(|n| n > 0) {
+        return false;
     }
+    g.last_sha = sha.to_string();
+    g.writes += 1;
+    wl_set(wl_copy, mime, data);
+    true
 }
 
 fn send_notify(notify_bin: &str, title: &str, body: &str) {
@@ -1428,17 +1463,13 @@ fn apply_remote_item(
     dl_dir: &Path,
     item: ClipItem,
 ) {
-    {
-        let mut g = sync.lock().unwrap();
-        if !item.sha256.is_empty() && g.last_sha == item.sha256 {
-            return;
-        }
-        g.last_sha = item.sha256.clone();
-        g.suppress_until = Instant::now() + Duration::from_millis(1800);
+    if !item.sha256.is_empty() && sync.lock().unwrap().last_sha == item.sha256 {
+        return;
     }
+    let clip = (item.id.as_str(), item.sha256.as_str());
     if item.kind == "text" {
         if let Some(txt) = item.text {
-            wl_set(sync, wl_copy, "text/plain;charset=utf-8", txt.as_bytes());
+            put_received(state, sync, wl_copy, clip, "text/plain;charset=utf-8", txt.as_bytes());
         }
         return;
     }
@@ -1455,30 +1486,31 @@ fn apply_remote_item(
     if !dest.exists() {
         let _ = fs::write(&dest, &data);
     }
-    {
-        let mut g = sync.lock().unwrap();
-        g.suppress_until = Instant::now() + Duration::from_millis(2000);
-    }
     let is_png = item.kind == "image"
         && (item.mime.as_deref() == Some("image/png") || fname.to_lowercase().ends_with(".png"));
     if is_png {
-        wl_set(sync, wl_copy, "image/png", &data);
-        send_notify(
-            notify_bin,
-            &format!("Image from {}", item.device),
-            "It's on your clipboard. Press Ctrl+V to paste.",
-        );
+        if put_received(state, sync, wl_copy, clip, "image/png", &data) {
+            send_notify(
+                notify_bin,
+                &format!("Image from {}", item.device),
+                "It's on your clipboard. Press Ctrl+V to paste.",
+            );
+        }
     } else {
         let uri = format!(
             "file://{}\r\n",
             urlencoding::encode(&dest.to_string_lossy()).replace("%2F", "/")
         );
-        wl_set(sync, wl_copy, "text/uri-list", uri.as_bytes());
+        let pasteable = put_received(state, sync, wl_copy, clip, "text/uri-list", uri.as_bytes());
         let saved = dest.file_name().and_then(|n| n.to_str()).unwrap_or(&fname).to_string();
         send_notify(
             notify_bin,
             &format!("{} from {}", saved, item.device),
-            "Saved to Downloads/TailClip. Paste it in your file manager with Ctrl+V.",
+            if pasteable {
+                "Saved to Downloads/TailClip. Paste it in your file manager with Ctrl+V."
+            } else {
+                "Saved to Downloads/TailClip."
+            },
         );
     }
 }
@@ -1529,8 +1561,7 @@ fn start_embedded_agent(state: Arc<AppState>) {
 
     let sync_state = Arc::new(Mutex::new(AgentSyncState {
         last_sha: String::new(),
-        suppress_until: Instant::now(),
-        active_copy: None,
+        writes: 0,
     }));
 
     // Register local host in peers map
@@ -1616,11 +1647,6 @@ fn start_embedded_agent(state: Arc<AppState>) {
                     if let Some(stdout) = proc.stdout.take() {
                         let mut lines = BufReader::new(stdout).lines();
                         while let Ok(Some(_)) = lines.next_line().await {
-                            // While a received clip is going onto the clipboard, wait instead of
-                            // skipping: the change may be something copied here just after it.
-                            // The received clip itself is recognized by its hash.
-                            let until = sync_state.lock().unwrap().suppress_until;
-                            tokio::time::sleep_until(until.into()).await;
                             let st_c = Arc::clone(&state);
                             let sync_c = Arc::clone(&sync_state);
                             let wlp = wl_paste.clone();
@@ -1657,6 +1683,9 @@ fn ingest_local_clipboard(
     device: &str,
     max_auto: u64,
 ) {
+    // Reading can take a while. A clip received meanwhile replaced what was read, and
+    // announces itself as the next change: then nothing here is worth sending any more.
+    let seen = sync.lock().unwrap().writes;
     let types = wl_list_types(wl_paste);
     if types.is_empty() {
         return;
@@ -1698,13 +1727,14 @@ fn ingest_local_clipboard(
                                     hasher.update(&buf[..n]);
                                 }
                                 let sha = hex::encode(hasher.finalize());
-                                {
-                                    let mut g = sync.lock().unwrap();
-                                    if g.last_sha == sha {
-                                        continue;
-                                    }
-                                    g.last_sha = sha.clone();
+                                let mut g = sync.lock().unwrap();
+                                if g.writes != seen {
+                                    return;
                                 }
+                                if g.last_sha == sha {
+                                    continue;
+                                }
+                                g.last_sha = sha.clone();
                                 let fname = safe_filename(
                                     p.file_name().and_then(|n| n.to_str()).unwrap_or("file.bin"),
                                 );
@@ -1753,13 +1783,11 @@ fn ingest_local_clipboard(
         if let Some(raw) = wl_get(wl_paste, "image/png") {
             if (raw.len() as u64) <= max_auto {
                 let sha = hex::encode(Sha256::digest(&raw));
-                {
-                    let mut g = sync.lock().unwrap();
-                    if g.last_sha == sha {
-                        return;
-                    }
-                    g.last_sha = sha.clone();
+                let mut g = sync.lock().unwrap();
+                if g.writes != seen || g.last_sha == sha {
+                    return;
                 }
+                g.last_sha = sha.clone();
                 let item_id = Uuid::new_v4().simple().to_string()[..12].to_string();
                 let shot = screenshot_name();
                 let file_id = format!("{}-{}", item_id, safe_filename(&shot));
@@ -1791,13 +1819,11 @@ fn ingest_local_clipboard(
         return;
     };
     let sha = hex::encode(Sha256::digest(text.as_bytes()));
-    {
-        let mut g = sync.lock().unwrap();
-        if g.last_sha == sha {
-            return;
-        }
-        g.last_sha = sha.clone();
+    let mut g = sync.lock().unwrap();
+    if g.writes != seen || g.last_sha == sha {
+        return;
     }
+    g.last_sha = sha.clone();
     let item_id = Uuid::new_v4().simple().to_string()[..12].to_string();
     let preview: String = text.chars().take(280).collect();
     let size = text.len() as u64;
@@ -2387,6 +2413,22 @@ mod tests {
 
     /// Stands in for `wl-paste` and `wl-copy`. The clipboard is a folder with a file per
     /// type and a `changed` file that gets a byte with every copy.
+    #[test]
+    fn test_a_clipboard_program_that_hangs_is_given_up_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tc-{}", &Uuid::new_v4().simple().to_string()[..8]));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hangs = dir.join("wl-copy");
+        std::fs::write(&hangs, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&hangs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // More than a pipe holds, so the writing gets stuck as well.
+        let started = Instant::now();
+        wl_set(hangs.to_str().unwrap(), "text/plain", &vec![b'a'; 1_000_000]);
+        let took = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
     const FAKE_WL: &str = r#"#!/bin/sh
 cd "$(dirname "$0")/clipboard"
 name() { echo "$1" | tr '/;=' '___'; }
@@ -2400,7 +2442,9 @@ case "$(basename "$0") $1" in
         sleep 0.05
     done ;;
 "wl-paste --list-types") cat types ;;
-"wl-paste --no-newline") cat "$(name "$3")" ;;
+"wl-paste --no-newline")
+    cat "$(name "$3")"
+    if [ -e slow ]; then touch reading; while [ -e slow ]; do sleep 0.02; done; fi ;;
 "wl-copy --type") cat > "$(name "$2")"; echo "$2" > types; printf x >> changed ;;
 esac
 "#;
@@ -2478,9 +2522,72 @@ esac
             until("the later copy goes out", sent("copied a moment later")).await;
 
             // The received clip itself never came back as a copy of this device.
-            let items = hub.state.inner.lock().unwrap().items.clone();
-            assert_eq!(items.iter().filter(|i| i.text.as_deref() == Some(text)).count(), 1);
-            assert_eq!(items.len(), 3);
+            let devices = || {
+                let g = hub.state.inner.lock().unwrap();
+                g.items.iter().rev().map(|i| i.device.clone()).collect::<Vec<_>>()
+            };
+            assert_eq!(devices(), ["this-one", "peer", "this-one"]);
+
+            let on_board = |mime: &str, what: String| {
+                let (types, file) = (board.join("types"), board.join(mime.replace(['/', ';', '='], "_")));
+                let mime = mime.to_string();
+                Box::new(move || {
+                    fs::read_to_string(&types).is_ok_and(|t| t.trim() == mime)
+                        && fs::read_to_string(&file).is_ok_and(|t| t.contains(&what))
+                }) as Box<dyn Fn() -> bool>
+            };
+            let received = |id: &str, text: &str| ClipItem {
+                text: Some(text.into()),
+                sha256: hex::encode(Sha256::digest(text)),
+                ..clip(id)
+            };
+
+            // A text, then a file that takes long to read. Until the file is on the
+            // clipboard the text still is, and it must not go out as copied here.
+            hub.state.add_item(received("text-first", "the text before the file"));
+            until("the text is on the clipboard", on_board(TEXT_TYPES[0], "the text before the file".into())).await;
+            let pipe = hub.state.files_dir.join("big");
+            assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+            hub.state.add_item(ClipItem {
+                text: None,
+                kind: "file".into(),
+                filename: Some("big.bin".into()),
+                file_id: Some("big".into()),
+                sha256: hex::encode(Sha256::digest("big file")),
+                ..clip("file")
+            });
+            let touch = || {
+                let mut changed = OpenOptions::new().append(true).open(board.join("changed")).unwrap();
+                changed.write_all(b"x").unwrap();
+            };
+            touch();
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            let meanwhile = newest().unwrap().id;
+            // Before any check can fail: the agent waits for this and would never end.
+            tokio::task::spawn_blocking(move || fs::write(pipe, "big file")).await.unwrap().unwrap();
+            assert_eq!(meanwhile, "file", "the text went out again");
+            until("the file is on the clipboard", on_board("text/uri-list", "big.bin".into())).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(newest().unwrap().id, "file", "a received clip went out again");
+
+            // A clip that arrives while a copy is being read replaces it.
+            fs::write(board.join("slow"), "").unwrap();
+            copy(&[("text/plain", "read slowly")]);
+            let reading = board.join("reading");
+            until("the copy is being read", Box::new(move || reading.exists())).await;
+            hub.state.add_item(received("meanwhile", "arrived meanwhile"));
+            until("it is on the clipboard", on_board(TEXT_TYPES[0], "arrived meanwhile".into())).await;
+            fs::remove_file(board.join("slow")).unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(newest().unwrap().id, "meanwhile", "what it replaced went out");
+
+            // A received clip whose turn comes after something newer was copied here stays off.
+            let sync = Mutex::new(AgentSyncState { last_sha: String::new(), writes: 0 });
+            let wl_copy = dir.join("wl-copy").to_string_lossy().into_owned();
+            hub.state.add_item(received("newest", "copied since"));
+            for (id, there) in [("meanwhile", false), ("newest", true)] {
+                assert_eq!(put_received(&hub.state, &sync, &wl_copy, (id, id), "text/plain", b"x"), there);
+            }
         });
         stop_clipboard_watcher();
         fs::remove_dir_all(&dir).unwrap();

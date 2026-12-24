@@ -1,5 +1,5 @@
 use super::{text_wins, Copied};
-use clipboard_win::{formats, get_clipboard, raw, register_format, Clipboard, Setter};
+use clipboard_win::{formats, get, raw, register_format, Clipboard, Setter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -73,7 +73,7 @@ fn is_private() -> bool {
         if let Some(f) = register_format(name) {
             if clipboard_win::is_format_avail(f.get()) {
                 let mut v = Vec::new();
-                if get_clipboard(formats::RawData(f.get())).map(|d: Vec<u8>| v = d).is_ok() && v.len() >= 4 && v[..4] == [0, 0, 0, 0] {
+                if get(formats::RawData(f.get())).map(|d: Vec<u8>| v = d).is_ok() && v.len() >= 4 && v[..4] == [0, 0, 0, 0] {
                     return true;
                 }
             }
@@ -84,17 +84,19 @@ fn is_private() -> bool {
 
 /// What was copied. Waits for the app it came from, so not for the UI thread.
 pub fn read() -> Option<Copied> {
+    // Open from the check to the last read, so what is read is what was checked: `get` leaves
+    // it open, where clipboard-win's `get_clipboard` would close it.
     let open = Clipboard::new_attempts(READ_TRIES).ok()?;
     if is_private() {
         return None;
     }
     if clipboard_win::is_format_avail(formats::CF_HDROP) {
-        let files: Vec<String> = get_clipboard(formats::FileList).unwrap_or_default();
+        let files: Vec<String> = get(formats::FileList).unwrap_or_default();
         if !files.is_empty() {
             return Some(Copied::Files(files.into_iter().take(5).map(PathBuf::from).collect()));
         }
     }
-    let text = get_clipboard::<String, _>(formats::Unicode).ok().filter(|t| !t.is_empty());
+    let text = get::<String, _>(formats::Unicode).ok().filter(|t| !t.is_empty());
     // Excel puts a picture of the cells next to their text; browsers and the Snipping Tool
     // put a picture alone or with its address.
     if text.as_deref().is_some_and(text_wins) {
@@ -102,13 +104,13 @@ pub fn read() -> Option<Copied> {
     }
     if let Some(png) = register_format("PNG") {
         if clipboard_win::is_format_avail(png.get()) {
-            if let Ok(data) = get_clipboard::<Vec<u8>, _>(formats::RawData(png.get())) {
+            if let Ok(data) = get::<Vec<u8>, _>(formats::RawData(png.get())) {
                 return Some(Copied::Image(data));
             }
         }
     }
     if clipboard_win::is_format_avail(formats::CF_DIB) || clipboard_win::is_format_avail(formats::CF_BITMAP) {
-        if let Ok(bmp) = get_clipboard::<Vec<u8>, _>(formats::Bitmap) {
+        if let Ok(bmp) = get::<Vec<u8>, _>(formats::Bitmap) {
             // Converting a large picture takes a moment; other apps can have the clipboard.
             drop(open);
             if let Ok(img) = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp) {

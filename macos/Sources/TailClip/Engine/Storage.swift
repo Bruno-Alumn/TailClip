@@ -19,8 +19,11 @@ enum Storage {
         return d
     }
 
+    /// Tests put a folder of their own here.
+    static var downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+
     static var downloadsDir: URL {
-        let d = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0].appendingPathComponent("TailClip", isDirectory: true)
+        let d = downloads.appendingPathComponent("TailClip", isDirectory: true)
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
     }

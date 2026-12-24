@@ -16,6 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tailclip_core::{self as core, Clip, Event, GroupKey, Node};
@@ -82,6 +83,8 @@ struct App {
     hub: RefCell<Option<hub::Hub>>,
     hub_ok: Cell<bool>,
     update_url: RefCell<Option<String>>,
+    /// When this run last looked for an update, whether or not it got an answer.
+    update_tried: Cell<Option<Instant>>,
     /// The newest image's thumbnail and the invite's QR code, by what they show: the panel
     /// refreshes every 30 s, and decoding a screenshot that often is real work.
     thumb: RefCell<Option<(PathBuf, Option<slint::Image>)>>,
@@ -110,7 +113,12 @@ struct CopiedHere {
     node: Arc<Node>,
     hub: Option<hub::Hub>,
     sync_files: bool,
+    /// Syncing is paused: nothing is sent.
+    paused: bool,
 }
+
+/// Goes up at once when another app changes the clipboard, also while syncing is paused.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
 
 fn main() {
     if !single_instance() {
@@ -143,6 +151,7 @@ fn main() {
         hub: RefCell::new(None),
         hub_ok: Cell::new(false),
         update_url: RefCell::new(None),
+        update_tried: Cell::new(None),
         thumb: RefCell::new(None),
         qr: RefCell::new(None),
         flyout_hidden_at: Cell::new(None),
@@ -167,7 +176,10 @@ fn main() {
     app.flyout.global::<AppState>().set_recent(ModelRc::from(Rc::clone(&app.recent)));
     app.watch_flyout_focus();
     app.make_tray();
-    clip::watch(|| SETTLING.with(|t| t.start(slint::TimerMode::SingleShot, SETTLE, || with_app(|a| a.on_local_copy()))));
+    clip::watch(|| {
+        CHANGES.fetch_add(1, Ordering::SeqCst);
+        SETTLING.with(|t| t.start(slint::TimerMode::SingleShot, SETTLE, || with_app(|a| a.on_local_copy())))
+    });
 
     // `TailClip --join <invite>`: joins without the welcome window (scripts and testing).
     let args: Vec<String> = std::env::args().collect();
@@ -595,12 +607,11 @@ impl App {
     fn on_local_copy(&self) {
         let Some(node) = self.node.borrow().clone() else { return };
         let settings = self.settings.borrow();
-        if !settings.paused {
-            let _ = self.copied.send(CopiedHere { node, hub: self.hub.borrow().clone(), sync_files: settings.sync_files });
-        } else {
+        if settings.paused {
             // The last clip isn't on the clipboard any more, so it counts as news again.
             self.last_sha.lock().unwrap().clear();
         }
+        let _ = self.copied.send(CopiedHere { node, hub: self.hub.borrow().clone(), sync_files: settings.sync_files, paused: settings.paused });
     }
 
     // ------------------------------------------------------------------ everywhere → here
@@ -630,7 +641,7 @@ impl App {
         }
         if c.kind == "text" {
             if let Some(h) = hub {
-                self.rt.spawn_blocking(move || h.send_text(c.text.as_deref().unwrap_or_default()));
+                h.send(c, None);
             }
             return;
         }
@@ -643,20 +654,19 @@ impl App {
             let waits = [5, 15, 60, 300, 900].map(Duration::from_secs);
             let Some(blob) = node.fetch_blob_retrying(&c, &settings::blob_dir(), &waits).await else { return };
             tokio::task::spawn_blocking(move || {
-                let name = c.name.clone().unwrap_or_else(|| "clip".into());
                 let Some(dest) = save_download(&c, &blob) else { return };
-                if put_file(&dest, is_png(&c), &c.sha256, &last_sha) {
-                    let (c, dest) = (c.clone(), dest.clone());
-                    on_ui(move |a| {
-                        a.keep_file(&c.sha256, dest);
-                        notify_received(&c);
-                        a.refresh();
-                    });
+                // Not for the hub either once something newer was copied.
+                if !put_file(&dest, is_png(&c), &c.sha256, &last_sha) {
+                    return;
                 }
-                // Last: a hub that is slow or off mustn't hold up the paste.
                 if let Some(h) = hub {
-                    h.send_file(&dest, &name, c.mime.as_deref().unwrap_or("application/octet-stream"), &c.kind);
+                    h.send(c.clone(), Some(dest.clone()));
                 }
+                on_ui(move |a| {
+                    a.keep_file(&c.sha256, dest);
+                    notify_received(&c);
+                    a.refresh();
+                });
             });
         });
     }
@@ -682,20 +692,26 @@ impl App {
             }
         }
         // Carry it into the peer group too, so new apps get what hub-only devices copy.
+        let Some(h) = self.hub.borrow().clone() else { return };
+        let last_sha = Arc::clone(&self.last_sha);
         if let Some(text) = text {
             self.rt.spawn_blocking(move || {
-                if !from_peer {
-                    node.push_all(&node.new_text_clip(text));
-                }
+                let clip = {
+                    // Unless something newer was copied by now.
+                    let last = last_sha.lock().unwrap();
+                    (!from_peer && *last == item.sha256).then(|| node.new_text_clip(text))
+                };
                 on_ui(|a| a.refresh());
+                if let Some(c) = clip {
+                    h.overtaken_by(c.stamp);
+                    node.push_all(&c);
+                }
             });
             return;
         }
         if !settings.sync_files {
             return;
         }
-        let Some(h) = self.hub.borrow().clone() else { return };
-        let last_sha = Arc::clone(&self.last_sha);
         self.rt.spawn_blocking(move || {
             let name = item.filename.clone().unwrap_or_else(|| "clip".into());
             let (dest, exists) = settings::unique_download(&name, &item.sha256);
@@ -704,17 +720,22 @@ impl App {
             }
             let mime = item.mime.clone().unwrap_or_else(|| "application/octet-stream".into());
             let kind = if item.kind == "image" { "image" } else { "file" };
-            let put = put_file(&dest, kind == "image" && mime == "image/png", &item.sha256, &last_sha);
-            // The clip before the panel is told: the file is shown with the clip it belongs to.
-            let clip = if from_peer { None } else { node.new_file_clip(kind, &dest, name, mime).ok() };
-            if put {
-                let (sha, dest) = (item.sha256.clone(), dest.clone());
-                on_ui(move |a| {
-                    a.keep_file(&sha, dest);
-                    a.refresh();
-                });
+            if !put_file(&dest, kind == "image" && mime == "image/png", &item.sha256, &last_sha) {
+                return;
             }
+            let size = dest.metadata().map(|m| m.len()).unwrap_or_default();
+            // The clip before the panel is told: the file is shown with the clip it belongs to.
+            let clip = {
+                let last = last_sha.lock().unwrap();
+                // As for text: what was copied here since stays the newest.
+                (!from_peer && (last.is_empty() || *last == item.sha256)).then(|| node.new_hashed_file_clip(kind, &dest, name, mime, item.sha256.clone(), size))
+            };
+            on_ui(move |a| {
+                a.keep_file(&item.sha256, dest);
+                a.refresh();
+            });
             if let Some(c) = clip {
+                h.overtaken_by(c.stamp);
                 node.push_all(&c);
             }
         });
@@ -791,8 +812,8 @@ impl App {
         let Some(node) = self.node.borrow().clone() else { return };
         let Some(c) = node.recent_clip(sha) else { return };
         let newest = node.newest().map(|n| n.id);
-        let to = CopiedHere { node, hub: self.hub.borrow().clone(), sync_files: true };
-        let paused = self.settings.borrow().paused;
+        let to = CopiedHere { node, hub: self.hub.borrow().clone(), sync_files: true, paused: self.settings.borrow().paused };
+        let paused = to.paused;
         if c.kind == "text" {
             let _ = self.flyout.hide();
             let last = Arc::clone(&self.last_sha);
@@ -811,6 +832,7 @@ impl App {
         *self.recent_note.borrow_mut() = Some((c.sha256.clone(), FETCHING));
         self.refresh();
         let (known, last_sha) = (self.file_of(&c), Arc::clone(&self.last_sha));
+        let (last_then, changes) = (last_sha.lock().unwrap().clone(), CHANGES.load(Ordering::SeqCst));
         self.rt.spawn_blocking(move || {
             let same = |p: &PathBuf| core::sha256_file(p).is_ok_and(|(s, _)| s == c.sha256);
             let path = known.filter(same).or_else(|| pasteable(&c, to.node.fetch_blob(&c, &settings::blob_dir())?, true));
@@ -824,8 +846,9 @@ impl App {
             };
             let picture = is_png(&c).then(|| clip::picture(&path)).flatten();
             let mut last = last_sha.lock().unwrap();
-            // Something newer came while it was fetched: that one stays.
-            let current = to.node.newest().map(|n| n.id) == newest;
+            // Something newer came while it was fetched, or was copied here, a password even:
+            // that stays.
+            let current = to.node.newest().map(|n| n.id) == newest && *last == last_then && CHANGES.load(Ordering::SeqCst) == changes;
             if current {
                 last.clone_from(&c.sha256);
                 match picture {
@@ -916,11 +939,10 @@ impl App {
             return;
         }
         let now = chrono::Utc::now().timestamp();
-        if !by_user && now - self.settings.borrow().last_update_check < 6 * 3600 {
+        if !by_user && !update_check_due(now - self.settings.borrow().last_update_check, self.update_tried.get().map(|t| t.elapsed())) {
             return;
         }
-        self.settings.borrow_mut().last_update_check = now;
-        self.settings.borrow().save();
+        self.update_tried.set(Some(Instant::now()));
         self.each(|g| g.set_update_note("Checking…".into()));
         self.rt.spawn_blocking(move || {
             let found = latest_release();
@@ -930,6 +952,10 @@ impl App {
                     Ok(None) => "You’re on the latest version.",
                     Err(_) => "Couldn’t check for updates.",
                 };
+                if found.is_ok() {
+                    a.settings.borrow_mut().last_update_check = now;
+                    a.settings.borrow().save();
+                }
                 *a.update_url.borrow_mut() = found.ok().flatten();
                 a.each(|g| g.set_update_note(note.into()));
                 a.refresh();
@@ -942,6 +968,13 @@ impl App {
 
 /// Reads what was copied on this computer and sends it everywhere.
 fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
+    if to.paused {
+        // GNOME brings a password back once the app it came from has closed, without its mark.
+        // The clipboard code only knows it again if it has seen it, so it is read, and dropped.
+        #[cfg(not(windows))]
+        drop(clip::read());
+        return;
+    }
     // Not something to send, but the last clip isn't on the clipboard any more: it counts as
     // news again, and a file still on its way must not replace what was copied.
     let not_ours_to_send = || last_sha.lock().unwrap().clear();
@@ -994,12 +1027,7 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
 fn send_everywhere(clip: Clip, path: Option<PathBuf>, to: CopiedHere) {
     // At the same time, so a hub or a device that doesn't answer holds up nobody else.
     if let Some(h) = to.hub {
-        let (c, path) = (clip.clone(), path.clone());
-        std::thread::spawn(move || match (c.text, path) {
-            (Some(t), _) => h.send_text(&t),
-            (None, Some(p)) => h.send_file(&p, &c.name.unwrap_or_default(), &c.mime.unwrap_or_default(), &c.kind),
-            _ => {}
-        });
+        h.send(clip.clone(), path.clone());
     }
     let node = to.node;
     let file = path.map(|p| (clip.sha256.clone(), p));
@@ -1049,12 +1077,14 @@ fn show_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) 
 }
 
 /// Puts a file from another device on the clipboard, unless something newer was copied
-/// while it was on its way. Returns whether it did.
+/// while it was on its way. Returns whether it is still the newest clip for the others: a
+/// password copied here since keeps it off this clipboard (`last_sha` is empty then), but
+/// the other devices never hear of that one and still want the file.
 fn put_file(path: &std::path::Path, as_picture: bool, sha: &str, last_sha: &Mutex<String>) -> bool {
     let picture = as_picture.then(|| clip::picture(path)).flatten();
     let last = last_sha.lock().unwrap();
     if *last != sha {
-        return false;
+        return last.is_empty();
     }
     match picture {
         Some(p) => clip::write_picture(p),
@@ -1156,12 +1186,19 @@ fn latest_release() -> Result<Option<String>, String> {
     Ok(newer_release(&release, VERSION, &installer_suffix()))
 }
 
+/// Whether to look for an update: 6 hours after the last answer, `answered` seconds ago, but
+/// not within 5 minutes of the last try. At login the network is often not there yet.
+fn update_check_due(answered: i64, tried: Option<Duration>) -> bool {
+    // An answer from the future came while the clock was wrong.
+    !(0..6 * 3600).contains(&answered) && tried.is_none_or(|t| t >= Duration::from_secs(300))
+}
+
 /// Fetches a page with curl, which comes with Windows 10 and later and with most Linux
 /// systems, as the hub does. The app's own HTTP client has no encryption built in: between
 /// devices, Tailscale does that.
 fn get_https(url: &str) -> Result<Vec<u8>, String> {
     let mut cmd = std::process::Command::new(if cfg!(windows) { r"C:\Windows\System32\curl.exe" } else { "curl" });
-    cmd.args(["-fsSL", "--proto", "=https", "--max-time", "15", "-H", "Accept: application/vnd.github+json", "-A"]);
+    cmd.args(["-fsSL", "--proto", "=https", "--max-time", "15", "--max-filesize", "4000000", "-H", "Accept: application/vnd.github+json", "-A"]);
     cmd.arg(format!("TailClip-{PLATFORM}/{VERSION}")).arg(url).stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
@@ -1176,7 +1213,7 @@ fn get_https(url: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Where to download `v`, a release as GitHub describes it, if it's newer than `current`:
-/// the installer whose name ends with `want`.
+/// the installer whose name ends with `want`. Only ever a page of this project.
 fn newer_release(v: &serde_json::Value, current: &str, want: &str) -> Option<String> {
     let tag = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v');
     let newer = {
@@ -1186,12 +1223,18 @@ fn newer_release(v: &serde_json::Value, current: &str, want: &str) -> Option<Str
     let asset = v["assets"].as_array().and_then(|a| {
         a.iter().find_map(|x| {
             let name = x["name"].as_str()?;
-            (name.starts_with("TailClip-") && name.ends_with(want)).then(|| x["browser_download_url"].as_str().map(str::to_string)).flatten()
+            (name.starts_with("TailClip-") && name.ends_with(want)).then(|| x["browser_download_url"].as_str().filter(|u| is_our_page(u)).map(str::to_string)).flatten()
         })
     });
     // No installer of this kind in the release: send the user to the release page.
-    let page = v["html_url"].as_str().map(str::to_string);
-    if newer { asset.or(page) } else { None }
+    let page = v["html_url"].as_str().filter(|u| is_our_page(u)).map(str::to_string);
+    newer.then(|| asset.or(page).unwrap_or_else(|| format!("https://github.com/{REPO}/releases/latest")))
+}
+
+/// Whether an address the browser will open is on this project's pages on GitHub.
+fn is_our_page(url: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-._~+/".contains(c);
+    url.strip_prefix("https://github.com/").and_then(|u| u.strip_prefix(REPO)).and_then(|u| u.strip_prefix('/')).is_some_and(|rest| rest.chars().all(plain) && !rest.contains(".."))
 }
 
 /// The end of the installer's file name for this computer, e.g. "windows-x64.exe",
@@ -1383,7 +1426,7 @@ fn set_login_item(on: bool) {
             &unit,
             format!(
                 "[Unit]\nDescription=TailClip clipboard sync\nPartOf=graphical-session.target\nAfter=graphical-session.target\n\n\
-                 [Service]\nExecStart={exe} --background\nRestart=on-failure\nRestartSec=3\n\n\
+                 [Service]\nKillMode=process\nExecStart={exe} --background\nRestart=on-failure\nRestartSec=3\n\n\
                  [Install]\nWantedBy=graphical-session.target\n"
             ),
         );
@@ -1487,20 +1530,52 @@ mod tests {
 
     #[test]
     fn a_newer_release_leads_to_this_systems_installer() {
-        let v = serde_json::json!({
-            "tag_name": "v1.10.0",
-            "html_url": "https://example.invalid/release",
-            "assets": [
-                { "name": "tailclip-x86_64", "browser_download_url": "https://example.invalid/hub" },
-                { "name": "TailClip-Setup-1.10.0-windows-x64.exe", "browser_download_url": "https://example.invalid/x64" },
-            ],
-        });
+        let ours = |p: &str| format!("https://github.com/{REPO}/releases/{p}");
+        let release = |page: String, x64: String| {
+            serde_json::json!({
+                "tag_name": "v1.10.0",
+                "html_url": page,
+                "assets": [
+                    { "name": "tailclip-x86_64", "browser_download_url": ours("download/v1.10.0/tailclip-x86_64") },
+                    { "name": "TailClip-Setup-1.10.0-windows-x64.exe", "browser_download_url": x64 },
+                ],
+            })
+        };
+        let (page, x64) = (ours("tag/v1.10.0"), ours("download/v1.10.0/TailClip-Setup-1.10.0-windows-x64.exe"));
+        let v = release(page.clone(), x64.clone());
         let found = |current, want| newer_release(&v, current, want);
-        assert_eq!(found("1.9.3", "windows-x64.exe").as_deref(), Some("https://example.invalid/x64"));
-        assert_eq!(found("1.9.3", "windows-arm64.exe").as_deref(), Some("https://example.invalid/release"));
+        assert_eq!(found("1.9.3", "windows-x64.exe"), Some(x64));
+        assert_eq!(found("1.9.3", "windows-arm64.exe"), Some(page.clone()));
         assert_eq!(found("1.10.0", "windows-x64.exe"), None);
         assert_eq!(found("2.0.0", "windows-x64.exe"), None);
         assert_eq!(newer_release(&serde_json::json!({ "message": "rate limited" }), "1.0.0", "windows-x64.exe"), None);
+
+        // A link that leads anywhere else is never opened.
+        let elsewhere = [
+            "https://example.com/TailClip.exe".to_string(),
+            format!("http://github.com/{REPO}/releases/x.exe"),
+            format!("https://github.com/{REPO}-fake/releases/x.exe"),
+            format!("https://github.com/{REPO}/../../someone/else/x.exe"),
+            format!("https://github.com/{REPO}/%2e%2e/%2e%2e/someone/else/x.exe"),
+            format!("https://github.com/{REPO}\\..\\x.exe"),
+            "file:///C:/Windows/System32/calc.exe".to_string(),
+        ];
+        for bad in elsewhere {
+            assert_eq!(newer_release(&release(page.clone(), bad.clone()), "1.0.0", "windows-x64.exe"), Some(page.clone()), "{bad}");
+            assert_eq!(newer_release(&release(bad.clone(), bad), "1.0.0", "windows-x64.exe"), Some(ours("latest")));
+        }
+    }
+
+    #[test]
+    fn a_failed_update_check_is_tried_again_soon() {
+        let (hour, min) = (3600, |m: u64| Some(Duration::from_secs(m * 60)));
+        assert!(update_check_due(1_800_000_000, None), "never answered");
+        assert!(!update_check_due(1_800_000_000, min(4)));
+        assert!(update_check_due(1_800_000_000, min(5)), "no network at login, for one");
+        assert!(!update_check_due(5 * hour, None));
+        assert!(!update_check_due(5 * hour, min(300)));
+        assert!(update_check_due(6 * hour, min(360)));
+        assert!(update_check_due(-hour, None), "answered while the clock was ahead");
     }
 
     #[test]

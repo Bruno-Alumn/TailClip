@@ -32,6 +32,7 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URLEncoder
 import kotlin.concurrent.thread
+import kotlin.reflect.KMutableProperty0
 
 private const val TAG = "TailClip"
 
@@ -102,6 +103,40 @@ object Notifications {
     }
 }
 
+/**
+ * The content this phone last took or sent, by SHA-256, or "" if what it sent last reached nobody.
+ * It keeps a clip that two sources bring from being applied twice, tells the Clipboard button
+ * what the other devices already have, and stops a slow image from replacing something newer.
+ */
+class Latest(private val saved: KMutableProperty0<String>, private val now: () -> Long = { System.nanoTime() / 1_000_000 }) {
+    /**
+     * Whether to apply a clip that arrived. Peers bring each clip once, so from them the same
+     * content again means someone copied it again. A hub brings its own copy of the same clip,
+     * and two computers linked to one hub each make a peer clip of it, seconds apart.
+     */
+    fun take(sha: String, hub: Boolean): Boolean = synchronized(LOCK) {
+        val twin = sha == lastTaken && now() - takenAt < TWINS_MS
+        if (sha == saved.get() && (hub || twin)) return false
+        saved.set(sha)
+        lastTaken = sha
+        takenAt = now()
+        true
+    }
+
+    /** To call before sending: from here on, what came before is no longer the latest. */
+    fun sending(sha: String) = synchronized(LOCK) { saved.set(sha) }
+
+    /** Nobody took it: sending it again must work. Something newer that arrived meanwhile stays. */
+    fun notSent(sha: String) = synchronized(LOCK) { if (saved.get() == sha) saved.set("") }
+
+    private companion object {
+        val LOCK = Any()
+        const val TWINS_MS = 10_000L
+        var lastTaken = ""
+        var takenAt = 0L
+    }
+}
+
 /** Applies clips that arrive from other devices to this phone. */
 object Incoming {
     private const val AUTO_DOWNLOAD_MOBILE = 25L * 1024 * 1024
@@ -123,11 +158,7 @@ object Incoming {
 
     fun apply(ctx: Context, prefs: Prefs, clip: Clip, source: ClipSource) {
         if (isMine(prefs, clip) || clip.sha256.isEmpty()) return
-        // The hub and a peer can bring the same clip at the same moment.
-        synchronized(this) {
-            if (clip.sha256 == prefs.lastSha) return
-            prefs.lastSha = clip.sha256
-        }
+        if (!prefs.latest.take(clip.sha256, prefs.hubPaired)) return
         if (clip.isText) {
             val text = clip.text ?: return
             if (prefs.autoCopy) main.post { setClipboard(ctx, ClipData.newPlainText("TailClip", text)) }
@@ -260,7 +291,7 @@ class SyncService : Service() {
 
     private fun newSettler(prefs: Prefs) = Settler(
         tailscaleUp = { P2P.tailscaleIp() != null },
-        mayConnect = { prefs.startTailscale && Tailscale.installed(this) && !Tailscale.otherVpnOn(this) },
+        mayConnect = { prefs.startTailscale && !prefs.tailscaleSwitchedOff && Tailscale.installed(this) && !Tailscale.otherVpnOn(this) },
         connected = { SyncState.status.value.conn == Conn.Connected },
         connect = { Tailscale.connect(this) },
         lookForDevices = {
@@ -268,6 +299,7 @@ class SyncService : Service() {
             P2P.catchUp("still looking", always = true)
         },
         closedSince = { Tailscale.wasClosed(this, it) },
+        switchedOff = { prefs.tailscaleSwitchedOff = it },
     )
 
     private val screenOn = object : BroadcastReceiver() {
@@ -284,6 +316,7 @@ class SyncService : Service() {
         running = false
         alive = false
         main.removeCallbacks(networkChanged)
+        main.removeCallbacks(stillOff)
         settling?.interrupt()
         conn?.disconnect()
         worker?.interrupt()
@@ -323,13 +356,22 @@ class SyncService : Service() {
 
     private val networkChanged = Runnable {
         thread {
-            if (settler?.tailscaleWasClosed() == true) {
-                Log.i(TAG, "Tailscale was closed")
-                main.post { if (running) settle(Prefs(this)) }
+            when (settler?.networkChanged()) {
+                Settler.Loss.Closed -> {
+                    Log.i(TAG, "Tailscale was closed")
+                    main.post { if (running) settle(Prefs(this)) }
+                }
+                Settler.Loss.MaybeSwitchedOff -> main.post {
+                    main.removeCallbacks(stillOff)
+                    if (running) main.postDelayed(stillOff, Settler.SURE_MS)
+                }
+                else -> Unit
             }
             P2P.catchUp("network", always = true)
         }
     }
+
+    private val stillOff = Runnable { thread { settler?.stillOff() } }
 
     private fun loop() {
         var backoff = 1_000L
@@ -397,11 +439,16 @@ class SyncService : Service() {
                     }
                     updateNotification()
                     // Catch up on what arrived while this phone was offline.
-                    o.optJSONObject("latest")?.let { Incoming.apply(this, prefs, Clip.from(it), hub) }
+                    // The hub repeats its latest on every connection, also after this phone has gone on to something else.
+                    o.optJSONObject("latest")?.let(Clip::from)?.takeIf { it.id != prefs.hubLatest }?.let {
+                        prefs.hubLatest = it.id
+                        Incoming.apply(this, prefs, it, hub)
+                    }
                     refreshHistory(hub)
                 }
                 "clip" -> {
                     val clip = Clip.from(JSONObject(data))
+                    prefs.hubLatest = clip.id
                     SyncState.status.update { s -> s.copy(items = (listOf(clip) + s.items.filter { it.id != clip.id }).take(50)) }
                     Incoming.apply(this, prefs, clip, hub)
                 }

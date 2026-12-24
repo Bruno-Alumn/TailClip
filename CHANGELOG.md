@@ -13,7 +13,7 @@ Windows and Linux: earlier versions couldn't check for updates, so download this
 - Linux: an RPM package for Fedora and openSUSE, for x86_64 and ARM.
 - Windows on ARM: an installer of its own, so TailClip runs without emulation.
 - Mac: TailClip runs on Intel Macs, and on macOS 14 and later.
-- Android: when the phone or TailClip restarts and Tailscale is off, TailClip turns Tailscale on, so syncing works after a reboot without opening either app. It does the same if the phone closes Tailscale to save battery. Settings has a switch for this.
+- Android: when the phone or TailClip restarts and Tailscale is off, TailClip turns Tailscale on, so syncing works after a reboot without opening either app. It does the same if the phone closes Tailscale to save battery. If you turn Tailscale off yourself, it stays off until the phone restarts. Settings has a switch for this.
 - Android: the app says when Tailscale is off and turns it on with one tap. The new "Start with your phone" settings lead to what Oppo, OnePlus, Samsung and other phones need to keep apps running.
 - Mac: copied JPEG, HEIC, GIF and WebP pictures sync too.
 
@@ -36,7 +36,9 @@ Windows and Linux: earlier versions couldn't check for updates, so download this
 - Windows and Linux: when a device stops partway through sending a file, another one that has it is asked after 30 seconds.
 - Windows and Linux: the connection to a hub no longer drops every 70 seconds, and large files no longer fill the memory on their way to or from it.
 - Windows: the app no longer needs the Visual C++ runtime to be installed.
-- Mac: an image or file that didn't arrive can be copied again on its device.
+- Mac: an image or file that didn't arrive can be copied again on its device, and one that arrives late no longer replaces something newer on your other devices.
+- Android: something copied again on another device reaches the phone's clipboard even if the phone had received it before.
+- Linux: updating the package restarts TailClip if it was started at login. This works from this version on, so log out and in once after installing it.
 - Mac: after sleep, or when Tailscale comes back, the Mac finds your devices sooner and keeps trying to receive.
 - Mac and Android: after leaving a group, nothing from it can turn up in the next one.
 - Android: after a restart, the phone keeps looking for your devices for several minutes. If Tailscale was slow to connect, it used to wait until the screen came on or the app was opened.

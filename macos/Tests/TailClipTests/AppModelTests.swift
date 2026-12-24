@@ -3,7 +3,7 @@ import XCTest
 @testable import TailClip
 
 /// The app between a clipboard of its own and a real node on 127.0.0.1, with another device
-/// across from it. No file is received here: those go to this Mac's Downloads folder.
+/// across from it. What it receives goes to a folder of its own, not this Mac's Downloads.
 @MainActor
 final class AppModelTests: XCTestCase {
     private var pb: NSPasteboard!
@@ -12,9 +12,13 @@ final class AppModelTests: XCTestCase {
     private var mac: Node!
     private var phone: Node!
     private var dir: URL!
+    private var downloads: URL!
+    private var hub: HTTPServer?
 
     override func setUp() async throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("tailclip-test-\(UUID().uuidString)")
+        downloads = Storage.downloads
+        Storage.downloads = dir.appendingPathComponent("downloads")
         let key = GroupKey.generate()
         mac = Node(key: key, name: "Mac", dir: dir.appendingPathComponent("mac"))
         phone = Node(key: key, name: "Phone", dir: dir.appendingPathComponent("phone"))
@@ -34,6 +38,9 @@ final class AppModelTests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        app.hub?.stop()  // not unpaired: that would ask the Keychain
+        hub?.stop()
+        Storage.downloads = downloads
         watcher.stop()
         mac.stop()
         phone.stop()
@@ -53,6 +60,86 @@ final class AppModelTests: XCTestCase {
     }
 
     private var onClipboard: String? { pb.string(forType: .string) }
+
+    private static let picture = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                                  isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!.representation(using: .png, properties: [:])!
+
+    /// Copied by the user, then a password that its manager takes off the clipboard again.
+    private func copyThenAPassword(_ text: String) async {
+        copy(text)
+        await until { self.mac.newest?.text == text }
+        pb.clearContents()
+        pb.setString("secret", forType: .string)
+        pb.setString("", forType: .init("org.nspasteboard.ConcealedType"))
+        try? await Task.sleep(for: .milliseconds(300))
+        pb.clearContents()
+    }
+
+    /// A 0.x hub with a picture that is copied `times` on a device that only knows the hub: the
+    /// app hears of it each time it connects, which it does again after a second.
+    private func startHub(times: Int, file: @escaping () -> HTTPServer.Response) async {
+        let sha = Self.picture.sha256Hex, h = HTTPServer()
+        var left = times
+        h.handler = { r in
+            if r.path.hasPrefix("/api/files/") { return file() }
+            guard r.path.hasPrefix("/api/events") else { return .json(["ok": true]) }
+            left -= 1
+            guard left >= 0 else { return .init(status: 200, contentType: "text/event-stream") }
+            let item = #"{"id":"1","kind":"image","filename":"photo.png","mime":"image/png","size":1,"sha256":"\#(sha)","device":"Old PC","platform":"windows"}"#
+            return .init(status: 200, contentType: "text/event-stream", body: Data("event: clip\ndata: \(item)\n\n".utf8))
+        }
+        h.listen(on: "127.0.0.1", port: 0)
+        await until { (h.port ?? 0) != 0 }
+        hub = h
+        app.startHub(base: "http://127.0.0.1:\(h.port!)", token: "aaaaaaaaaaaaaaaa")
+    }
+
+    func testAPictureThatComesAfterANewerCopyStaysOffTheClipboard() async throws {
+        let file = dir.appendingPathComponent("photo.png")
+        try Self.picture.write(to: file)
+        let serve = phone.server.handler, served = expectation(description: "the picture was sent")
+        phone.server.handler = { r in
+            guard r.path.contains("/v1/blob/") else { return serve(r) }
+            Thread.sleep(forTimeInterval: 1.5)
+            served.fulfill()
+            return serve(r)
+        }
+        phone.share(kind: "image", file: file, name: "photo.png", mime: "image/png")
+        await until { self.mac.newest?.kind == "image" }
+        try await Task.sleep(for: .milliseconds(200))
+        await copyThenAPassword("my own copy")
+        await fulfillment(of: [served], timeout: 5)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertNil(pb.data(forType: .png), "an older picture landed on the clipboard")
+        XCTAssertEqual(phone.newest?.text, "my own copy")
+    }
+
+    func testAHubsPictureThatComesAfterANewerCopyIsNotAnnounced() async throws {
+        let served = expectation(description: "the picture was sent")
+        await startHub(times: 1) {
+            Thread.sleep(forTimeInterval: 1.5)
+            served.fulfill()
+            return .init(status: 200, contentType: "image/png", body: Self.picture)
+        }
+        try await Task.sleep(for: .milliseconds(500))
+        await copyThenAPassword("my own copy")
+        await fulfillment(of: [served], timeout: 5)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertNil(pb.data(forType: .png), "an older picture landed on the clipboard")
+        XCTAssertEqual(phone.newest?.text, "my own copy")
+    }
+
+    func testAHubsPictureThatFailedIsFetchedWhenItIsCopiedAgain() async {
+        var asked = 0
+        await startHub(times: 2) {
+            asked += 1
+            return asked == 1 ? .notFound : .init(status: 200, contentType: "image/png", body: Self.picture)
+        }
+        await until { self.pb.data(forType: .png) != nil }
+        XCTAssertEqual(pb.data(forType: .png), Self.picture)
+        await until { self.phone.newest?.name == "photo.png" }
+        XCTAssertEqual(phone.newest?.name, "photo.png")
+    }
 
     func testAClipThatArrivesDuringACopyDoesNotWipeIt() async {
         for i in 0..<20 {

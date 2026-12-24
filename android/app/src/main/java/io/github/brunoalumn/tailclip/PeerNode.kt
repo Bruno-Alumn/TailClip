@@ -447,9 +447,13 @@ class PeerNode(
         return share(sha256Hex(bytes), bytes.size.toLong()) { put("kind", "text").put("text", text) }
     }
 
-    /** Keeps a copy of an image or file for peers to fetch, and announces it. Blocking; returns its SHA-256 and whether a device knows. */
-    fun sendFile(input: InputStream, name: String, mime: String): Pair<String, Boolean> {
+    /**
+     * Keeps a copy of an image or file for peers to fetch, and announces it. Blocking; returns its
+     * SHA-256 and whether a device knows. `announcing` gets the SHA-256 before anyone else does.
+     */
+    fun sendFile(input: InputStream, name: String, mime: String, announcing: (String) -> Unit = {}): Pair<String, Boolean> {
         val (file, sha) = store(input, MAX_FILE) ?: throw TooLarge()
+        announcing(sha)
         val kind = if (mime.startsWith("image/")) "image" else "file"
         return sha to share(sha, file.length()) { put("kind", kind).put("name", name).put("mime", mime) }
     }

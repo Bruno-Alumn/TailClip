@@ -285,6 +285,21 @@ class PeerNodeTest {
         assertEquals("last", b.text)
     }
 
+    @Test fun `the same content copied again is news to the others, and nobody's own clip comes back`() {
+        val (a, b) = pair()
+        b.node.sendText("A")
+        b.sleep()
+        assertFalse(a.node.sendText("C"))
+        b.wake()
+        b.node.catchUp("test")
+        until("B has C") { b.text == "C" }
+        b.node.sendText("A")
+        assertEquals(listOf("A", "A"), a.applied.map { it.getString("text") })
+        val before = a.applied.size
+        a.node.greet(b.addr); b.node.greet(a.addr); a.node.sendText("mine"); a.node.greet(b.addr)
+        assertEquals(before, a.applied.size)
+    }
+
     @Test fun `an answer that comes after leaving the group brings nothing back`() {
         val (a, b) = pair()
         b.node.sendText("late")

@@ -135,28 +135,28 @@ fn plain_text(types: &[String], mut get: impl FnMut(&str) -> Option<Vec<u8>>) ->
     decode_text(kind, get(kind)?)
 }
 
-/// What TailClip sends of all an app offers.
-fn pick(types: &[String], mut get: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Copied> {
+/// What TailClip sends of all an app offers, and the text a file or picture came with.
+fn pick(types: &[String], mut get: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<(Copied, Option<String>)> {
     let has = |t: &str| types.iter().any(|x| x == t);
     if has("text/uri-list") {
         let files = files_in(&get("text/uri-list").unwrap_or_default());
         if !files.is_empty() {
-            return Some(Copied::Files(files));
+            return Some((Copied::Files(files), plain_text(types, get)));
         }
     }
     let mut text = plain_text(types, &mut get);
     if has("image/png") {
         if text.as_deref().is_some_and(super::text_wins) {
-            return text.map(Copied::Text);
+            return text.map(|t| (Copied::Text(t), None));
         }
         if let Some(png) = get("image/png").filter(|png| !png.is_empty()) {
-            return Some(Copied::Image(png));
+            return Some((Copied::Image(png), text));
         }
     } else if text.is_none() {
         // Only some other kind of text, like HTML.
         text = types.iter().find(|t| t.starts_with("text/")).and_then(|t| decode_text(t, get(t)?));
     }
-    text.filter(|t| !t.is_empty()).map(Copied::Text)
+    text.filter(|t| !t.is_empty()).map(|t| (Copied::Text(t), None))
 }
 
 fn decode_text(kind: &str, bytes: Vec<u8>) -> Option<String> {
@@ -217,7 +217,7 @@ mod tests {
     fn picked(offered: &[(&str, &[u8])]) -> Option<Copied> {
         let types: Vec<String> = offered.iter().map(|(t, _)| t.to_string()).collect();
         let get = |t: &str| offered.iter().find(|(x, _)| *x == t).map(|(_, v)| v.to_vec());
-        if is_secret(&types, get) { None } else { pick(&types, get) }
+        if is_secret(&types, get) { None } else { pick(&types, get).map(|(copied, _)| copied) }
     }
 
     fn text(offered: &[(&str, &[u8])]) -> Option<String> {

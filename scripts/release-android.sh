@@ -33,6 +33,7 @@ apk=android/app/build/outputs/apk/release/app-release.apk
 "$tools/aapt2" dump badging "$apk" | grep -q "versionName='$v'" || die "the APK isn't version $v"
 "$tools/apksigner" verify "$apk" || die "the APK's signature doesn't verify"
 
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-cp "$apk" "$tmp/tailclip-android.apk"
-scripts/attach.sh "$tag" "$tmp/tailclip-android.apk"
+# Under the name it is downloaded by, and kept, so attaching can be tried again.
+named=android/app/build/outputs/apk/release/tailclip-android.apk
+cp "$apk" "$named"
+scripts/attach.sh "$tag" "$named"

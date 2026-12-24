@@ -78,6 +78,9 @@ pub struct Clipboard {
     /// The SHA-256 of the last password. GNOME keeps the text of a copy when the app it came
     /// from quits or clears it, and puts it back without its password mark.
     secret: Mutex<Option<String>>,
+    /// The SHA-256 of the text the last file or picture came with: its path or web address.
+    /// GNOME keeps only that when the app quits, and it isn't what was copied.
+    beside: Mutex<Option<String>>,
 }
 
 /// A connection with a window nobody sees, which hears of changes to the clipboard.
@@ -99,7 +102,7 @@ impl Clipboard {
         // usual, but GNOME (seen in 51) stops halfway when it has to wait for the next one.
         // More than 4 MB and xsel cuts off the rest.
         let piece = (conn.maximum_request_bytes() - 1024).min(4_000_000);
-        Ok(Clipboard { conn, window, atoms, next: Mutex::new(None), piece, secret: Mutex::new(None) })
+        Ok(Clipboard { conn, window, atoms, next: Mutex::new(None), piece, secret: Mutex::new(None), beside: Mutex::new(None) })
     }
 
     // ------------------------------------------------------------------ writing
@@ -134,6 +137,7 @@ impl Clipboard {
     }
 
     fn offer(&self, formats: Vec<Format>) {
+        *self.beside.lock().unwrap() = None;
         *self.next.lock().unwrap() = Some(formats);
         // Taking the clipboard needs the X server's time, which comes with the news of this
         // change (to nothing). With it, a copy made in another app since then stays.
@@ -272,7 +276,9 @@ impl Clipboard {
 
     // ------------------------------------------------------------------ reading
 
-    /// What another app has on the clipboard. Waits for that app.
+    /// What another app has on the clipboard. Waits for that app. Also to be called for a
+    /// copy that isn't sent: what GNOME brings back of it later is recognised by the hashes
+    /// kept here, and nothing else is kept.
     pub fn read(&self) -> Option<Copied> {
         // Its own connection, so what comes in for `run` isn't mixed up with this.
         let (conn, window, atoms) = connect().ok()?;
@@ -287,10 +293,28 @@ impl Clipboard {
         let mut secret = self.secret.lock().unwrap();
         if is_secret(&types, &mut get) {
             *secret = plain_text(&types, &mut get).as_deref().map(hash);
+            *self.beside.lock().unwrap() = None;
             return None;
         }
-        pick(&types, get).filter(|copied| !matches!(copied, Copied::Text(t) if *secret == Some(hash(t))))
+        let found = pick(&types, get);
+        if let Some((Copied::Text(text), _)) = &found {
+            let sha = Some(hash(text));
+            if *secret == sha || (brought_back(&types) && *self.beside.lock().unwrap() == sha) {
+                return None;
+            }
+        }
+        let (copied, text) = found.unzip();
+        *self.beside.lock().unwrap() = text.flatten().as_deref().map(hash);
+        copied
     }
+}
+
+/// Whether this can be what GNOME kept of an earlier copy: one kind, `text/plain` with or
+/// without its charset, next to X11's own names for it. Someone who copies a path or an
+/// address does that in an app that offers more kinds, or X11's names only.
+fn brought_back(types: &[String]) -> bool {
+    let mut kinds = types.iter().filter(|t| t.contains('/'));
+    kinds.next().is_some_and(|t| t.starts_with("text/plain")) && kinds.next().is_none()
 }
 
 /// Asks the app that copied for one kind after another.
@@ -488,6 +512,42 @@ mod tests {
         a.copy(&[("image/png", b"png"), ("UTF8_STRING", b"1\t2")]);
         assert!(b.hears_of_a_copy());
         assert_eq!(b.text().as_deref(), Some("1\t2"));
+    }
+
+    #[test]
+    fn the_path_of_a_file_is_not_a_copy_of_its_own() {
+        let Some((_one, a, b)) = two_apps() else { return };
+        let read = |offered: &[(&str, &[u8])]| {
+            a.copy(offered);
+            assert!(b.hears_of_a_copy());
+            b.clipboard.read()
+        };
+        let is = |copied: Option<Copied>, text: &str| matches!(copied, Some(Copied::Text(t)) if t == text);
+        let file: &[(&str, &[u8])] = &[("text/uri-list", b"file:///a%20b.pdf\r\n"), ("text/plain;charset=utf-8", b"/a b.pdf")];
+        let picture: &[(&str, &[u8])] = &[("image/png", b"png"), ("UTF8_STRING", b"https://example.com/cat.png")];
+        // What GNOME leaves of them.
+        let path: &[(&str, &[u8])] = &[("text/plain;charset=utf-8", b"/a b.pdf"), ("UTF8_STRING", b"/a b.pdf")];
+        let address: &[(&str, &[u8])] = &[("text/plain;charset=utf-8", b"https://example.com/cat.png")];
+
+        assert!(matches!(read(file), Some(Copied::Files(_))));
+        assert!(read(path).is_none());
+        assert!(read(path).is_none(), "said twice");
+        assert!(matches!(read(picture), Some(Copied::Image(_))));
+        assert!(read(address).is_none());
+
+        // The path copied by someone, right after the file: apps offer more kinds of text.
+        assert!(matches!(read(file), Some(Copied::Files(_))));
+        assert!(is(read(&[("text/plain", b"/a b.pdf"), ("text/plain;charset=utf-8", b"/a b.pdf")]), "/a b.pdf"));
+        // Or later, after another copy or a clip from another device.
+        for between in [&[("UTF8_STRING", &b"hello"[..])][..], &[("UTF8_STRING", b"hunter2"), (SECRET_HINT, b"secret")]] {
+            assert!(matches!(read(file), Some(Copied::Files(_))));
+            read(between);
+            assert!(is(read(path), "/a b.pdf"));
+        }
+        assert!(matches!(read(file), Some(Copied::Files(_))));
+        b.clipboard.write(Content::Text("from the phone".into()));
+        assert!(a.hears_of_a_copy());
+        assert!(is(read(path), "/a b.pdf"));
     }
 
     #[test]

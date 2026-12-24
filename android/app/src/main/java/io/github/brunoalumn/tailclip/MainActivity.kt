@@ -603,11 +603,14 @@ private suspend fun copyAgain(ctx: Context, clip: Clip, say: (String) -> Unit) {
     // Other apps can only paste a file they can open, and Downloads is where they can.
     val uri = save(ctx, clip)
     if (uri == null) { say(whyMissing(ctx)); return }
-    prefs.lastReceivedUri = uri.toString()
     Incoming.setClipboard(ctx, ClipData.newUri(ctx.contentResolver, clip.filename, uri))
     say(ctx.getString(R.string.copied))
     // The copy kept for other devices may be gone while the one in Downloads is still there.
-    withContext(Dispatchers.IO) { if (!P2P.sendAgain(prefs, clip)) Outgoing.sendUris(ctx, listOf(uri)) }
+    withContext(Dispatchers.IO) {
+        val reached = P2P.sendAgain(prefs, clip) ?: (Outgoing.sendUris(ctx, listOf(uri)).error == null)
+        // Only then does the Clipboard button have nothing left to send.
+        if (reached) prefs.lastReceivedUri = uri.toString()
+    }
 }
 
 private suspend fun save(ctx: Context, clip: Clip): Uri? = withContext(Dispatchers.IO) {

@@ -25,12 +25,15 @@ class BootReceiver : BroadcastReceiver() {
         // Some phones announce a fast restart with an action of their own.
         if (intent.action !in STARTS || !Prefs(context).paired) return
         Log.i(TAG, "starting: ${intent.action?.substringAfterLast('.')}")
+        // A fast restart may not count as one with Android.
+        if (intent.action == FAST_RESTART) Prefs(context).tailscaleSwitchedOff = false
         Keeper.schedule(context)
         SyncService.tryStart(context)
     }
 
     private companion object {
-        val STARTS = setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED, "android.intent.action.QUICKBOOT_POWERON")
+        const val FAST_RESTART = "android.intent.action.QUICKBOOT_POWERON"
+        val STARTS = setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED, FAST_RESTART)
     }
 }
 
@@ -112,36 +115,59 @@ object Tailscale {
  */
 class Settler(
     private val tailscaleUp: () -> Boolean,
-    /** Whether TailClip may turn Tailscale on: the setting, and no other VPN in its place. */
+    /** Whether TailClip may turn Tailscale on: the setting, nobody switched it off, and no other VPN in its place. */
     private val mayConnect: () -> Boolean,
     private val connected: () -> Boolean,
     private val connect: () -> Unit,
     private val lookForDevices: () -> Unit,
     /** Whether Tailscale was closed since this moment, rather than switched off. */
     private val closedSince: (Long) -> Boolean = { false },
+    /** Remembers whether a person switched Tailscale off, for when TailClip itself starts again. */
+    private val switchedOff: (Boolean) -> Unit = {},
 ) {
+    /** What became of Tailscale since the last look. */
+    enum class Loss { None, Closed, MaybeSwitchedOff }
+
     // Once it has been on, whoever turns it off means it.
     private var hasBeenUp = false
     private var asked = 0
     /** When Tailscale was last seen on, or 0 once it was seen to be off. */
     private var seenUp = 0L
+    /** The same moment, from when Tailscale went off until it's clear why. */
+    private var lost = 0L
 
     /**
-     * To call when a network came or went. True if Tailscale was on and has been closed: then
-     * everything starts over, with a new Settler. What was switched off stays off, also when
-     * the phone closes Tailscale later on.
+     * To call when a network came or went. After Closed, everything starts over with a new
+     * Settler. After MaybeSwitchedOff, call [stillOff] in [SURE_MS]. What was switched off stays
+     * off, also when the phone closes Tailscale later on.
      */
     @Synchronized
-    fun tailscaleWasClosed(): Boolean {
-        if (tailscaleUp()) { sawTailscale(); return false }
+    fun networkChanged(): Loss {
+        if (tailscaleUp()) { sawTailscale(); return Loss.None }
         val since = seenUp
         seenUp = 0
-        return since > 0 && closedSince(since)
+        if (since == 0L) return Loss.None
+        if (closedSince(since)) return Loss.Closed
+        lost = since
+        return Loss.MaybeSwitchedOff
+    }
+
+    /**
+     * Tailscale has been off for a while, and TailClip still runs: a person switched it off.
+     * Phones that save battery close both within a moment, in either order, and then nobody did.
+     */
+    @Synchronized
+    fun stillOff() {
+        if (tailscaleUp()) { sawTailscale(); return }
+        if (lost > 0 && !closedSince(lost)) switchedOff(true)
+        lost = 0
     }
 
     private fun sawTailscale() {
         hasBeenUp = true
         seenUp = System.currentTimeMillis()
+        lost = 0
+        switchedOff(false)
     }
 
     /** One look at where things stand, and the next step. True once there is nothing left to do. */
@@ -169,6 +195,8 @@ class Settler(
     companion object {
         /** Tailscale tells the person when it can't connect by itself. A few of those are enough. */
         const val MAX_ASKS = 3
+        /** How long Tailscale is off before that counts as someone's choice. */
+        const val SURE_MS = 15_000L
         val WAITS_MS = listOf(3_000L, 7_000L, 20_000L, 30_000L, 60_000L, 120_000L, 300_000L)
     }
 }

@@ -116,12 +116,13 @@ object P2P {
         publish(prefs)
     }
 
-    /** Makes a clip on screen the newest one everywhere. Blocking; false if its image or file is nowhere to be found. */
-    fun sendAgain(prefs: Prefs, clip: Clip): Boolean {
-        val c = find(clip) ?: return false
-        val reached = node?.sendAgain(c) ?: return false
-        if (reached) prefs.lastSha = clip.sha256
-        return true
+    /** Makes a clip on screen the newest one everywhere. Blocking; whether a device has it, or null if its image or file is nowhere to be found. */
+    fun sendAgain(prefs: Prefs, clip: Clip): Boolean? {
+        val c = find(clip) ?: return null
+        prefs.latest.sending(clip.sha256)
+        val reached = node?.sendAgain(c)
+        if (reached != true) prefs.latest.notSent(clip.sha256)
+        return reached
     }
 
     private fun find(clip: Clip) = recent.clips.find { it.optString("id") == clip.id }

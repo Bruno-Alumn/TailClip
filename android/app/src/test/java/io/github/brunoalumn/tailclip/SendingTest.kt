@@ -31,4 +31,48 @@ class SendingTest {
             "/a/b.png\n/a/c.png", "Note: read this", "and/or", "www", "12:30",
         )) assertTrue(t, Pick.saysSomething(t))
     }
+
+    private var saved = ""
+    private var clock = 100_000L * (1 + System.nanoTime() % 1_000)
+    private val latest = Latest(this::saved) { clock }
+
+    @Test
+    fun `a clip copied again elsewhere is applied, whatever this phone sent in between`() {
+        assertTrue(latest.take("A", hub = false))
+        // While sending C, and once nobody took it.
+        latest.sending("C")
+        assertTrue(latest.take("A", hub = true))
+        latest.sending("C"); latest.notSent("C")
+        assertEquals("C can be sent again", "", saved)
+        assertTrue(latest.take("A", hub = true))
+        // Between peers the same content is always a new copy: the phone's own clipboard may have moved on.
+        clock += 11_000
+        assertTrue(latest.take("A", hub = false))
+    }
+
+    @Test
+    fun `two computers that both pass on a hub's clip bring it once`() {
+        assertTrue(latest.take("A", hub = false))
+        clock += 2_000
+        assertFalse(latest.take("A", hub = false))
+        // Unless something else came in between.
+        latest.sending("C")
+        assertTrue(latest.take("A", hub = false))
+    }
+
+    @Test
+    fun `a clip that the hub and a peer both bring is applied once`() {
+        assertTrue(latest.take("A", hub = true))
+        assertFalse(latest.take("A", hub = true))
+        latest.sending("C")
+        assertFalse("what this phone sent comes back", latest.take("C", hub = true))
+    }
+
+    @Test
+    fun `a failed send leaves what arrived meanwhile alone`() {
+        latest.sending("C")
+        latest.take("B", hub = false)
+        latest.notSent("C")
+        assertEquals("B", saved)
+    }
 }

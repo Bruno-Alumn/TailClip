@@ -62,7 +62,7 @@ final class AppModel {
     }
 
     private(set) var node: Node?
-    private var hub: HubBridge?
+    private(set) var hub: HubBridge?
     private let watcher: PasteboardWatcher
     private var updateTimer: Timer?
     /// SHA-256 of the last clip put on (or taken from) this Mac's clipboard, so nothing echoes.
@@ -199,7 +199,7 @@ final class AppModel {
     /// (or a hub) like something the user copied: it holds the group's key.
     func copyInvite() {
         guard let link = inviteLink else { return }
-        (lastSha, awaited) = (Data(link.utf8).sha256Hex, nil)
+        lastSha = Data(link.utf8).sha256Hex
         watcher.write(text: link, secret: true)
     }
 
@@ -285,7 +285,7 @@ final class AppModel {
         Storage.deleteSecret("hub-token")
     }
 
-    private func startHub(base: String, token: String) {
+    func startHub(base: String, token: String) {
         hub?.stop()
         let h = HubBridge(base: base, token: token, device: deviceName)
         h.onConnected = { [weak self] ok in self?.hubConnected = ok }
@@ -333,7 +333,7 @@ final class AppModel {
             guard s.utf8.count <= maxText else { return }
             let contents = await aside { Node.Contents(s) }
             guard let node, contents.sha != lastSha else { return }
-            lastSha = contents.sha
+            (lastSha, awaited) = (contents.sha, nil)
             node.share(kind: "text", text: s, contents: contents)
             if let hub { Task { await hub.sendText(s) } }
         case .image(let data, let isPNG):
@@ -359,7 +359,7 @@ final class AppModel {
     }
 
     private func send(_ file: URL, _ contents: Node.Contents, name: String, mime: String, kind: String, _ node: Node) {
-        lastSha = contents.sha
+        (lastSha, awaited) = (contents.sha, nil)
         (newestFile, newestFileSha) = (file, contents.sha)
         node.share(kind: kind, file: file, name: name, mime: mime, contents: contents)
         if let hub { Task { await hub.sendFile(file, name: name, mime: mime, kind: kind) } }
@@ -386,13 +386,17 @@ final class AppModel {
         }
         let mine = expect(c.sha256)
         // Nothing to say if images and files are turned off: that isn't a file too large.
-        guard syncFiles else { return }
-        guard c.size <= 150_000_000 else { notify("\(c.name ?? "A file") from \(c.originName)", "Too large to download automatically.") ; return }
+        guard syncFiles else { return giveUp(mine) }
+        guard c.size <= 150_000_000 else {
+            giveUp(mine)
+            return notify("\(c.name ?? "A file") from \(c.originName)", "Too large to download automatically.")
+        }
         Task {
             // The device that has it may have gone to sleep right after the copy.
-            guard let blob = await node.fetchBlob(c, retryingAfter: [5, 15, 60, 300, 900]) else { return }
+            guard let blob = await node.fetchBlob(c, retryingAfter: [5, 15, 60, 300, 900]) else { return giveUp(mine) }
             let dest = await download(blob, as: c)
-            if await put(dest, mine, asPicture: c.isPNG) {
+            let outcome = await put(dest, mine, asPicture: c.isPNG)
+            if outcome == .done {
                 if c.isPNG {
                     notify("Image from \(c.originName)", "It’s on your clipboard. Press ⌘V to paste.")
                 } else {
@@ -400,7 +404,7 @@ final class AppModel {
                 }
             }
             // Last: a hub that is slow or off mustn't hold up the paste.
-            if let hub { await hub.sendFile(dest, name: dest.lastPathComponent, mime: c.mime ?? "application/octet-stream", kind: c.kind) }
+            if outcome != .overtaken, let hub { await hub.sendFile(dest, name: dest.lastPathComponent, mime: c.mime ?? "application/octet-stream", kind: c.kind) }
         }
     }
 
@@ -426,18 +430,31 @@ final class AppModel {
         return a
     }
 
+    /// It isn't coming. Copied again on its device, it is news.
+    private func giveUp(_ mine: Awaited) {
+        if awaited == mine { awaited = nil }
+    }
+
+    private enum Outcome {
+        case done
+        /// Something that stays on this Mac was copied meanwhile, a password for one.
+        case clipboardInUse
+        /// A newer clip was sent or received meanwhile. This one is old news for every device.
+        case overtaken
+    }
+
     /// Puts a file from another device on the clipboard, unless something newer was copied
-    /// while it was on its way. Returns whether it did.
-    private func put(_ file: URL, _ mine: Awaited, asPicture: Bool) async -> Bool {
+    /// while it was on its way.
+    private func put(_ file: URL, _ mine: Awaited, asPicture: Bool) async -> Outcome {
         let png = asPicture ? await aside { try? Data(contentsOf: file) } : nil
         // The panel can offer it either way.
         if node?.newest?.sha256 == mine.sha { (newestFile, newestFileSha) = (file, mine.sha) }
-        guard awaited == mine else { return false }
+        guard awaited == mine else { return .overtaken }
         awaited = nil
-        guard watcher.isUnchanged(since: mine.changes) else { return false }
+        guard watcher.isUnchanged(since: mine.changes) else { return .clipboardInUse }
         lastSha = mine.sha
         if let png { watcher.write(png: png) } else { watcher.write(file: file) }
-        return true
+        return .done
     }
 
     private func receivedFromHub(_ item: HubBridge.Item) { afterCopying { self.apply(item) } }
@@ -454,19 +471,20 @@ final class AppModel {
             return
         }
         let mine = expect(item.sha256)
-        guard syncFiles else { return }
+        guard syncFiles else { return giveUp(mine) }
         Task {
-            guard let hub, let tmp = await hub.download(item) else { return }
+            guard let hub, let tmp = await hub.download(item) else { return giveUp(mine) }
             let name = item.filename ?? "clip"
             let dest = await aside {
                 let (dest, exists) = Storage.uniqueDownload(name: name, sha: item.sha256)
                 if !exists { try? FileManager.default.moveItem(at: tmp, to: dest) }
                 return dest
             }
-            if await put(dest, mine, asPicture: item.kind == "image" && item.mime == "image/png") {
+            let outcome = await put(dest, mine, asPicture: item.kind == "image" && item.mime == "image/png")
+            if outcome == .done {
                 notify("\(item.kind == "image" ? "Image" : name) from \(item.device)", item.kind == "image" ? "It’s on your clipboard." : "Saved to Downloads/TailClip.")
             }
-            if !fromPeer { await aside { _ = node.share(kind: item.kind, file: dest, name: name, mime: item.mime ?? "application/octet-stream") } }
+            if !fromPeer, outcome != .overtaken { await aside { _ = node.share(kind: item.kind, file: dest, name: name, mime: item.mime ?? "application/octet-stream") } }
         }
     }
 
@@ -498,13 +516,13 @@ final class AppModel {
         Task {
             defer { if fetching == id { fetching = nil } }
             guard let held = await node.fetchBlob(c) else {
-                if awaited == mine { recentNote = "Couldn’t get “\(c.line)”. None of your devices that are on has it any more." }
+                if awaited == mine { awaited = nil; recentNote = "Couldn’t get “\(c.line)”. None of your devices that are on has it any more." }
                 return
             }
             // What was copied here is still where it was, or is a picture without a file.
             let ours = c.origin == node.me.id && c.isPNG
             let file = node.isOwnCopy(held) && !ours ? await download(held, as: c) : held
-            guard await put(file, mine, asPicture: c.isPNG), self.node === node else { return }
+            guard await put(file, mine, asPicture: c.isPNG) == .done, self.node === node else { return }
             guard !paused else { lastSha = ""; return }
             guard syncFiles else { return }
             send(file, Node.Contents(c), name: c.name ?? file.lastPathComponent, mime: c.mime ?? "application/octet-stream", kind: c.kind, node)
@@ -537,6 +555,8 @@ final class AppModel {
     }
 
     private func notify(_ title: String, _ body: String) {
+        // Only an app has notifications; asking for them in a test ends the process.
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         let c = UNMutableNotificationContent()
         c.title = title
         c.body = body
