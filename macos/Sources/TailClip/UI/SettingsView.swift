@@ -32,6 +32,8 @@ private struct GeneralTab: View {
                     .onDisappear { saveName() }
                 Text("Your other devices see this next to what you copy here.").font(.callout).foregroundStyle(.secondary)
                 Toggle("Open at login", isOn: $login).onChange(of: login) { _, v in model.launchAtLogin = v }
+                Toggle("Install updates automatically", isOn: $model.autoUpdate)
+                Text("While you aren’t using this Mac. TailClip restarts by itself.").font(.callout).foregroundStyle(.secondary)
             }
             Section("Syncing") {
                 Toggle("Pause syncing", isOn: $model.paused)

@@ -49,6 +49,7 @@ class Keeper : JobService() {
             Log.i(TAG, "syncing had stopped; starting it again")
             SyncService.tryStart(this)
         }
+        Updates.alone(this)
         return false
     }
 

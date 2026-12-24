@@ -39,7 +39,7 @@ Package: tailclip
 Version: $version
 Architecture: $arch
 Maintainer: Bruno-Alumn <171815746+Bruno-Alumn@users.noreply.github.com>
-Depends: curl, libc6 (>= 2.35), libfontconfig1, libxkbcommon0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon-x11-0
+Depends: ca-certificates, curl, libc6 (>= 2.35), libfontconfig1, libxkbcommon0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon-x11-0
 Recommends: tailscale
 Section: utils
 Priority: optional

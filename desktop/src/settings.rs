@@ -17,6 +17,13 @@ pub struct Settings {
     pub hub_token: Option<String>,
     #[serde(default)]
     pub login_offered: bool,
+    /// Install updates without being asked, while nobody uses the computer.
+    #[serde(default)]
+    pub auto_update: bool,
+    /// The update last installed that way, whether or not it worked: a failed one isn't tried
+    /// again, since the installer then opens this version again.
+    #[serde(default)]
+    pub auto_tried: Option<String>,
 }
 
 fn yes() -> bool {

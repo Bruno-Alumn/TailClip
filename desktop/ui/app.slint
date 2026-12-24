@@ -45,6 +45,8 @@ export global AppState {
     in-out property <string> device-name;
     in-out property <bool> open-at-login;
     in-out property <bool> sync-files: true;
+    in-out property <bool> auto-update;
+    in-out property <bool> can-auto-update;
     in-out property <image> invite-qr;
     in-out property <bool> invite-copied;
     in-out property <string> hub-status;
@@ -71,6 +73,7 @@ export global AppState {
     callback rename(string);
     callback set-login(bool);
     callback set-sync-files(bool);
+    callback set-auto-update(bool);
     callback copy-invite();
     callback pair-hub(string);
     callback unpair-hub();
@@ -414,6 +417,11 @@ export component SettingsWindow inherits Window {
                         Row {
                             label: "Open at login";
                             Switch { checked <=> AppState.open-at-login; toggled => { AppState.set-login(self.checked); } }
+                        }
+                        if AppState.can-auto-update: Row {
+                            label: "Install updates automatically";
+                            hint: "While you aren’t using this computer. TailClip restarts by itself.";
+                            Switch { checked <=> AppState.auto-update; toggled => { AppState.set-auto-update(self.checked); } }
                         }
                     }
                     Section {

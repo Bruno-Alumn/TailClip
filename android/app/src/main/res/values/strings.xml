@@ -77,6 +77,10 @@
     <string name="update_installing">Updating… %d%%</string>
     <string name="update_failed">Couldn’t install the update.</string>
     <string name="update_download">Download</string>
+    <string name="set_auto_update">Install updates automatically</string>
+    <string name="set_auto_update_help">While you aren’t using the phone. Android may still ask the first time.</string>
+    <string name="notif_update">TailClip %s is ready to install</string>
+    <string name="notif_update_text">Tap to finish the update.</string>
     <string name="hint_notif_title">Show when files arrive</string>
     <string name="hint_notif_body">TailClip tells you when an image or file from another device is ready.</string>
     <string name="hint_battery_title">Keep syncing in the background</string>

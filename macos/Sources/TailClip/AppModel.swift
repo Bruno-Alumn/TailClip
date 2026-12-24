@@ -58,6 +58,13 @@ final class AppModel {
         }
     }
     var syncFiles: Bool { didSet { UserDefaults.standard.set(syncFiles, forKey: "syncFiles") } }
+    /// Install updates without being asked, while nobody uses the Mac.
+    var autoUpdate: Bool {
+        didSet {
+            UserDefaults.standard.set(autoUpdate, forKey: "autoUpdate")
+            watchForQuiet()
+        }
+    }
     var deviceName: String {
         didSet {
             UserDefaults.standard.set(deviceName, forKey: "deviceName")
@@ -71,6 +78,10 @@ final class AppModel {
     private var updateTimer: Timer?
     /// Not kept for the next start: what was found then would be forgotten, and not looked for.
     private var updateChecked: Date?
+    /// Runs while an update waits to install itself.
+    private var quietTimer: Timer?
+    /// When an update last couldn't be downloaded.
+    private var updateOffline: Date?
     /// SHA-256 of the last clip put on (or taken from) this Mac's clipboard, so nothing echoes.
     private var lastSha = ""
     /// Where the files are that were copied here together, by the SHA-256 of their bundle.
@@ -96,6 +107,7 @@ final class AppModel {
         self.phase = phase ?? (Storage.loadKey() == nil ? .welcome : .running)
         paused = UserDefaults.standard.bool(forKey: "paused")
         syncFiles = UserDefaults.standard.object(forKey: "syncFiles") as? Bool ?? true
+        autoUpdate = UserDefaults.standard.bool(forKey: "autoUpdate")
         deviceName = UserDefaults.standard.string(forKey: "deviceName") ?? Host.current().localizedName ?? "Mac"
         watcher.onCopy = { [weak self] c in self?.copiedHere(c) }
     }
@@ -626,11 +638,35 @@ final class AppModel {
                 // One that couldn't be installed gets another chance.
                 updateByHand = Updater.own() == nil
                 update = found
+                watchForQuiet()
             } else {
                 update = nil
                 updateNote = "You’re on the latest version."
             }
         }
+    }
+
+    /// Waits for a moment when nobody uses the Mac, if an update is there and may install itself.
+    private func watchForQuiet() {
+        quietTimer?.invalidate()
+        quietTimer = nil
+        guard autoUpdate, update != nil, !updateByHand else { return }
+        quietTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateAlone() }
+        }
+        quietTimer?.tolerance = 20
+    }
+
+    private func updateAlone() {
+        guard autoUpdate, let release = update, !updateByHand else { return watchForQuiet() }
+        // TailClip is only the active app while its panel or a window is in use.
+        guard !updating, !NSApp.isActive, let any = CGEventType(rawValue: ~0) else { return }
+        let unused = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: any)
+        let tried = UserDefaults.standard.string(forKey: "autoTried")
+        guard Updater.mayStartAlone(release.version, tried: tried, offline: updateOffline.map { Date().timeIntervalSince($0) }, unused: unused) else { return }
+        // Before it starts, so that one that doesn't work isn't tried again after a restart.
+        UserDefaults.standard.set(release.version, forKey: "autoTried")
+        installUpdate()
     }
 
     /// Installs the update and starts it. Where that doesn't work, the next click downloads it.
@@ -650,7 +686,10 @@ final class AppModel {
             } catch {
                 NSLog("TailClip: update to %@ failed: %@", release.version, String(describing: error))
                 // Trying again may help, and without a connection a browser wouldn't.
-                if case Updater.Problem.download = error {} else { updateByHand = true }
+                if case Updater.Problem.download = error {
+                    updateOffline = Date()
+                    UserDefaults.standard.removeObject(forKey: "autoTried")
+                } else { updateByHand = true }
                 updateNote = "Couldn’t install the update."
                 updating = false
             }

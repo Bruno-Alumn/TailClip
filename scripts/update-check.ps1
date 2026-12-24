@@ -1,4 +1,5 @@
-# Clicks "Update and restart" in the real Windows app and waits for the new version to run.
+# Clicks "Update and restart" in the real Windows app and waits for the new version to run. Then
+# once more with "Install updates automatically" switched on and nobody clicking.
 #
 #   scripts/update-check.ps1 <installer> <TailClip.exe that calls itself 0.0.1> [folder for screenshots]
 #
@@ -67,14 +68,29 @@ Shot 'update-found'
 $clicked = Get-Date
 $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 
-Until 'the old app closes' 180 { $first.HasExited } | Out-Null
-$new = Until 'the new app starts' 60 { Get-Process TailClip -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $app -and $_.Id -ne $first.Id } }
-$version = (Get-Item $app).VersionInfo.ProductVersion
-Start-Sleep 5
-Shot 'updated'
-if ($version -notmatch '^\d+\.\d+\.\d+$' -or $version -eq '0.0.1') { Write-Output "::error::update-check: the installed app is version $version"; exit 1 }
-if (@($new).Count -ne 1 -or $new.HasExited) { Write-Output "::error::update-check: the new app does not stay open"; exit 1 }
-Write-Output "update-check: 0.0.1 became $version in $([int]($new.StartTime - $clicked).TotalSeconds) s"
+function Replaced($old, $since, $seconds, $how) {
+    Until "the old app closes, $how" $seconds { $old.HasExited } | Out-Null
+    $new = Until 'the new app starts' 60 { Get-Process TailClip -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $app -and $_.Id -ne $old.Id } }
+    $version = (Get-Item $app).VersionInfo.ProductVersion
+    Start-Sleep 5
+    Shot "updated-$how"
+    if ($version -notmatch '^\d+\.\d+\.\d+$' -or $version -eq '0.0.1') { Write-Output "::error::update-check: the installed app is version $version" | Out-Host; exit 1 }
+    if (@($new).Count -ne 1 -or $new.HasExited) { Write-Output "::error::update-check: the new app does not stay open" | Out-Host; exit 1 }
+    Write-Output "update-check: 0.0.1 became $version in $([int]($new.StartTime - $since).TotalSeconds) s, $how" | Out-Host
+    Stop-Process -Name TailClip -Force
+    Until 'the new app has closed' 10 { -not (Get-Process TailClip -ErrorAction SilentlyContinue) } | Out-Null
+}
+Replaced $first $clicked 180 'clicked'
 
-Stop-Process -Name TailClip -Force
+# It keeps the group it was in, and opens no window. Nobody has touched this computer's mouse for
+# longer than the five minutes the app waits, unless it has only just started.
+Copy-Item $Old $app -Force
+$settings = "$env:APPDATA\TailClip\app.json"
+$s = Get-Content $settings -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json -AsHashtable
+if (-not $s) { $s = @{ sync_files = $true } }
+$s['auto_update'] = $true
+$s | ConvertTo-Json | Set-Content $settings
+$second = Start-Process $app '--background' -PassThru
+Replaced $second (Get-Date) 480 'by itself'
+
 Run "$folder\unins000.exe" 120 '/VERYSILENT', '/SUPPRESSMSGBOXES'

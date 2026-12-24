@@ -51,6 +51,13 @@ struct Updater: Sendable {
         return Updater(app: app, requirement: "anchor apple generic and identifier \"\(id)\" and certificate leaf[subject.OU] = \"\(team)\"", current: appVersion)
     }
 
+    /// Whether to install `version` without being asked, if that is switched on: only once nobody
+    /// has used the Mac for five minutes, and each version only once. `offline` is how long ago
+    /// a download last broke off; the next try is an hour later.
+    static func mayStartAlone(_ version: String, tried: String?, offline: TimeInterval?, unused: TimeInterval) -> Bool {
+        unused >= 300 && tried != version && (offline ?? .infinity) >= 3600
+    }
+
     private static func team() -> String? {
         var code: SecCode?, file: SecStaticCode?, info: CFDictionary?
         guard SecCodeCopySelf([], &code) == errSecSuccess, let code, SecCodeCopyStaticCode(code, [], &file) == errSecSuccess, let file,

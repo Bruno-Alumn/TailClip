@@ -3,6 +3,15 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.11.0] - 2026-12-24
+
+### Added
+- TailClip can update itself without a click. Switch on "Install updates automatically" in Settings on a Mac, a Windows PC or a phone with Android 12 or later. It waits until you aren't using the device, and is off until you switch it on. Linux still asks for your password.
+- Android: a notification when an update waits for your answer.
+
+### Fixed
+- Linux: updating from the app works on small systems too: on openSUSE Tumbleweed without `awk`, and on Debian and Ubuntu without the `ca-certificates` package, which TailClip's package now brings along.
+
 ## [0.10.0] - 2026-12-24
 
 ### Changed

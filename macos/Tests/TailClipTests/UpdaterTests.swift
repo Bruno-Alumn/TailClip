@@ -119,6 +119,14 @@ final class UpdaterTests: XCTestCase {
         XCTAssertNil(Release(github: Data("{}".utf8)))
     }
 
+    func testAnUpdateInstallsItselfOnceAndOnlyWhileNobodyIsThere() {
+        XCTAssertTrue(Updater.mayStartAlone("0.11.0", tried: nil, offline: nil, unused: 300))
+        XCTAssertTrue(Updater.mayStartAlone("0.11.0", tried: "0.10.0", offline: 3600, unused: 900))
+        XCTAssertFalse(Updater.mayStartAlone("0.11.0", tried: nil, offline: nil, unused: 299), "someone is using the Mac")
+        XCTAssertFalse(Updater.mayStartAlone("0.11.0", tried: "0.11.0", offline: nil, unused: 900), "it didn't work before")
+        XCTAssertFalse(Updater.mayStartAlone("0.11.0", tried: nil, offline: 60, unused: 900), "the download just broke off")
+    }
+
     func testChecksumsAreFoundByName() {
         let a = String(repeating: "a", count: 64), b = String(repeating: "B", count: 64)
         let list = "\(a)  TailClip-1.0.0.dmg.old\n\(b) *TailClip-1.0.0.dmg\nshort  x\n"

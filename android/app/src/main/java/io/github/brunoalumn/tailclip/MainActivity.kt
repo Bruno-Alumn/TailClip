@@ -814,6 +814,7 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
     var name by remember { mutableStateOf(prefs.deviceName) }
     var autoCopy by remember { mutableStateOf(prefs.autoCopy) }
     var onMobile by remember { mutableStateOf(prefs.downloadOnMobile) }
+    var autoUpdate by remember { mutableStateOf(prefs.autoUpdate) }
     val checking by Updates.checking.collectAsStateWithLifecycle()
     val result by Updates.lastResult.collectAsStateWithLifecycle()
     val update by Updates.available.collectAsStateWithLifecycle()
@@ -895,6 +896,10 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
                     },
                     if (update != null) updateAction(installing, byHand) else stringResource(R.string.check),
                 ) { if (update != null) Updates.install(ctx) else Updates.check(ctx, force = true) }
+                if (Updates.CAN_BE_ALONE) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    SwitchRow(stringResource(R.string.set_auto_update), stringResource(R.string.set_auto_update_help), autoUpdate) { autoUpdate = it; prefs.autoUpdate = it }
+                }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Row(
                     Modifier.fillMaxWidth().clickable { open(ctx, Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Bruno-Alumn/TailClip"))) }.padding(16.dp),

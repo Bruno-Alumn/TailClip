@@ -42,6 +42,16 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("download_on_mobile", false)
         set(v) = sp.edit().putBoolean("download_on_mobile", v).apply()
 
+    /** Install updates without being asked, while the phone isn't in use. */
+    var autoUpdate: Boolean
+        get() = sp.getBoolean("auto_update", false)
+        set(v) = sp.edit().putBoolean("auto_update", v).apply()
+
+    /** The version last installed that way. One that didn't work isn't tried again. */
+    var autoTried: String
+        get() = sp.getString("auto_tried", "") ?: ""
+        set(v) = sp.edit().putString("auto_tried", v).apply()
+
     /** Turn Tailscale on if it's off when the phone, or TailClip, has restarted. */
     var startTailscale: Boolean
         get() = sp.getBoolean("start_tailscale", true)

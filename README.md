@@ -91,6 +91,8 @@ Each app checks this repository's releases every 6 hours and shows when a
 newer version is out. **Update and Restart** downloads it, checks it against the
 release's checksums and installs it; your devices, settings and pairing stay.
 Android asks once to let TailClip install apps, and Linux asks for your password.
+With **Install updates automatically** in Settings, a Mac, a Windows PC or a phone
+with Android 12 or later does it by itself while you aren't using it.
 Where the app can't replace itself, it links to the installer instead: a Mac app
 outside a folder you can change, or a Linux system built from images, such as
 Fedora Silverblue. Versions before 0.7 have to be updated by hand once.
@@ -229,7 +231,7 @@ carries a key derived from it, so devices outside your group get nothing.
 
 Each app makes one kind of request of its own: every 6 hours it asks GitHub's
 API for the latest TailClip release, sending nothing but its version number.
-Nothing downloads until you choose to update.
+Nothing downloads until you choose to update, or switch on automatic updates.
 
 Each device stores only the newest clip, plus recent images and files so other
 devices can fetch them, in the app's own data folder; files you receive are

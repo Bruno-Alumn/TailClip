@@ -102,6 +102,8 @@ clone with `git config core.hooksPath .githooks`.
   system's clipboard. CI runs it on Windows (x64 and ARM) and Linux, and keeps screenshots;
   the release workflow runs it on the app its Windows installer installed, and there
   `scripts/update-check.ps1` clicks "Update and restart" and waits for the new version.
+  A rehearsal also runs `scripts/linux-update-check.sh` in Debian, Ubuntu, Fedora, openSUSE
+  and Arch containers, where the app's update helper installs the latest release.
 - `cd hub-rust && cargo test`. On a Mac with a shimmed `cc`, add
   `CC=/usr/bin/cc CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/usr/bin/cc`.
 - After changing how the apps sync: `cargo test` in `core/`, `swift test` in

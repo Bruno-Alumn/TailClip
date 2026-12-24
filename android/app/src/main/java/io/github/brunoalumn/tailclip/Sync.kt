@@ -57,6 +57,7 @@ object Notifications {
     const val STATUS = "status"
     const val RECEIVED = "received"
     const val STATUS_ID = 1
+    private const val UPDATE_ID = 2
 
     fun createChannels(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -92,6 +93,10 @@ object Notifications {
             .build()
         ctx.getSystemService(NotificationManager::class.java).notify(STATUS_ID, n)
     }
+
+    /** Android wants to ask before it installs an update, and may only do so with the app in front. */
+    fun updateReady(ctx: Context, version: String) =
+        received(ctx, UPDATE_ID, ctx.getString(R.string.notif_update, version), ctx.getString(R.string.notif_update_text), openApp(ctx))
 
     fun received(ctx: Context, id: Int, title: String, text: String, open: PendingIntent) {
         if (!canPost(ctx)) return

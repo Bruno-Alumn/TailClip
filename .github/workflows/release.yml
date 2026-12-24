@@ -234,6 +234,17 @@ jobs:
           name: linux-binary-${{ matrix.arch }}
           path: tailclip-app-${{ matrix.arch }}
           if-no-files-found: error
+      # The same app in packages that call themselves 0.0.1, for the updates job.
+      - name: Old packages
+        run: |
+          rm -r dist
+          packaging/linux/package.sh deb tailclip-app-${{ matrix.arch }} 0.0.1 ${{ matrix.deb }}
+          packaging/linux/package.sh rpm tailclip-app-${{ matrix.arch }} 0.0.1 ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: old-${{ matrix.arch }}
+          path: dist
+          if-no-files-found: error
 
   arch:
     name: Arch package
@@ -255,6 +266,43 @@ jobs:
           name: linux-arch
           path: dist/TailClip-*.pkg.tar.zst
           if-no-files-found: error
+      - name: Old package
+        run: |
+          rm -r dist
+          su builder -c 'packaging/linux/package.sh arch tailclip-app-x86_64 0.0.1 x86_64'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: old-arch
+          path: dist
+          if-no-files-found: error
+
+  # An update to the latest release on each kind of Linux. Only in a rehearsal: a package mirror
+  # that is down must not hold up a release.
+  updates:
+    name: Updates itself (${{ matrix.system }}, ${{ matrix.arch }})
+    needs: [linux, arch]
+    if: github.ref_type != 'tag'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: "debian:12", arch: x86_64, old: old-x86_64, package: amd64.deb }
+          - { system: "ubuntu:22.04", arch: x86_64, old: old-x86_64, package: amd64.deb }
+          - { system: "ubuntu:latest", arch: aarch64, old: old-aarch64, package: arm64.deb }
+          - { system: "fedora:latest", arch: x86_64, old: old-x86_64, package: x86_64.rpm }
+          - { system: "fedora:latest", arch: aarch64, old: old-aarch64, package: aarch64.rpm }
+          - { system: "opensuse/tumbleweed", arch: x86_64, old: old-x86_64, package: x86_64.rpm }
+          - { system: "opensuse/leap:16.0", arch: x86_64, old: old-x86_64, package: x86_64.rpm }
+          - { system: "archlinux:latest", arch: x86_64, old: old-arch, package: x86_64.pkg.tar.zst }
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.old }}
+          path: dist
+      - run: docker run --rm -e CI -v "$PWD:/tailclip:ro" ${{ matrix.system }} /tailclip/scripts/linux-update-check.sh /tailclip/dist/TailClip-0.0.1-linux-${{ matrix.package }}
 
   publish:
     name: Publish
@@ -270,7 +318,7 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Only what's released
-        run: rm -f dist/tailclip-app-*
+        run: rm -f dist/tailclip-app-* dist/TailClip-0.0.1-*
       # Hubs and the Windows and Linux apps find their update by these names
       # (asset_name() in hub-rust/src/update.rs, installer_suffix() in desktop/src/update.rs).
       - name: Every file an update looks for is there

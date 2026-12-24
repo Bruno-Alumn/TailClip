@@ -28,7 +28,7 @@ trap 'exit 1' HUP INT TERM
 cp -- "$file" "$dir/$name"
 curl -q -fsSL --proto '=https' --max-time 60 --max-filesize 1000000 -o "$dir/SHA256SUMS" \
     "https://github.com/Bruno-Alumn/TailClip/releases/download/v$version/SHA256SUMS" || die "couldn't read the release's checksums"
-sha=$(awk -v name="$name" '$2 == name || $2 == "*" name { print $1; exit }' "$dir/SHA256SUMS")
+sha=$(while read -r sum of; do [ "${of#\*}" != "$name" ] || { echo "$sum"; break; }; done <"$dir/SHA256SUMS")
 [ -n "$sha" ] || die "$name isn't in the release"
 echo "$sha  $dir/$name" | sha256sum -c --quiet >&2 || die "$name isn't the one from the release"
 # Only now: apt reads packages as a user of its own.

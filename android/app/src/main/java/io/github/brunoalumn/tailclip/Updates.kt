@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import android.util.LruCache
@@ -88,6 +89,25 @@ object Updates {
         if (responseCode != 200) throw java.io.IOException("status $responseCode")
     }
 
+    /** Before Android 12 every update is a question. */
+    val CAN_BE_ALONE = Build.VERSION.SDK_INT >= 31
+
+    /**
+     * To call now and then: looks for an update, and installs the one that was found if the user
+     * wants that and isn't using the phone. Each version once.
+     */
+    fun alone(ctx: Context) {
+        val prefs = Prefs(ctx)
+        if (!CAN_BE_ALONE || !prefs.autoUpdate) return
+        check(ctx)
+        val u = available.value ?: return
+        if (byHand.value || u.sumsUrl == null || installing.value != null || prefs.autoTried == u.version) return
+        if (inFront || ctx.getSystemService(PowerManager::class.java).isInteractive) return
+        // Before it starts: the update ends this app.
+        prefs.autoTried = u.version
+        install(ctx)
+    }
+
     /** Downloads the update and hands it to Android, which asks the user where it has to. */
     fun install(ctx: Context) {
         val app = ctx.applicationContext
@@ -138,6 +158,7 @@ object Updates {
                 }
             } catch (e: Exception) {
                 if (id >= 0) runCatching { installer.abandonSession(id) }
+                if (e is java.io.IOException) Prefs(app).autoTried = ""
                 // Without a connection the browser couldn't download it either.
                 failed(app, e.toString(), again = e is java.io.IOException)
             }
@@ -156,7 +177,7 @@ object Updates {
 
     fun ask(ctx: Context, what: Intent) {
         question = what.takeUnless { inFront }
-        if (!inFront) return
+        if (!inFront) { available.value?.let { Notifications.updateReady(ctx, it.version) }; return }
         // The question can be left unanswered, so the button works again.
         installing.value = null
         if (runCatching { ctx.startActivity(what.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isFailure) failed(ctx, "can't ask to install", again = false)

@@ -159,6 +159,39 @@ pub fn latest() -> Result<Option<Found>, String> {
     Ok(newer_release(&release, VERSION, &installer_suffix()))
 }
 
+/// How long nobody has used the keyboard or mouse before an update installs itself.
+const UNUSED: Duration = Duration::from_secs(300);
+/// Until it is tried again after a download broke off.
+const AGAIN: Duration = Duration::from_secs(3600);
+
+/// Whether to install the update at `url` without being asked, if that is switched on: only
+/// while nobody uses the computer, and each only once. `offline` is how long ago a download
+/// of one last broke off.
+pub fn may_start_alone(url: &str, tried: Option<&str>, offline: Option<Duration>, unused: Duration) -> bool {
+    unused >= UNUSED && tried != Some(url) && offline.is_none_or(|t| t >= AGAIN)
+}
+
+/// Whether updates can install themselves here. Linux asks for the password each time.
+pub const ALONE: bool = cfg!(windows);
+
+/// How long ago someone last used the keyboard or mouse.
+#[cfg(windows)]
+pub fn unused_for() -> Duration {
+    use windows_sys::Win32::{System::SystemInformation::GetTickCount, UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO}};
+    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: Windows fills in the struct, whose size it is told.
+    if unsafe { GetLastInputInfo(&mut last) } == 0 {
+        return Duration::ZERO;
+    }
+    // Both count milliseconds in 32 bits and start over after 49 days.
+    Duration::from_millis(unsafe { GetTickCount() }.wrapping_sub(last.dwTime).into())
+}
+
+#[cfg(not(windows))]
+pub fn unused_for() -> Duration {
+    Duration::ZERO
+}
+
 /// Whether to look for an update: 6 hours after the last answer, `answered` seconds ago, but
 /// not within 5 minutes of the last try. At login the network is often not there yet.
 pub fn check_due(answered: i64, tried: Option<Duration>) -> bool {
@@ -237,6 +270,17 @@ fn installer_suffix() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_installs_itself_once_and_only_while_nobody_is_there() {
+        let (long, short) = (Duration::from_secs(301), Duration::from_secs(299));
+        assert!(may_start_alone("b", None, None, long));
+        assert!(may_start_alone("b", Some("a"), None, long));
+        assert!(!may_start_alone("b", None, None, short), "someone is using the computer");
+        assert!(!may_start_alone("b", Some("b"), None, long), "it didn't work before");
+        assert!(!may_start_alone("b", None, Some(long), long), "the download just broke off");
+        assert!(may_start_alone("b", None, Some(Duration::from_secs(3600)), long));
+    }
 
     #[test]
     fn a_newer_release_leads_to_this_systems_installer() {

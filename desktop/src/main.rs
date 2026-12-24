@@ -93,6 +93,8 @@ struct App {
     /// The time of the last answer, 0 for none. Not kept for the next start: what was found
     /// then would be forgotten, and not looked for.
     update_answered: Cell<i64>,
+    /// When an update that installs itself last couldn't be downloaded.
+    update_offline: Cell<Option<Instant>>,
     /// The newest image's thumbnail and the invite's QR code, by what they show: the panel
     /// refreshes every 30 s, and decoding a screenshot that often is real work.
     thumb: RefCell<Option<(PathBuf, Option<slint::Image>)>>,
@@ -165,6 +167,7 @@ fn main() {
         update_by_hand: Cell::new(false),
         update_tried: Cell::new(None),
         update_answered: Cell::new(0),
+        update_offline: Cell::new(None),
         thumb: RefCell::new(None),
         qr: RefCell::new(None),
         flyout_hidden_at: Cell::new(None),
@@ -218,6 +221,7 @@ fn main() {
         with_app(|a| {
             a.refresh();
             a.check_updates(false);
+            a.update_alone();
         })
     });
 
@@ -247,6 +251,7 @@ impl App {
         g.on_rename(|n| with_app(|a| a.rename(n.to_string())));
         g.on_set_login(|v| with_app(|a| a.set_login(v)));
         g.on_set_sync_files(|v| with_app(|a| a.set_sync_files(v)));
+        g.on_set_auto_update(|v| with_app(|a| a.set_auto_update(v)));
         g.on_copy_invite(|| with_app(|a| a.copy_invite()));
         g.on_pair_hub(|l| with_app(|a| a.pair_hub(l.to_string())));
         g.on_unpair_hub(|| with_app(|a| a.unpair_hub()));
@@ -367,8 +372,11 @@ impl App {
 
     /// Shows the current state in the tray and in the windows that are open.
     fn refresh(&self) {
-        let open = [self.flyout.window(), self.settings_win.window(), self.welcome.window()].iter().any(|w| w.is_visible());
-        self.show_state(open);
+        self.show_state(self.in_sight());
+    }
+
+    fn in_sight(&self) -> bool {
+        [self.flyout.window(), self.settings_win.window(), self.welcome.window()].iter().any(|w| w.is_visible())
     }
 
     /// Fills the windows, which aren't kept up to date while closed, and asks the other
@@ -507,6 +515,8 @@ impl App {
             g.set_device_name(name.clone().into());
             g.set_open_at_login(at_login);
             g.set_sync_files(settings.sync_files);
+            g.set_auto_update(settings.auto_update);
+            g.set_can_auto_update(update::ALONE);
             if let Some(q) = &qr {
                 g.set_invite_qr(q.clone());
             }
@@ -950,6 +960,11 @@ impl App {
         self.settings.borrow().save();
     }
 
+    fn set_auto_update(&self, v: bool) {
+        self.settings.borrow_mut().auto_update = v;
+        self.settings.borrow().save();
+    }
+
     fn set_login(&self, on: bool) {
         set_login_item(on);
         self.refresh();
@@ -1012,6 +1027,25 @@ impl App {
         });
     }
 
+    /// Installs the update that was found, if that is switched on and nobody is there to mind.
+    fn update_alone(&self) {
+        let Some(found) = self.update.borrow().clone() else { return };
+        if !update::ALONE || self.updating.get() || self.update_by_hand.get() || self.in_sight() {
+            return;
+        }
+        {
+            let mut settings = self.settings.borrow_mut();
+            let offline = self.update_offline.get().map(|t| t.elapsed());
+            if !settings.auto_update || !update::may_start_alone(&found.url, settings.auto_tried.as_deref(), offline, update::unused_for()) {
+                return;
+            }
+            // Before it starts: the installer ends this process.
+            settings.auto_tried = Some(found.url);
+            settings.save();
+        }
+        self.install_update();
+    }
+
     /// Installs the update that was found and starts it. If that doesn't work, the next click
     /// opens the download in the browser.
     fn install_update(&self) {
@@ -1037,6 +1071,10 @@ impl App {
                     Err(update::Failed::Cancelled) => {}
                     Err(update::Failed::Offline(e)) => {
                         core::log(format!("update: {e}"));
+                        a.update_offline.set(Some(Instant::now()));
+                        if a.settings.borrow_mut().auto_tried.take().is_some() {
+                            a.settings.borrow().save();
+                        }
                         a.each(|g| g.set_update_note("Couldn’t download the update.".into()));
                     }
                     Err(update::Failed::Other(e)) => {
