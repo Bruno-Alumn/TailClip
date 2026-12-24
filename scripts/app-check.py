@@ -352,7 +352,7 @@ class Check:
             raise Failed("the app is busy while nothing happens")
 
     def name(self):
-        return self.call(APP, "/v1/hello")["name"]
+        return self.status()["peers"][0]["name"]
 
     def process(self, windows, linux):
         if WINDOWS:
@@ -386,18 +386,19 @@ class Check:
             self.start()
             for check in checks:
                 print("== " + check.__name__.replace("_", " "), flush=True)
+                started = time.monotonic()
                 try:
                     check()
-                    print("   ok", flush=True)
-                except Failed as e:
+                    print(f"   ok, {time.monotonic() - started:.1f} s", flush=True)
+                except Exception as e:  # The other checks still say something.
                     bad += 1
-                    print(f"::error::app-check: {check.__name__}: {e}", flush=True)
+                    print(f"::error::app-check: {check.__name__}: {type(e).__name__}: {e}", flush=True)
                     self.screenshot("failed-" + check.__name__)
                 if self.app.poll() is not None:
                     raise Failed(f"the app ended with code {self.app.returncode}")
-        except Failed as e:
+        except Exception as e:
             bad += 1
-            print(f"::error::app-check: {e}")
+            print(f"::error::app-check: {type(e).__name__}: {e}")
             self.screenshot("failed")
         finally:
             self.stop()
