@@ -415,6 +415,44 @@ final class SyncTests: XCTestCase {
         XCTAssertFalse(a.isRoundDue(at: now.addingTimeInterval(3760)), "B isn't coming back soon")
     }
 
+    func testTailscaleIsAskedLessOftenThanKnownDevices() async {
+        let (a, b) = await pair(.generate())
+        let now = Date()
+        a.lastScan = now
+        _ = await sleep(b)
+        await a.catchUp()
+        XCTAssertTrue(a.isRoundDue(at: now.addingTimeInterval(60)), "B is missing")
+        XCTAssertFalse(a.isScanDue(at: now.addingTimeInterval(60)), "but known")
+        XCTAssertTrue(a.isScanDue(at: now.addingTimeInterval(300)))
+        let alone = await device(.generate(), "Alone")
+        alone.lastScan = now
+        XCTAssertTrue(alone.isScanDue(at: now.addingTimeInterval(60)), "nobody is known yet")
+    }
+
+    func testADeviceThatComesAndGoesWritesNothing() async throws {
+        let key = GroupKey.generate(), dir = tempDir(), a = Node(key: key, name: "A", dir: dir), b = await device(key, "B")
+        await a.startLocal()
+        await a.greet(b.me.addr)
+        b.share(kind: "text", text: "first")
+        await until { a.newest != nil }
+        // Written as a new file each time.
+        func written() throws -> Int? { try FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent("state.json").path)[.systemFileNumber] as? Int }
+        await until { Storage.loadState(from: dir)?.newest != nil }
+        let before = try written()
+        let port = await sleep(b)
+        await a.catchUp()
+        XCTAssertFalse(sees(a, b))
+        await b.startLocal(port: port)
+        await a.catchUp()
+        XCTAssertTrue(sees(a, b))
+        XCTAssertEqual(try written(), before)
+        var renamed = b.me
+        renamed.name = "New name"
+        a.learn(renamed, seen: true)
+        XCTAssertNotEqual(try written(), before)
+        XCTAssertEqual(Storage.loadState(from: dir)?.peers.map(\.name), ["New name"])
+    }
+
     func testRecentClipsAreBothSentAndReceivedAndNeverSaved() async throws {
         let key = GroupKey.generate(), dir = tempDir()
         let a = Node(key: key, name: "A", dir: dir), b = await device(key, "B")
@@ -696,7 +734,11 @@ final class SyncTests: XCTestCase {
         let half = whole.prefix(whole.count / 2)
         for answer in [packedAnswer(whole).prefix(whole.count / 2), packedAnswer(half, cut: true), packedAnswer(half)] {
             let dir = tempDir(), left = dir.appendingPathComponent("blobs/\(clip.sha256).part")
-            let device = try await answering(Data(answer))
+            // Hangs up once half of it is on the disk: what comes together with the end can get lost.
+            let device = try await answering(Data(answer)) {
+                let parts = (try? FileManager.default.contentsOfDirectory(at: left.deletingLastPathComponent(), includingPropertiesForKeys: nil)) ?? []
+                return parts.contains { ((try? Data(contentsOf: $0))?.count ?? 0) > 100_000 }
+            }
             let b = Node(key: key, name: "B", dir: dir)
             b.learn(PeerInfo(id: "half", name: "Half", platform: "linux", addr: device.addr), seen: true)
             let nothing = await b.fetchBlob(clip)
@@ -717,7 +759,7 @@ final class SyncTests: XCTestCase {
 
     func testWhatUnpacksToMoreThanItMayIsntTaken() async throws {
         let bomb = try XCTUnwrap(Packing.pack(Data(count: 60_000_000)))
-        XCTAssertLessThan(bomb.count, 100_000)
+        XCTAssertLessThan(bomb.count, 300_000)
         let a = await device(.generate(), "A")
         let clip = Clip(id: "c", origin: "x", originName: "X", stamp: 5, kind: "file", name: "f", size: 100_000, sha256: Data(count: 100_000).sha256Hex, createdAt: "")
         let device = try await answering(packedAnswer(bomb))

@@ -236,8 +236,8 @@ final class HTTPServer {
         func head(_ length: String, packed: Bool) -> Data {
             Data("HTTP/1.1 \(r.status) \(reasons[r.status] ?? "Error")\r\nContent-Type: \(type.isEmpty ? "application/octet-stream" : type)\r\n\(length)\(r.range.map { "\r\nContent-Range: \($0)" } ?? "")\(packed ? "\r\n\(Packing.encoding): \(Packing.name)" : "")\r\n\(Packing.accept): \(Packing.name)\r\nConnection: close\r\n\r\n".utf8)
         }
-        if packed, let file = r.file, Packing.pays(file.handle, file.count), let flow = try? PackFlow(packing: true) {
-            return sendPacked(file, through: flow, after: head("Transfer-Encoding: chunked", packed: true), on: c, watchdog)
+        if packed, let file = r.file, Packing.pays(file.handle, file.count) {
+            return sendPacked(file, through: Packer(), after: head("Transfer-Encoding: chunked", packed: true), on: c, watchdog)
         }
         let small = packed && r.file == nil ? Packing.pack(r.body) : nil, body = small ?? r.body
         // Piece by piece: a file can be 2 GB, and each piece that is through shows the watchdog
@@ -261,7 +261,7 @@ final class HTTPServer {
     /// Sends a file packed. How long that gets isn't known before, so it goes in chunks that each
     /// say their own length. Without the empty one at the end, the other device knows that some
     /// of it is missing.
-    private func sendPacked(_ file: (handle: FileHandle, count: Int), through flow: PackFlow, after head: Data, on c: NWConnection, _ watchdog: Watchdog) {
+    private func sendPacked(_ file: (handle: FileHandle, count: Int), through packer: Packer, after head: Data, on c: NWConnection, _ watchdog: Watchdog) {
         func next(_ head: Data, left: Int) {
             // Aside: packing takes a while, and other devices want their answers meanwhile.
             packing.async {
@@ -274,7 +274,7 @@ final class HTTPServer {
                             guard !piece.isEmpty else { throw Packing.Damaged() }
                             left -= piece.count
                             var small = Data()
-                            try flow.feed(piece, last: left == 0) { small.append(contentsOf: $0) }
+                            try packer.feed(piece, last: left == 0) { small.append(contentsOf: $0) }
                             // An empty chunk would be the end.
                             if !small.isEmpty { out += Data("\(String(small.count, radix: 16))\r\n".utf8) + small + Data("\r\n".utf8) }
                         }

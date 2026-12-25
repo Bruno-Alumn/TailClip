@@ -31,6 +31,8 @@ final class Node {
     /// The round that is under way. A new one takes its place.
     private var asking: Task<Void, Never>?
     var lastLook = Date.distantPast
+    /// When Tailscale was last asked who is there.
+    var lastScan = Date.distantPast
 
     /// This Mac as other devices know it. The app reads it on the main thread while the
     /// address changes on the node's queue, so everyone outside that queue asks through it.
@@ -102,6 +104,10 @@ final class Node {
         cfg.waitsForConnectivity = false
         // Straight to the device: a proxy set for the web can't reach the tailnet.
         cfg.connectionProxyDictionary = [:]
+        // Nothing here is a web page.
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.urlCredentialStorage = nil
         session = URLSession(configuration: cfg)
         // A large file on a slow link may take its time, as long as it keeps coming.
         cfg.timeoutIntervalForResource = 86_400
@@ -167,18 +173,23 @@ final class Node {
             if Tailnet.localIP() != server.boundIP { return askEveryone() }
             guard isRoundDue(at: Date()) else { return }
             lastLook = Date()
-            Task.detached { await self.discover() }
+            let scan = isScanDue(at: Date())
+            Task.detached { if scan { await self.discover() } else { await self.catchUp(onlyMissing: true) } }
         }
         t.resume()
         timer = t
     }
 
-    /// Each round starts Tailscale's command line tool, so they are rare unless there is someone
-    /// to look for: a device that went missing within the last hour, or the first one.
+    /// Rounds are rare unless there is someone to look for: a device that went missing within the
+    /// last hour, or the first one.
     func isRoundDue(at now: Date) -> Bool {
         let looking = peerMap.isEmpty || peerMap.values.contains { p in !p.online && p.lost.map { now.timeIntervalSince($0) < 3600 } ?? false }
         return looking || now.timeIntervalSince(lastLook) >= 300 - 15
     }
+
+    /// Whether a round is to ask Tailscale who is there. That starts its command line tool, which
+    /// takes more than all else this Mac does at rest; a device that is known can be asked itself.
+    func isScanDue(at now: Date) -> Bool { peerMap.isEmpty || now.timeIntervalSince(lastScan) >= 300 - 15 }
 
     /// Asks every device for news: on start, after sleep or a network change, and when the user
     /// opens the panel. What we last heard about who is online means nothing then.
@@ -388,13 +399,14 @@ final class Node {
     func learn(_ info: PeerInfo, seen: Bool) {
         let mine = me
         guard !info.id.isEmpty, info.id != mine.id, info.addr.isEmpty || info.addr != mine.addr else { return }
+        var unsaved = false
         let changedAny: Bool = q.sync {
             guard !left else { return false }
-            if seen { removed.remove(info.id) } else if removed.contains(info.id) { return false }
+            if seen { unsaved = removed.remove(info.id) != nil } else if removed.contains(info.id) { return false }
             // One address is one device: a device seen at an address replaces any older
             // identity there (an app reinstalled, or a test daemon replaced by the app).
             if seen, !info.addr.isEmpty {
-                for (id, p) in peerMap where id != info.id && p.info.addr == info.addr { peerMap[id] = nil }
+                for (id, p) in peerMap where id != info.id && p.info.addr == info.addr { (peerMap[id], unsaved) = (nil, true) }
             } else if !info.addr.isEmpty, peerMap[info.id] == nil, peerMap.values.contains(where: { $0.info.addr == info.addr }) {
                 return false
             }
@@ -403,12 +415,16 @@ final class Node {
             if merged.info.addr.isEmpty { merged.info.addr = old?.info.addr ?? "" }
             if merged.info.version.isEmpty { merged.info.version = old?.info.version ?? "" }
             if old == merged { return false }
+            // Whether it is online isn't saved. With a long text as the newest clip, that would be
+            // megabytes written each time a device comes back.
+            if old?.info != merged.info { unsaved = true }
             if old == nil, seen { Log.info("found \(info.name) (\(info.platform)) at \(info.addr)") }
             peerMap[info.id] = merged
             if seen, old?.online != true { stir() }
             return true
         }
-        if changedAny { save(); changed() }
+        if unsaved { save() }
+        if changedAny { changed() }
     }
 
     private func markOffline(_ id: String) {
@@ -476,6 +492,7 @@ final class Node {
 
     /// One discovery round: greet online Tailscale devices we haven't heard from.
     func discover() async {
+        q.sync { lastScan = Date() }
         guard let net = Tailnet.status() else { await catchUp(onlyMissing: true); return }
         let online = Set(net.online.map(\.0))
         let (candidates, gone): ([String], [String]) = q.sync {
@@ -794,7 +811,7 @@ final class Node {
         private var here: UInt64
         private var out: FileHandle?
         /// If it comes packed.
-        private var flow: PackFlow?
+        private var unpacker: Unpacker?
         /// To read once it has ended.
         private(set) var answer: HTTPURLResponse?
         private var end: End?
@@ -828,8 +845,8 @@ final class Node {
             }
             if out == nil, end == nil { end = .refused }
             if end == nil, let packed = r?.value(forHTTPHeaderField: Packing.encoding) {
-                flow = packed.lowercased() == Packing.name ? try? PackFlow(packing: false) : nil
-                if flow == nil { end = .refused }
+                unpacker = packed.lowercased() == Packing.name ? try? Unpacker() : nil
+                if unpacker == nil { end = .refused }
             }
             completionHandler(end == nil ? .allow : .cancel)
         }
@@ -837,7 +854,7 @@ final class Node {
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
             guard end == nil else { return }
             do {
-                if let flow { try flow.feed(data) { try write(Data($0)) } } else { try write(data) }
+                if let unpacker { try unpacker.feed(data) { try write(Data($0)) } } else { try write(data) }
             } catch {
                 end = .useless
                 return dataTask.cancel()
@@ -855,7 +872,7 @@ final class Node {
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             try? out?.close()
             // Packed bytes that stop too early are a broken connection, whatever the system says.
-            let cut = flow?.ended == false
+            let cut = unpacker?.ended == false
             done?.resume(returning: end ?? (error == nil && here == size && !cut ? .complete : .broken(error as? URLError ?? (cut ? URLError(.networkConnectionLost) : nil))))
             done = nil
         }

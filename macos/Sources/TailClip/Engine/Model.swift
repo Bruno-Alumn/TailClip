@@ -209,19 +209,17 @@ extension Data {
 }
 
 extension ISO8601DateFormatter {
-    static func lenient(_ s: String) -> Date? {
+    // Making one takes longer than all else there is to do for a short clip.
+    private static let exact = with([.withInternetDateTime, .withFractionalSeconds]), plain = with([.withInternetDateTime])
+
+    private static func with(_ options: Options) -> ISO8601DateFormatter {
         let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f.date(from: s) { return d }
-        f.formatOptions = [.withInternetDateTime]
-        return f.date(from: s)
+        f.formatOptions = options
+        return f
     }
 
-    static func now() -> String {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.string(from: Date())
-    }
+    static func lenient(_ s: String) -> Date? { exact.date(from: s) ?? plain.date(from: s) }
+    static func now() -> String { exact.string(from: Date()) }
 }
 
 let jsonEncoder: JSONEncoder = {

@@ -71,7 +71,7 @@ final class ProtocolTests: XCTestCase {
         let bomb = try XCTUnwrap(Packing.pack(Data(count: 50_000_000)))
         struct Enough: Error {}
         var most = 0, pieces = 0
-        XCTAssertThrowsError(try PackFlow(packing: false).feed(bomb) { piece in
+        XCTAssertThrowsError(try Unpacker().feed(bomb) { piece in
             (most, pieces) = (max(most, piece.count), pieces + 1)
             if pieces == 3 { throw Enough() }
         }) { XCTAssertTrue($0 is Enough) }
