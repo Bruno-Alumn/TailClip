@@ -53,6 +53,7 @@ Clip {
   sha256: string,        lowercase hex of the text (UTF-8) or of the file
   created_at: string,    RFC 3339, for display only, never for ordering
   html?: string,         the text with its formatting, see "Formatted text"
+  to?: string,           PeerInfo.id of the only device it is for, see "For one device"
   items?: u32            how many files and folders were copied together, if the
                          file is a bundle, see "Several files and folders"
 }
@@ -90,6 +91,26 @@ clip. A version that doesn't know `html`, and a 0.x hub, leave it out.
   whatever it says itself, so a computer puts `<meta charset="utf-8">` in front when its
   clipboard doesn't know that. Windows' "HTML Format" is unwrapped and wrapped again. What a
   Mac app only has as RTF is turned into HTML.
+
+## For one device
+
+A clip can be meant for one device only: it travels in `POST /v1/give` instead of
+`/v1/clip`, straight to that device, with its ID in `to`. Phones send this way, from the
+share sheet. Every device takes it.
+
+- **The receiver** puts it on its clipboard like any other clip, whatever its stamp: it sets
+  `stamp` to `max(stamp, clock + 1)`, and `clock` to that. It takes the same `id` only once.
+- **It stays there.** The receiver never names it in a `Hello`, a `PushReply` or `/v1/newest`,
+  which go on with the group's newest clip, and doesn't pass it to a 0.x hub. It writes neither
+  the clip nor its text to disk.
+- **The group goes on.** A clip that is newer than the group's newest is accepted as always. If the
+  given one is newer still, the clipboard keeps that, and the other only joins the recent clips.
+  The same goes for something copied here before the given one came, if it took long to read: the
+  group gets it, and the clipboard stays.
+- **The sender's** newest clip and clipboard stay what they were. The file is fetched from it like any other.
+- Copied again from the list of recent clips, it is an ordinary clip, for everyone.
+- A device older than 0.22 answers 404. Nothing is sent later: a device that doesn't answer
+  doesn't get the clip, and the sender says so.
 
 ## Several files and folders
 
@@ -134,6 +155,7 @@ and unpacks bundles; phones send files, but no folders.
 |:--|:--|
 | `GET /v1/hello` | `Hello`. The receiver also learns the caller. |
 | `POST /v1/clip` with a `Clip` | `PushReply`. If the clip is newer, the receiver keeps it and applies it (`accepted: true`); otherwise it answers with its newer clip. |
+| `POST /v1/give` with a `Clip` | `PushReply`, always with `accepted: true` and `newest: null`. For this device only, see "For one device". |
 | `GET /v1/newest` | The receiver's newest `Clip`, or `null`. |
 | `GET /v1/blob/<sha256>` | The bytes of an image or file the receiver has, or 404. `Content-Type` is the clip's mime type. With `Range: bytes=<n>-`, only what comes after the first `n` bytes: 206 and `Content-Range: bytes <n>-<last>/<size>`, or 416 if there aren't that many. |
 
@@ -175,7 +197,8 @@ and unpacks bundles; phones send files, but no folders.
   from the rest.
   - If nobody has it yet, try again after 5 s, 15 s, 1, 5 and 15 minutes, then
     after a day, and whenever a device comes back in between. Stop once a newer
-    clip arrives, unless someone asked for this one. A device that can't be reached for the file counts as
+    clip arrives, unless someone asked for this one. The same file sent again is a new clip,
+    but not a reason to stop: whoever waits for these bytes gets them. A device that can't be reached for the file counts as
     offline, so that its next hello is noticed as its return.
   - What arrived before a connection broke is kept for a day. The next try, from
     whichever device, asks for the rest with `Range`. A device older than 0.16 answers
@@ -187,7 +210,7 @@ and unpacks bundles; phones send files, but no folders.
   - Automatic downloads stop at 150,000,000 bytes, and phones on mobile data at 25 MB.
   - A device serves only blobs it holds: its newest clip's, and the ones it
     sent or received recently (20 on computers, 5 on phones), also after a
-    restart.
+    restart. A file that was edited since it was copied is a 404: nobody could use the bytes.
   - `name` comes from another device: save under its last path component only,
     without characters the system refuses.
 - **Large files:** one file can have up to 2,000,000,000 bytes. One of more than

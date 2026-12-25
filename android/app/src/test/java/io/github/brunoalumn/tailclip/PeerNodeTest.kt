@@ -436,6 +436,49 @@ class PeerNodeTest {
         assertEquals(before, a.applied.size)
     }
 
+    @Test fun `a clip given to one device stays there and the group goes on`() {
+        val (a, b) = pair()
+        val c = device("C")
+        assertTrue(c.node.greet(b.addr))
+        until("A knows C") { a.node.greet(b.addr); a.node.peers.value["c"] != null }
+        val toB = a.node.peers.value["b"]!!.info
+        assertTrue(a.node.sendText("for B", "<b>for B</b>", toB))
+        assertEquals("for B", b.text)
+        assertEquals(listOf("for B", "b"), b.applied.last().let { listOf(it.getString("text"), it.getString("to")) })
+        // The sender goes on as if nothing had happened, and nobody hears of it from B.
+        assertEquals("first", a.text)
+        assertEquals(listOf("first"), a.node.recent.clips.map { it.getString("text") })
+        c.node.greet(b.addr)
+        assertEquals("first", c.text)
+        assertEquals("first", JSONObject(b.newest!!).getString("text"))
+
+        // A file comes from the sender.
+        val data = ByteArray(200_000) { it.toByte() }
+        assertTrue(a.node.sendFile(data.inputStream(), "a.bin", "application/octet-stream", toB).second)
+        assertArrayEquals(data, b.node.fetchBlob(b.node.newest!!)?.readBytes())
+
+        // One the group got before that is taken, and doesn't replace what B was given.
+        val before = JSONObject(b.newest!!).put("id", "x").put("stamp", b.node.newest!!.getLong("stamp") - 1).put("text", "before").put("sha256", "x")
+        assertTrue(b.node.accept(before, "received"))
+        assertEquals("a.bin", b.node.newest!!.getString("name"))
+        assertEquals(listOf("a.bin", "before"), b.node.recent.clips.take(2).map { it.optStringOrNull("text") ?: it.getString("name") })
+        assertEquals("before", JSONObject(b.newest!!).getString("text"))
+
+        // The next copy anywhere takes over.
+        assertTrue(a.node.sendText("for all"))
+        until("B has it too, not only C") { b.text == "for all" }
+        b.sleep()
+        assertFalse(a.node.sendText("gone", to = toB))
+        assertEquals("for all", a.text)
+    }
+
+    @Test fun `the share sheet offers devices that can take something for themselves`() {
+        fun peer(name: String, platform: String, version: String) = PeerNode.PeerInfo(name.lowercase(), name, platform, "100.64.0.1:8788", version)
+        val all = listOf(peer("Tablet", "android", "0.22.0"), peer("Old PC", "windows", "0.21.0"), peer("office", "linux", "0.23.1"), peer("New", "macos", ""), peer("Mac", "macos", "1.0.0"))
+        assertEquals(listOf("Mac", "office", "Tablet"), ShareTargets.pick(all).map { it.name })
+        assertEquals("a device that moves is the same target", ShareTargets.pick(all), ShareTargets.pick(all.map { it.copy(addr = "100.64.0.2:8788") }))
+    }
+
     @Test fun `an answer that comes after leaving the group brings nothing back`() {
         val (a, b) = pair()
         b.node.sendText("late")
@@ -628,5 +671,49 @@ class PeerNodeTest {
         assertNull(PeerNode.parseInvite("tailclip://join?k=${key.dropLast(1)}!"))
         assertNull(PeerNode.parseInvite("tailclip://join?k=short"))
         assertNull(PeerNode.parseInvite("https://example.com/?k=$key"))
+    }
+
+    @Test
+    fun `waiting for a file goes on when it is sent again or this phone is given something`() {
+        val (a, b) = device("A") to device("B")
+        a.node.greet(b.addr); a.node.sendText("first")
+        lateinit var file: File
+        fun film() = a.node.sendFile("film".byteInputStream(), "film.mov", "video/quicktime") { file = a.node.blob(it)!!; file.writeText("flim") }
+        film()
+        until("announced") { b.applied.last().optString("name") == "film.mov" }
+        val clip = b.applied.last()
+        var got: File? = null
+        val waits = thread { got = b.node.fetchBlob(clip, listOf(300L, 300L, 300L, 300L, 300L, 20_000L)) }
+        Thread.sleep(200)
+        film()
+        until("announced again") { b.applied.last().let { it.optString("name") == "film.mov" && it.optString("id") != clip.optString("id") } }
+        a.node.sendText("only you", to = a.node.peers.value["b"]!!.info)
+        until("given") { b.text == "only you" }
+        Thread.sleep(200)
+        assertTrue("still waiting", waits.isAlive)
+        file.writeText("film")
+        waits.join(10_000)
+        assertEquals("film", got?.readText())
+
+        // Something newer for all ends it.
+        a.node.sendFile("tune".byteInputStream(), "tune.mp3", "audio/mpeg") { a.node.blob(it)!!.writeText("tuna") }
+        until("announced") { b.applied.last().optString("name") == "tune.mp3" }
+        val over = thread { b.node.fetchBlob(b.applied.last(), listOf(20_000L)) }
+        Thread.sleep(200)
+        a.node.sendText("newer")
+        over.join(10_000)
+        assertFalse(over.isAlive)
+    }
+
+    @Test
+    fun `a device that stops taking a file doesn't keep the phone awake`() {
+        val a = device("A")
+        val (sha, _) = a.node.sendFile(ByteArray(60_000_000).inputStream(), "x.bin", "application/octet-stream")
+        Socket("127.0.0.1", a.addr.substringAfter(':').toInt()).use { s ->
+            s.getOutputStream().write("GET /v1/blob/$sha HTTP/1.1\r\nX-TailClip-Key: ${PeerNode.requestToken(Base64.getUrlDecoder().decode(key))}\r\n\r\n".toByteArray())
+            s.getInputStream().read()
+            assertTrue(Busy.now)
+            until("let go") { !Busy.now }
+        }
     }
 }

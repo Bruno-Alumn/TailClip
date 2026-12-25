@@ -37,7 +37,12 @@ final class Node {
     var me: PeerInfo { q.sync { myself } }
     private var myself: PeerInfo
     private var clock: UInt64
+    /// What was copied, received or given to this Mac last.
     private var newestClip: Clip?
+    /// The group's newest clip, while `newestClip` is one that was given to this Mac only.
+    private var behind: Clip?
+    /// The newest clip that every device has: the one to compare and hand over.
+    private var sharedClip: Clip? { newestClip?.to == nil ? newestClip : behind }
     /// The newest clip and those before it. Never written to disk.
     private var recents = RecentClips()
     /// This Mac left the group. An answer still on its way must not bring any of it back.
@@ -48,6 +53,8 @@ final class Node {
     private var notTailClip: [String: Date] = [:]
     /// Images and files this Mac can hand out, newest last.
     private var blobs: [Storage.Blob] = []
+    /// Those of them that have other contents by now, as they were when that was noticed.
+    private var edited: [String: Storage.Blob] = [:]
     /// The 0.x hub this Mac passes clips to and from, if it's paired with one.
     var hubURL: String? {
         get { q.sync { hub } }
@@ -221,7 +228,7 @@ final class Node {
 
     private func save() {
         saving.withLock {
-            let s = q.sync { Storage.Saved(id: myself.id, clock: clock, newest: newestClip, peers: peerMap.values.map(\.info), hubURL: hub, blobs: blobs, removed: removed) }
+            let s = q.sync { Storage.Saved(id: myself.id, clock: clock, newest: sharedClip, peers: peerMap.values.map(\.info), hubURL: hub, blobs: blobs, removed: removed) }
             Storage.saveState(s, to: dir)
         }
     }
@@ -261,15 +268,18 @@ final class Node {
         let path = r.path.split(separator: "?").first.map(String.init) ?? r.path
         switch (r.method, path) {
         case ("GET", "/v1/hello"): return .json(hello())
-        case ("GET", "/v1/newest"): return .json(newest)
+        case ("GET", "/v1/newest"): return .json(hello().newest)
         case ("POST", "/v1/clip"):
             guard let clip = try? JSONDecoder().decode(Clip.self, from: r.body) else { return HTTPServer.Response(status: 400) }
             let accepted = accept(clip, how: "received")
-            return .json(PushReply(accepted: accepted, newest: accepted ? nil : newest))
+            return .json(PushReply(accepted: accepted, newest: accepted ? nil : hello().newest))
+        case ("POST", "/v1/give"):
+            guard let clip = try? JSONDecoder().decode(Clip.self, from: r.body) else { return HTTPServer.Response(status: 400) }
+            acceptGiven(clip)
+            return .json(PushReply(accepted: true, newest: nil))
         case ("GET", _) where path.hasPrefix("/v1/blob/"):
             let sha = String(path.dropFirst("/v1/blob/".count))
-            guard let blob = q.sync(execute: { blobs.last { $0.sha == sha } }),
-                  let file = FileHandle(forReadingAtPath: blob.path), let size = (try? file.seekToEnd()).map(Int.init) else { return .notFound }
+            guard let path = offered(sha), let file = FileHandle(forReadingAtPath: path), let size = (try? file.seekToEnd()).map(Int.init) else { return .notFound }
             let mime = q.sync { newestClip?.sha256 == sha ? newestClip?.mime : nil } ?? "application/octet-stream"
             // "bytes=1000-": the device has the first 1000 from an earlier try.
             let range = r.headers["range"].flatMap { $0.hasPrefix("bytes=") && $0.hasSuffix("-") ? UInt64($0.dropFirst(6).dropLast()) : nil } ?? 0
@@ -283,33 +293,60 @@ final class Node {
     }
 
     private func hello() -> Hello {
-        q.sync { Hello(me: myself, clock: clock, newest: newestClip, peers: peerMap.values.map(\.info)) }
+        q.sync { Hello(me: myself, clock: clock, newest: sharedClip, peers: peerMap.values.map(\.info)) }
     }
 
     // MARK: state
 
-    /// Keeps a clip if it's newer than ours, then tells the app (which applies it to the clipboard).
+    /// Keeps a clip if it's newer than the group's newest here, then tells the app (which applies it to the clipboard).
     /// A device that has never held a clip (just joined) takes what it catches up on as
     /// its starting point instead of pasting it: it isn't news to anyone.
     @discardableResult
     func accept(_ clip: Clip, how: String) -> Bool {
-        let (isNew, firstEver): (Bool, Bool) = q.sync {
-            guard !left else { return (false, false) }
+        var clip = clip
+        clip.to = nil
+        let (isNew, firstEver, late): (Bool, Bool, Bool) = q.sync {
+            guard !left else { return (false, false, false) }
             clock = max(clock, clip.stamp)
-            guard clip.isNewer(than: newestClip) else { return (false, false) }
-            let first = newestClip == nil
-            newestClip = clip
+            guard clip.isNewer(than: sharedClip) else { return (false, false, false) }
+            let first = sharedClip == nil
             recents.add(clip)
+            // Something was given to this Mac since: that stays on the clipboard.
+            if let given = newestClip, given.to != nil, !clip.isNewer(than: given) {
+                behind = clip
+                recents.add(given)
+                return (true, first, true)
+            }
+            (newestClip, behind) = (clip, nil)
             stir()
-            return (true, first)
+            return (true, first, false)
         }
         guard isNew else { return false }
         // The clipboard first: someone may be waiting to paste. The log and disk can follow.
-        let apply = !(firstEver && how.hasPrefix("caught up"))
-        DispatchQueue.main.async { if apply { self.onReceived(clip) }; self.onChange() }
+        let apply = !late && !(firstEver && how.hasPrefix("caught up"))
+        DispatchQueue.main.async { [clip] in if apply { self.onReceived(clip) }; self.onChange() }
         Log.info("\(how): \(clip.kind) from \(clip.originName)")
         disk.async { self.save() }
         return true
+    }
+
+    /// Takes a clip that another device gave to this Mac only.
+    func acceptGiven(_ clip: Clip) {
+        let given: Clip? = q.sync {
+            // The sender didn't hear that it had arrived, and tried again.
+            guard !left, !recents.clips.contains(where: { $0.id == clip.id }) else { return nil }
+            clock = max(clip.stamp, clock + 1)
+            var c = clip
+            (c.stamp, c.to) = (clock, myself.id)
+            (behind, newestClip) = (sharedClip, c)
+            recents.add(c)
+            stir()
+            return c
+        }
+        guard let given else { return }
+        DispatchQueue.main.async { self.onReceived(given); self.onChange() }
+        Log.info("given: \(given.kind) from \(given.originName)")
+        disk.async { self.save() }
     }
 
     /// Takes a device that is away off the list. The others in the group may still name it; it
@@ -363,7 +400,7 @@ final class Node {
     }
 
     func forgetAll() {
-        q.sync { left = true; peerMap = [:]; removed = []; newestClip = nil; recents = RecentClips(); clock = 0; blobs = []; stir() }
+        q.sync { left = true; peerMap = [:]; removed = []; newestClip = nil; behind = nil; recents = RecentClips(); clock = 0; blobs = []; stir() }
         save()
         changed()
     }
@@ -397,7 +434,7 @@ final class Node {
         if let c = h.newest { accept(c, how: "caught up from \(info.name)") }
         // It was away when we sent our newest clip. A device without any clip has only just
         // joined: it takes its first one as a starting point, from its own hello.
-        if let theirs = h.newest, let mine = newest, mine.isNewer(than: theirs), let json = try? jsonEncoder.encode(mine) { await push(json, to: info) }
+        if let theirs = h.newest, let mine = hello().newest, mine.isNewer(than: theirs), let json = try? jsonEncoder.encode(mine) { await push(json, to: info) }
         return true
     }
 
@@ -464,6 +501,9 @@ final class Node {
             // Piece by piece: a file can be 2 GB, on a disk that is pulled out meanwhile.
             guard let from = try? FileHandle(forReadingFrom: file) else { return nil }
             defer { try? from.close() }
+            // Of this very file: the same one fetched twice takes its place under this name.
+            var before = stat(), after = stat()
+            fstat(from.fileDescriptor, &before)
             var hash = SHA256(), size = 0
             do {
                 while try autoreleasepool(invoking: {
@@ -473,6 +513,9 @@ final class Node {
                     return !piece.isEmpty
                 }) {}
             } catch { return nil }
+            // Changed meanwhile: these would be the contents of something that never was.
+            fstat(from.fileDescriptor, &after)
+            guard after.st_size == before.st_size, after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec, after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec else { return nil }
             (sha, self.size) = (Data(hash.finalize()).hex, UInt64(size))
         }
     }
@@ -488,12 +531,14 @@ final class Node {
 
     /// Makes a clip from something copied on this Mac and pushes it to every peer. Quick if
     /// `contents` is known already. Nil if another device's clip has come after `copied`: then
-    /// it is only listed among the recent ones.
+    /// it is only listed among the recent ones. If that one was for this Mac only, the others still
+    /// get this one, but it isn't the newest here.
     @discardableResult
     func share(kind: String, text: String? = nil, html: String? = nil, file: URL? = nil, name: String? = nil, mime: String? = nil, contents: Contents? = nil, items: UInt32? = nil, copied: UInt64? = nil) -> Clip? {
         guard let contents = contents ?? text.map(Contents.init) ?? file.flatMap(Contents.init) else { return nil }
         let (sha, size) = (contents.sha, contents.size)
         if let file { keepBlob(sha, file) }
+        var unseen: Clip?
         let made: Clip? = q.sync {
             guard !left else { return nil }
             if copied == nil { clock = tick(clock) }
@@ -502,17 +547,18 @@ final class Node {
             recents.add(c)
             if let newer = newestClip, !c.isNewer(than: newer) {
                 recents.add(newer)
+                if newer.to != nil, c.isNewer(than: behind) { (behind, unseen) = (c, c) }
                 return nil
             }
-            newestClip = c
+            (newestClip, behind) = (c, nil)
             stir()
             return c
         }
         changed()
-        guard let clip = made else { return nil }
+        guard let clip = made ?? unseen else { return nil }
         Task.detached { await self.push(clip) }
         disk.async { self.save() }
-        return clip
+        return made
     }
 
     private func push(_ clip: Clip) async {
@@ -548,6 +594,29 @@ final class Node {
         guard isSha256(sha) else { return nil }
         let copied = q.sync { blobs.last { $0.sha == sha } }.map { URL(fileURLWithPath: $0.path) }
         return [copied, blobDir.appendingPathComponent(sha)].compactMap { $0 }.first { Contents($0)?.sha == sha }
+    }
+
+    /// Where the bytes with this SHA-256 are, unless the file was edited since: the other device
+    /// would fetch all of it, again and again, to find that it isn't the one. A file that was only
+    /// saved again is offered once it has been read: nobody waits for an answer that long, and
+    /// no other device gets one meanwhile.
+    private func offered(_ sha: String) -> String? {
+        guard let blob = q.sync(execute: { blobs.last { $0.sha == sha } }) else { return nil }
+        let now = Storage.Blob(sha: sha, path: blob.path)
+        if blob.size == nil || now == blob { return blob.path }
+        let known = q.sync {
+            if edited[sha] == now { return true }
+            edited = edited.filter { e in blobs.contains { $0.sha == e.key } }
+            edited[sha] = now
+            return false
+        }
+        if !known {
+            DispatchQueue.global(qos: .utility).async { [self] in
+                guard Contents(URL(fileURLWithPath: blob.path))?.sha == sha else { return }
+                q.sync { if let i = blobs.firstIndex(of: blob) { blobs[i] = now } }
+            }
+        }
+        return nil
     }
 
     /// Whether this is TailClip's own copy, under a name that means nothing to anyone.

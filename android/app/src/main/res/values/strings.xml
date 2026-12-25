@@ -108,6 +108,12 @@
         <item quantity="one">Sent to your devices</item>
         <item quantity="other">Sent %d items to your devices</item>
     </plurals>
+    <!-- %s is a device's name, here and in the next three. -->
+    <string name="sending_to">Sending to %s…</string>
+    <string name="sent_to">Sent to %s only</string>
+    <string name="err_away">%s didn’t answer, so it wasn’t sent. Try again once it’s on.</string>
+    <string name="err_too_old">Update TailClip on %s first. Until then, share to TailClip to send to all devices.</string>
+    <string name="err_device_gone">That device isn’t in your TailClip group any more</string>
     <string name="sent_clipboard">Clipboard sent to your devices</string>
     <string name="clipboard_empty">The clipboard is empty</string>
     <string name="clipboard_already_synced">Your other devices already have that</string>

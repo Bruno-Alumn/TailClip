@@ -262,6 +262,27 @@ async fn files_survive_a_restart_and_come_from_whoever_has_them() {
     assert_eq!(std::fs::read(got).unwrap(), data);
 }
 
+/// Someone who sees that a file doesn't arrive sends it again: the same file, as a new clip.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_sent_again_still_arrives_for_who_waits_for_the_first() {
+    let key = GroupKey::generate();
+    let (mut a, b) = pair(&key).await;
+    let file = a.dir.join("video.bin");
+    std::fs::write(&file, b"as large as you like").unwrap();
+    let send = |a: &Device| a.node.new_file_clip("file", &file, "video.bin".into(), "video/mp4".into()).unwrap();
+    a.push(send(&a)).await;
+    let first = b.node.newest().unwrap();
+    // It is announced, and then the sender is gone.
+    a.sleep().await;
+    let (node, dir) = (Arc::clone(&b.node), b.dir.join("blobs"));
+    let waiting = tokio::spawn(async move { node.fetch_blob_retrying(&first, &dir, &[Duration::from_secs(20)]).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    a.wake().await;
+    a.push(send(&a)).await;
+    let got = tokio::time::timeout(Duration::from_secs(10), waiting).await.expect("it comes with the second").unwrap().expect("the file");
+    assert_eq!(std::fs::read(got).unwrap(), b"as large as you like");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_fetched_twice_at_once_arrives_whole_both_times() {
     let key = GroupKey::generate();

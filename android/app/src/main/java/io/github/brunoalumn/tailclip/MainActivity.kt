@@ -643,7 +643,7 @@ private suspend fun copyAgain(ctx: Context, clip: Clip, say: (String) -> Unit) {
     }
     // Other apps can only paste a file they can open, and Downloads is where they can.
     val uris = save(ctx, clip, say) ?: return
-    Incoming.setClipboard(ctx, Incoming.clipData(ctx, clip.title, uris))
+    Incoming.setClipboard(ctx, withContext(Dispatchers.IO) { Incoming.clipData(ctx, clip.title, uris) })
     say(ctx.getString(R.string.copied))
     // The copy kept for other devices may be gone while the one in Downloads is still there.
     withContext(Dispatchers.IO) {
@@ -659,7 +659,7 @@ private val saving = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 /** Saves an image or file into Download/TailClip, or says why it can't be had. */
 private suspend fun save(ctx: Context, clip: Clip, say: (String) -> Unit): List<Uri>? {
     // It is kept twice while it is on its way to Downloads.
-    val room = Incoming.saved(ctx, clip) != null || !clip.isLarge || ctx.cacheDir.usableSpace > 2 * clip.size
+    val room = !clip.isLarge || withContext(Dispatchers.IO) { Incoming.saved(ctx, clip) != null || ctx.cacheDir.usableSpace > 2 * clip.size }
     if (!room) { say(ctx.getString(R.string.err_no_room)); return null }
     if (!saving.add(clip.sha256)) { say(ctx.getString(R.string.on_its_way)); return null }
     val uris = withContext(Dispatchers.IO) {

@@ -27,9 +27,11 @@ struct Clip: Codable, Equatable, Identifiable {
     var items: UInt32? = nil
     /// The text with its formatting, if it has any.
     var html: String? = nil
+    /// Set if the clip was given to one device only: that device's ID. It is never passed on.
+    var to: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, origin, stamp, kind, text, name, mime, size, sha256, items, html
+        case id, origin, stamp, kind, text, name, mime, size, sha256, items, html, to
         case originName = "origin_name"
         case createdAt = "created_at"
     }

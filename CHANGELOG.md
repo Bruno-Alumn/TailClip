@@ -3,6 +3,24 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.22.0] - 2026-12-25
+
+### Added
+- Android can send to one device only. Its share sheet shows your devices next to TailClip: tap **Office PC**, and a photo or a video goes to that computer and leaves the clipboards of the others alone. Hold TailClip's icon on the launcher to send what is on the clipboard to one device.
+
+Both devices need this version; one that is older isn't offered. **TailClip** in the share sheet still sends to all of them.
+
+### Fixed
+- An image or file now arrives if you copy it again after the first try failed. Before, the second try could end the first one and do nothing itself.
+- Android: when Tailscale is closed during the night, TailClip turns it back on. It could take this for your own choice and leave it off, so the phone stayed offline until you opened Tailscale.
+- Mac, Windows and Linux: in the panel, a clip that arrives while you choose one no longer moves the choice to another row.
+- Mac: something you copy goes out right away, also while a large file you copied before is still being read.
+- Mac: a file over 150 MB always waits until you download it. Right after a picture or another file it came by itself.
+- Mac: a clip that is sent to you a second time replaces a password you copied in between.
+- Mac: copying an earlier large file again says so if there isn't enough space for it.
+- A file you edited after copying it is no longer offered to your other devices, which fetched it over and over for nothing.
+- Windows and Linux: the log no longer has the first words of what you copied in it.
+
 ## [0.21.0] - 2026-12-25
 
 ### Added

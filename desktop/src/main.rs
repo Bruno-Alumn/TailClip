@@ -14,7 +14,7 @@ mod update;
 use settings::Settings;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -170,6 +170,26 @@ impl Busy {
 impl Drop for Busy {
     fn drop(&mut self) {
         BUSY.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The images and files that are being fetched or waited for, by node and SHA-256.
+static ON_THEIR_WAY: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// One of those, for as long as it lives.
+struct OnItsWay(String);
+
+impl OnItsWay {
+    fn new(node: &Arc<Node>, sha: &str) -> Option<Self> {
+        // One that was asked for in a group this computer has left doesn't count.
+        let what = format!("{:p} {sha}", Arc::as_ptr(node));
+        ON_THEIR_WAY.lock().unwrap().insert(what.clone()).then(|| Self(what))
+    }
+}
+
+impl Drop for OnItsWay {
+    fn drop(&mut self) {
+        ON_THEIR_WAY.lock().unwrap().remove(&self.0);
     }
 }
 
@@ -455,6 +475,8 @@ impl App {
                 _ => return false,
             }
         }
+        // From here on Enter means the first one found, not the row that was reached before.
+        self.flyout.global::<AppState>().set_at(-1);
         self.show_state(true);
         true
     }
@@ -528,6 +550,9 @@ impl App {
             return;
         }
 
+        // The row someone has reached with the arrow keys, by what is in it: rows move when a clip arrives.
+        let panel = self.flyout.global::<AppState>();
+        let at = usize::try_from(panel.get_at()).ok().and_then(|i| slint::Model::row_data(&*self.recent, i)).map(|r| r.sha);
         let search = self.search.borrow().clone();
         if let Some(n) = node.as_ref().filter(|_| !search.is_empty()) {
             recent = n.find(&search);
@@ -544,6 +569,10 @@ impl App {
             line: c.line.into(),
             sha: c.sha256.into(),
         }).collect());
+        if let Some(sha) = at {
+            let now = slint::Model::iter(&*self.recent).position(|r| r.sha == sha);
+            panel.set_at(now.map_or(-2, |i| i as i32));
+        }
 
         let rows: Vec<PeerRow> = peers
             .iter()
@@ -766,7 +795,8 @@ impl App {
         if c.origin == node.me().id || settings.paused {
             return;
         }
-        let hub = self.hub.borrow().clone();
+        // One that was given to this computer alone goes nowhere else.
+        let hub = self.hub.borrow().clone().filter(|_| c.to.is_none());
         {
             let mut last = self.last_sha.lock().unwrap();
             // Known already, or overtaken by something copied here since.
@@ -818,14 +848,25 @@ impl App {
     /// ends up in Downloads in any case.
     fn fetch(&self, c: Clip, asked_for: bool) {
         let Some(node) = self.node.borrow().clone() else { return };
-        let hub = self.hub.borrow().clone();
+        // Sent again while this computer waits for the same file: who waits goes on, once.
+        let Some(on_its_way) = OnItsWay::new(&node, &c.sha256) else { return };
+        let hub = self.hub.borrow().clone().filter(|_| c.to.is_none());
         let last_sha = Arc::clone(&self.last_sha);
         self.rt.spawn(async move {
+            let on_its_way = on_its_way;
             // The device that has it may have gone to sleep right after the copy.
             let dir = settings::blob_dir();
             let blob = if asked_for { node.fetch_blob_asked_for(&c, &dir).await } else { node.fetch_blob_patiently(&c, &dir).await };
             let sha = c.sha256.clone();
+            let last = Arc::clone(&last_sha);
             let failed = move || {
+                // It isn't on the clipboard: sent again, it counts as news.
+                {
+                    let mut last = last.lock().unwrap();
+                    if *last == sha {
+                        last.clear();
+                    }
+                }
                 on_ui(move |a| {
                     a.asked_for.borrow_mut().take_if(|(s, _)| *s == sha);
                     a.refresh();
@@ -837,7 +878,7 @@ impl App {
             }
             let busy = Busy::new();
             tokio::task::spawn_blocking(move || {
-                let _busy = busy;
+                let (_busy, _on_its_way) = (busy, on_its_way);
                 let Some(dest) = save_download(&c, &blob, &node) else { return failed() };
                 // Not for the hub either once something newer was copied.
                 if !put_files(&dest, is_png(&c), &c.sha256, &last_sha) {
@@ -1340,9 +1381,13 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
             return None;
         }
         let clip = to.node.new_clip_since(to.stamp, clip, file)?;
-        last.clone_from(&clip.sha256);
+        // Not if this computer alone was given something meanwhile: that is on the clipboard.
+        if to.node.newest().is_some_and(|n| n.id == clip.id) {
+            last.clone_from(&clip.sha256);
+        }
         Some(clip)
     };
+    let changes = CHANGES.load(Ordering::SeqCst);
     let _busy = Busy::new();
     let copied = clip::read();
     // Several files, or a folder, go together. If they are too much for that, the first file
@@ -1395,7 +1440,8 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
             // One that arrives everywhere, or one alone that others can ask for.
             let most = if files.len() == 1 { core::MAX_FILE } else { core::MAX_UNASKED };
             let Some(f) = files.into_iter().find(|f| f.metadata().is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= most)) else { return not_ours_to_send() };
-            let Ok((sha, size)) = core::sha256_file(&f) else { return };
+            // Reading gigabytes takes a while. What is copied meanwhile takes over, and mustn't wait.
+            let Ok((sha, size)) = core::sha256_file_while(&f, || CHANGES.load(Ordering::SeqCst) == changes) else { return };
             let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
             let mime = mime_for(&name);
             let kind = if mime.starts_with("image/") { "image" } else { "file" };
@@ -1989,6 +2035,7 @@ mod tests {
             mime: Some(mime.into()),
             size: 1,
             items: None,
+            to: None,
             sha256: String::new(),
             created_at: String::new(),
         }

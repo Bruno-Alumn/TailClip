@@ -79,6 +79,13 @@ final class PeerCheckTests: XCTestCase {
         XCTAssertEqual(node.newest?.sha256, packed.contents.sha, "both pack the same files alike")
         XCTAssertEqual(node.newest?.title, "from rust.png and 1 more")
 
+        // For the Mac alone: the daemon goes on with the clip both have.
+        _ = try await ask("/local/send", ["text": "only for the Mac", "to": "Swift"])
+        try await until("the given clip") { node.newest?.text == "only for the Mac" }
+        XCTAssertEqual(node.newest?.to, node.me.id)
+        let everyones = try JSONDecoder().decode(Clip?.self, from: await ask("/v1/newest").1)
+        XCTAssertEqual(everyones?.sha256, packed.contents.sha)
+
         // What the Mac missed while asleep comes to it, without the Mac asking.
         node.server.stop()
         _ = try await ask("/local/send", ["text": "while the Mac slept"])

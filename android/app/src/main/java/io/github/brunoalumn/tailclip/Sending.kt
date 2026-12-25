@@ -15,6 +15,9 @@ import android.service.quicksettings.TileService
 import android.app.PendingIntent
 import android.webkit.MimeTypeMap
 import android.widget.Toast
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
 import java.io.FilterInputStream
 import java.io.InputStream
 import kotlin.concurrent.thread
@@ -61,50 +64,60 @@ object Outgoing {
         return P2P.start(ctx)
     }
 
-    fun sendText(ctx: Context, text: String, html: String? = null): Result = Busy.during {
-        val latest = Prefs(ctx).latest
-        val hub = Prefs(ctx).hub()
+    /** One of the group's devices, by the ID its share target has. */
+    fun device(ctx: Context, id: String): PeerNode.PeerInfo? = node(ctx)?.peers?.value?.get(id)?.info
+
+    private fun nobody(ctx: Context, to: PeerNode.PeerInfo?) =
+        if (to == null) ctx.getString(R.string.err_no_peers) else ctx.getString(R.string.err_away, to.name)
+
+    /** To the group and the hub, or `to` one device only. */
+    fun sendText(ctx: Context, text: String, html: String? = null, to: PeerNode.PeerInfo? = null): Result = Busy.during {
+        // What only one device gets is not what the others have.
+        val latest = Prefs(ctx).latest.takeIf { to == null }
+        val hub = Prefs(ctx).hub().takeIf { to == null }
         val node = node(ctx)
         if (text.length > PeerNode.MAX_TEXT) return Result(0, ctx.getString(R.string.err_text_too_long))
         if (hub == null && node == null) return Result(0, ctx.getString(R.string.err_not_paired))
         val sha = sha256(text)
-        latest.sending(sha)
+        latest?.sending(sha)
         val error = if (hub == null) try {
-            if (node!!.sendText(text, html)) null else ctx.getString(R.string.err_no_peers)
+            if (node!!.sendText(text, html, to)) null else nobody(ctx, to)
         } catch (_: PeerNode.TooLarge) {
             ctx.getString(R.string.err_text_too_long)
+        } catch (e: PeerNode.TooOld) {
+            errorText(ctx, e)
         } else {
             node?.let { n -> thread { runCatching { n.sendText(text, html) } } }
             try { hub.sendText(text); null } catch (e: Exception) { errorText(ctx, e) }
         }
-        if (error != null) latest.notSent(sha)
+        if (error != null) latest?.notSent(sha)
         return Result(if (error == null) 1 else 0, error)
     }
 
-    fun sendUris(ctx: Context, uris: List<Uri>, progress: (Int) -> Unit = {}): Result = Busy.during {
-        val latest = Prefs(ctx).latest
-        val hub = Prefs(ctx).hub()
+    fun sendUris(ctx: Context, uris: List<Uri>, to: PeerNode.PeerInfo? = null, progress: (Int) -> Unit = {}): Result = Busy.during {
+        val latest = Prefs(ctx).latest.takeIf { to == null }
+        val hub = Prefs(ctx).hub().takeIf { to == null }
         val node = node(ctx)
         if (hub == null && node == null) return Result(0, ctx.getString(R.string.err_not_paired))
-        if (node != null && uris.size > 1) sendTogether(ctx, node, hub, uris)?.let { return it }
+        if (node != null && uris.size > 1) sendTogether(ctx, node, hub, uris, to)?.let { return it }
         var sent = 0
         var unreadable = 0
         for ((i, uri) in uris.withIndex()) {
             progress(i)
             // Not known until the whole file has been read.
             var sha = ""
-            val sending = { s: String -> sha = s; latest.sending(s) }
+            val sending = { s: String -> sha = s; latest?.sending(s); Unit }
             val error = try {
                 val (name, size) = nameAndSize(ctx, uri)
                 val mime = ctx.contentResolver.getType(uri)
                     ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
                     ?: "application/octet-stream"
-                val reached = node != null && open(ctx, uri).use { node.sendFile(it, name, mime, sending) }.second
+                val reached = node != null && open(ctx, uri).use { node.sendFile(it, name, mime, to, sending) }.second
                 if (hub != null) {
                     val clip = open(ctx, uri).use { hub.sendFile(it, name, mime, size) }
                     if (node == null) sending(clip.sha256)
                     null
-                } else if (reached) null else ctx.getString(R.string.err_no_peers)
+                } else if (reached) null else nobody(ctx, to)
             } catch (_: FileBundle.Unreadable) {
                 // It must not keep back the others.
                 unreadable++
@@ -112,7 +125,7 @@ object Outgoing {
             } catch (e: Exception) {
                 errorText(ctx, e)
             }
-            if (error != null) { latest.notSent(sha); return Result(sent, error) }
+            if (error != null) { latest?.notSent(sha); return Result(sent, error) }
             sent++
         }
         return Result(sent, leftOut(ctx, sent, unreadable))
@@ -134,30 +147,30 @@ object Outgoing {
     }
 
     /** Sends files as one clip, so that all of them can be pasted at once. Null if they are too much for that. */
-    private fun sendTogether(ctx: Context, node: PeerNode, hub: Hub?, uris: List<Uri>): Result? {
-        val latest = Prefs(ctx).latest
+    private fun sendTogether(ctx: Context, node: PeerNode, hub: Hub?, uris: List<Uri>, to: PeerNode.PeerInfo?): Result? {
+        val latest = Prefs(ctx).latest.takeIf { to == null }
         var sha = ""
         var packed = FileBundle.Packed("", 0, 0)
         val error = try {
             val files = uris.map { uri -> FileBundle.Source(nameAndSize(ctx, uri).first) { open(ctx, uri) } }
-            val sent = node.sendFiles(files) { sha = it; latest.sending(it) } ?: return null
+            val sent = node.sendFiles(files, to) { sha = it; latest?.sending(it) } ?: return null
             packed = sent.packed
             // The hub gets the same file: devices that use both can tell that it is one clip.
             if (hub != null) sent.file.inputStream().use { hub.sendFile(it, packed.name, "application/zip", sent.file.length()) }
-            if (hub != null || sent.reached) null else ctx.getString(R.string.err_no_peers)
+            if (hub != null || sent.reached) null else nobody(ctx, to)
         } catch (e: Exception) {
             errorText(ctx, e)
         }
-        if (error != null) { latest.notSent(sha); return Result(0, error) }
+        if (error != null) { latest?.notSent(sha); return Result(0, error) }
         return Result(packed.items, leftOut(ctx, packed.items, packed.unreadable))
     }
 
     /** Sends the part of a copy or a share that says the most. `html` is the text with its formatting. */
-    fun send(ctx: Context, uris: List<Uri>, text: String?, html: String?, nothing: Int, shared: Boolean = false): Result {
+    fun send(ctx: Context, uris: List<Uri>, text: String?, html: String?, nothing: Int, shared: Boolean = false, to: PeerNode.PeerInfo? = null): Result {
         val picture = uris.size == 1 && runCatching { ctx.contentResolver.getType(uris[0]) }.getOrNull()?.startsWith("image/") == true
         return when (Pick.of(files = uris.isNotEmpty() && !picture, picture, text, shared)) {
-            Pick.Files, Pick.Picture -> sendUris(ctx, uris)
-            Pick.Text -> sendText(ctx, text!!, html)
+            Pick.Files, Pick.Picture -> sendUris(ctx, uris, to)
+            Pick.Text -> sendText(ctx, text!!, html, to)
             Pick.Nothing -> Result(0, ctx.getString(nothing))
         }
     }
@@ -181,6 +194,7 @@ object Outgoing {
         e is HubError && e.status == 401 -> ctx.getString(R.string.err_unauthorized)
         e is HubError && e.status == 413 -> ctx.getString(R.string.err_too_large)
         e is FileBundle.Unreadable -> ctx.getString(R.string.err_unreadable)
+        e is PeerNode.TooOld -> ctx.getString(R.string.err_too_old, e.device)
         e is PeerNode.TooLarge -> ctx.getString(R.string.err_too_large_peers)
         else -> ctx.getString(R.string.err_offline)
     }
@@ -192,25 +206,69 @@ object Outgoing {
 
     /**
      * Sends what's on the clipboard. Android only lets the app in front read it, so call
-     * this from a visible activity once its window has focus.
+     * this from a visible activity once its window has focus. `to` is the ID of the only device
+     * to get it.
      */
-    fun sendClipboard(ctx: Context, done: (String) -> Unit) {
+    fun sendClipboard(ctx: Context, to: String? = null, done: (String) -> Unit) {
         val cm = ctx.getSystemService(ClipboardManager::class.java)
         val clip = cm.primaryClip
         if (clip == null || clip.itemCount == 0) { done(ctx.getString(R.string.clipboard_empty)); return }
         if (isSensitive(clip.description)) { done(ctx.getString(R.string.clipboard_sensitive)); return }
         thread {
+            val only = to?.let { device(ctx, it) ?: return@thread done(ctx.getString(R.string.err_device_gone)) }
             val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }.filter { it.scheme == "content" }
             val item = clip.getItemAt(0)
             // Asked for the text of a file, Android would read the whole file.
             val text = (if (uris.isEmpty()) item.coerceToText(ctx) else item.text)?.toString()
             // What arrived from another device is already everywhere; don't send it back.
             val prefs = Prefs(ctx)
-            val synced = if (uris.isNotEmpty()) uris.joinToString("\n") == prefs.lastReceivedUri
+            val synced = if (only != null || prefs.latest.onlyHere) false
+                else if (uris.isNotEmpty()) uris.joinToString("\n") == prefs.lastReceivedUri
                 else !text.isNullOrEmpty() && sha256(text) == prefs.lastSha
             if (synced) done(ctx.getString(R.string.clipboard_already_synced))
-            else done(send(ctx, uris, text, item.htmlText, R.string.clipboard_empty).error ?: ctx.getString(R.string.sent_clipboard))
+            else done(send(ctx, uris, text, item.htmlText, R.string.clipboard_empty, to = only).error ?: sentTo(ctx, only) ?: ctx.getString(R.string.sent_clipboard))
         }
+    }
+}
+
+/** What to say once a device alone has got something; null if it went to all. */
+private fun sentTo(ctx: Context, to: PeerNode.PeerInfo?) = to?.let { ctx.getString(R.string.sent_to, it.name) }
+
+/**
+ * The group's devices in the share sheet, each to send something to that one alone. Held on the
+ * launcher, TailClip's icon offers the same for what is on the clipboard. Both show the name only:
+ * a share sheet would prefer a long label, and cut it off.
+ */
+class ShareTargets(private val ctx: Context) {
+    private var shown: List<PeerNode.PeerInfo>? = null
+
+    /** Called whenever anything changes in the group, which is often. */
+    @Synchronized
+    fun show(peers: List<PeerNode.PeerInfo>) {
+        val best = pick(peers)
+        if (best == shown) return
+        val targets = best.mapIndexed { i, p ->
+            ShortcutInfoCompat.Builder(ctx, p.id)
+                .setShortLabel(p.name)
+                .setIcon(IconCompat.createWithResource(ctx, if (p.platform == PLATFORM) R.mipmap.ic_to_phone else R.mipmap.ic_to_computer))
+                .setCategories(setOf(CATEGORY))
+                .setRank(i)
+                .setIntent(Intent(Intent.ACTION_VIEW).setClass(ctx, SendClipboardActivity::class.java).putExtra(SendClipboardActivity.TO, p.id))
+                .build()
+        }
+        // Android only allows so many changes in the background. The next one gets another chance.
+        if (runCatching { ShortcutManagerCompat.setDynamicShortcuts(ctx, targets) }.getOrDefault(false)) shown = best
+    }
+
+    companion object {
+        /** The same as in res/xml/shortcuts.xml. */
+        private const val CATEGORY = "io.github.brunoalumn.tailclip.DEVICE"
+
+        /** Computers first, no more than a share sheet has room for, and none that can't take it. */
+        fun pick(peers: List<PeerNode.PeerInfo>) = peers
+            .filter { it.name.isNotBlank() && it.addr.isNotEmpty() && compareVersions(it.version, PeerNode.GIVES) >= 0 }
+            .sortedWith(compareBy({ it.platform == PLATFORM }, { it.name.lowercase() }, { it.id })).take(4)
+            .map { it.copy(addr = "", version = "") }
     }
 }
 
@@ -221,7 +279,10 @@ fun sha256(text: String): String =
 private fun toast(ctx: Context, msg: String) =
     Toast.makeText(ctx, msg, if (msg.length > 40) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
 
-/** "Share to TailClip" from any app: text, links, photos and files, and TailClip in the menu over selected text. */
+/**
+ * "Share to TailClip" from any app: text, links, photos and files, and TailClip in the menu over
+ * selected text. To all devices, or to the one that was tapped in the share sheet.
+ */
 class ShareActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -238,12 +299,18 @@ class ShareActivity : Activity() {
         val selected = intent.action == Intent.ACTION_PROCESS_TEXT
         val text = intent.getCharSequenceExtra(if (selected) Intent.EXTRA_PROCESS_TEXT else Intent.EXTRA_TEXT)?.toString()
         val html = intent.getStringExtra(Intent.EXTRA_HTML_TEXT)
-        Toast.makeText(this, R.string.sending, Toast.LENGTH_SHORT).show()
+        val only = intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID)
+        if (only == null) Toast.makeText(this, R.string.sending, Toast.LENGTH_SHORT).show()
         val app = applicationContext
         thread {
-            val r = Outgoing.send(app, uris, text, html, R.string.nothing_to_send, shared = true)
+            val to = only?.let { Outgoing.device(app, it) }
+            if (to != null) runOnUiThread { toast(app, getString(R.string.sending_to, to.name)) }
+            // Never to everyone what was meant for one.
+            val r = if (only != null && to == null) Outgoing.Result(0, getString(R.string.err_device_gone))
+                else Outgoing.send(app, uris, text, html, R.string.nothing_to_send, shared = true, to)
+            if (to != null) runCatching { ShortcutManagerCompat.reportShortcutUsed(app, to.id) }
             runOnUiThread {
-                toast(app, r.error ?: resources.getQuantityString(R.plurals.sent_items, r.sent, r.sent))
+                toast(app, r.error ?: sentTo(app, to) ?: resources.getQuantityString(R.plurals.sent_items, r.sent, r.sent))
                 // Stay open until here: the app that shared the files can revoke access once we close.
                 finish()
             }
@@ -263,12 +330,17 @@ class SendClipboardActivity : Activity() {
         if (!hasFocus || sent) return
         sent = true
         val app = applicationContext
-        Outgoing.sendClipboard(this) { msg ->
+        Outgoing.sendClipboard(this, intent.getStringExtra(TO)) { msg ->
             runOnUiThread {
                 toast(app, msg)
                 finish()
             }
         }
+    }
+
+    companion object {
+        /** The ID of the only device to send to. */
+        const val TO = "to"
     }
 }
 

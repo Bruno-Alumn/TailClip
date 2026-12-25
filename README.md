@@ -41,6 +41,7 @@ server to keep running.
 - A notification tells you when an image or file has arrived.
 - If a device goes to sleep right after you copy a file there, the file arrives on your others as soon as that device is back. One that was cut off halfway goes on where it stopped.
 - On Android, the TailClip app puts text from your computers on the phone's clipboard while it sits in the background, saves images and files to `Download/TailClip`, and adds **TailClip** to the share menu and a **Send clipboard** tile to Quick Settings.
+- Share from Android to one device only: each of your devices has its own icon in the share menu.
 - Each app lists your last 50 clips, so you can copy an older one again, and finds one when you type a few letters of it. On a computer, a keyboard shortcut of your choice opens them from any app.
 - Cells from a spreadsheet arrive as text you can edit, not as a picture.
 - Copy a web address on one device and open it on another with one click.
@@ -140,7 +141,8 @@ replaced.
 |:--|:--|
 | <kbd>⌘</kbd><kbd>C</kbd> or <kbd>Ctrl</kbd><kbd>C</kbd> | Sends what you copied to every other device |
 | Copy a file in Finder or Explorer | Puts the file itself on the other computers' clipboards |
-| **Share** › **TailClip** on Android | Sends a photo, link, text or file from any app |
+| **Share** › **TailClip** on Android | Sends a photo, link, text or file from any app to all your devices |
+| **Share** › one of your devices on Android | Sends it to that device only, and leaves the others' clipboards alone |
 | Select text on Android, then **TailClip** in the menu over it | Sends the text without copying it first (the entry may be under **⋮**) |
 | **Send clipboard** on Android | Sends the phone's clipboard to your other devices: a Quick Settings tile, a button in TailClip's notification, and in the menu when you hold the app's icon |
 | **Settings › General › Open recent clips with** (Mac) or **Open TailClip with** (Windows) | Sets a keyboard shortcut: choose an older clip with the arrow keys or type to find it, press Return, and paste. Shift+Return leaves out its formatting. On Linux, have your desktop's shortcut settings run `tailclip-app --panel` |

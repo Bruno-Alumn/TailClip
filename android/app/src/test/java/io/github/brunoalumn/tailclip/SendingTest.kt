@@ -34,7 +34,8 @@ class SendingTest {
 
     private var saved = ""
     private var clock = 100_000L * (1 + System.nanoTime() % 1_000)
-    private val latest = Latest(this::saved) { clock }
+    private var given = ""
+    private val latest = Latest(this::saved, this::given) { clock }
 
     @Test
     fun `a clip copied again elsewhere is applied, whatever this phone sent in between`() {
@@ -66,6 +67,18 @@ class SendingTest {
         assertFalse(latest.take("A", hub = true))
         latest.sending("C")
         assertFalse("what this phone sent comes back", latest.take("C", hub = true))
+    }
+
+    @Test
+    fun `what this phone alone was given can still go to the others`() {
+        latest.comes("A", given = true)
+        assertTrue(latest.take("A", hub = false))
+        assertTrue("also after a restart", Latest(this::saved, this::given).onlyHere)
+        latest.sending("A")
+        assertFalse("everyone has it now", latest.onlyHere)
+        latest.comes("B", given = true); latest.take("B", hub = false)
+        latest.comes("C", given = false); latest.take("C", hub = false)
+        assertFalse(latest.onlyHere)
     }
 
     @Test

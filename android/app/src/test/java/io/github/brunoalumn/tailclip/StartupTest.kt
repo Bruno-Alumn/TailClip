@@ -131,7 +131,8 @@ class StartupTest {
         closed = false
         up = true; settler.networkChanged()
         up = false; settler.networkChanged()
-        closed = true; settler.stillOff()
+        closed = true
+        assertEquals("then it's time to turn it on again", Settler.Loss.Closed, settler.stillOff())
         assertFalse(off)
     }
 

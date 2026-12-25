@@ -7,6 +7,7 @@
 //! Wire protocol (HTTP/1.1 on the device's Tailscale address, port 8788):
 //!   GET  /v1/hello   who you are, the peers you know, your newest clip
 //!   POST /v1/clip    "here is a newer clip" (push)
+//!   POST /v1/give    a clip for you alone
 //!   GET  /v1/newest  the newest clip you have (catch-up)
 //!   GET  /v1/blob    the bytes of an image or file you announced
 //! Every request carries `X-TailClip-Key`, derived from the group key, and
@@ -103,6 +104,9 @@ pub struct Clip {
     /// Set if the file is a bundle: how many files and folders were copied together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub items: Option<u32>,
+    /// Set if the clip was given to one device only: that device's ID. It is never passed on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
 }
 
 impl Clip {
@@ -121,6 +125,7 @@ impl Clip {
             sha256: String::new(),
             created_at: String::new(),
             items: None,
+            to: None,
         }
     }
 
@@ -275,6 +280,9 @@ struct Saved {
     /// Images and files this device can hand out (SHA-256 and path), newest last.
     #[serde(default)]
     blobs: Vec<(String, String)>,
+    /// How those files were when they had these contents, by SHA-256.
+    #[serde(default)]
+    read: HashMap<String, FileState>,
     /// IDs of the devices taken off the list, see `Node::remove`.
     #[serde(default)]
     removed: HashSet<String>,
@@ -492,7 +500,10 @@ pub struct Peer {
 
 pub struct State {
     pub clock: u64,
+    /// What was copied, received or given to this device last.
     pub newest: Option<Clip>,
+    /// The group's newest clip, while `newest` is one that was given to this device only.
+    behind: Option<Clip>,
     /// The clips before the newest one, latest first. In memory only, never on disk.
     older: Vec<Clip>,
     pub peers: HashMap<String, Peer>,
@@ -503,12 +514,18 @@ pub struct State {
 }
 
 impl State {
+    /// The newest clip that every device has: the one to compare and hand over.
+    fn shared(&self) -> Option<&Clip> {
+        self.newest.as_ref().filter(|c| c.to.is_none()).or(self.behind.as_ref())
+    }
+
     /// Makes `clip` the newest. The one before joins the recent clips, where each content is
     /// listed once.
     fn put(&mut self, clip: Clip) {
         let length = |c: &Clip| [&c.text, &c.html].into_iter().flatten().map(String::len).sum();
         let mut room = KEEP_RECENT_TEXT.saturating_sub(length(&clip));
         self.older.retain(|c| c.sha256 != clip.sha256);
+        self.behind = if clip.to.is_some() { self.shared().cloned() } else { None };
         if let Some(before) = self.newest.take().filter(|c| c.sha256 != clip.sha256) {
             self.older.insert(0, before);
         }
@@ -564,14 +581,36 @@ pub enum Event {
     Arriving,
 }
 
+/// An image or file this device has.
+struct Held {
+    sha: String,
+    path: PathBuf,
+    /// How the file was when it was last read, and whether it was still this one. None if an
+    /// older version didn't write it down.
+    read: Option<(FileState, bool)>,
+}
+
+/// A file's size, and when it was changed last, in nanoseconds.
+type FileState = (u64, u64);
+
+fn file_state(path: &Path) -> Option<FileState> {
+    state_in(fs::metadata(path))
+}
+
+fn state_in(metadata: std::io::Result<fs::Metadata>) -> Option<FileState> {
+    let m = metadata.ok()?;
+    let changed = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((m.len(), changed.as_nanos() as u64))
+}
+
 pub struct Node {
     pub me: Mutex<PeerInfo>,
     pub key: GroupKey,
     pub token: String,
     pub state: Mutex<State>,
     pub events: tokio::sync::broadcast::Sender<Event>,
-    /// Images and files this device can hand out (SHA-256 and path), newest last.
-    blobs: Mutex<Vec<(String, PathBuf)>>,
+    /// Images and files this device can hand out, newest last.
+    blobs: Mutex<Vec<Held>>,
     agent: ureq::Agent,
     dir: PathBuf,
     /// Held while writing state.json, so two threads never write it at once.
@@ -622,7 +661,8 @@ impl Node {
             peers.insert(p.id.clone(), Peer { info: p, online: false, lost: None });
         }
         let blobs = saved.as_ref().map(|s| s.blobs.clone()).unwrap_or_default();
-        let blobs = blobs.into_iter().map(|(sha, p)| (sha, PathBuf::from(p))).filter(|(_, p)| p.is_file()).collect();
+        let read = saved.as_ref().map(|s| s.read.clone()).unwrap_or_default();
+        let blobs = blobs.into_iter().map(|(sha, p)| Held { read: read.get(&sha).map(|r| (*r, true)), sha, path: p.into() }).filter(|b| b.path.is_file()).collect();
         // Short waits for a device that isn't there, longer ones for long text on a slow link.
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(3)))
@@ -647,6 +687,7 @@ impl Node {
                 clock: saved.as_ref().map(|s| s.clock).unwrap_or(0),
                 removed: saved.as_ref().map(|s| s.removed.clone()).unwrap_or_default(),
                 newest: saved.and_then(|s| s.newest),
+                behind: None,
                 older: Vec::new(),
                 peers,
                 not_tailclip: HashMap::new(),
@@ -710,14 +751,19 @@ impl Node {
 
     fn save(&self) {
         let _one_at_a_time = self.saving.lock().unwrap();
-        let blobs = self.blobs.lock().unwrap().iter().filter_map(|(sha, p)| Some((sha.clone(), p.to_str()?.to_string()))).collect();
+        let (blobs, read) = {
+            let held = self.blobs.lock().unwrap();
+            let blobs = held.iter().filter_map(|b| Some((b.sha.clone(), b.path.to_str()?.to_string()))).collect();
+            (blobs, held.iter().filter_map(|b| b.read.filter(|r| r.1).map(|r| (b.sha.clone(), r.0))).collect())
+        };
         let st = self.state.lock().unwrap();
         let saved = Saved {
             id: self.me().id,
             clock: st.clock,
-            newest: st.newest.clone(),
+            newest: st.shared().cloned(),
             peers: st.peers.values().map(|p| p.info.clone()).collect(),
             blobs,
+            read,
             removed: st.removed.clone(),
         };
         drop(st);
@@ -727,14 +773,37 @@ impl Node {
     }
 
     fn blob(&self, sha: &str) -> Option<PathBuf> {
-        self.blobs.lock().unwrap().iter().find(|(s, _)| s == sha).map(|(_, p)| p.clone())
+        self.blobs.lock().unwrap().iter().find(|b| b.sha == sha).map(|b| b.path.clone())
+    }
+
+    /// The same for another device, unless the file was edited since it was copied: that device
+    /// would fetch all of it, again and again, to find that it isn't the one. A file that was
+    /// only saved again is offered once it has been read, which can take longer than anyone waits for an answer.
+    fn offered(self: &Arc<Self>, sha: &str) -> Option<PathBuf> {
+        let mut blobs = self.blobs.lock().unwrap();
+        let held = blobs.iter_mut().find(|b| b.sha == sha)?;
+        let now = file_state(&held.path)?;
+        match held.read {
+            None => return Some(held.path.clone()),
+            Some((then, right)) if then == now => return right.then(|| held.path.clone()),
+            _ => held.read = Some((now, false)),
+        }
+        let (node, path, sha) = (self.clone(), held.path.clone(), sha.to_string());
+        std::thread::spawn(move || {
+            if sha256_file(&path).is_ok_and(|(s, _)| s == sha) {
+                if let Some(b) = node.blobs.lock().unwrap().iter_mut().find(|b| b.sha == sha && b.path == path && b.read == Some((now, false))) {
+                    b.read = Some((now, true));
+                }
+            }
+        });
+        None
     }
 
     /// Makes an image or file available to other devices, in place of the oldest one.
     fn keep_blob(&self, sha: &str, path: &Path) {
         let mut blobs = self.blobs.lock().unwrap();
-        blobs.retain(|(s, _)| s != sha);
-        blobs.push((sha.to_string(), path.to_path_buf()));
+        blobs.retain(|b| b.sha != sha);
+        blobs.push(Held { sha: sha.into(), path: path.into(), read: file_state(path).map(|now| (now, true)) });
         let extra = blobs.len().saturating_sub(KEEP_BLOBS);
         blobs.drain(..extra);
     }
@@ -774,24 +843,34 @@ impl Node {
         Hello {
             me: self.me(),
             clock: st.clock,
-            newest: st.newest.clone(),
+            newest: st.shared().cloned(),
             peers: st.peers.values().map(|p| p.info.clone()).collect(),
         }
     }
 
-    /// Accepts a clip if it's newer than ours. Returns true when it replaced our newest.
+    /// Accepts a clip if it's newer than the group's newest here. Returns whether it was.
     pub fn accept(&self, clip: Clip, how: &str) -> bool {
+        let clip = Clip { to: None, ..clip };
         let mut st = self.state.lock().unwrap();
         st.clock = st.clock.max(clip.stamp);
-        if !clip.is_newer_than(st.newest.as_ref()) {
+        if !clip.is_newer_than(st.shared()) {
             return false;
         }
         // A device that never held a clip takes a caught-up one as its starting point.
-        let first_ever = st.newest.is_none();
+        let first_ever = st.shared().is_none();
+        // Something was given to this device since: that stays on the clipboard.
+        if let Some(given) = st.newest.clone().filter(|n| n.to.is_some() && !clip.is_newer_than(Some(n))) {
+            st.put(clip);
+            st.put(given);
+            drop(st);
+            self.save();
+            let _ = self.events.send(Event::PeersChanged);
+            return true;
+        }
         st.put(clip.clone());
         drop(st);
         self.stir();
-        let said = format!("{how}: \"{}\" from {} (t={})", preview(&clip), clip.origin_name, clip.stamp);
+        let said = format!("{how}: {} from {} (t={})", described(&clip), clip.origin_name, clip.stamp);
         // The clipboard first: someone may be waiting to paste. The log and the disk can follow.
         if !(first_ever && how.starts_with("caught up")) {
             let _ = self.events.send(Event::Received(clip));
@@ -799,6 +878,24 @@ impl Node {
         log(said);
         self.save();
         true
+    }
+
+    /// Takes a clip that another device gave to this one only.
+    pub fn accept_given(&self, clip: Clip) {
+        let mut st = self.state.lock().unwrap();
+        // The sender didn't hear that it had arrived, and tried again.
+        if st.newest.iter().chain(&st.older).any(|c| c.id == clip.id) {
+            return;
+        }
+        st.clock = clip.stamp.max(st.clock + 1);
+        let clip = Clip { stamp: st.clock, to: Some(self.me().id), ..clip };
+        st.put(clip.clone());
+        drop(st);
+        self.stir();
+        let said = format!("given: {} from {}", described(&clip), clip.origin_name);
+        let _ = self.events.send(Event::Received(clip));
+        log(said);
+        self.save();
     }
 
     /// Takes a device that is away off the list. The others in the group may still name it; it
@@ -959,7 +1056,7 @@ impl Node {
         let mine = {
             let mut st = self.state.lock().unwrap();
             st.clock = st.clock.max(h.clock);
-            st.newest.clone()
+            st.shared().cloned()
         };
         // It was away when we sent our newest clip. A device without any clip has only just
         // joined: it takes its first one as a starting point, from its own hello.
@@ -992,6 +1089,20 @@ impl Node {
         }
     }
 
+    /// Gives a clip to one device, which keeps it to itself. This device's own newest stays what it is.
+    pub fn give(&self, to: &str, clip: Clip) -> Result<(), String> {
+        let peer = self.state.lock().unwrap().peers.get(to).map(|p| p.info.clone()).ok_or("not in this group")?;
+        let clip = Clip { stamp: self.stamp_now(), to: Some(peer.id.clone()), ..self.signed(clip) };
+        match self.call(&peer.addr, "/v1/give", Some(&clip_json(&clip))) {
+            Ok(_) => Ok(()),
+            Err(CallError::Gone(e)) => {
+                self.mark_offline(&peer.id);
+                Err(e)
+            }
+            Err(CallError::Refused(e)) => Err(e),
+        }
+    }
+
     /// The stamp of something that is copied right now, for `new_clip_since`: reading and
     /// packing it can take a while.
     pub fn stamp_now(&self) -> u64 {
@@ -1000,23 +1111,31 @@ impl Node {
         st.clock
     }
 
-    /// Makes `clip` the newest one, as copied here at `stamp`. None if another device's clip has
-    /// come after that: then it is only listed among the recent ones. `file` is where its image
-    /// or file is.
+    /// Makes `clip` the newest one, as copied here at `stamp`, and returns it to be sent. None if
+    /// another device's clip has come after that: then it is only listed among the recent ones.
+    /// If what came since was for this device only, the others still get this one, but it isn't
+    /// the newest here. `file` is where its image or file is.
     pub fn new_clip_since(&self, stamp: u64, clip: Clip, file: Option<&Path>) -> Option<Clip> {
         if let Some(file) = file {
             self.keep_blob(&clip.sha256, file);
         }
-        let clip = Clip { stamp, origin: self.me().id, ..clip };
+        let clip = self.signed(Clip { stamp, ..clip });
         let mut st = self.state.lock().unwrap();
-        match st.newest.clone().filter(|n| !clip.is_newer_than(Some(n))) {
-            None => Some(self.add_copied(st, clip)),
-            Some(newer) => {
-                st.put(self.signed(clip));
-                st.put(newer);
-                None
-            }
+        let Some(newer) = st.newest.clone().filter(|n| !clip.is_newer_than(Some(n))) else { return Some(self.add_copied(st, clip)) };
+        let group = st.shared().cloned();
+        let news = clip.is_newer_than(group.as_ref());
+        let given = newer.to.is_some();
+        st.put(clip.clone());
+        st.put(newer);
+        // Between the two, `clip` was the newest, and passed for the group's.
+        if given && !news {
+            st.behind = group;
         }
+        drop(st);
+        news.then(|| {
+            self.save();
+            clip
+        })
     }
 
     /// Creates a clip from text copied on this device.
@@ -1052,7 +1171,7 @@ impl Node {
     /// A clip as one of this device.
     fn signed(&self, clip: Clip) -> Clip {
         let me = self.me();
-        Clip { id: uuid::Uuid::new_v4().simple().to_string(), origin: me.id, origin_name: me.name, created_at: chrono::Utc::now().to_rfc3339(), ..clip }
+        Clip { id: uuid::Uuid::new_v4().simple().to_string(), origin: me.id, origin_name: me.name, created_at: chrono::Utc::now().to_rfc3339(), to: None, ..clip }
     }
 
     fn add_copied(&self, mut st: std::sync::MutexGuard<State>, clip: Clip) -> Clip {
@@ -1076,7 +1195,7 @@ impl Node {
             }
             return Some(p.clone());
         }
-        self.blobs.lock().unwrap().retain(|(sha, _)| *sha != clip.sha256);
+        self.blobs.lock().unwrap().retain(|b| b.sha != clip.sha256);
         None
     }
 
@@ -1216,9 +1335,13 @@ impl Node {
 
     /// Fetches an announced image or file, trying again after each of `waits`: the device
     /// that has it may be asleep or still reconnecting. Also tries as soon as a device comes
-    /// back. Stops once a newer clip arrives.
+    /// back. Stops once something else is the newest clip, and no sooner if the same file is sent again.
     pub async fn fetch_blob_retrying(self: &Arc<Self>, clip: &Clip, dir: &Path, waits: &[Duration]) -> Option<PathBuf> {
-        self.fetch_until(clip, dir, waits, || self.newest().is_none_or(|n| n.id != clip.id)).await
+        let over = || {
+            let st = self.state.lock().unwrap();
+            !st.newest.iter().chain(&st.behind).any(|n| n.sha256 == clip.sha256)
+        };
+        self.fetch_until(clip, dir, waits, over).await
     }
 
     async fn fetch_until(self: &Arc<Self>, clip: &Clip, dir: &Path, waits: &[Duration], over: impl Fn() -> bool) -> Option<PathBuf> {
@@ -1487,19 +1610,35 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
+/// What a clip is, for the log: never what it says. A log can be kept for good.
+fn described(c: &Clip) -> String {
+    format!("{}, {} bytes", c.kind, c.size)
+}
+
 /// The SHA-256 and size of a file, read piece by piece.
 pub fn sha256_file(path: &Path) -> std::io::Result<(String, u64)> {
+    sha256_file_while(path, || true)
+}
+
+/// The same, but gives up with an error once `wanted` says no: a large file takes a while. Also
+/// if the file was changed meanwhile: the result would be of something that never was.
+pub fn sha256_file_while(path: &Path, wanted: impl Fn() -> bool) -> std::io::Result<(String, u64)> {
     let mut f = fs::File::open(path)?;
+    // Of this very file: the same one fetched twice takes its place under this name.
+    let before = state_in(f.metadata());
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
     let mut size = 0u64;
     loop {
         let n = std::io::Read::read(&mut f, &mut buf)?;
         if n == 0 {
-            return Ok((hex::encode(hasher.finalize()), size));
+            return if state_in(f.metadata()) == before { Ok((hex::encode(hasher.finalize()), size)) } else { Err(std::io::ErrorKind::Interrupted.into()) };
         }
         size += n as u64;
         hasher.update(&buf[..n]);
+        if !wanted() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
     }
 }
 
@@ -1659,7 +1798,7 @@ pub mod server {
     }
 
     async fn newest(AxState(node): AxState<Arc<Node>>) -> Response {
-        Json(node.newest()).into_response()
+        Json(node.hello().newest).into_response()
     }
 
     async fn clip(
@@ -1670,12 +1809,24 @@ pub mod server {
     ) -> Response {
         caller(&node, &h, Some(remote));
         let accepted = node.accept(c, "received");
-        let newest = if accepted { None } else { node.newest() };
+        let newest = if accepted { None } else { node.hello().newest };
         Json(PushReply { accepted, newest }).into_response()
     }
 
+    /// A clip for this device only.
+    async fn give(
+        AxState(node): AxState<Arc<Node>>,
+        axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<SocketAddr>,
+        h: HeaderMap,
+        Json(c): Json<Clip>,
+    ) -> Response {
+        caller(&node, &h, Some(remote));
+        node.accept_given(c);
+        Json(PushReply { accepted: true, newest: None }).into_response()
+    }
+
     async fn blob(AxState(node): AxState<Arc<Node>>, axum::extract::Path(sha): axum::extract::Path<String>, h: HeaderMap) -> Response {
-        let Some(path) = node.blob(&sha) else { return StatusCode::NOT_FOUND.into_response() };
+        let Some(path) = node.offered(&sha) else { return StatusCode::NOT_FOUND.into_response() };
         let Ok(mut file) = tokio::fs::File::open(&path).await else { return StatusCode::NOT_FOUND.into_response() };
         let Ok(meta) = file.metadata().await else { return StatusCode::NOT_FOUND.into_response() };
         let mime = node.newest().filter(|c| c.sha256 == sha).and_then(|c| c.mime).unwrap_or_else(|| "application/octet-stream".into());
@@ -1714,6 +1865,8 @@ pub mod server {
         /// Several of them, or folders, to go together.
         #[serde(default)]
         paths: Vec<PathBuf>,
+        /// The name of the only device a text or a file is for.
+        to: Option<String>,
     }
 
     /// Local control for the CLI and tests: copy text or a file "on this device".
@@ -1724,6 +1877,24 @@ pub mod server {
     ) -> Response {
         if !remote.ip().is_loopback() {
             return StatusCode::UNAUTHORIZED.into_response();
+        }
+        if let Some(name) = r.to {
+            let peer = node.state.lock().unwrap().peers.values().find(|p| p.info.name == name).map(|p| p.info.id.clone());
+            let clip = match (r.text, r.path) {
+                (Some(text), _) => Some(Clip::rich(text, r.html)),
+                (None, Some(path)) => sha256_file(&path).ok().map(|(sha, size)| {
+                    node.keep_blob(&sha, &path);
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+                    Clip::file("file", name, "application/octet-stream".into(), sha, size)
+                }),
+                (None, None) => None,
+            };
+            let (Some(peer), Some(clip)) = (peer, clip) else { return StatusCode::BAD_REQUEST.into_response() };
+            return match tokio::task::spawn_blocking(move || node.give(&peer, clip)).await {
+                Ok(Ok(())) => Json(serde_json::json!({"ok": true})).into_response(),
+                Ok(Err(e)) => (StatusCode::BAD_GATEWAY, e).into_response(),
+                Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
         }
         let copied = node.stamp_now();
         let clip = match (r.text, r.path) {
@@ -1780,6 +1951,7 @@ pub mod server {
             .route("/v1/hello", get(hello))
             .route("/v1/newest", get(newest))
             .route("/v1/clip", post(clip))
+            .route("/v1/give", post(give))
             .route("/v1/blob/{sha}", get(blob))
             .route("/local/send", post(local_send))
             .route("/local/status", get(local_status))
@@ -1925,6 +2097,7 @@ mod tests {
             sha256: String::new(),
             created_at: String::new(),
             items: None,
+            to: None,
         }
     }
 
@@ -2055,6 +2228,63 @@ mod tests {
     }
 
     #[test]
+    fn a_given_clip_stays_here_and_the_group_goes_on() {
+        let (node, _) = alone();
+        let mut events = node.events.subscribe();
+        let ids = |n: &Node| n.recent().iter().map(|c| c.line.clone()).collect::<Vec<_>>();
+        let text = |stamp, s: &str| Clip { id: s.into(), origin: "b".into(), stamp, ..Clip::text(s.into()) };
+        assert!(node.accept(text(10, "for all"), "received"));
+        // From a device whose clock is behind: it was meant for this one, so it counts all the same.
+        node.accept_given(text(5, "for me"));
+        node.accept_given(text(5, "for me"));
+        let given = node.newest().unwrap();
+        assert_eq!((given.id.as_str(), given.stamp, given.to.as_deref()), ("for me", 11, Some(node.me().id.as_str())));
+        assert_eq!(ids(&node), ["for me", "for all"]);
+        // Nobody else hears of it, and it isn't on the disk.
+        assert_eq!(node.hello().newest.unwrap().id, "for all");
+        let disk = fs::read_to_string(node.dir.join("state.json")).unwrap();
+        assert!(disk.contains("for all") && !disk.contains("for me"));
+
+        // One from before it is news to the group, but not for the clipboard.
+        assert!(!node.accept(text(9, "old"), "received"));
+        assert!(node.accept(text(11, "a"), "received"), "newer than the group's, if not than the given one");
+        assert_eq!(node.hello().newest.unwrap().id, "a");
+        // The next one takes over, and a copy of the given one is for everyone.
+        assert!(node.accept(text(12, "next"), "received"));
+        assert_eq!((node.newest().unwrap().id, node.state.lock().unwrap().behind.clone()), ("next".into(), None));
+        let again = node.new_clip_again(given);
+        assert_eq!((again.to.clone(), node.hello().newest), (None, Some(again)));
+        let mut received = vec![];
+        while let Ok(e) = events.try_recv() {
+            if let Event::Received(c) = e {
+                received.push(c.id);
+            }
+        }
+        assert_eq!(received, ["for all", "for me", "next"], "each once, and not the one that came too late");
+    }
+
+    #[test]
+    fn a_copy_that_took_long_goes_to_the_group_unless_the_group_has_a_newer_one() {
+        let (node, _) = alone();
+        let text = |stamp, s: &str| Clip { id: s.into(), origin: "b".into(), stamp, ..Clip::text(s.into()) };
+        node.accept(text(10, "before"), "received");
+        let copied = node.stamp_now();
+        // While it was read, a phone gave this device something. The others don't know of that.
+        node.accept_given(text(1, "given"));
+        let sent = node.new_clip_since(copied, Clip::text("slow".into()), None).expect("news for the others");
+        assert_eq!(node.newest().unwrap().id, "given", "the clipboard keeps what came last");
+        assert_eq!(node.hello().newest, Some(sent));
+
+        // Here the group has gone on too.
+        let copied = node.stamp_now();
+        node.accept(text(copied + 1, "from b"), "received");
+        node.accept_given(text(1, "given too"));
+        assert_eq!(node.new_clip_since(copied, Clip::text("slower".into()), None), None);
+        assert_eq!((node.newest().unwrap().id, node.hello().newest.unwrap().id), ("given too".into(), "from b".into()));
+        assert_eq!(node.recent().iter().map(|c| c.line.as_str()).collect::<Vec<_>>(), ["given too", "slower", "from b", "given", "slow", "before"]);
+    }
+
+    #[test]
     fn a_clip_is_found_by_its_words() {
         let (node, dir) = alone();
         node.new_hashed_file_clip("file", &dir.join("f"), "Übersicht 2026.pdf".into(), String::new(), "ab".repeat(32), 1);
@@ -2131,6 +2361,29 @@ mod tests {
         fs::write(&file, "first").unwrap();
         let clip = node.new_file_clip("file", &file, "notes.txt".into(), "text/plain".into()).unwrap();
         assert_eq!(node.fetch_blob(&clip, &blobs), Some(file.clone()));
+        assert_eq!(node.offered(&clip.sha256), Some(file.clone()));
+        // Whatever the clock of the disk says.
+        let saved = |text: &str, later: u64| {
+            fs::write(&file, text).unwrap();
+            fs::File::options().write(true).open(&file).unwrap().set_modified(std::time::SystemTime::now() + Duration::from_secs(later)).unwrap();
+        };
+        saved("edits", 5);
+        assert_eq!(node.offered(&clip.sha256), None);
+        saved("first", 10);
+        // It has to be read for that, which nobody waits for.
+        let mut there = false;
+        for _ in 0..200 {
+            there = node.offered(&clip.sha256).is_some();
+            if there {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(there, "as it was");
+        node.save();
+        saved("other", 15);
+        let again = Node::open_in(dir.clone(), node.key.clone(), "a".into());
+        assert_eq!(again.offered(&clip.sha256), None, "edited while the app wasn't running");
         fs::write(&file, "other").unwrap();
         assert_eq!(node.fetch_blob(&clip, &blobs), None);
         assert_eq!(node.blob(&clip.sha256), None, "nor offered to others");

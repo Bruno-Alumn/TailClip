@@ -12,6 +12,7 @@ import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.util.concurrent.ConcurrentHashMap
 
 /** A peer's clip as the screens and notifications show it. */
 fun JSONObject.toClip(myId: String) = Clip(
@@ -37,6 +38,7 @@ object P2P {
     /** Outlives the node, which goes when the sync service restarts. */
     private val recent = Recent()
     private var asked = 0L
+    private var targets: ShareTargets? = null
 
     private class Store(private val ctx: Context, private val prefs: Prefs) : PeerStore {
         override val key = prefs.p2pKey!!
@@ -66,11 +68,12 @@ object P2P {
         val ctx = context.applicationContext
         val prefs = Prefs(ctx)
         if (prefs.p2pKey == null) return null
+        val shown = targets ?: ShareTargets(ctx).also { targets = it }
         val n = node ?: try {
             PeerNode(
                 Store(ctx, prefs),
                 onClip = { take(ctx, prefs, it) },
-                onChange = { publish(prefs) },
+                onChange = { publish(prefs); node?.let { n -> shown.show(n.peers.value.values.map { it.info }) } },
                 recent = recent,
             )
         } catch (e: IllegalArgumentException) {
@@ -79,29 +82,46 @@ object P2P {
             return null
         }
         val new = node == null
+        if (new) onItsWay = ConcurrentHashMap.newKeySet()
         node = n
         n.listen()
         if (new) {
             Incoming.tidy(ctx)
             // Cut off when Android ended the app, or the phone was switched off.
-            n.newest?.takeIf { it.optString("id") == prefs.awaited }?.let { take(ctx, prefs, it, again = true) }
+            // 0.21 and earlier noted the clip's ID.
+            n.newest?.takeIf { prefs.awaited.isNotEmpty() && prefs.awaited in listOf(it.optString("sha256"), it.optString("id")) }?.let { take(ctx, prefs, it, again = true) }
         }
         asked = SystemClock.elapsedRealtime()
         n.catchUp("start")
         return n
     }
 
+    /** The images and files that this node is fetching, or waits to fetch, by SHA-256. */
+    @Volatile private var onItsWay = ConcurrentHashMap.newKeySet<String>()
+
     private fun take(ctx: Context, prefs: Prefs, c: JSONObject, again: Boolean = false) {
         val id = c.optString("id")
+        val onItsWay = onItsWay
         kotlin.concurrent.thread(name = "tailclip-incoming") {
             // Of two clips at once, only the newer one belongs on the clipboard.
             if (node?.newest?.optString("id") != id) return@thread
-            if (c.optString("kind") != "text") prefs.awaited = id
-            // The phone may have left the Wi-Fi by the time the file can be had.
-            val from = source(c, RETRIES_MS) { c.optLong("size") <= Incoming.largest(ctx, prefs) }
-            if (Incoming.apply(ctx, prefs, c.toClip(prefs.p2pId), from, again) && prefs.awaited == id) prefs.awaited = ""
+            val sha = c.optString("sha256")
+            if (!again) prefs.latest.comes(sha, given = c.has("to"))
+            if (c.optString("kind") != "text") {
+                prefs.awaited = sha
+                // Sent again while this phone waits for the same file: who waits goes on, once.
+                if (!onItsWay.add(sha)) { prefs.latest.arrivesAgain(sha); return@thread }
+            }
+            try {
+                // The phone may have left the Wi-Fi by the time the file can be had.
+                val from = source(c, RETRIES_MS) { c.optLong("size") <= Incoming.largest(ctx, prefs) }
+                if (Incoming.apply(ctx, prefs, c.toClip(prefs.p2pId), from, again) && prefs.awaited == sha) prefs.awaited = ""
+            } finally {
+                onItsWay.remove(sha)
+            }
         }
     }
+
 
     /**
      * Listens at the phone's current address and asks every device for news. Blocking; call
@@ -135,6 +155,7 @@ object P2P {
         stop()
         prefs.leaveP2P()
         recent.forget()
+        targets?.show(emptyList())
         if (!prefs.hubPaired) SyncState.status.value = SyncStatus()
     }
 

@@ -7,8 +7,11 @@ import Security
 enum Storage {
     static let service = "io.github.brunoalumn.tailclip"
 
+    /// Tests put a folder of their own here.
+    static var support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+
     static var supportDir: URL {
-        let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("TailClip", isDirectory: true)
+        let d = support.appendingPathComponent("TailClip", isDirectory: true)
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         return d
     }
@@ -70,9 +73,19 @@ enum Storage {
         var removed: Set<String>?
     }
 
-    struct Blob: Codable {
+    struct Blob: Codable, Equatable {
         var sha: String
         var path: String
+        /// How the file was when it had these contents. Older versions didn't write it down.
+        var size: UInt64?
+        var date: Double?
+
+        init(sha: String, path: String) {
+            (self.sha, self.path) = (sha, path)
+            let now = try? FileManager.default.attributesOfItem(atPath: path)
+            size = now?[.size] as? UInt64
+            date = (now?[.modificationDate] as? Date)?.timeIntervalSince1970
+        }
     }
 
     static func loadState(from dir: URL) -> Saved? {

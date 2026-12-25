@@ -382,6 +382,18 @@ class Check:
         if html != "<html><body>a <i>red</i> €</body></html>":
             raise Failed(f"its formatting arrived as {html!r}")
 
+    def clip_for_this_computer_only(self):
+        """It goes on the clipboard, and what the app tells the others stays as it was."""
+        before = self.send(text="for all devices")
+        until("the text is on the clipboard", lambda: self.clip.text() == "for all devices")
+        name = next(p["name"] for p in self.status()["peers"] if p["online"])
+        self.call(DAEMON, "/local/send", {"text": "for this one only", "to": name})
+        until("the given text is on the clipboard", lambda: self.clip.text() == "for this one only")
+        time.sleep(1)
+        told = self.call(APP, "/v1/newest")
+        if told["id"] != before["id"] or self.newest()["id"] != before["id"]:
+            raise Failed(f"the app passed it on: {told}")
+
     def picture_arrives(self):
         path = self.path("from daemon.png")
         with open(path, "wb") as f:
@@ -483,12 +495,7 @@ class Check:
 
     def several_files_arrive(self):
         paths, data = self.several("arriving")
-        clip = self.send(paths=paths)
-
-        def there():
-            got = self.clip.files()
-            return len(got) == 3 and got[0] not in paths and got
-        got = until("all of it is on the clipboard", there)
+        clip, got = self.arrives_together(paths)
         # An earlier check left a file of the first one's name, which has to stay.
         with open(got[0], "rb") as f:
             if f.read() != b"arriving" or not re.fullmatch(r"notes für dich \(\d+\)\.txt", os.path.basename(got[0])):
@@ -501,11 +508,16 @@ class Check:
         self.clip.set_files(got[1:2])
         self.copied_here("a folder alone leaves too", kind="file", items=1, name=os.path.basename(got[1]) + ".zip")
 
+    def arrives_together(self, paths):
+        """The clip and where its files are. The check before may have left as many on the clipboard."""
+        before = self.clip.files()
+        clip = self.send(paths=paths)
+        return clip, until("all of it is on the clipboard", lambda: (lambda f: len(f) == len(paths) and f != before and f[0] not in paths and f)(self.clip.files()))
+
     def edited_files_leave(self):
         """Received, changed and copied again: the others want the change."""
         paths, _ = self.several("editing")
-        self.send(paths=paths)
-        got = until("all of it is on the clipboard", lambda: (lambda f: len(f) == 3 and f[0] not in paths and f)(self.clip.files()))
+        _, got = self.arrives_together(paths)
         with open(os.path.join(got[1], "Tag 1", "eins.bin"), "ab") as f:
             f.write(b"one more line")
         self.clip.set_files(got)
@@ -625,7 +637,12 @@ class Check:
         if WINDOWS and not self.taskbar:
             print("::warning::app-check: what covers the screen takes the keys, so they weren't pressed")
             return
-        self.panel_takes("panel opened with keys", "Down", "Return")
+        def one_more():
+            self.send(text="one more clip")
+            until("the clip in between is on the clipboard", lambda: self.clip.text() == "one more clip")
+            time.sleep(1)
+        # The clip that was reached stays chosen, though the rows move down before Enter.
+        self.panel_takes("panel opened with keys", "Down", "Return", meanwhile=one_more)
         until("the older clip is on the clipboard", lambda: self.clip.text() == "an older clip")
         self.copied_here("the daemon has the older clip again", kind="text", text="an older clip", html="<b>an older clip</b>")
         # Found by typing, and without its formatting.
@@ -634,8 +651,8 @@ class Check:
         if "<b>" in self.clip.html() or "html" in self.copied_here("the daemon has it too", kind="text", text="the budget"):
             raise Failed("the formatting is still there")
 
-    def panel_takes(self, name, *keys, before_the_last=None):
-        """Opens the panel without a click and presses keys in it."""
+    def panel_takes(self, name, *keys, before_the_last=None, meanwhile=None):
+        """Opens the panel without a click and presses keys in it. `meanwhile` happens before the last one."""
         if WINDOWS:
             self.clip.press("ctrl+alt+v")
             press = self.clip.press
@@ -645,6 +662,8 @@ class Check:
         time.sleep(2)
         self.screenshot(name)
         press(*keys[:-1])
+        if meanwhile:
+            meanwhile()
         if before_the_last:
             self.screenshot(before_the_last)
         press(keys[-1])
@@ -726,7 +745,7 @@ class Check:
         return self.process("WorkingSet64", linux) / 1e6
 
     def run(self):
-        checks = [self.text_arrives, self.text_leaves, self.copy_right_after_a_clip, self.received_text_is_not_sent_back, self.formatted_text_arrives,
+        checks = [self.text_arrives, self.text_leaves, self.copy_right_after_a_clip, self.received_text_is_not_sent_back, self.formatted_text_arrives, self.clip_for_this_computer_only,
                   self.picture_arrives, self.picture_leaves, self.file_arrives, self.file_leaves, self.several_files_leave,
                   self.several_files_arrive, self.edited_files_leave, self.cut_off_file_arrives_after_a_restart,
                   self.late_file_arrives_with_its_device, self.large_file_waits, self.long_text]

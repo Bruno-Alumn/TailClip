@@ -42,6 +42,9 @@ export global AppState {
     in-out property <int> openings;
     // Goes up when an arrow key asks for the list of recent clips.
     in-out property <int> to-recent;
+    // The row there that has the keyboard, or -1. The app moves it along when a clip arrives above
+    // it, and sets -2 when the row's clip is gone from the list.
+    in-out property <int> at: -1;
     // a notice that needs the user (Tailscale off, update available)
     in-out property <string> notice-title;
     in-out property <string> notice-text;
@@ -119,6 +122,7 @@ component PanelRow inherits Rectangle {
     callback plain();
     plain => { root.clicked(); }
     callback focused();
+    callback left();
     // An arrow key was pressed: one row down (1) or up (-1).
     callback step(int);
     public function take-focus() { keys.focus(); }
@@ -133,7 +137,7 @@ component PanelRow inherits Rectangle {
     accessible-action-default => { root.clicked(); }
     keys := FocusScope {
         focus-on-click: false;
-        changed has-focus => { if (self.has-focus) { root.focused(); } }
+        changed has-focus => { if (self.has-focus) { root.focused(); } else { root.left(); } }
         key-pressed(event) => {
             if (event.text == Key.Return && event.modifiers.shift) { root.plain(); return accept; }
             if (event.text == Key.Return || event.text == " ") { root.clicked(); return accept; }
@@ -172,8 +176,7 @@ component MenuRow inherits PanelRow {
 // so a clip of several MB costs nothing here.
 component RecentClips inherits VerticalLayout {
     in property <int> rows-in-view;
-    // The row the arrow keys went to last.
-    property <int> at: -1;
+    property <int> at <=> AppState.at;
     property <int> openings: AppState.openings;
     changed openings => { root.at = -1; view.content-y = 0; }
     property <int> asked: AppState.to-recent;
@@ -207,10 +210,11 @@ component RecentClips inherits VerticalLayout {
                 changed wanted => { if (self.wanted) { self.take-focus(); } }
                 label: "Copy " + clip.line + ", " + clip.meta;
                 height: root.row-height;
-                next: root.search != "" && root.at == -1 && i == 0;
+                next: root.search != "" && root.at < 0 && i == 0;
                 clicked => { AppState.copy-recent(clip.sha, false); }
                 plain => { AppState.copy-recent(clip.sha, true); }
                 step(by) => { root.at = clamp(i + by, 0, AppState.recent.length - 1); }
+                left => { if (root.at == i) { root.at = -1; } }
                 focused => {
                     root.at = i;
                     if (i * root.row-height < -view.content-y) { view.content-y = -i * root.row-height; }
@@ -263,6 +267,9 @@ export component Flyout inherits Window {
             changed notice => { if (!self.notice) { self.focus(); } }
             property <bool> recent: AppState.recent.length > 0 || AppState.search != "";
             changed recent => { if (!self.recent) { self.focus(); } }
+            // The chosen clip is gone from the list.
+            property <int> at: AppState.at;
+            changed at => { if (self.at == -2) { self.focus(); } }
             key-pressed(event) => {
                 if (event.text == Key.Escape && AppState.search == "") { AppState.close-panel(); return accept; }
                 // From the keyboard alone: the latest clip, or the ones before it.

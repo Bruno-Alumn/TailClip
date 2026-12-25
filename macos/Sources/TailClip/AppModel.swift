@@ -103,14 +103,15 @@ final class AppModel {
     /// When an update last couldn't be downloaded.
     private var updateOffline: Date?
     /// SHA-256 of the last clip put on (or taken from) this Mac's clipboard, so nothing echoes.
-    private var lastSha = ""
+    private var lastSha = "" { didSet { lastChanges = watcher.changes } }
+    /// How the clipboard was then. If something that stays on this Mac was copied since, the same
+    /// clip sent again is wanted.
+    @ObservationIgnored private var lastChanges = 0
     /// Where the files are that were copied here together, by the SHA-256 of their bundle.
     @ObservationIgnored private var bundled: [String: [URL]] = [:]
     /// SHA-256 of `newestFiles`, to tell whose files they are.
     private var newestFileSha = ""
-    /// The copy being shared. The next one waits for it, so they go out in order.
-    private var sharing: Task<Void, Never>?
-    private var copiesUnderWay = 0
+    private(set) var copiesUnderWay = 0
     /// Clips on their way here or to the hub. An update that starts by itself waits for them.
     @ObservationIgnored private var underWay = 0
     /// Files that were left out of a clip made here because they can't be read.
@@ -380,10 +381,10 @@ final class AppModel {
     private func copiedHere(_ c: PasteboardWatcher.Copied) {
         access = watcher.access
         guard let node, !paused else { return }
-        let before = sharing, copied = node.stampNow()
+        // A text copied while a large file is still read doesn't wait for it: the stamps say what came last.
+        let copied = node.stampNow()
         copiesUnderWay += 1
-        sharing = Task {
-            await before?.value
+        Task {
             await share(c, copied)
             copiesUnderWay -= 1
         }
@@ -487,17 +488,18 @@ final class AppModel {
 
     private func apply(_ c: Clip) {
         // Not if it was overtaken by something copied here since.
-        guard let node, c.origin != node.me.id, c.sha256 != lastSha, !paused, node.newest?.id == c.id else { return }
-        // Pass it on to hub-only devices too (the hub drops it if it already has it).
+        guard let node, c.origin != node.me.id, c.sha256 != lastSha || watcher.changes != lastChanges, !paused, node.newest?.id == c.id else { return }
+        // Pass it on to hub-only devices too (the hub drops it if it already has it), unless it
+        // was given to this Mac alone.
         if c.isText, let t = c.text {
             write(text: t, html: c.html, sha: c.sha256)
-            if let hub { work { await hub.sendText(t) } }
+            if let hub, c.to == nil { work { await hub.sendText(t) } }
             return
         }
         let mine = expect(c.sha256)
         // Nothing to say if images and files are turned off: that isn't a file too large.
         guard syncFiles else { return giveUp(mine) }
-        if c.isLarge, newestFile == nil {
+        if c.isLarge, newestFile == nil || newestFileSha != c.sha256 {
             giveUp(mine)
             return notify("\(c.title ?? "A file") from \(c.originName), \(fileSize(c.size))", "Open TailClip to download it.")
         }
@@ -519,8 +521,7 @@ final class AppModel {
     /// clipboard, unless something else is copied before it is here.
     func download() {
         guard let node, let c = newest, canDownload else { return }
-        let free = try? Storage.blobDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
-        askedFor = AskedFor(sha: c.sha256, noRoom: free.map { $0 < Int64(c.size) + 200_000_000 } ?? false)
+        askedFor = AskedFor(sha: c.sha256, noRoom: hasNoRoom(for: c))
         guard askedFor?.noRoom == false else { return }
         let mine = expect(c.sha256)
         Task { [self] in
@@ -531,6 +532,11 @@ final class AppModel {
                 done()
             }
         }
+    }
+
+    private func hasNoRoom(for c: Clip) -> Bool {
+        let free = try? Storage.blobDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
+        return free.map { $0 < Int64(c.size) + 200_000_000 } ?? false
     }
 
     private func receive(_ blob: URL, as c: Clip, _ mine: Awaited, askedFor: Bool = false) async {
@@ -546,7 +552,7 @@ final class AppModel {
             notify("\(files[0].lastPathComponent) from \(c.originName)", "Saved to Downloads/TailClip.", files: files)
         }
         // Last: a hub that is slow or off mustn't hold up the paste.
-        if outcome != .overtaken, !c.isLarge, let hub {
+        if outcome != .overtaken, !c.isLarge, c.to == nil, let hub {
             let (file, name) = c.items == nil ? (files[0], files[0].lastPathComponent) : (blob, c.name ?? "Files.zip")
             await hub.sendFile(file, name: name, mime: c.mime ?? "application/octet-stream", kind: c.kind)
         }
@@ -574,6 +580,7 @@ final class AppModel {
     private func write(text: String, html: String? = nil, sha: String) {
         (lastSha, awaited) = (sha, nil)
         watcher.write(text: text, html: html)
+        lastChanges = watcher.changes
     }
 
     /// An image or file is on its way to the clipboard. Until it is there, a copy of anything
@@ -608,6 +615,7 @@ final class AppModel {
         guard watcher.isUnchanged(since: mine.changes) else { return .clipboardInUse }
         lastSha = mine.sha
         if let png { watcher.write(png: png) } else { watcher.write(files: files) }
+        lastChanges = watcher.changes
         return .done
     }
 
@@ -678,6 +686,10 @@ final class AppModel {
         fetching = id
         Task {
             defer { if fetching == id { fetching = nil } }
+            if c.isLarge, hasNoRoom(for: c), await aside({ node.heldFile(c.sha256) }) == nil {
+                if awaited == mine { awaited = nil; recentNote = "There isn’t enough free space on this Mac for “\(c.line)”." }
+                return
+            }
             guard let held = await node.fetchBlob(c) else {
                 if awaited == mine { awaited = nil; recentNote = "Couldn’t get “\(c.line)”. None of your devices that are on has it any more." }
                 return

@@ -76,6 +76,18 @@ class PeerCheckTest {
             val there = File(System.getenv("TAILCLIP_P2P_DIR"), "files")
             until("the daemon has both files") { listOf("eins.bin", "zwei.bin").all { n -> File(there, n).let { it.isFile && it.readBytes().contentEquals(n.toByteArray() + data) } } }
 
+            // For one device alone, both ways. The group goes on with the clip both have.
+            val everyones = JSONObject(String(ask("/v1/newest")!!)).getString("id")
+            val rust = phone.node.peers.value.values.single().info
+            assertTrue(phone.node.sendText("only for Rust", to = rust))
+            assertEquals("only for Rust", JSONObject(String(ask("/local/status")!!)).getJSONObject("newest").getString("text"))
+            ask("/local/send", JSONObject().put("text", "only for the phone").put("to", "Kotlin"))
+            assertEquals("only for the phone", phone.text)
+            assertEquals(everyones, JSONObject(String(ask("/v1/newest")!!)).getString("id"))
+            val video = data.copyOf(500_000)
+            assertTrue(phone.node.sendFile(video.inputStream(), "video.mp4", "video/mp4", rust).second)
+            until("the daemon has the file it was given") { ask("/v1/blob/" + PeerNode.sha256Hex(video))?.contentEquals(video) == true }
+
             // What the phone missed while asleep comes to it, without the phone asking.
             phone.sleep()
             ask("/local/send", JSONObject().put("text", "while the phone slept"))

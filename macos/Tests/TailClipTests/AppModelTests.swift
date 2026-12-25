@@ -13,13 +13,14 @@ final class AppModelTests: XCTestCase {
     private var mac: Node!
     private var phone: Node!
     private var dir: URL!
-    private var downloads: URL!
+    private var folders: (downloads: URL, support: URL)!
     private var hub: HTTPServer?
 
     override func setUp() async throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("tailclip-test-\(UUID().uuidString)")
-        downloads = Storage.downloads
+        folders = (Storage.downloads, Storage.support)
         Storage.downloads = dir.appendingPathComponent("downloads")
+        Storage.support = dir.appendingPathComponent("support")
         let key = GroupKey.generate()
         mac = Node(key: key, name: "Mac", dir: dir.appendingPathComponent("mac"))
         phone = Node(key: key, name: "Phone", dir: dir.appendingPathComponent("phone"))
@@ -41,7 +42,7 @@ final class AppModelTests: XCTestCase {
     override func tearDown() async throws {
         app.hub?.stop()  // not unpaired: that would ask the Keychain
         hub?.stop()
-        Storage.downloads = downloads
+        (Storage.downloads, Storage.support) = folders
         watcher.stop()
         mac.stop()
         phone.stop()
@@ -419,5 +420,109 @@ final class AppModelTests: XCTestCase {
         copy("start")
         await until { self.phone.newest?.text == "start" }
         XCTAssertEqual(phone.newest?.text, "start", "a real copy of it is sent once syncing is on")
+    }
+
+    private func sparse(_ name: String, _ size: UInt64) throws -> URL {
+        let file = dir.appendingPathComponent(name)
+        try Data(name.utf8).write(to: file)
+        let h = try FileHandle(forWritingTo: file)
+        try h.truncate(atOffset: size)
+        try h.close()
+        return file
+    }
+
+    private func give(_ id: String, _ text: String) {
+        mac.acceptGiven(Clip(id: id, origin: phone.me.id, originName: "Phone", stamp: 1, kind: "text", text: text, size: UInt64(text.utf8.count), sha256: Data(text.utf8).sha256Hex, createdAt: ISO8601DateFormatter.now()))
+    }
+
+    func testALargeFileAfterAPictureWaitsToBeAskedFor() async throws {
+        let picture = dir.appendingPathComponent("photo.png")
+        try Self.picture.write(to: picture)
+        phone.share(kind: "image", file: picture, name: "photo.png", mime: "image/png")
+        await until { self.pb.data(forType: .png) != nil }
+        phone.share(kind: "file", file: try sparse("film.mov", maxUnasked + 5), name: "film.mov", mime: "video/quicktime")
+        await until(20) { self.app.newest?.name == "film.mov" }
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertTrue(app.canDownload)
+        XCTAssertNil(mac.heldFile(mac.newest!.sha256))
+        XCTAssertNotNil(pb.data(forType: .png), "the picture is still on the clipboard")
+    }
+
+    func testATextDoesNotWaitForAFileThatIsStillReadAndAGivenOneDoesNotKeepItFromTheOthers() async throws {
+        pb.clearContents()
+        pb.writeObjects([try sparse("film.mov", 1_900_000_000) as NSURL])
+        await until { self.app.copiesUnderWay > 0 }
+        copy("quick")
+        await until(1) { self.phone.newest?.text == "quick" }
+        XCTAssertEqual(phone.newest?.text, "quick")
+        XCTAssertGreaterThan(app.copiesUnderWay, 0, "or this shows nothing")
+        await until(60) { self.app.copiesUnderWay == 0 }
+        XCTAssertEqual(phone.newest?.text, "quick", "the file was copied before it")
+
+        pb.clearContents()
+        pb.writeObjects([try sparse("slow.mov", 1_000_000_000) as NSURL])
+        await until { self.app.copiesUnderWay > 0 }
+        give("g", "for the Mac")
+        await until(60) { self.phone.newest?.name == "slow.mov" }
+        XCTAssertEqual(phone.newest?.name, "slow.mov")
+        XCTAssertEqual(mac.newest?.text, "for the Mac")
+    }
+
+    func testTheSameClipSentAgainReplacesAPasswordCopiedInBetween() async throws {
+        give("g1", "code 1234")
+        await until { self.onClipboard == "code 1234" }
+        pb.clearContents()
+        pb.setString("secret", forType: .string)
+        pb.setString("", forType: .init("org.nspasteboard.ConcealedType"))
+        try await Task.sleep(for: .milliseconds(300))
+        give("g2", "code 1234")
+        await until { self.onClipboard == "code 1234" }
+        XCTAssertEqual(onClipboard, "code 1234")
+    }
+
+    func testTheChosenRowMovesWithItsClip() async throws {
+        for t in ["one", "two"] {
+            copy(t)
+            await until { self.app.newest?.text == t }
+        }
+        let list = QuickList(app)
+        _ = list.press(kVK_DownArrow)
+        XCTAssertEqual(list.clips[list.selected].line, "one")
+        phone.share(kind: "text", text: "incoming")
+        await until { self.app.newest?.text == "incoming" }
+        XCTAssertEqual(list.selected, 2)
+        _ = list.press(kVK_Return)
+        XCTAssertEqual(onClipboard, "one")
+    }
+
+    func testAFileThatWasEditedIsNotOffered() async throws {
+        let file = try sparse("notes.bin", 5_000)
+        app.syncFiles = false
+        let clip = phone.share(kind: "file", file: file, name: "notes.bin", mime: "application/octet-stream")!
+        await until { self.mac.newest?.id == clip.id }
+        var fetched = 0
+        let serve = phone.server.handler
+        phone.server.handler = { r in
+            let answer = serve(r)
+            if r.path.contains("/v1/blob/"), answer.status == 200 { fetched += 1 }
+            return answer
+        }
+        // Saved again as it was: still the one.
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: 5)], ofItemAtPath: file.path)
+        let h = try FileHandle(forWritingTo: file)
+        try h.write(contentsOf: Data("EDIT".utf8))
+        let before = await mac.fetchBlob(clip)
+        XCTAssertNil(before)
+        XCTAssertEqual(fetched, 0)
+        try h.seek(toOffset: 0)
+        try h.write(contentsOf: Data("note".utf8))
+        try h.close()
+        // It is read again first, which nobody waits for.
+        var after: URL?
+        for _ in 0..<50 where after == nil {
+            after = await mac.fetchBlob(clip)
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNotNil(after)
     }
 }

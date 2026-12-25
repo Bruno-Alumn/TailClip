@@ -161,13 +161,18 @@ class Settler(
 
     /**
      * Tailscale has been off for a while, and TailClip still runs: a person switched it off.
-     * Phones that save battery close both within a moment, in either order, and then nobody did.
+     * Phones that save battery close both within a moment, in either order, and then nobody did:
+     * the answer is Closed, as from [networkChanged].
      */
     @Synchronized
-    fun stillOff() {
-        if (tailscaleUp()) { sawTailscale(); return }
-        if (lost > 0 && !closedSince(lost)) switchedOff(true)
+    fun stillOff(): Loss {
+        if (tailscaleUp()) { sawTailscale(); return Loss.None }
+        val since = lost
         lost = 0
+        if (since == 0L) return Loss.None
+        if (closedSince(since)) return Loss.Closed
+        switchedOff(true)
+        return Loss.MaybeSwitchedOff
     }
 
     private fun sawTailscale() {

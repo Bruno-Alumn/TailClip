@@ -70,12 +70,15 @@ enum QuickPanel {
 @MainActor @Observable
 final class QuickList {
     private let model: AppModel
-    private(set) var selected = 0
+    /// By its ID, so that it stays chosen when another one arrives above it. Nil is the first, whichever that is.
+    private var chosen: AppModel.Recent.ID?
+    /// Its row, or -1 if it is no longer in the list.
+    var selected: Int { chosen.map { id in clips.firstIndex { $0.id == id } ?? -1 } ?? 0 }
     /// What was typed to find a clip.
     var search = "" {
         didSet {
             guard search != oldValue else { return }
-            selected = 0
+            chosen = nil
             keysTookOver()
         }
     }
@@ -98,7 +101,10 @@ final class QuickList {
         return search.allSatisfy(\.isWhitespace) ? all : model.find(search)
     }
 
-    func select(_ i: Int) { selected = min(max(i, 0), max(clips.count - 1, 0)) }
+    func select(_ i: Int) {
+        let clips = clips
+        chosen = clips.isEmpty ? nil : clips[min(max(i, 0), clips.count - 1)].id
+    }
 
     /// The mouse is over this one now.
     func point(at i: Int) { if NSEvent.mouseLocation != mouse { select(i) } }
@@ -148,7 +154,7 @@ struct QuickView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            let clips = list.clips
+            let clips = list.clips, selected = list.selected
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 16)
                 TextField("Type to find a clip", text: $list.search).textFieldStyle(.plain).font(.system(size: 13)).focused($searching)
@@ -162,7 +168,7 @@ struct QuickView: View {
                     }
                     VStack(spacing: 0) {
                         ForEach(Array(clips.enumerated()), id: \.element.id) { i, clip in
-                            RecentRow(clip: clip, fetching: model.fetching == clip.id, arriving: clip.id == model.newest?.id ? model.arriving : model.arrivingOlder[clip.id], selected: list.selected == i) { list.choose(i) }
+                            RecentRow(clip: clip, fetching: model.fetching == clip.id, arriving: clip.id == model.newest?.id ? model.arriving : model.arrivingOlder[clip.id], selected: selected == i) { list.choose(i) }
                                 .onHover { if $0 { list.point(at: i) } }
                                 .help(i < 9 ? "Copy (⌘\(i + 1))" : "Copy")
                         }
@@ -170,7 +176,7 @@ struct QuickView: View {
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 .frame(height: RecentRow.height * min(CGFloat(list.atFirst), Self.most))
-                .onChange(of: list.selected) { _, i in if clips.indices.contains(i) { view.scrollTo(clips[i].id) } }
+                .onChange(of: selected) { _, i in if clips.indices.contains(i) { view.scrollTo(clips[i].id) } }
             }
             if let note = model.recentNote {
                 Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 8)

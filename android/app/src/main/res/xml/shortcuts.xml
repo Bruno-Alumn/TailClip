@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- What the launcher offers when the app's icon is held. -->
+<!-- What the launcher offers when the app's icon is held, and the devices in the share sheet (see ShareTargets). -->
 <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
     <shortcut
         android:shortcutId="send"
@@ -11,4 +11,8 @@
             android:targetPackage="io.github.brunoalumn.tailclip"
             android:targetClass="io.github.brunoalumn.tailclip.SendClipboardActivity" />
     </shortcut>
+    <share-target android:targetClass="io.github.brunoalumn.tailclip.ShareActivity">
+        <data android:mimeType="*/*" />
+        <category android:name="io.github.brunoalumn.tailclip.DEVICE" />
+    </share-target>
 </shortcuts>

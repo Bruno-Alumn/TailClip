@@ -121,7 +121,7 @@ object Notifications {
  * It keeps a clip that two sources bring from being applied twice, tells the Clipboard button
  * what the other devices already have, and stops a slow image from replacing something newer.
  */
-class Latest(private val saved: KMutableProperty0<String>, private val now: () -> Long = { System.nanoTime() / 1_000_000 }) {
+class Latest(private val saved: KMutableProperty0<String>, private val given: KMutableProperty0<String>, private val now: () -> Long = { System.nanoTime() / 1_000_000 }) {
     /**
      * Whether to apply a clip that arrived. Peers bring each clip once, so from them the same
      * content again means someone copied it again. A hub brings its own copy of the same clip,
@@ -136,8 +136,17 @@ class Latest(private val saved: KMutableProperty0<String>, private val now: () -
         true
     }
 
+    /** To call before [take]: whether this one was given to this phone alone. */
+    fun comes(sha: String, given: Boolean) = synchronized(LOCK) { this.given.set(if (given) sha else "") }
+
+    /** The file that is on its way is the latest again. */
+    fun arrivesAgain(sha: String) = synchronized(LOCK) { saved.set(sha) }
+
+    /** Whether the others don't have the latest: this phone was given it. */
+    val onlyHere: Boolean get() = synchronized(LOCK) { given.get().isNotEmpty() && given.get() == saved.get() }
+
     /** To call before sending: from here on, what came before is no longer the latest. */
-    fun sending(sha: String) = synchronized(LOCK) { saved.set(sha) }
+    fun sending(sha: String) = synchronized(LOCK) { saved.set(sha); given.set("") }
 
     /** Nobody took it: sending it again must work. Something newer that arrived meanwhile stays. */
     fun notSent(sha: String) = synchronized(LOCK) { if (saved.get() == sha) saved.set("") }
@@ -402,13 +411,18 @@ class SyncService : Service() {
         switchedOff = { prefs.tailscaleSwitchedOff = it },
         nobodyThere = {
             val now = SystemClock.elapsedRealtime()
-            val dark = darkSince?.let { now - it >= Settler.DARK_MS } == true
-            (dark && revivedAt?.let { now - it < Settler.AGAIN_MS } != true).also { if (it) revivedAt = now }
+            ((lostInTheDark || isDark(now)) && revivedAt?.let { now - it < Settler.AGAIN_MS } != true).also { if (it) revivedAt = now }
         },
     )
 
     /** When the screen went off, or null while it's on. */
     @Volatile private var darkSince: Long? = null
+    /**
+     * Whether the screen had been off for a while when a network came or went. A phone that sleeps
+     * only looks into it later, and that may be when someone turns the screen on.
+     */
+    @Volatile private var lostInTheDark = false
+    private fun isDark(now: Long) = darkSince?.let { now - it >= Settler.DARK_MS } == true
     /** When Tailscale was last turned on again because it went off with nobody there. */
     @Volatile private var revivedAt: Long? = null
 
@@ -466,6 +480,7 @@ class SyncService : Service() {
 
             /** Networks come and go in quick succession. Once, when that has settled. */
             private fun look() {
+                if (isDark(SystemClock.elapsedRealtime())) lostInTheDark = true
                 main.removeCallbacks(networkChanged)
                 main.postDelayed(networkChanged, 1_500)
             }
@@ -476,11 +491,10 @@ class SyncService : Service() {
 
     private val networkChanged = Runnable {
         thread {
-            when (settler?.networkChanged()) {
-                Settler.Loss.Closed -> {
-                    Log.i(TAG, "Tailscale was closed")
-                    main.post { if (running) settle(Prefs(this)) }
-                }
+            val loss = settler?.networkChanged()
+            lostInTheDark = false
+            when (loss) {
+                Settler.Loss.Closed -> startOver()
                 Settler.Loss.MaybeSwitchedOff -> main.post {
                     main.removeCallbacks(stillOff)
                     if (running) main.postDelayed(stillOff, Settler.SURE_MS)
@@ -492,7 +506,12 @@ class SyncService : Service() {
         }
     }
 
-    private val stillOff = Runnable { thread { settler?.stillOff() } }
+    private val stillOff = Runnable { thread { if (settler?.stillOff() == Settler.Loss.Closed) startOver() } }
+
+    private fun startOver() {
+        Log.i(TAG, "Tailscale was closed")
+        main.post { if (running) settle(Prefs(this)) }
+    }
 
     private fun loop() {
         var backoff = 1_000L

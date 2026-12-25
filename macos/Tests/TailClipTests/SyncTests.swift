@@ -442,6 +442,52 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(b.recent.compactMap(\.text), ["sent first"])
     }
 
+    /// What a phone gives to this Mac alone goes on its clipboard, and nowhere else.
+    func testAGivenClipStaysHereAndTheGroupGoesOn() async throws {
+        let dir = tempDir(), key = GroupKey.generate()
+        let node = Node(key: key, name: "a", dir: dir)
+        var received: [String] = []
+        node.onReceived = { received.append($0.id) }
+        func text(_ stamp: UInt64, _ s: String) -> Clip {
+            Clip(id: s, origin: "b", originName: "b", stamp: stamp, kind: "text", text: s, size: 1, sha256: Data(s.utf8).sha256Hex, createdAt: "")
+        }
+        await node.startLocal()
+        let port = try XCTUnwrap(node.server.port)
+        func post(_ path: String, _ c: Clip) async throws -> PushReply {
+            var r = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
+            r.httpMethod = "POST"
+            r.setValue(key.requestToken, forHTTPHeaderField: "X-TailClip-Key")
+            r.httpBody = try JSONEncoder().encode(c)
+            return try await JSONDecoder().decode(PushReply.self, from: URLSession.shared.data(for: r).0)
+        }
+        _ = try await post("/v1/clip", text(10, "for all"))
+        // From a device whose clock is behind, and sent twice because the answer got lost.
+        for _ in 0..<2 {
+            let reply = try await post("/v1/give", text(5, "for me"))
+            XCTAssertTrue(reply.accepted && reply.newest == nil)
+        }
+        XCTAssertEqual(node.newest.map { [$0.id, $0.to, "\($0.stamp)"] }, ["for me", node.me.id, "11"])
+        XCTAssertEqual(node.recent.map(\.id), ["for me", "for all"])
+
+        // Older than the group's: turned down, with that one. Older than the given one: only listed.
+        let old = try await post("/v1/clip", text(9, "old"))
+        XCTAssertEqual(old.newest?.id, "for all", "the given one is nobody else's business")
+        let between = try await post("/v1/clip", text(11, "between"))
+        XCTAssertTrue(between.accepted)
+        XCTAssertEqual(node.newest?.id, "for me")
+        XCTAssertEqual(node.recent.map(\.id), ["for me", "between", "for all"])
+        let twice = try await post("/v1/clip", text(9, "old"))
+        XCTAssertEqual(twice.newest?.id, "between")
+        await until { Storage.loadState(from: dir)?.newest?.id == "between" }
+        XCTAssertEqual(Storage.loadState(from: dir)?.newest?.id, "between")
+
+        _ = try await post("/v1/clip", text(12, "next"))
+        XCTAssertEqual(node.newest?.id, "next")
+        await until { received.count == 3 }
+        XCTAssertEqual(received, ["for all", "for me", "next"])
+        node.server.stop()
+    }
+
     func testAnAnswerThatComesAfterLeavingBringsNothingBack() async {
         let key = GroupKey.generate(), dir = tempDir()
         let a = Node(key: key, name: "A", dir: dir), b = await device(key, "B")

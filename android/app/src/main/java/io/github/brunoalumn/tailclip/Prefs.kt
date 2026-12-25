@@ -82,9 +82,12 @@ class Prefs(context: Context) {
     var lastSha: String
         get() = sp.getString("last_sha", "") ?: ""
         set(v) = sp.edit().putString("last_sha", v).apply()
-    val latest = Latest(this::lastSha)
+    private var givenSha: String
+        get() = sp.getString("given_sha", "") ?: ""
+        set(v) = sp.edit().putString("given_sha", v).apply()
+    val latest = Latest(this::lastSha, this::givenSha)
 
-    /** The ID of the group's image or file that is on its way here, so that a restart doesn't lose it. */
+    /** The SHA-256 of the group's image or file that is on its way here, so that a restart doesn't lose it. */
     var awaited: String
         get() = sp.getString("awaited", "") ?: ""
         set(v) = sp.edit().putString("awaited", v).apply()
