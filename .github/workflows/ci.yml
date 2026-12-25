@@ -125,13 +125,32 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: Build and test
+      - name: Build
         working-directory: macos
-        run: |
-          swift build -c release
-          swift test
+        run: swift build -c release
       - name: Moves from its disk image to Applications
         run: scripts/mac-move-check.sh "$(cd macos && swift build -c release --show-bin-path)/TailClip"
+
+  # Beside the app's own job, which would take twice as long: the tests are another build.
+  macos-tests:
+    name: Mac app (tests)
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: System and Rust version, for the cache
+        id: rust
+        run: echo "version=$ImageOS-$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            core/target
+          key: cargo-macos-${{ steps.rust.outputs.version }}-${{ hashFiles('core/Cargo.*') }}
+      - name: Test
+        working-directory: macos
+        run: swift test
       # The Android job checks the Kotlin engine.
       - name: Syncs with the Rust engine
         env:
