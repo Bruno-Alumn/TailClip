@@ -118,6 +118,38 @@ final class SyncTests: XCTestCase {
         await a.startLocal(port: port)
         let got = await fetched
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(got)), Data("hello".utf8))
+
+        // Without waiting for the next try, if the device says that it is back.
+        try Data("late".utf8).write(to: file)
+        let late = try XCTUnwrap(a.share(kind: "file", file: file, name: "late.pdf", mime: "application/pdf"))
+        await until { b.newest == late }
+        let again = await sleep(a)
+        async let soon = b.fetchBlob(late, retryingAfter: [60])
+        await until { !sees(b, a) }
+        XCTAssertFalse(sees(b, a))
+        await until { !b.isFetching }
+        await a.startLocal(port: again)
+        let started = Date()
+        await a.greet(b.me.addr)
+        let arrived = await soon
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(arrived)), Data("late".utf8))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 20)
+
+        // A newer clip ends the wait for an older file, and so does leaving the group.
+        for ending in [{ _ = b.share(kind: "text", text: "newer") }, { b.forgetAll() }] {
+            try Data(UUID().uuidString.utf8).write(to: file)
+            let old = try XCTUnwrap(a.share(kind: "file", file: file, name: "old.pdf", mime: "application/pdf"))
+            await until { b.newest == old }
+            let port = await sleep(a)
+            async let never = b.fetchBlobPatiently(old)
+            await until { !sees(b, a) && !b.isFetching }
+            let started = Date()
+            ending()
+            let nothing = await never
+            XCTAssertNil(nothing)
+            XCTAssertLessThan(Date().timeIntervalSince(started), 4)
+            await a.startLocal(port: port)
+        }
     }
 
     func testAnAddressThatIsntOneIsHarmless() async {

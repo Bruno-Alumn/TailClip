@@ -17,6 +17,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Environment
 import android.os.Handler
@@ -178,9 +179,7 @@ object Incoming {
      * False if the clip's file couldn't be fetched. `again` is for one that was cut off the last
      * time: it counts as taken already.
      */
-    fun apply(ctx: Context, prefs: Prefs, clip: Clip, source: ClipSource, again: Boolean = false): Boolean = Busy.during { take(ctx, prefs, clip, source, again) }
-
-    private fun take(ctx: Context, prefs: Prefs, clip: Clip, source: ClipSource, again: Boolean): Boolean {
+    fun apply(ctx: Context, prefs: Prefs, clip: Clip, source: ClipSource, again: Boolean = false): Boolean {
         if (isMine(prefs, clip) || clip.sha256.isEmpty()) return true
         if (!(again && clip.sha256 == prefs.lastSha) && !prefs.latest.take(clip.sha256, prefs.hubPaired)) return true
         if (clip.isText) {
@@ -188,10 +187,8 @@ object Incoming {
             if (prefs.autoCopy) main.post { setClipboard(ctx, ClipData.newPlainText("TailClip", text)) }
             return true
         }
-        val unmetered = !ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
-        val cap = if (unmetered || prefs.downloadOnMobile) AUTO_DOWNLOAD_MAX else AUTO_DOWNLOAD_MOBILE
         val name = clip.title
-        if (clip.size > cap) {
+        if (clip.size > largest(ctx, prefs)) {
             Notifications.received(
                 ctx, clip.id.hashCode(), ctx.getString(R.string.notif_file_waiting, name, clip.device),
                 ctx.getString(R.string.notif_file_waiting_text), Notifications.openApp(ctx),
@@ -220,6 +217,12 @@ object Incoming {
         return true
     }
 
+    /** The size of the largest file to fetch without asking, on the network the phone is on. */
+    fun largest(ctx: Context, prefs: Prefs): Long {
+        val metered = ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
+        return if (metered && !prefs.downloadOnMobile) AUTO_DOWNLOAD_MOBILE else AUTO_DOWNLOAD_MAX
+    }
+
     /** Android refuses clipboard text of about half a million characters and up, by throwing. */
     fun setClipboard(ctx: Context, data: ClipData): Boolean = try {
         ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(data)
@@ -236,16 +239,18 @@ object Incoming {
     fun saveToDownloads(ctx: Context, clip: Clip, source: ClipSource): List<Uri> {
         saved(ctx, clip)?.let { return it }
         fun whole(from: InputStream) = listOf(from.use { save(ctx, clip.filename ?: "clip-${clip.id}", clip.mime ?: "application/octet-stream", "", it) })
-        val uris = if (clip.items == 0 && clip.mime != "application/zip") whole(source.read(clip)) else {
+        // Waiting for the file can take a day. An update may start by itself then, but not later.
+        val from = source.read(clip)
+        val uris = Busy.during { if (clip.items == 0 && clip.mime != "application/zip") whole(from) else {
             val zip = File.createTempFile(TEMPORARY, ".zip", ctx.cacheDir)
             try {
-                source.read(clip).use { from -> zip.outputStream().use { from.copyTo(it) } }
+                from.use { zip.outputStream().use(from::copyTo) }
                 // A hub doesn't say so when a file is several, packed by another of the apps.
                 (if (clip.items > 0 || FileBundle.isOurs(zip)) unpack(ctx, zip) else null) ?: whole(zip.inputStream())
             } finally {
                 zip.delete()
             }
-        }
+        } }
         saved[savedAs(clip)] = uris
         return uris
     }
@@ -412,6 +417,14 @@ class SyncService : Service() {
         val known = cm.activeNetwork
         val cb = object : ConnectivityManager.NetworkCallback() {
             private var first = true
+            private var free: Boolean? = null
+
+            // Under Tailscale, going from mobile data to Wi-Fi is no new network, only this.
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val now = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                if (now && free == false) thread { P2P.unmetered() }
+                free = now
+            }
 
             override fun onAvailable(network: Network) {
                 val news = !first || network != known

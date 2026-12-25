@@ -263,6 +263,16 @@ async fn a_file_fetched_twice_at_once_arrives_whole_both_times() {
     assert_eq!(left, [clip.sha256.as_str()]);
 }
 
+/// Waits until a try to get a file from a device that is away has failed. On Windows, a closed
+/// port takes two seconds to say so.
+async fn given_up_for_now(who: &Device, from: &Device) {
+    let end = std::time::Instant::now() + Duration::from_secs(15);
+    while who.sees_online(from) || who.node.is_fetching() {
+        assert!(std::time::Instant::now() < end, "still trying");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_is_fetched_once_its_device_is_back() {
     let key = GroupKey::generate();
@@ -278,14 +288,30 @@ async fn a_file_is_fetched_once_its_device_is_back() {
     let got = fetch.await.unwrap().expect("fetched on a later try");
     assert_eq!(std::fs::read(got).unwrap(), b"hello");
 
+    // Without waiting for the next try, if the device says that it is back.
+    let clip = a.file("late.pdf", b"late");
+    a.push(clip.clone()).await;
+    a.sleep().await;
+    let (node, dir, wanted) = (Arc::clone(&b.node), b.dir.join("blobs"), clip.clone());
+    let fetch = tokio::spawn(async move { node.fetch_blob_retrying(&wanted, &dir, &[Duration::from_secs(60)]).await });
+    given_up_for_now(&b, &a).await;
+    assert!(!fetch.is_finished());
+    a.wake().await;
+    a.greet(&b).await;
+    let got = tokio::time::timeout(Duration::from_secs(20), fetch).await.expect("fetched right away").unwrap();
+    assert_eq!(std::fs::read(got.unwrap()).unwrap(), b"late");
+
     // A newer clip ends the wait for an older file.
     let old = a.file("old.pdf", b"old");
     a.push(old.clone()).await;
     a.sleep().await;
+    let (node, dir) = (Arc::clone(&b.node), b.dir.join("blobs"));
+    let fetch = tokio::spawn(async move { node.fetch_blob_patiently(&old, &dir).await });
+    given_up_for_now(&b, &a).await;
     let started = std::time::Instant::now();
     b.node.new_text_clip("newer".into());
-    assert_eq!(b.node.fetch_blob_retrying(&old, &b.dir.join("blobs"), &[Duration::from_millis(10), Duration::from_secs(60)]).await, None);
-    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(fetch.await.unwrap(), None);
+    assert!(started.elapsed() < Duration::from_secs(4), "before the next try");
 }
 
 #[tokio::test(flavor = "multi_thread")]

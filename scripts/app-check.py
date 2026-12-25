@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import os
+import platform
 import re
 import shutil
 import struct
@@ -183,10 +184,8 @@ class Check:
     def start(self):
         cmd, env = self.daemon("init")
         invite = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True).stdout.strip()
-        cmd, env = self.daemon("run")
         self.daemon_log = open(self.path("daemon.log"), "w+")
-        self.running.append(subprocess.Popen(cmd, env=env, stderr=self.daemon_log, stdout=self.daemon_log))
-        until("the daemon answers", lambda: self.call(DAEMON, "/v1/hello") is not None)
+        self.start_daemon()
 
         self.app_env = dict(os.environ, TAILCLIP_P2P_DIR=self.path("app", ""), TAILCLIP_TAILSCALE=self.tailscale(),
                             APPDATA=self.path("roaming", ""), LOCALAPPDATA=self.path("local", ""),
@@ -200,6 +199,12 @@ class Check:
         until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
         print(f"   connected {time.monotonic() - started:.1f} s after starting the app")
 
+    def start_daemon(self):
+        cmd, env = self.daemon("run")
+        self.other = subprocess.Popen(cmd, env=env, stderr=self.daemon_log, stdout=self.daemon_log)
+        self.running.append(self.other)
+        until("the daemon answers", lambda: self.call(DAEMON, "/v1/hello") is not None)
+
     def start_app(self, *args):
         self.app = subprocess.Popen([self.app_path, *args], env=self.app_env, stderr=self.app_log, stdout=self.app_log)
         self.running.append(self.app)
@@ -212,8 +217,10 @@ class Check:
             self.token = hmac.new(key, b"tailclip-p2p-v1 request", hashlib.sha256).hexdigest()
         return self.token
 
-    def call(self, base, path, body=None, raw=False):
+    def call(self, base, path, body=None, raw=False, me=None):
         req = urllib.request.Request(base + path, headers={"X-TailClip-Key": self.key()})
+        if me:
+            req.add_header("X-TailClip-Peer", base64.urlsafe_b64encode(json.dumps(me).encode()).decode().rstrip("="))
         if body is not None:
             req.data = json.dumps(body).encode()
             req.add_header("Content-Type", "application/json")
@@ -313,6 +320,13 @@ class Check:
                 raise Failed("the file arrived damaged")
         if os.path.basename(got) != os.path.basename(path):
             raise Failed(f"the file is called {got}")
+        time.sleep(1)
+        self.screenshot("file arrived")
+        # GitHub's ARM PCs are still at Windows' first screens, and their tray takes no icons.
+        if WINDOWS and platform.machine() == "AMD64":
+            with open(self.path("app.log"), encoding="utf-8", errors="replace") as f:
+                if "no notification" in f.read():
+                    raise Failed("Windows showed no notification")
 
     def file_leaves(self):
         path = self.path("report 1.bin")
@@ -384,22 +398,44 @@ class Check:
 
     def cut_off_file_arrives_after_a_restart(self):
         """The app ended after it heard of a file and before it had it."""
+        self.cut_off("cut off.bin")
+        self.start_app()
+        until("the file is on the clipboard", lambda: [os.path.basename(f) for f in self.clip.files()] == ["cut off.bin"], 30)
+        # Back to where the other checks begin.
+        until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
+
+    def late_file_arrives_with_its_device(self):
+        """The device that has a file went to sleep right after the copy."""
+        self.cut_off("late.bin")
+        self.other.kill()
+        self.other.wait()
+        self.start_app()
+        # The app has tried after 5 and 15 seconds by then. The next time would be a minute later.
+        time.sleep(24)
+        if [os.path.basename(f) for f in self.clip.files()] == ["late.bin"]:
+            raise Failed("the file came from nowhere")
+        self.start_daemon()
+        # What a device says when it is back. The daemon has no Tailscale address to say it from.
+        me = dict(self.call(DAEMON, "/v1/hello")["me"], addr=DAEMON.removeprefix("http://"))
+        if not self.call(APP, "/v1/hello", me=me):
+            raise Failed("the app didn't answer the hello")
+        until("the file is on the clipboard", lambda: [os.path.basename(f) for f in self.clip.files()] == ["late.bin"], 10)
+        until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
+
+    def cut_off(self, name):
+        """Leaves the app ended, knowing of a file that it doesn't have."""
         self.app.kill()
         self.app.wait()
-        path = self.path("cut off.bin")
+        path = self.path(name)
         with open(path, "wb") as f:
             f.write(os.urandom(500_000))
         self.call(DAEMON, "/local/send", {"path": path})
-        clip = self.copied_here("the daemon's own clip", name="cut off.bin")
+        clip = self.copied_here("the daemon's own clip", name=name)
         file = self.path("app", "state.json")
         with open(file, encoding="utf-8") as f:
             state = json.load(f)
         with open(file, "w", encoding="utf-8") as f:
             json.dump(dict(state, newest=clip, clock=clip["stamp"]), f)
-        self.start_app()
-        until("the file is on the clipboard", lambda: [os.path.basename(f) for f in self.clip.files()] == ["cut off.bin"], 30)
-        # Back to where the other checks begin.
-        until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
 
     def password_stays(self):
         before = self.newest().get("id")
@@ -463,7 +499,8 @@ class Check:
     def run(self):
         checks = [self.text_arrives, self.text_leaves, self.copy_right_after_a_clip, self.received_text_is_not_sent_back,
                   self.picture_arrives, self.picture_leaves, self.file_arrives, self.file_leaves, self.several_files_leave,
-                  self.several_files_arrive, self.edited_files_leave, self.cut_off_file_arrives_after_a_restart, self.long_text]
+                  self.several_files_arrive, self.edited_files_leave, self.cut_off_file_arrives_after_a_restart,
+                  self.late_file_arrives_with_its_device, self.long_text]
         if self.clip.set_secret:
             checks += [self.password_stays, self.cells_are_text]
         checks += [self.second_start_shows_the_window, self.rests]

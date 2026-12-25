@@ -50,6 +50,13 @@ final class Node {
     }
     private var hub: String?
 
+    /// How often something happened that a wait for a file has to know of, and those waits.
+    private var stirs = 0
+    private var naps: [UUID: Task<Bool, Never>] = [:]
+    /// How many images and files are being fetched right now, not only waited for.
+    private var fetches = 0
+    var isFetching: Bool { q.sync { fetches > 0 } }
+
     /// Called on the main queue.
     var onReceived: (Clip) -> Void = { _ in }
     var onChange: () -> Void = {}
@@ -208,6 +215,24 @@ final class Node {
 
     private func changed() { DispatchQueue.main.async { self.onChange() } }
 
+    /// Wakes whoever waits for a file: a device has come back, or a newer clip has taken over.
+    /// To call on `q`.
+    private func stir() {
+        stirs += 1
+        naps.values.forEach { $0.cancel() }
+        naps = [:]
+    }
+
+    /// Waits until `end`, or until something stirs or has done so since `seen`. Returns whether
+    /// it did.
+    private func nap(until end: Date, since seen: Int) async -> Bool {
+        let id = UUID(), nap = Task { (try? await Task.sleep(for: .seconds(max(0, end.timeIntervalSinceNow)))) == nil }
+        q.sync { if stirs == seen { naps[id] = nap } else { nap.cancel() } }
+        let stirred = await nap.value
+        q.sync { naps[id] = nil }
+        return stirred
+    }
+
     // MARK: serving
 
     private func holdsKey(_ headers: [String: String]) -> Bool {
@@ -256,6 +281,7 @@ final class Node {
             let first = newestClip == nil
             newestClip = clip
             recents.add(clip)
+            stir()
             return (true, first)
         }
         guard isNew else { return false }
@@ -286,6 +312,7 @@ final class Node {
             if old == merged { return false }
             if old == nil, seen { Log.info("found \(info.name) (\(info.platform)) at \(info.addr)") }
             peerMap[info.id] = merged
+            if seen, old?.online != true { stir() }
             return true
         }
         if changedAny { save(); changed() }
@@ -304,7 +331,7 @@ final class Node {
     }
 
     func forgetAll() {
-        q.sync { left = true; peerMap = [:]; newestClip = nil; recents = RecentClips(); clock = 0; blobs = [] }
+        q.sync { left = true; peerMap = [:]; newestClip = nil; recents = RecentClips(); clock = 0; blobs = []; stir() }
         save()
         changed()
     }
@@ -435,6 +462,7 @@ final class Node {
                 return nil
             }
             newestClip = c
+            stir()
             return c
         }
         changed()
@@ -483,20 +511,29 @@ final class Node {
 
     /// Fetches an image or file announced by a clip, from its origin first, then anyone.
     func fetchBlob(_ clip: Clip) async -> URL? {
+        q.sync { fetches += 1 }
+        defer { q.sync { fetches -= 1 } }
         guard isSha256(clip.sha256) else { return nil }
         if let here = heldFile(clip.sha256) {
             keepBlob(clip.sha256, here)
             return here
         }
         let dest = blobDir.appendingPathComponent(clip.sha256)
-        let sources = q.sync { () -> [String] in
+        let sources = q.sync { () -> [PeerInfo] in
             let all = peerMap.values.filter { !$0.info.addr.isEmpty }
             let origin = all.filter { $0.info.id == clip.origin }, others = all.filter { $0.info.id != clip.origin }
-            return (origin + others.filter(\.online) + others.filter { !$0.online }).map(\.info.addr)
+            return (origin + others.filter(\.online) + others.filter { !$0.online }).map(\.info)
         }
-        for addr in sources {
-            guard let (tmp, resp) = try? await session.download(for: request(addr, "/v1/blob/\(clip.sha256)", timeout: 30)),
-                  (resp as? HTTPURLResponse)?.statusCode == 200,
+        for p in sources {
+            let tmp: URL, resp: URLResponse
+            do {
+                (tmp, resp) = try await session.download(for: request(p.addr, "/v1/blob/\(clip.sha256)", timeout: 30))
+            } catch {
+                // So that its next hello counts as coming back.
+                if let e = error as? URLError, [.cannotConnectToHost, .timedOut, .networkConnectionLost, .notConnectedToInternet].contains(e.code) { markOffline(p.id) }
+                continue
+            }
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
                   let d = try? Data(contentsOf: tmp, options: .mappedIfSafe), d.sha256Hex == clip.sha256 else { continue }
             try? FileManager.default.removeItem(at: dest)
             try? FileManager.default.moveItem(at: tmp, to: dest)
@@ -508,16 +545,27 @@ final class Node {
     }
 
     /// Fetches an announced image or file, trying again after each of `waits` (seconds): the
-    /// device that has it may be asleep or still reconnecting. Stops once a newer clip arrives.
+    /// device that has it may be asleep or still reconnecting. Also tries as soon as a device
+    /// comes back. Stops once a newer clip arrives.
     func fetchBlob(_ clip: Clip, retryingAfter waits: [TimeInterval]) async -> URL? {
+        var seen = q.sync { stirs }
         if let url = await fetchBlob(clip) { return url }
         for wait in waits {
-            try? await Task.sleep(for: .seconds(wait))
-            guard newest?.id == clip.id else { return nil }
-            if let url = await fetchBlob(clip) { return url }
+            let end = Date().addingTimeInterval(wait)
+            while true {
+                let stirred = await nap(until: end, since: seen)
+                seen = q.sync { stirs }
+                guard newest?.id == clip.id else { return nil }
+                if let url = await fetchBlob(clip) { return url }
+                if !stirred { break }
+            }
         }
         return nil
     }
+
+    /// The same for the app: tries again for a while, then waits up to a day for a device that
+    /// has it to come back.
+    func fetchBlobPatiently(_ clip: Clip) async -> URL? { await fetchBlob(clip, retryingAfter: [5, 15, 60, 300, 900, 86_400]) }
 
     /// Makes an image or file available to other devices, in place of the oldest one.
     private func keepBlob(_ sha: String, _ file: URL) {

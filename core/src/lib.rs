@@ -527,7 +527,14 @@ pub struct Node {
     /// Held while writing state.json, so two threads never write it at once.
     saving: Mutex<()>,
     look: tokio::sync::Notify,
+    /// Goes up when a device comes back or a newer clip takes over, for whoever waits for a file.
+    stirs: tokio::sync::watch::Sender<u64>,
+    /// How many images and files are being fetched right now.
+    fetching: std::sync::atomic::AtomicUsize,
 }
+
+/// How long a file is worth waiting for when no device that is on has it.
+const WORTH_WAITING: Duration = Duration::from_secs(24 * 3600);
 
 /// Why a call to another device failed.
 enum CallError {
@@ -594,6 +601,8 @@ impl Node {
             dir,
             saving: Mutex::new(()),
             look: tokio::sync::Notify::new(),
+            stirs: tokio::sync::watch::channel(0).0,
+            fetching: Default::default(),
         });
         node.save();
         node
@@ -711,6 +720,7 @@ impl Node {
         let first_ever = st.newest.is_none();
         st.put(clip.clone());
         drop(st);
+        self.stir();
         let said = format!("{how}: \"{}\" from {} (t={})", preview(&clip), clip.origin_name, clip.stamp);
         // The clipboard first: someone may be waiting to paste. The log and the disk can follow.
         if !(first_ever && how.starts_with("caught up")) {
@@ -740,6 +750,7 @@ impl Node {
         }
         let replaced = st.peers.len() < known;
         let mut found = None;
+        let back = seen && !st.peers.get(&info.id).is_some_and(|p| p.online);
         // What the app shows, and what is kept on disk: who is online right now isn't.
         let (shown, stored) = match st.peers.get_mut(&info.id) {
             Some(p) => {
@@ -762,6 +773,9 @@ impl Node {
             }
         };
         drop(st);
+        if back {
+            self.stir();
+        }
         if let Some(found) = found {
             log(found);
         }
@@ -771,6 +785,10 @@ impl Node {
         if shown || stored || replaced {
             let _ = self.events.send(Event::PeersChanged);
         }
+    }
+
+    fn stir(&self) {
+        self.stirs.send_modify(|n| *n += 1);
     }
 
     fn mark_offline(&self, id: &str) {
@@ -948,6 +966,7 @@ impl Node {
         st.clock = st.clock.max(clip.stamp);
         st.put(clip.clone());
         drop(st);
+        self.stir();
         self.save();
         clip
     }
@@ -976,15 +995,15 @@ impl Node {
         if let Some(p) = self.local_blob(clip, dir) {
             return Some(p);
         }
-        let sources: Vec<String> = {
+        let sources: Vec<(String, String)> = {
             let st = self.state.lock().unwrap();
             let mut all: Vec<&Peer> = st.peers.values().filter(|p| !p.info.addr.is_empty()).collect();
             all.sort_by_key(|p| (p.info.id != clip.origin, !p.online));
-            all.into_iter().map(|p| p.info.addr.clone()).collect()
+            all.into_iter().map(|p| (p.info.id.clone(), p.info.addr.clone())).collect()
         };
         let _ = fs::create_dir_all(dir);
         let me = self.me().addr;
-        for addr in sources.into_iter().filter(|addr| stays_inside(addr, &me, sent_from)) {
+        for (id, addr) in sources.into_iter().filter(|(_, addr)| stays_inside(addr, &me, sent_from)) {
             let url = format!("http://{addr}/v1/blob/{}", clip.sha256);
             let res = self
                 .agent
@@ -998,7 +1017,11 @@ impl Node {
                 .header("X-TailClip-Key", &self.token)
                 .header("X-TailClip-Peer", &self.peer_header())
                 .call();
-            let Ok(mut res) = res else { continue };
+            let Ok(mut res) = res else {
+                // So that its next hello counts as coming back.
+                self.mark_offline(&id);
+                continue;
+            };
             if !res.status().is_success() {
                 continue;
             }
@@ -1038,21 +1061,48 @@ impl Node {
     }
 
     /// Fetches an announced image or file, trying again after each of `waits`: the device
-    /// that has it may be asleep or still reconnecting. Stops once a newer clip arrives.
+    /// that has it may be asleep or still reconnecting. Also tries as soon as a device comes
+    /// back. Stops once a newer clip arrives.
     pub async fn fetch_blob_retrying(self: &Arc<Self>, clip: &Clip, dir: &Path, waits: &[Duration]) -> Option<PathBuf> {
-        for wait in std::iter::once(None).chain(waits.iter().map(Some)) {
-            if let Some(wait) = wait {
-                tokio::time::sleep(*wait).await;
+        let mut stirs = self.stirs.subscribe();
+        if let Some(path) = self.try_fetch(clip, dir).await {
+            return Some(path);
+        }
+        for wait in waits {
+            let end = tokio::time::Instant::now() + *wait;
+            loop {
+                let stirred = tokio::time::timeout_at(end, stirs.changed()).await.is_ok();
                 if self.newest().is_none_or(|n| n.id != clip.id) {
                     return None;
                 }
-            }
-            let (node, clip, dir) = (Arc::clone(self), clip.clone(), dir.to_path_buf());
-            if let Ok(Some(path)) = tokio::task::spawn_blocking(move || node.fetch_blob(&clip, &dir)).await {
-                return Some(path);
+                if let Some(path) = self.try_fetch(clip, dir).await {
+                    return Some(path);
+                }
+                if !stirred {
+                    break;
+                }
             }
         }
         None
+    }
+
+    /// The same for an app: tries again for a while, then waits up to a day for a device that
+    /// has it to come back.
+    pub async fn fetch_blob_patiently(self: &Arc<Self>, clip: &Clip, dir: &Path) -> Option<PathBuf> {
+        self.fetch_blob_retrying(clip, dir, &[Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(60), Duration::from_secs(300), Duration::from_secs(900), WORTH_WAITING]).await
+    }
+
+    async fn try_fetch(self: &Arc<Self>, clip: &Clip, dir: &Path) -> Option<PathBuf> {
+        let (node, clip, dir) = (Arc::clone(self), clip.clone(), dir.to_path_buf());
+        self.fetching.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let got = tokio::task::spawn_blocking(move || node.fetch_blob(&clip, &dir)).await;
+        self.fetching.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        got.ok().flatten()
+    }
+
+    /// Whether an image or file is being fetched right now, not only waited for.
+    pub fn is_fetching(&self) -> bool {
+        self.fetching.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
 
     /// Sends a clip to every known peer at once. Returns (name, result, milliseconds) per peer.

@@ -154,8 +154,10 @@ and unpacks bundles; phones send files, but no folders.
 - **Images and files:** the clip announces them; receivers fetch
   `/v1/blob/<sha256>` from the origin first, then from other online peers, then
   from the rest.
-  - If nobody has it yet, try again after 5 s, 15 s, 1, 5 and 15 minutes, as
-    long as the clip is still the newest.
+  - If nobody has it yet, try again after 5 s, 15 s, 1, 5 and 15 minutes, then
+    after a day, and whenever a device comes back in between. Stop once a newer
+    clip arrives. A device that can't be reached for the file counts as
+    offline, so that its next hello is noticed as its return.
   - Keep the bytes only if their SHA-256 matches. Ask for and serve only names
     that are 64 lowercase hex digits.
   - Automatic downloads stop at 150 MB, and phones on mobile data at 25 MB.

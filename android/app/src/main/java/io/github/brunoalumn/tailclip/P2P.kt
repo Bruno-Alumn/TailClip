@@ -31,7 +31,7 @@ object P2P {
     val fetched = MutableStateFlow(0)
 
     /** Files from a sleeping device: worth asking again for a while. */
-    private val RETRIES_MS = listOf(5_000L, 15_000L, 60_000L, 300_000L, 900_000L)
+    private val RETRIES_MS = listOf(5_000L, 15_000L, 60_000L, 300_000L, 900_000L, 24 * 3_600_000L)
     private val publishing = Any()
     /** Outlives the node, which goes when the sync service restarts. */
     private val recent = Recent()
@@ -86,7 +86,9 @@ object P2P {
             // Of two clips at once, only the newer one belongs on the clipboard.
             if (node?.newest?.optString("id") != id) return@thread
             if (c.optString("kind") != "text") prefs.awaited = id
-            if (Incoming.apply(ctx, prefs, c.toClip(prefs.p2pId), source(c, RETRIES_MS), again) && prefs.awaited == id) prefs.awaited = ""
+            // The phone may have left the Wi-Fi by the time the file can be had.
+            val from = source(c, RETRIES_MS) { c.optLong("size") <= Incoming.largest(ctx, prefs) }
+            if (Incoming.apply(ctx, prefs, c.toClip(prefs.p2pId), from, again) && prefs.awaited == id) prefs.awaited = ""
         }
     }
 
@@ -107,6 +109,9 @@ object P2P {
         asked = now
         n.catchUp(reason)
     }
+
+    /** The phone no longer pays for data: files too large for a mobile network can be fetched. */
+    fun unmetered() { node?.stir() }
 
     @Synchronized
     fun stop() {
@@ -140,8 +145,8 @@ object P2P {
     private fun find(clip: Clip) = recent.clips.find { it.optString("id") == clip.id }
 
     /** Where the bytes of a peer's image or file come from. */
-    private fun source(clip: JSONObject, retriesMs: List<Long>) = ClipSource {
-        val file = node?.fetchBlob(clip, retriesMs) ?: throw IOException("no device has the file")
+    private fun source(clip: JSONObject, retriesMs: List<Long>, allowed: () -> Boolean = { true }) = ClipSource {
+        val file = node?.fetchBlob(clip, retriesMs, allowed) ?: throw IOException("no device has the file")
         fetched.update { it + 1 }
         file.inputStream()
     }

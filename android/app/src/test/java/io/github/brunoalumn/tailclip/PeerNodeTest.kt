@@ -189,13 +189,46 @@ class PeerNodeTest {
         fetch.join(10_000)
         assertEquals("hello", got?.readText())
 
+        // Without waiting for the next try, if the device says that it is back.
+        a.node.sendFile("late".byteInputStream(), "late.pdf", "application/pdf")
+        val late = b.applied.last()
+        a.sleep()
+        val soon = thread { got = b.node.fetchBlob(late, listOf(60_000L)) }
+        until("B notices that A is gone") { !b.sees(a) }
+        a.wake()
+        a.node.greet(b.addr)
+        soon.join(20_000)
+        assertEquals("late", got?.readText())
+
+        // Not on a network where a file that large isn't wanted, until the phone is on another.
+        a.node.sendFile("large".byteInputStream(), "large.pdf", "application/pdf")
+        val large = b.applied.last()
+        a.sleep()
+        var wifi = false
+        got = null
+        val held = thread { got = b.node.fetchBlob(large, listOf(60_000L)) { wifi } }
+        until("B notices that A is gone") { !b.sees(a) }
+        a.wake()
+        a.node.greet(b.addr)
+        Thread.sleep(300)
+        assertTrue(held.isAlive && !Busy.now)
+        wifi = true
+        b.node.stir()
+        held.join(20_000)
+        assertEquals("large", got?.readText())
+
         // A newer clip ends the wait for an older file.
         a.node.sendFile("old".byteInputStream(), "old.pdf", "application/pdf")
         val old = b.applied.last()
         a.sleep()
-        b.node.sendText("newer")
         val started = System.currentTimeMillis()
-        assertNull(b.node.fetchBlob(old, listOf(10L, 60_000L)))
+        got = null
+        val ended = thread { got = b.node.fetchBlob(old, listOf(60_000L)) }
+        until("B notices that A is gone") { !b.sees(a) }
+        b.node.sendText("newer")
+        ended.join(20_000)
+        assertFalse(ended.isAlive)
+        assertNull(got)
         assertTrue(System.currentTimeMillis() - started < 30_000)
     }
 

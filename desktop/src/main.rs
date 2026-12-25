@@ -17,7 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tailclip_core::{self as core, bundle, Clip, Event, GroupKey, Node};
@@ -136,6 +136,9 @@ struct CopiedHere {
 
 /// Goes up at once when another app changes the clipboard, also while syncing is paused.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// Files that were waited for aren't wanted any more: syncing was paused, or files turned off.
+static NO_FILES: AtomicBool = AtomicBool::new(false);
 
 /// Clips on their way here or to other devices. An update that starts by itself waits for them.
 static BUSY: AtomicUsize = AtomicUsize::new(0);
@@ -717,11 +720,14 @@ impl App {
         if !settings.sync_files || c.size > 150_000_000 {
             return;
         }
-        let (last_sha, busy) = (Arc::clone(&self.last_sha), Busy::new());
+        let last_sha = Arc::clone(&self.last_sha);
         self.rt.spawn(async move {
             // The device that has it may have gone to sleep right after the copy.
-            let waits = [5, 15, 60, 300, 900].map(Duration::from_secs);
-            let Some(blob) = node.fetch_blob_retrying(&c, &settings::blob_dir(), &waits).await else { return };
+            let Some(blob) = node.fetch_blob_patiently(&c, &settings::blob_dir()).await else { return };
+            if NO_FILES.load(Ordering::SeqCst) {
+                return;
+            }
+            let busy = Busy::new();
             tokio::task::spawn_blocking(move || {
                 let _busy = busy;
                 let Some(dest) = save_download(&c, &blob) else { return };
@@ -1003,12 +1009,14 @@ impl App {
         let paused = !self.settings.borrow().paused;
         self.settings.borrow_mut().paused = paused;
         self.settings.borrow().save();
+        NO_FILES.store(paused || !self.settings.borrow().sync_files, Ordering::SeqCst);
         self.refresh();
     }
 
     fn set_sync_files(&self, v: bool) {
         self.settings.borrow_mut().sync_files = v;
         self.settings.borrow().save();
+        NO_FILES.store(!v || self.settings.borrow().paused, Ordering::SeqCst);
     }
 
     fn set_auto_update(&self, v: bool) {
@@ -1095,8 +1103,9 @@ impl App {
             settings.save();
         }
         // Someone may be waiting for a file at another device.
-        self.install_update_when(|| {
-            while BUSY.load(Ordering::SeqCst) > 0 {
+        let node = self.node.borrow().clone();
+        self.install_update_when(move || {
+            while BUSY.load(Ordering::SeqCst) > 0 || node.as_ref().is_some_and(|n| n.is_fetching()) {
                 std::thread::sleep(Duration::from_secs(1));
             }
         });
@@ -1646,26 +1655,17 @@ fn set_login_item(on: bool) {
 
 /// Says that a recent clip can't be copied again: chosen from the tray menu, there is no
 /// panel to say it in.
-#[cfg(not(windows))]
 fn notify_gone(c: &Clip) {
     let name = core::safe_file_name(c.title());
     notify(format!("Couldn’t copy {name}"), "None of your devices that are on has it any more.");
 }
 
-#[cfg(windows)]
-fn notify_gone(_: &Clip) {}
-
 /// Says that not everything that was copied has been sent.
-#[cfg(not(windows))]
 fn notify_left_out(n: usize) {
     notify(if n == 1 { "One item wasn’t sent".into() } else { format!("{n} items weren’t sent") }, "TailClip isn’t allowed to read them. The rest is on your other devices.");
 }
 
-#[cfg(windows)]
-fn notify_left_out(_: usize) {}
-
-/// Says that an image or file has arrived, as the desktop's own notification.
-#[cfg(not(windows))]
+/// Says that an image or file has arrived, as the system's own notification.
 fn notify_received(c: &Clip) {
     let name = core::safe_file_name(c.title());
     let (title, body) = if is_png(c) {
@@ -1695,8 +1695,16 @@ fn notify(title: String, body: &'static str) {
     });
 }
 
+/// On the tray icon, which Windows shows like any notification, and keeps back while someone
+/// presents or plays a game.
 #[cfg(windows)]
-fn notify_received(_: &Clip) {}
+fn notify(title: String, body: &'static str) {
+    on_ui(move |a| {
+        if let Some(tray) = a.tray.borrow().as_ref() {
+            tray::notify(tray, &title, body);
+        }
+    });
+}
 
 fn reveal(path: &std::path::Path) {
     if cfg!(windows) {

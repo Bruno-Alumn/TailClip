@@ -459,23 +459,28 @@ final class AppModel {
             giveUp(mine)
             return notify("\(c.title ?? "A file") from \(c.originName)", "Too large to download automatically.")
         }
-        work { [self] in
-            // The device that has it may have gone to sleep right after the copy.
-            guard let blob = await node.fetchBlob(c, retryingAfter: [5, 15, 60, 300, 900]) else { return giveUp(mine) }
-            let files = await download(blob, as: c)
-            let outcome = await put(files, mine, asPicture: c.isPNG)
-            if outcome == .done {
-                if c.isPNG {
-                    notify("Image from \(c.originName)", "It’s on your clipboard. Press ⌘V to paste.")
-                } else {
-                    notify("\(c.items == nil ? files[0].lastPathComponent : c.title ?? "Files") from \(c.originName)", "Saved to Downloads/TailClip. Press ⌘V in Finder to paste \((c.items ?? 1) > 1 ? "them" : "it").")
-                }
+        Task { [self] in
+            // The device that has it may have gone to sleep right after the copy. Syncing may
+            // have been turned off by the time it's back.
+            guard let blob = await node.fetchBlobPatiently(c), !paused, syncFiles else { return giveUp(mine) }
+            work { [self] in await receive(blob, as: c, mine) }
+        }
+    }
+
+    private func receive(_ blob: URL, as c: Clip, _ mine: Awaited) async {
+        let files = await download(blob, as: c)
+        let outcome = await put(files, mine, asPicture: c.isPNG)
+        if outcome == .done {
+            if c.isPNG {
+                notify("Image from \(c.originName)", "It’s on your clipboard. Press ⌘V to paste.")
+            } else {
+                notify("\(c.items == nil ? files[0].lastPathComponent : c.title ?? "Files") from \(c.originName)", "Saved to Downloads/TailClip. Press ⌘V in Finder to paste \((c.items ?? 1) > 1 ? "them" : "it").")
             }
-            // Last: a hub that is slow or off mustn't hold up the paste.
-            if outcome != .overtaken, let hub {
-                let (file, name) = c.items == nil ? (files[0], files[0].lastPathComponent) : (blob, c.name ?? "Files.zip")
-                await hub.sendFile(file, name: name, mime: c.mime ?? "application/octet-stream", kind: c.kind)
-            }
+        }
+        // Last: a hub that is slow or off mustn't hold up the paste.
+        if outcome != .overtaken, let hub {
+            let (file, name) = c.items == nil ? (files[0], files[0].lastPathComponent) : (blob, c.name ?? "Files.zip")
+            await hub.sendFile(file, name: name, mime: c.mime ?? "application/octet-stream", kind: c.kind)
         }
     }
 
@@ -699,7 +704,7 @@ final class AppModel {
         UserDefaults.standard.set(release.version, forKey: "autoTried")
         // Someone may be waiting for a file at another device.
         installUpdate { [self] in
-            while underWay + copiesUnderWay > 0 { try? await Task.sleep(for: .seconds(1)) }
+            while underWay + copiesUnderWay > 0 || node?.isFetching == true { try? await Task.sleep(for: .seconds(1)) }
         }
     }
 

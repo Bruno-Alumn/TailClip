@@ -3,6 +3,18 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.13.0] - 2026-12-25
+
+### Added
+- Windows: a notification when an image or file has arrived from another device, as on the other systems, and when something couldn't be sent or copied again.
+
+### Changed
+- An image or file whose device went to sleep right after the copy arrives as soon as that device is back, for up to a day. Before, TailClip tried less and less often and gave up after about 20 minutes.
+- Android: a large file that has to wait isn't fetched over mobile data in the meantime, unless you allowed that. It arrives once the phone is on Wi-Fi.
+
+### Fixed
+- An update that installs itself waits only while a file is really on its way, not while its device is asleep.
+
 ## [0.12.0] - 2026-12-25
 
 ### Fixed

@@ -64,6 +64,44 @@ impl App {
     }
 }
 
+/// Shows a notification on the tray icon.
+#[cfg(windows)]
+pub fn notify(tray: &Handle, title: &str, body: &str) {
+    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIM_MODIFY, NOTIFYICONDATAW};
+    let mut data = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: tray.window_handle(), uFlags: NIF_INFO, ..Default::default() };
+    data.szInfoTitle = fit(title);
+    data.szInfo = fit(body);
+    // tray-icon keeps to itself which number it gave the icon: a low one. Windows turns down
+    // the ones it doesn't know.
+    let shown = (1..=16).any(|id| {
+        data.uID = id;
+        // SAFETY: Windows reads the struct, whose size it is told.
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
+    });
+    if !shown {
+        tailclip_core::log("no notification: Windows doesn't know the tray icon");
+    }
+}
+
+/// Text in the room Windows has for it, with a zero at its end.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn fit<const N: usize>(s: &str) -> [u16; N] {
+    let mut out = [0; N];
+    let mut at = 0;
+    for c in s.chars() {
+        let mut two = [0; 2];
+        let units = c.encode_utf16(&mut two);
+        // With room for "…", in case it doesn't all fit.
+        if at + units.len() + 2 > N {
+            out[at] = 0x2026;
+            break;
+        }
+        out[at..at + units.len()].copy_from_slice(units);
+        at += units.len();
+    }
+    out
+}
+
 #[cfg(not(windows))]
 pub struct LinuxTray {
     now: InTray,
@@ -298,5 +336,16 @@ mod tests {
         // A second screen to the right, and a panel taller than the screen.
         assert_eq!(beside((1100, 13), (340, 490), [1024, 0, 800, 600], 28), (1030, 41));
         assert_eq!(beside((500, 13), (340, 900), screen, 28), (330, 0));
+    }
+}
+
+#[cfg(test)]
+mod text_tests {
+    #[test]
+    fn a_long_name_is_cut_where_windows_has_no_more_room() {
+        let fit = |s: &str| String::from_utf16(&super::fit::<8>(s)).unwrap();
+        assert_eq!(fit("photo"), "photo\0\0\0");
+        assert_eq!(fit("photos of"), "photos…\0");
+        assert_eq!(fit("12345🐾"), "12345…\0\0", "not half a character");
     }
 }

@@ -25,8 +25,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import kotlin.concurrent.withLock
 
 private const val TAG = "TailClipP2P"
 
@@ -132,6 +134,11 @@ class PeerNode(
     @Volatile private var running = false
     private val lock = Any()
 
+    /** Wakes whoever waits for a file, see [stir]. */
+    private val waiting = ReentrantLock()
+    private val stirred = waiting.newCondition()
+    private var stirs = 0
+
     val peers = MutableStateFlow<Map<String, Peer>>(emptyMap())
     private var clock: Long = store.clock
     private var newestClip: JSONObject? = store.newest?.let { runCatching { JSONObject(it) }.getOrNull() }
@@ -202,6 +209,7 @@ class PeerNode(
     fun stop() {
         // An answer that is still on its way must not bring a clip back after leaving the group.
         synchronized(lock) { running = false }
+        stir()
         hangUp()
     }
 
@@ -306,6 +314,7 @@ class PeerNode(
             store.newest = clip.toString()
             recent.add(clip)
         }
+        stir()
         // The clipboard first: someone may be waiting to paste. The screen can follow.
         // Just joined: what we caught up on is the starting point, not news to paste.
         if (!(firstEver && how.startsWith("caught up")) && clip.optString("origin") != store.id) onClip(clip)
@@ -335,6 +344,7 @@ class PeerNode(
             peers.value = peers.value + (info.id to merged)
             savePeers()
         }
+        if (seen && old?.online != true) stir()
         if (old == null && seen) Log.i(TAG, "found ${info.name} (${info.platform}) at ${info.addr}")
         onChange()
     }
@@ -448,6 +458,7 @@ class PeerNode(
                 .put("created_at", java.time.Instant.now().toString()).apply(fill)
                 .also { newestClip = it; store.newest = it.toString(); recent.add(it) }
         }
+        stir()
         onChange()
         val body = clip.toString().toByteArray()
         val pushes = ExecutorCompletionService<Boolean>(pool)
@@ -555,7 +566,9 @@ class PeerNode(
     }
 
     /** Fetches an announced image or file: from its origin first, then from anyone who has it. */
-    fun fetchBlob(clip: JSONObject): File? {
+    fun fetchBlob(clip: JSONObject): File? = Busy.during { fetch(clip) }
+
+    private fun fetch(clip: JSONObject): File? {
         val sha = clip.optString("sha256")
         if (!SHA256.matches(sha)) return null
         blob(sha)?.let { return it }
@@ -563,8 +576,13 @@ class PeerNode(
             .sortedWith(compareBy({ it.info.id != clip.optString("origin") }, { !it.online }))
         for (p in sources) {
             try {
-                val c = open(p.info.addr, "/v1/blob/$sha")
-                c.readTimeout = 30_000
+                val c = try {
+                    open(p.info.addr, "/v1/blob/$sha").apply { readTimeout = 30_000; responseCode }
+                } catch (e: IOException) {
+                    // So that its next hello counts as coming back.
+                    markOffline(p.info.id)
+                    throw e
+                }
                 if (c.responseCode != 200) { c.disconnect(); continue }
                 c.inputStream.use { store(it, clip.optLong("size"), sha) }?.let { return it.first }
             } catch (e: IOException) {
@@ -576,17 +594,29 @@ class PeerNode(
 
     /**
      * Fetches an announced image or file, trying again after each of `waitsMs`: the device
-     * that has it may be asleep or still reconnecting. Stops once a newer clip arrives.
+     * that has it may be asleep or still reconnecting. Also tries as soon as a device comes
+     * back. Stops once a newer clip arrives, and skips a try while it isn't `allowed`.
      */
-    fun fetchBlob(clip: JSONObject, waitsMs: List<Long>): File? {
+    fun fetchBlob(clip: JSONObject, waitsMs: List<Long>, allowed: () -> Boolean = { true }): File? {
+        var seen = waiting.withLock { stirs }
         fetchBlob(clip)?.let { return it }
         for (wait in waitsMs) {
-            Thread.sleep(wait)
-            if (!running || newest?.optString("id") != clip.optString("id")) return null
-            fetchBlob(clip)?.let { return it }
+            var left = TimeUnit.MILLISECONDS.toNanos(wait)
+            while (true) {
+                val again = waiting.withLock {
+                    while (stirs == seen && left > 0) left = stirred.awaitNanos(left)
+                    (stirs != seen).also { seen = stirs }
+                }
+                if (!running || newest?.optString("id") != clip.optString("id")) return null
+                if (allowed()) fetchBlob(clip)?.let { return it }
+                if (!again) break
+            }
         }
         return null
     }
+
+    /** Something has changed for those who wait for a file: a device is back, or a newer clip has taken over. */
+    fun stir() = waiting.withLock { stirs++; stirred.signalAll() }
 
     companion object {
         const val PORT = 8788
