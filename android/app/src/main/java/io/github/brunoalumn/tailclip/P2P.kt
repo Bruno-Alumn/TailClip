@@ -228,7 +228,7 @@ object P2P {
      */
     fun tailscaleIp(): InetAddress? = runCatching {
         NetworkInterface.getNetworkInterfaces().toList()
-            .filter { it.isUp && it.name.startsWith("tun") }
+            .filter { it.name.startsWith("tun") && it.isUp }
             .flatMap { it.inetAddresses.toList() }
             .firstOrNull { a -> a is Inet4Address && a.address[0].toInt() and 0xff == 100 && (a.address[1].toInt() and 0xc0) == 64 }
     }.getOrNull()
