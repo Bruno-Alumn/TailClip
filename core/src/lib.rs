@@ -19,6 +19,7 @@
 //! recent copy wins; a device whose clock is behind still orders after what it has seen.
 
 pub mod bundle;
+mod early;
 mod packed;
 
 use base64::Engine;
@@ -682,6 +683,8 @@ pub struct Node {
     others: Mutex<HashMap<String, packed::Accepts>>,
     /// See `take_files`.
     takes: Mutex<(u64, PathBuf)>,
+    /// See `get_ready`.
+    early: Arc<early::Early>,
     look: tokio::sync::Notify,
     /// Something else listens on TailClip's port at this device's address.
     port_taken: AtomicBool,
@@ -704,6 +707,9 @@ impl Drop for Staged {
         let _ = fs::remove_file(&self.part);
     }
 }
+
+/// How long a device has to take a call.
+const CONNECT: Duration = Duration::from_secs(3);
 
 /// How long a file is worth waiting for when no device that is on has it.
 const WORTH_WAITING: Duration = Duration::from_secs(24 * 3600);
@@ -758,7 +764,7 @@ impl Node {
         let blobs = blobs.into_iter().map(|(sha, p)| Held { read: read.get(&sha).map(|r| (*r, true)), sha, path: p.into(), new: false }).filter(|b| b.path.is_file()).collect();
         // Short waits for a device that isn't there, longer ones for long text on a slow link.
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(3)))
+            .timeout_connect(Some(CONNECT))
             .timeout_send_request(Some(Duration::from_secs(3)))
             .timeout_recv_response(Some(Duration::from_secs(5)))
             .timeout_send_body(Some(Duration::from_secs(60)))
@@ -797,6 +803,7 @@ impl Node {
             this: this.clone(),
             others: Default::default(),
             takes,
+            early: Default::default(),
             look: tokio::sync::Notify::new(),
             port_taken: Default::default(),
             stirs: tokio::sync::watch::channel(0).0,
@@ -984,6 +991,24 @@ impl Node {
         match self.takes.lock().unwrap().0 {
             0 => packed::DEFLATE.into(),
             most => format!("{}, file={most}", packed::DEFLATE),
+        }
+    }
+
+    /// Something was copied, and is about to be read and sent: connects to the devices that are
+    /// online, so that `push_all` needn't wait for that. Returns at once, and may be called for
+    /// every change of the clipboard, but not for one that is private or won't be sent. What isn't
+    /// used is closed within seconds.
+    pub fn get_ready(&self) {
+        let me = self.me().addr;
+        let online: Vec<String> = self.state.lock().unwrap().peers.values().filter(|p| p.online && !p.info.addr.is_empty()).map(|p| p.info.addr.clone()).collect();
+        for addr in online {
+            let me = me.clone();
+            self.early.open(addr, move |addr| {
+                let to = addr.parse().ok().filter(|_| stays_inside(addr, &me, sent_from))?;
+                let s = std::net::TcpStream::connect_timeout(&to, CONNECT).ok()?;
+                s.set_nodelay(true).ok()?;
+                Some(s)
+            });
         }
     }
 
@@ -1222,23 +1247,27 @@ impl Node {
         }
     }
 
-    /// Blocking HTTP call to another node: a POST with a clip, or a GET that says which clip we have.
-    fn call(&self, addr: &str, path: &str, clip: Option<&packed::Outgoing>) -> Result<ureq::http::Response<ureq::Body>, CallError> {
-        let Some(clip) = clip else { return self.call_once(addr, path, None) };
+    /// Blocking HTTP call to another node: a POST with a clip, first on the connection that was
+    /// made `early`, if any, or a GET that says which clip we have.
+    fn call(&self, addr: &str, path: &str, clip: Option<&packed::Outgoing>, mut early: Option<std::net::TcpStream>) -> Result<ureq::http::Response<ureq::Body>, CallError> {
+        let Some(clip) = clip else { return self.call_once(addr, path, None, None) };
         let can = self.others.lock().unwrap().get(addr).copied().unwrap_or_default();
         let mut form = clip.best(can);
         loop {
-            let done = self.call_once(addr, path, Some(form));
+            let was_early = early.is_some();
+            let done = self.call_once(addr, path, Some(form), early.take());
             match &done {
                 // An older version is there now, or it can't read this after all.
                 Err(CallError::Refused(status)) if (form.packed || form.file > 0) && status.is_client_error() && *status != 413 => form = clip.plain(),
                 Err(CallError::Cut(_) | CallError::Broken(_)) if form.file > 0 => form = clip.plain(),
+                // It says nothing about the device, and a clip that arrives twice changes nothing.
+                Err(CallError::Gone(_) | CallError::Cut(_) | CallError::Broken(_)) if was_early => {}
                 _ => return done,
             }
         }
     }
 
-    fn call_once(&self, addr: &str, path: &str, clip: Option<packed::Form>) -> Result<ureq::http::Response<ureq::Body>, CallError> {
+    fn call_once(&self, addr: &str, path: &str, clip: Option<packed::Form>, early: Option<std::net::TcpStream>) -> Result<ureq::http::Response<ureq::Body>, CallError> {
         use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
         if !stays_inside(addr, &self.me().addr, sent_from) {
             return Err(CallError::Gone("Tailscale isn't carrying calls to it".into()));
@@ -1246,8 +1275,7 @@ impl Node {
         let url = format!("http://{addr}{path}");
         let res = match clip {
             Some(packed::Form { body, packed, file }) => {
-                let mut req = self
-                    .agent
+                let mut req = early.map_or_else(|| self.agent.clone(), |s| early::on(s, &self.agent))
                     .post(&url)
                     .header("X-TailClip-Key", &self.token)
                     .header("X-TailClip-Peer", &self.peer_header())
@@ -1305,7 +1333,7 @@ impl Node {
     /// Says hello to an address. On success, learns the peer and the peers it knows, and
     /// whichever of the two has the older clip gets the newer one.
     pub fn greet(&self, addr: &str) -> Result<PeerInfo, String> {
-        let mut res = self.call(addr, "/v1/hello", None).map_err(CallError::text)?;
+        let mut res = self.call(addr, "/v1/hello", None, None).map_err(CallError::text)?;
         let h: Hello = read_reply(&mut res)?;
         let mut info = h.me.clone();
         if info.addr.is_empty() {
@@ -1329,16 +1357,16 @@ impl Node {
         // joined: it takes its first one as a starting point, from its own hello.
         if let (Some(mine), Some(theirs)) = (mine, h.newest) {
             if mine.is_newer_than(Some(&theirs)) {
-                let _ = self.push(&info, &packed::Outgoing::new(clip_json(&mine), None));
+                let _ = self.push(&info, &packed::Outgoing::new(clip_json(&mine), None), None);
             }
         }
         Ok(info)
     }
 
     /// Sends a clip to one peer. Returns whether it was news there.
-    fn push(&self, p: &PeerInfo, clip: &packed::Outgoing) -> Result<bool, String> {
+    fn push(&self, p: &PeerInfo, clip: &packed::Outgoing, early: Option<std::net::TcpStream>) -> Result<bool, String> {
         let reply = self
-            .call(&p.addr, "/v1/clip", Some(clip))
+            .call(&p.addr, "/v1/clip", Some(clip), early)
             .and_then(|mut res| read_reply::<PushReply>(&mut res).map_err(CallError::Broken));
         match reply {
             Ok(reply) => {
@@ -1361,7 +1389,7 @@ impl Node {
     pub fn give(&self, to: &str, clip: Clip) -> Result<(), String> {
         let peer = self.state.lock().unwrap().peers.get(to).map(|p| p.info.clone()).ok_or("not in this group")?;
         let clip = Clip { stamp: self.stamp_now(), to: Some(peer.id.clone()), ..self.signed(clip) };
-        self.call(&peer.addr, "/v1/give", Some(&self.outgoing(&clip))).map(drop).map_err(|e| {
+        self.call(&peer.addr, "/v1/give", Some(&self.outgoing(&clip)), None).map(drop).map_err(|e| {
             if e.is_offline() {
                 self.mark_offline(&peer.id);
             }
@@ -1701,7 +1729,7 @@ impl Node {
                 let clip = Arc::clone(&clip);
                 std::thread::spawn(move || {
                     let t = Instant::now();
-                    let r = node.push(&p, &clip);
+                    let r = node.push(&p, &clip, node.early.take(&p.addr));
                     (p.name, r, t.elapsed().as_millis())
                 })
             })

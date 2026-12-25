@@ -885,6 +885,143 @@ fn old_files_are_cleared_out() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A listener that `a` knows as an online device.
+async fn known(a: &Device) -> tokio::net::TcpListener {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let info = PeerInfo { id: "fake".into(), name: "Fake".into(), platform: "linux".into(), addr: listener.local_addr().unwrap().to_string(), version: String::new() };
+    a.node.state.lock().unwrap().peers.insert(info.id.clone(), Peer { info, online: true, lost: None });
+    listener
+}
+
+/// Reads a request with a clip and returns the clip's text.
+async fn read_clip(s: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(s.read_u8().await.unwrap());
+    }
+    let mut body = vec![0; header_of(&String::from_utf8(head).unwrap().to_lowercase(), "content-length").unwrap().parse().unwrap()];
+    s.read_exact(&mut body).await.unwrap();
+    serde_json::from_slice::<Clip>(&body).unwrap().text.unwrap()
+}
+
+/// Whether nobody connects for a moment.
+async fn nobody(listener: &tokio::net::TcpListener) -> bool {
+    tokio::time::timeout(Duration::from_millis(300), listener.accept()).await.is_err()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clip_goes_over_the_connection_that_was_made_for_it() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let listener = known(&a).await;
+    for _ in 0..50 {
+        a.node.get_ready();
+    }
+    let (mut early, _) = listener.accept().await.unwrap();
+    assert!(nobody(&listener).await, "one is enough, however often something changes");
+    // The answer comes in the smallest of pieces.
+    let (sent, got) = tokio::join!(a.copy("over the early one"), async {
+        let got = read_clip(&mut early).await;
+        early.set_nodelay(true).unwrap();
+        for b in answer("200 OK", &[], TAKEN) {
+            early.write_all(&[b]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        got
+    });
+    assert_eq!((sent, got.as_str()), (vec![Ok(true)], "over the early one"));
+    assert!(nobody(&listener).await);
+
+    // It was for one request.
+    let (sent, got) = tokio::join!(a.copy("over its own"), async {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let got = read_clip(&mut s).await;
+        s.write_all(&answer("200 OK", &[], TAKEN)).await.unwrap();
+        got
+    });
+    assert_eq!((sent, got.as_str()), (vec![Ok(true)], "over its own"));
+
+    // One that nothing comes of is closed again, before a phone would hang up on it.
+    a.node.get_ready();
+    let (mut unused, _) = listener.accept().await.unwrap();
+    let since = std::time::Instant::now();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(20), unused.read(&mut [0])).await.expect("closed").unwrap(), 0);
+    assert!(since.elapsed() > Duration::from_secs(3), "{:?}", since.elapsed());
+    a.node.get_ready();
+    listener.accept().await.expect("and the next copy gets one again");
+
+    // Nor is one made to a device that is away.
+    a.node.state.lock().unwrap().peers.get_mut("fake").unwrap().online = false;
+    tokio::time::sleep(Duration::from_millis(4_500)).await;
+    a.node.get_ready();
+    assert!(nobody(&listener).await);
+}
+
+/// What can go wrong with a connection that was made early says nothing about the device.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clip_is_sent_again_if_the_early_connection_fails() {
+    use tokio::io::AsyncWriteExt;
+    let full = answer("200 OK", &[], TAKEN);
+    let endless = [b"HTTP/1.1 200 OK\r\nX-Long: ".to_vec(), vec![b'x'; 30_000_000]].concat();
+    // Nothing at all, a part of an answer, something else, one that never ends, and silence.
+    let ways: Vec<(&str, Vec<u8>, bool)> = vec![("nothing", vec![], false), ("a part", full[..40].to_vec(), false), ("nonsense", b"SSH-2.0-x\r\n\r\n".to_vec(), false), ("endless", endless, false), ("silence", vec![], true)];
+    let mut tries = vec![];
+    for (name, bytes, stay) in ways {
+        tries.push(tokio::spawn(async move {
+            let a = Device::start(&GroupKey::generate(), "A").await;
+            let listener = known(&a).await;
+            a.node.get_ready();
+            let (mut early, _) = listener.accept().await.unwrap();
+            let device = async {
+                assert_eq!(read_clip(&mut early).await, "twice");
+                let _ = early.write_all(&bytes).await;
+                let kept = if stay { Some(early) } else { drop(early); None };
+                let (mut s, _) = listener.accept().await.unwrap();
+                assert_eq!(read_clip(&mut s).await, "twice");
+                s.write_all(&answer("200 OK", &[], TAKEN)).await.unwrap();
+                drop(kept);
+            };
+            let (sent, _) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(a.copy("twice"), device) }).await.unwrap_or_else(|_| panic!("{name}: no second try"));
+            assert_eq!(sent, [Ok(true)], "{name}");
+            assert!(a.node.state.lock().unwrap().peers["fake"].online, "{name}");
+        }));
+    }
+    for t in tries {
+        t.await.unwrap();
+    }
+
+    // An answer is an answer, also when it is a no.
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let listener = known(&a).await;
+    a.node.get_ready();
+    let (mut early, _) = listener.accept().await.unwrap();
+    let (sent, _) = tokio::join!(a.copy("no"), async {
+        read_clip(&mut early).await;
+        early.write_all(&answer("500 Internal Server Error", &[], b"")).await.unwrap();
+    });
+    assert!(sent[0].is_err() && nobody(&listener).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn getting_ready_for_a_device_that_is_gone_changes_nothing() {
+    let key = GroupKey::generate();
+    let (a, mut b) = pair(&key).await;
+    b.sleep().await;
+    a.node.get_ready();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(a.sees_online(&b), "only a clip or a hello that doesn't arrive says so");
+    b.wake().await;
+    assert_eq!(a.copy("back").await, [Ok(true)]);
+
+    // It went between the two.
+    a.node.get_ready();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    b.sleep().await;
+    assert!(a.copy("lost").await[0].is_err());
+    assert!(!a.sees_online(&b));
+}
+
 const FILES: &str = "X-TailClip-Accept: deflate, file=1000";
 
 #[tokio::test(flavor = "multi_thread")]
@@ -949,20 +1086,25 @@ async fn only_a_small_file_that_is_new_goes_along_to_who_takes_it() {
 async fn a_clip_whose_file_isnt_wanted_after_all_goes_without() {
     // An empty answer is a connection that ends without one.
     for (status, again) in [("400 Bad Request", true), ("422 Unprocessable Entity", true), ("", true), ("413 Payload Too Large", false), ("401 Unauthorized", false), ("500 Internal Server Error", false)] {
-        let a = Device::start(&GroupKey::generate(), "A").await;
-        let first = if status.is_empty() { vec![] } else { answer(status, &[], b"") };
-        let mut answers = vec![answer("200 OK", &[FILES], TAKEN), first];
-        answers.extend(again.then(|| answer("200 OK", &[], TAKEN)));
-        let (_, device) = fake(&a, answers).await;
-        a.copy("first").await;
-        let clip = a.file("small", b"small");
-        let done = a.push(clip.clone()).await;
-        assert_eq!(done[0].is_ok(), again, "{status}: {done:?}");
-        let sent = tokio::time::timeout(Duration::from_secs(5), device).await.expect("asked too rarely").unwrap();
-        assert_eq!(header_of(&sent[1].0, "x-tailclip-file").as_deref(), Some("5"));
-        if again {
-            assert_eq!(header_of(&sent[2].0, "x-tailclip-file"), None);
-            assert_eq!(serde_json::from_slice::<Clip>(&sent[2].1).unwrap(), clip);
+        for early in [false, true] {
+            let a = Device::start(&GroupKey::generate(), "A").await;
+            let first = if status.is_empty() { vec![] } else { answer(status, &[], b"") };
+            let mut answers = vec![answer("200 OK", &[FILES], TAKEN), first];
+            answers.extend(again.then(|| answer("200 OK", &[], TAKEN)));
+            let (_, device) = fake(&a, answers).await;
+            a.copy("first").await;
+            let clip = a.file("small", b"small");
+            if early {
+                a.node.get_ready();
+            }
+            let done = a.push(clip.clone()).await;
+            assert_eq!(done[0].is_ok(), again, "{status}: {done:?}");
+            let sent = tokio::time::timeout(Duration::from_secs(5), device).await.expect("asked too rarely").unwrap();
+            assert_eq!(header_of(&sent[1].0, "x-tailclip-file").as_deref(), Some("5"));
+            if again {
+                assert_eq!(header_of(&sent[2].0, "x-tailclip-file"), None);
+                assert_eq!(serde_json::from_slice::<Clip>(&sent[2].1).unwrap(), clip);
+            }
         }
     }
 }

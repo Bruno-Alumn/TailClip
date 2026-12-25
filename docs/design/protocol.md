@@ -34,8 +34,10 @@ all three.
   - Not for a copy that won't be sent: first look whether it is private (see "Private content") or
     from an app that is turned off.
   - Use it only within 4 s, since phones hang up after 5 s of silence, and for one request like any other
-    connection. If it fails before an answer came, send the request again on a new one: a clip that
-    arrives twice changes nothing. If there is nothing to send after all, close it.
+    connection. If it fails before an answer came, for whatever reason, send the request again on a new
+    one: a clip that arrives twice changes nothing. If there is nothing to send after all, close it.
+  - One for each peer is enough, however often something is copied. If it isn't up yet when the clip
+    is ready, go on waiting for it, within the usual time limit: a new one would have to start over.
   - One that can't be made says nothing about the peer. The request itself decides whether it is offline.
 - **Packed bodies:** a device that can read them says `X-TailClip-Accept: deflate` on every
   request and every answer. To such a device, a body may be sent packed, with
@@ -66,7 +68,8 @@ all three.
     a number (digits only), is more than the body has, or comes with `X-TailClip-Encoding` is a 400.
   - It keeps them only for a clip that it takes, and has them in place before the app hears of the clip.
   - If the connection breaks off before an answer came, or the answer is a 4xx other than 401 and 413,
-    send the clip once more without the file.
+    send the clip once more without the file. If that was a connection made early, this is also its
+    second try: there is no third with the file.
 - **Only through Tailscale:** before a call to an address in 100.64.0.0/10, check
   that the system would send it from this device's own Tailscale address (connect
   a UDP socket and read its local address; that sends nothing). With Tailscale
