@@ -12,7 +12,9 @@ matters more than most small projects'.
   itself, and answer 401 to anything without it. They listen only on their
   Tailscale address; traffic travels inside Tailscale's WireGuard tunnels.
 - **Leaving.** **Leave Group** in Settings forgets the key on that device. To
-  shut a device out, create a new group and invite the others again.
+  shut a device out, create a new group and invite the others again. **Remove**
+  only takes a device off this device's list: it still has the key, and is back
+  on the list once it connects.
 - **Linux firewall.** The Linux packages open port 8788 to 100.64.0.0/10 only.
 
 ## What protects your clipboard (the 0.3 hub)

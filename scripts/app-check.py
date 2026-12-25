@@ -108,6 +108,42 @@ class WindowsClipboard:
                  "[Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location,[Drawing.Point]::Empty,$b.Size);"
                  "$i.Save($env:V_path)", path=path)
 
+    def click(self, app, name, tab="", tray=False):
+        """Clicks the button called `name` in a window of the process `app`, as a screen reader
+        would. Before that, it picks the tab called `tab`, or clicks on the app's tray icon.
+        Returns False if Windows shows no tray icons."""
+        return self.run("""
+            Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+            $A=[Windows.Automation.AutomationElement]
+            function Find($name) {
+                $mine=New-Object Windows.Automation.PropertyCondition $A::ProcessIdProperty,([int]$env:V_app)
+                $like=New-Object Windows.Automation.PropertyCondition $A::NameProperty,$name
+                foreach ($w in $A::RootElement.FindAll('Children',$mine)) { $e=$w.FindFirst('Descendants',$like); if ($e) { return $e } }
+            }
+            function Wait($name) {
+                foreach ($i in 1..50) { $e=Find $name; if ($e) { return $e }; Start-Sleep -Milliseconds 200 }
+                throw "the app's windows have no $name"
+            }
+            if ($env:V_tray) {
+                Add-Type -Name U -Namespace W -MemberDefinition '
+                    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr p, IntPtr after, string c, IntPtr t);
+                    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr w, out uint p);
+                    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr w, uint m, IntPtr a, IntPtr b);
+                    [StructLayout(LayoutKind.Sequential)] public struct Icon { public int size; public IntPtr window; public uint id; public Guid guid; }
+                    [DllImport("shell32.dll")] public static extern int Shell_NotifyIconGetRect(ref Icon i, out Guid rect);'
+                $i=New-Object 'W.U+Icon'
+                $none=[IntPtr]::Zero; $w=$none; $p=[uint32]0
+                do { $w=[W.U]::FindWindowEx($none,$w,'tray_icon_app',$none); [void][W.U]::GetWindowThreadProcessId($w,[ref]$p) } until ($w -eq $none -or $p -eq $env:V_app)
+                if ($w -eq $none) { throw 'the app has no tray icon' }
+                $i.size=[Runtime.InteropServices.Marshal]::SizeOf($i); $i.window=$w; $i.id=1; $at=[Guid]::Empty
+                if ([W.U]::Shell_NotifyIconGetRect([ref]$i,[ref]$at)) { [Console]::Write('no taskbar'); return }
+                # What Explorer sends when the mouse button goes up over the icon (WM_LBUTTONUP).
+                [void][W.U]::PostMessage($w,6002,[IntPtr]1,[IntPtr]0x202)
+            }
+            if ($env:V_tab) { (Wait $env:V_tab).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
+            (Wait $env:V_name).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()""",
+                 app=app, name=name, tab=tab, tray="yes" if tray else "") != "no taskbar"
+
 
 class X11Clipboard:
     def get(self, target):
@@ -453,13 +489,16 @@ class Check:
         time.sleep(24)
         if [os.path.basename(f) for f in self.clip.files()] == ["late.bin"]:
             raise Failed("the file came from nowhere")
+        self.daemon_is_back()
+        until("the file is on the clipboard", lambda: [os.path.basename(f) for f in self.clip.files()] == ["late.bin"], 10)
+        until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
+
+    def daemon_is_back(self):
         self.start_daemon()
         # What a device says when it is back. The daemon has no Tailscale address to say it from.
         me = dict(self.call(DAEMON, "/v1/hello")["me"], addr=DAEMON.removeprefix("http://"))
         if not self.call(APP, "/v1/hello", me=me):
             raise Failed("the app didn't answer the hello")
-        until("the file is on the clipboard", lambda: [os.path.basename(f) for f in self.clip.files()] == ["late.bin"], 10)
-        until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
 
     def cut_off(self, name):
         """Leaves the app ended, knowing of a file that it doesn't have."""
@@ -489,8 +528,16 @@ class Check:
         if here():
             raise Failed("the large file was fetched without being asked for")
         self.screenshot("large file waits")
-        if not WINDOWS and shutil.which("gdbus"):
+        can_click = WINDOWS or shutil.which("gdbus")
+        if WINDOWS:
+            # GitHub's ARM computers stop at the first question of a new Windows, before the taskbar.
+            can_click = self.clip.click(self.app.pid, "Download", tray=True)
+            if not can_click:
+                print("::warning::app-check: Windows shows no tray icons here, so Download wasn't clicked")
+            self.screenshot("large file is asked for")
+        elif can_click:
             self.click_in_the_tray_menu("Download “large.mov, 151 MB”")
+        if can_click:
             until("the file that was asked for is on the clipboard", here, 60)
             if os.path.getsize(self.clip.files()[0]) != 150_000_001:
                 raise Failed("the large file arrived cut off")
@@ -542,6 +589,23 @@ class Check:
         time.sleep(3)
         self.screenshot("settings")
 
+    def removed_device_comes_back_by_itself(self):
+        """The other device goes away, is taken off the list, and turns up again."""
+        def known():
+            with open(self.path("app", "state.json"), encoding="utf-8") as f:
+                return [p["name"] for p in json.load(f)["peers"]]
+        if known() != ["Daemon"]:
+            raise Failed(f"the app knows {known()}")
+        self.other.kill()
+        self.other.wait()
+        self.clip.set_text("nobody is there to take this")  # Which is how the app notices.
+        self.clip.click(self.app.pid, "Remove Daemon", tab="Devices")
+        until("it is off the list", lambda: known() == [])
+        self.screenshot("device removed")
+        self.daemon_is_back()
+        until("it is on the list again", lambda: known() == ["Daemon"])
+        until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
+
     def rests(self):
         """Nothing is copied: the app should cost next to nothing. Reported, and a limit far
         above what is normal, for a loop that never ends."""
@@ -584,7 +648,10 @@ class Check:
             checks += [self.password_stays, self.cells_are_text]
         if not WINDOWS and shutil.which("dunstctl"):  # A notification service that takes orders.
             checks += [self.click_on_a_notification_shows_the_file]
-        checks += [self.second_start_shows_the_window, self.rests]
+        checks += [self.second_start_shows_the_window]
+        if WINDOWS:
+            checks += [self.removed_device_comes_back_by_itself]
+        checks += [self.rests]
         bad = 0
         try:
             print("== connects", flush=True)

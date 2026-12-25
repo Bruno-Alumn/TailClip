@@ -377,6 +377,29 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(a.peers.map(\.info.id), [b.me.id])
     }
 
+    func testARemovedDeviceComesBackOnlyByItself() {
+        let key = GroupKey.generate(), dir = tempDir()
+        let b = PeerInfo(id: "b", name: "B", platform: "linux", addr: "100.64.0.2:8788", version: "1")
+        let online = Node(key: key, name: "A", dir: dir)
+        online.learn(b, seen: true)
+        online.remove("b")
+        XCTAssertEqual(online.peers.count, 1, "it is online")
+
+        // After a restart nobody has been heard from yet.
+        let a = Node(key: key, name: "A", dir: dir)
+        a.remove("b")
+        a.learn(b, seen: false)
+        XCTAssertTrue(a.peers.isEmpty, "another device still names it")
+        let again = Node(key: key, name: "A", dir: dir)
+        again.learn(b, seen: false)
+        XCTAssertTrue(again.peers.isEmpty)
+        again.learn(b, seen: true)
+        XCTAssertEqual(again.peers.map(\.info), [b], "it said hello")
+        let last = Node(key: key, name: "A", dir: dir)
+        last.learn(b, seen: false)
+        XCTAssertEqual(last.peers.map(\.info), [b])
+    }
+
     func testRoundsAreRareUnlessSomeoneJustLeft() async {
         let (a, b) = await pair(.generate())
         let now = Date()

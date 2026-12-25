@@ -136,9 +136,12 @@ class Prefs(context: Context) {
     var p2pPeers: String?
         get() = sp.getString("p2p_peers", null)
         set(v) = sp.edit().putString("p2p_peers", v).apply()
+    var p2pRemoved: Set<String>
+        get() = sp.getStringSet("p2p_removed", null).orEmpty().toSet()
+        set(v) = sp.edit().putStringSet("p2p_removed", v).apply()
 
     fun leaveP2P() {
-        sp.edit().remove("p2p_key").remove("p2p_seed").remove("p2p_clock").remove("p2p_newest").remove("p2p_peers").apply()
+        sp.edit().remove("p2p_key").remove("p2p_seed").remove("p2p_clock").remove("p2p_newest").remove("p2p_peers").remove("p2p_removed").apply()
         p2pNewest = null
     }
 

@@ -43,6 +43,8 @@ final class Node {
     /// This Mac left the group. An answer still on its way must not bring any of it back.
     private var left = false
     private var peerMap: [String: PeerState] = [:]
+    /// IDs of the devices taken off the list, see `remove`.
+    private var removed: Set<String> = []
     private var notTailClip: [String: Date] = [:]
     /// Images and files this Mac can hand out, newest last.
     private var blobs: [Storage.Blob] = []
@@ -81,6 +83,7 @@ final class Node {
         newestClip = saved?.newest
         if let newestClip { recents.add(newestClip) }
         hub = saved?.hubURL
+        removed = saved?.removed ?? []
         for p in saved?.peers ?? [] { peerMap[p.id] = PeerState(info: p, online: false) }
         blobs = (saved?.blobs ?? []).filter { FileManager.default.fileExists(atPath: $0.path) }
         let cfg = URLSessionConfiguration.ephemeral
@@ -218,7 +221,7 @@ final class Node {
 
     private func save() {
         saving.withLock {
-            let s = q.sync { Storage.Saved(id: myself.id, clock: clock, newest: newestClip, peers: peerMap.values.map(\.info), hubURL: hub, blobs: blobs) }
+            let s = q.sync { Storage.Saved(id: myself.id, clock: clock, newest: newestClip, peers: peerMap.values.map(\.info), hubURL: hub, blobs: blobs, removed: removed) }
             Storage.saveState(s, to: dir)
         }
     }
@@ -309,11 +312,24 @@ final class Node {
         return true
     }
 
+    /// Takes a device that is away off the list. The others in the group may still name it; it
+    /// comes back only by being heard from itself.
+    func remove(_ id: String) {
+        let gone: Bool = q.sync {
+            guard let p = peerMap[id], !p.online else { return false }
+            peerMap[id] = nil
+            removed.insert(id)
+            return true
+        }
+        if gone { save(); changed() }
+    }
+
     func learn(_ info: PeerInfo, seen: Bool) {
         let mine = me
         guard !info.id.isEmpty, info.id != mine.id, info.addr.isEmpty || info.addr != mine.addr else { return }
         let changedAny: Bool = q.sync {
             guard !left else { return false }
+            if seen { removed.remove(info.id) } else if removed.contains(info.id) { return false }
             // One address is one device: a device seen at an address replaces any older
             // identity there (an app reinstalled, or a test daemon replaced by the app).
             if seen, !info.addr.isEmpty {
@@ -347,7 +363,7 @@ final class Node {
     }
 
     func forgetAll() {
-        q.sync { left = true; peerMap = [:]; newestClip = nil; recents = RecentClips(); clock = 0; blobs = []; stir() }
+        q.sync { left = true; peerMap = [:]; removed = []; newestClip = nil; recents = RecentClips(); clock = 0; blobs = []; stir() }
         save()
         changed()
     }

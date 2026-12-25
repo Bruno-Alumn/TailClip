@@ -66,6 +66,8 @@ enum Storage {
         var hubURL: String?
         /// Images and files this Mac can hand out, newest last.
         var blobs: [Blob]?
+        /// IDs of the devices taken off the list.
+        var removed: Set<String>?
     }
 
     struct Blob: Codable {

@@ -234,6 +234,9 @@ final class AppModel {
         return nil
     }
 
+    /// Takes a device that is offline off the list. If it connects again, it is back.
+    func removeDevice(_ p: Node.PeerState) { node?.remove(p.info.id) }
+
     func leaveGroup() {
         // The hub goes with the group, or Settings would keep showing it as paired.
         unpairHub()

@@ -22,7 +22,7 @@ use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -251,6 +251,9 @@ struct Saved {
     /// Images and files this device can hand out (SHA-256 and path), newest last.
     #[serde(default)]
     blobs: Vec<(String, String)>,
+    /// IDs of the devices taken off the list, see `Node::remove`.
+    #[serde(default)]
+    removed: HashSet<String>,
 }
 
 /// Replaces a file in one step, readable only by this user from the moment it exists.
@@ -469,6 +472,8 @@ pub struct State {
     /// The clips before the newest one, latest first. In memory only, never on disk.
     older: Vec<Clip>,
     pub peers: HashMap<String, Peer>,
+    /// IDs of the devices taken off the list, see `Node::remove`.
+    removed: HashSet<String>,
     /// Addresses that answered nothing or weren't TailClip, so discovery doesn't retry them every round.
     pub not_tailclip: HashMap<String, Instant>,
 }
@@ -616,6 +621,7 @@ impl Node {
             key,
             state: Mutex::new(State {
                 clock: saved.as_ref().map(|s| s.clock).unwrap_or(0),
+                removed: saved.as_ref().map(|s| s.removed.clone()).unwrap_or_default(),
                 newest: saved.and_then(|s| s.newest),
                 older: Vec::new(),
                 peers,
@@ -682,6 +688,7 @@ impl Node {
             newest: st.newest.clone(),
             peers: st.peers.values().map(|p| p.info.clone()).collect(),
             blobs,
+            removed: st.removed.clone(),
         };
         drop(st);
         if let Ok(b) = serde_json::to_vec(&saved) {
@@ -764,6 +771,20 @@ impl Node {
         true
     }
 
+    /// Takes a device that is away off the list. The others in the group may still name it; it
+    /// comes back only by being heard from itself.
+    pub fn remove(&self, id: &str) {
+        let mut st = self.state.lock().unwrap();
+        if st.peers.get(id).is_none_or(|p| p.online) {
+            return;
+        }
+        st.peers.remove(id);
+        st.removed.insert(id.to_string());
+        drop(st);
+        self.save();
+        let _ = self.events.send(Event::PeersChanged);
+    }
+
     /// Records a device we heard from (a request carried its PeerInfo, or gossip named it).
     pub fn learn(&self, info: PeerInfo, seen: bool) {
         let me = self.me();
@@ -771,6 +792,11 @@ impl Node {
             return;
         }
         let mut st = self.state.lock().unwrap();
+        if seen {
+            st.removed.remove(&info.id);
+        } else if st.removed.contains(&info.id) {
+            return;
+        }
         // One address is one device: a device seen at an address replaces older identities
         // there, and gossip about a different identity at a known address is ignored.
         let known = st.peers.len();
@@ -2198,6 +2224,32 @@ mod tests {
         let mut answer = String::new();
         s.read_to_string(&mut answer).await.unwrap();
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n") && answer.contains("\"sha256\":\"abab"), "{answer}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_removed_device_comes_back_only_by_itself() {
+        let dir = std::env::temp_dir().join(format!("tailclip-test-{}", uuid::Uuid::new_v4()));
+        let key = GroupKey::generate();
+        let node = Node::open_in(dir.clone(), key.clone(), "A".into());
+        let b = PeerInfo { id: "b".into(), name: "B".into(), platform: "linux".into(), addr: "100.64.0.2:8788".into(), version: "1".into() };
+        let known = |n: &Node| n.state.lock().unwrap().peers.contains_key("b");
+        node.learn(b.clone(), true);
+        node.remove("b");
+        assert!(known(&node), "it is online");
+        node.mark_offline("b");
+        node.remove("b");
+        node.learn(b.clone(), false);
+        assert!(!known(&node), "another device still names it");
+
+        // The same after a restart.
+        let node = Node::open_in(dir.clone(), key.clone(), "A".into());
+        node.learn(b.clone(), false);
+        assert!(!known(&node));
+        node.learn(b.clone(), true);
+        assert!(known(&node), "it said hello");
+        let node = Node::open_in(dir.clone(), key, "A".into());
+        assert!(known(&node) && node.state.lock().unwrap().removed.is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 

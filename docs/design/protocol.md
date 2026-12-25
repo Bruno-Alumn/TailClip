@@ -138,6 +138,9 @@ and unpacks bundles; phones send files, but no folders.
     answered as TailClip are left alone for 5 minutes.
   - A peer with this device's own address is an earlier identity of this device:
     drop it, and don't take it back from gossip.
+  - The user can take an offline peer off a device's list. That device remembers
+    the ID, doesn't take the peer back from gossip, and forgets the ID once it hears
+    from the peer itself. The other devices aren't told.
 - **Sending:** after a local copy, `POST /v1/clip` to every known peer in
   parallel, with 3 s to connect. Wait for the answer a second longer for every 100 kB:
   a long text on a slow connection is still on its way after it has been handed over.

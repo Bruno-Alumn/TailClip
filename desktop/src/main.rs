@@ -296,6 +296,7 @@ impl App {
         g.on_pair_hub(|l| with_app(|a| a.pair_hub(l.to_string())));
         g.on_unpair_hub(|| with_app(|a| a.unpair_hub()));
         g.on_leave_group(|| with_app(|a| a.leave_group()));
+        g.on_remove_device(|id| with_app(|a| a.remove_device(&id)));
         g.on_check_updates(|| with_app(|a| a.check_updates(true)));
         g.on_open_source(|| {
             let _ = open::that_detached(format!("https://github.com/{REPO}"));
@@ -513,6 +514,7 @@ impl App {
         let rows: Vec<PeerRow> = peers
             .iter()
             .map(|p| PeerRow {
+                id: p.info.id.clone().into(),
                 name: p.info.name.clone().into(),
                 kind: platform_label(&p.info.platform).into(),
                 detail: p.info.version.clone().into(),
@@ -563,6 +565,7 @@ impl App {
             g.set_notice_title(notice_title.into());
             g.set_notice_text(notice_text.into());
             g.set_notice_action(notice_action.into());
+            g.set_any_offline(rows.iter().any(|p| !p.online));
             g.set_peers(ModelRc::new(VecModel::from(rows.clone())));
             g.set_device_name(name.clone().into());
             g.set_open_at_login(at_login);
@@ -665,6 +668,12 @@ impl App {
         let _ = std::fs::remove_file(core::config_dir().join("state.json"));
         // The node keeps running until restart; quitting is the clean way out.
         slint::quit_event_loop().unwrap_or_default();
+    }
+
+    fn remove_device(&self, id: &str) {
+        if let Some(n) = self.node.borrow().as_ref() {
+            n.remove(id);
+        }
     }
 
     fn rename(&self, name: String) {

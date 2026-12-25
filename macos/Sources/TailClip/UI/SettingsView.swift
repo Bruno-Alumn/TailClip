@@ -79,7 +79,7 @@ private struct GeneralTab: View {
 
 // MARK: Devices
 
-private struct DevicesTab: View {
+struct DevicesTab: View {
     @Environment(AppModel.self) private var model
     @State private var copied = false
     @State private var hubLink = ""
@@ -88,7 +88,7 @@ private struct DevicesTab: View {
 
     var body: some View {
         Form {
-            Section("Your devices") {
+            Section {
                 if model.peers.isEmpty {
                     Text("No other devices yet. Add one below.").foregroundStyle(.secondary)
                 }
@@ -105,8 +105,15 @@ private struct DevicesTab: View {
                             StatusDot(color: p.online ? .green : .secondary.opacity(0.5))
                             Text(p.online ? "Online" : "Offline").font(.caption).foregroundStyle(.secondary)
                         }
+                        if !p.online {
+                            Button("Remove") { model.removeDevice(p) }.controlSize(.small).accessibilityLabel("Remove \(p.info.name)")
+                        }
                     }
                 }
+            } header: {
+                Text("Your devices")
+            } footer: {
+                if model.peers.contains(where: { !$0.online }) { note("A device you remove comes back by itself if it connects again.") }
             }
             if let link = model.inviteLink {
                 Section("Add a device") {
@@ -147,7 +154,7 @@ private struct DevicesTab: View {
             } header: {
                 Text("Older devices")
             } footer: {
-                Text("Devices still running TailClip 0.3 sync through a hub. Pair with it here and TailClip passes clips between them and your group.")
+                note("Devices still running TailClip 0.3 sync through a hub. Pair with it here and TailClip passes clips between them and your group.")
             }
             Section {
                 Button("Leave Group…", role: .destructive) { confirmLeave = true }
@@ -160,6 +167,11 @@ private struct DevicesTab: View {
             Text("This Mac stops syncing. To join again, you need an invite from one of your devices.")
         }
     }
+}
+
+/// A line of help under a section. A form would set it to the right, in the size of its rows.
+private func note(_ text: String) -> some View {
+    Text(text).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
 }
 
 // MARK: About

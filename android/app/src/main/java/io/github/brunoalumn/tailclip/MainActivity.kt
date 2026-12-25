@@ -108,6 +108,8 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -995,10 +997,19 @@ private fun P2PSettings(onUnpaired: () -> Unit) {
         val online = peers.values.count { it.online }
         ActionRow(
             stringResource(R.string.p2p_title),
-            pluralStringResource(R.plurals.p2p_peers, online, online, peers.size) +
+            pluralStringResource(R.plurals.p2p_peers, peers.size, online, peers.size) +
                 if (P2P.tailscaleIp() == null) " " + stringResource(R.string.p2p_no_tailscale) else "",
             stringResource(R.string.p2p_leave),
         ) { leaving = true }
+        for (p in peers.values.sortedBy { it.info.name.lowercase() }) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            DeviceRow(p) { node?.remove(p.info.id) }
+        }
+        if (peers.values.any { !it.online }) Text(
+            stringResource(R.string.p2p_remove_help),
+            Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
     if (leaving) AlertDialog(
         onDismissRequest = { leaving = false },
@@ -1014,6 +1025,24 @@ private fun P2PSettings(onUnpaired: () -> Unit) {
         },
         dismissButton = { TextButton(onClick = { leaving = false }) { Text(stringResource(android.R.string.cancel)) } },
     )
+}
+
+/** One of the other devices in the group. One that is away can be taken off the list. */
+@Composable
+private fun DeviceRow(p: PeerNode.Peer, onRemove: () -> Unit) {
+    val kind = when (p.info.platform) { "macos" -> "Mac"; "windows" -> "Windows"; "linux" -> "Linux"; PLATFORM -> "Android"; else -> "" }
+    val state = stringResource(if (p.online) R.string.p2p_online else R.string.chip_offline)
+    val remove = stringResource(R.string.p2p_remove_named, p.info.name)
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(p.info.name, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                listOf(state, kind, p.info.version).filter { it.isNotEmpty() }.joinToString(" · "),
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (!p.online) TextButton(onClick = onRemove, Modifier.semantics { contentDescription = remove }) { Text(stringResource(R.string.p2p_remove)) }
+    }
 }
 
 /** What gets TailClip and Tailscale running after a restart, and keeps them so. */

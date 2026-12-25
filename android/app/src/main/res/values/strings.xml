@@ -163,10 +163,14 @@
     <string name="p2p_leave">Leave</string>
     <string name="p2p_leave_title">Leave your TailClip group?</string>
     <string name="p2p_leave_body">This phone stops syncing. To join again, scan the code under Add a Device on a computer.</string>
+    <string name="p2p_online">Online</string>
+    <string name="p2p_remove">Remove</string>
+    <string name="p2p_remove_named">Remove %s</string>
+    <string name="p2p_remove_help">A device you remove comes back by itself if it connects again.</string>
     <string name="p2p_bad_invite">That isn’t a TailClip invite.</string>
     <string name="p2p_no_tailscale">Tailscale is off, so they can’t reach this phone.</string>
     <plurals name="p2p_peers">
-        <item quantity="one">%1$d of %2$d devices reachable.</item>
+        <item quantity="one">%1$d of %2$d device reachable.</item>
         <item quantity="other">%1$d of %2$d devices reachable.</item>
     </plurals>
     <string name="set_hub">Hub</string>

@@ -43,6 +43,9 @@ interface PeerStore {
     var newest: String?
     var peers: String?
 
+    /** IDs of the devices taken off the list, see [PeerNode.remove]. */
+    var removed: Set<String>
+
     /** Where the images and files this phone can hand out are kept, named by their SHA-256. */
     val blobDir: File
 
@@ -335,12 +338,30 @@ class PeerNode(
         return true
     }
 
+    /**
+     * Takes a device that is away off the list. The others in the group may still name it; it
+     * comes back only by being heard from itself.
+     */
+    fun remove(id: String) {
+        synchronized(lock) {
+            if (peers.value[id]?.online != false) return
+            peers.value -= id
+            store.removed += id
+            savePeers()
+        }
+        onChange()
+    }
+
     private fun learn(info: PeerInfo, seen: Boolean) {
         if (info.id.isEmpty() || info.id == store.id) return
         if (info.addr.isNotEmpty() && info.addr == me().addr) return
         val old: Peer?
         val merged: Peer
         synchronized(lock) {
+            if (info.id in store.removed) {
+                if (!seen) return
+                store.removed -= info.id
+            }
             // One address is one device: a device seen at an address replaces older identities there.
             if (seen && info.addr.isNotEmpty()) {
                 peers.value = peers.value.filter { (id, p) -> id == info.id || p.info.addr != info.addr }

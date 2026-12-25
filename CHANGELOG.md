@@ -3,6 +3,12 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.18.0] - 2026-12-25
+
+### Added
+- A device you no longer have can be taken off the list: **Settings › Devices › Remove**. Before, it stayed there as offline for good, unless you left the group. If the device connects again, it is back on the list.
+- The Android app lists your devices by name, with their version and whether they are online. Before, it only said how many there are.
+
 ## [0.17.0] - 2026-12-25
 
 ### Added

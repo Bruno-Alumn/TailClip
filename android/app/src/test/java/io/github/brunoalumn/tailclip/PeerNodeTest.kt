@@ -26,6 +26,7 @@ class TestDevice(override val key: String, override val name: String) : PeerStor
     override var clock = 0L
     override var newest: String? = null
     override var peers: String? = null
+    override var removed = emptySet<String>()
     val dir: File = Files.createTempDirectory("tailclip-test").toFile()
     override val blobDir = File(dir, "blobs")
     override fun address(): InetAddress? = InetAddress.getByName("127.0.0.1")
@@ -458,6 +459,28 @@ class PeerNodeTest {
         a.sleep(); a.wake()
         assertEquals(setOf("b"), a.node.peers.value.keys)
         assertFalse(a.peers!!.contains("old"))
+    }
+
+    @Test fun `a removed device comes back only by itself`() {
+        val (a, b) = pair()
+        val c = device("C")
+        assertTrue(c.node.greet(a.addr) && c.node.greet(b.addr))
+        a.node.remove("b")
+        assertTrue("it is online", a.sees(b))
+        b.sleep()
+        a.node.catchUp("test")
+        until("A notices that B is gone") { !a.sees(b) }
+        a.node.remove("b")
+        assertEquals(setOf("c"), a.node.peers.value.keys)
+        // C still names it.
+        assertTrue(a.node.greet(c.addr))
+        a.sleep(); a.wake()
+        assertTrue(a.node.greet(c.addr))
+        assertEquals(setOf("c"), a.node.peers.value.keys)
+        b.wake()
+        assertTrue(b.node.greet(a.addr))
+        assertTrue(a.sees(b))
+        assertEquals(emptySet<String>(), a.removed)
     }
 
     @Test fun `saved state that makes no sense doesn't stop the phone`() {

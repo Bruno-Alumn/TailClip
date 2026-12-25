@@ -3,6 +3,7 @@
 import { Button, Switch, LineEdit, TabWidget, ScrollView, Palette } from "std-widgets.slint";
 
 export struct PeerRow {
+    id: string,
     name: string,
     kind: string,
     detail: string,
@@ -43,6 +44,7 @@ export global AppState {
     in-out property <string> notice-action;
     // settings
     in-out property <[PeerRow]> peers;
+    in-out property <bool> any-offline;
     in-out property <string> device-name;
     in-out property <bool> open-at-login;
     in-out property <bool> sync-files: true;
@@ -80,6 +82,7 @@ export global AppState {
     callback pair-hub(string);
     callback unpair-hub();
     callback leave-group();
+    callback remove-device(string);
     callback check-updates();
     callback open-source();
     callback create-group();
@@ -462,7 +465,9 @@ export component SettingsWindow inherits Window {
                             }
                             Dot { y: (parent.height - self.height) / 2; fill: p.online ? #13a10e : Palette.foreground.with-alpha(0.25); }
                             Text { text: p.online ? "Online" : "Offline"; vertical-alignment: center; font-size: 12px; color: Palette.foreground.with-alpha(0.6); }
+                            if !p.online: Button { text: "Remove"; accessible-label: "Remove " + p.name; clicked => { AppState.remove-device(p.id); } }
                         }
+                        if AppState.any-offline: Text { text: "A device you remove comes back by itself if it connects again."; wrap: word-wrap; font-size: 12px; color: Palette.foreground.with-alpha(0.6); }
                     }
                     Section {
                         title: "Add a device";
