@@ -268,6 +268,7 @@ async fn files_survive_a_restart_and_come_from_whoever_has_them() {
 async fn a_file_sent_again_still_arrives_for_who_waits_for_the_first() {
     let key = GroupKey::generate();
     let (mut a, b) = pair(&key).await;
+    b.node.take_files(0, &b.dir);
     let file = a.dir.join("video.bin");
     std::fs::write(&file, b"as large as you like").unwrap();
     let send = |a: &Device| a.node.new_file_clip("file", &file, "video.bin".into(), "video/mp4".into()).unwrap();
@@ -322,6 +323,7 @@ async fn given_up_for_now(who: &Device, from: &Device) {
 async fn a_file_is_fetched_once_its_device_is_back() {
     let key = GroupKey::generate();
     let (mut a, b) = pair(&key).await;
+    b.node.take_files(0, &b.dir);
     let clip = a.file("report.pdf", b"hello");
     a.push(clip.clone()).await;
     a.sleep().await;
@@ -560,7 +562,7 @@ async fn a_long_text_travels_packed_to_a_device_that_can_unpack_it() {
         assert_eq!(a.copy(t).await, [Ok(true)]);
     }
     let sent = device.await.unwrap();
-    assert!(sent.iter().all(|(head, _)| header_of(head, "x-tailclip-accept").as_deref() == Some("deflate")));
+    assert!(sent.iter().all(|(head, _)| header_of(head, "x-tailclip-accept").as_deref() == Some("deflate, file=1000000")));
     let packed: Vec<bool> = sent.iter().map(|(head, _)| header_of(head, "x-tailclip-encoding").as_deref() == Some("deflate")).collect();
     assert_eq!(packed, [false, true, false, true, false], "it wasn't known yet, it was, it was too short, it still was, and it no longer could");
     assert!(sent[1].1.len() < text.len() / 5, "{} bytes", sent[1].1.len());
@@ -627,7 +629,7 @@ async fn a_device_unpacks_what_it_is_sent_and_packs_only_for_who_can_unpack() {
 
     for path in ["GET /v1/hello", "GET /v1/newest"] {
         let (head, plain) = ask(&a, path, &[], b"").await;
-        assert_eq!((header_of(&head, "x-tailclip-encoding"), header_of(&head, "x-tailclip-accept").as_deref()), (None, Some("deflate")), "{path}");
+        assert_eq!((header_of(&head, "x-tailclip-encoding"), header_of(&head, "x-tailclip-accept").as_deref()), (None, Some("deflate, file=1000000")), "{path}");
         let (head, packed) = ask(&a, path, &[ACCEPT], b"").await;
         assert_eq!(header_of(&head, "x-tailclip-encoding").as_deref(), Some("deflate"), "{path}");
         assert_eq!(header_of(&head, "content-type").as_deref(), Some("application/json"));
@@ -746,7 +748,7 @@ async fn a_file_that_shrinks_travels_packed_and_goes_on_where_it_stopped() {
     assert!(std::fs::read(&got).unwrap() == data);
     let asked = device.await.unwrap();
     assert_eq!(header_of(&asked[0].0, "range"), Some(format!("bytes={}-", here.len())));
-    assert_eq!(header_of(&asked[0].0, "x-tailclip-accept").as_deref(), Some("deflate"));
+    assert_eq!(header_of(&asked[0].0, "x-tailclip-accept").as_deref(), Some("deflate, file=1000000"));
 
     // The same between two of ours.
     std::fs::remove_file(&got).unwrap();
@@ -881,6 +883,139 @@ fn old_files_are_cleared_out() {
     assert!(left("clip29"), "the newest clip's file stays, however old");
     assert!(!left("stuck.part") && left("running.part"));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+const FILES: &str = "X-TailClip-Accept: deflate, file=1000";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_file_comes_with_its_clip() {
+    let key = GroupKey::generate();
+    let (mut a, b) = pair(&key).await;
+    let mut events = b.node.events.subscribe();
+    let clip = a.file("small.pdf", b"small");
+    assert_eq!(a.push(clip.clone()).await, [Ok(true)]);
+    a.sleep().await;
+    let blobs = b.dir.join("blobs");
+    while !matches!(events.try_recv(), Ok(Event::Received(_))) {}
+    let got = b.node.local_blob(&clip, &blobs).expect("here before anyone asks");
+    assert_eq!(std::fs::read(got).unwrap(), b"small");
+    assert!(b.fetch(&clip).await.is_some());
+    assert!(b.sees_online(&a), "nobody was asked for it");
+
+    // Given to one device alone, too.
+    a.wake().await;
+    let clip = a.file("given.pdf", b"given");
+    let (n, to, c) = (Arc::clone(&a.node), b.node.me().id, clip.clone());
+    tokio::task::spawn_blocking(move || n.give(&to, c)).await.unwrap().unwrap();
+    assert!(b.node.newest().unwrap().to.is_some() && b.node.local_blob(&clip, &blobs).is_some());
+
+    // They count like any other that was received.
+    for i in 0..KEEP_BLOBS + 5 {
+        a.push(a.file("many.txt", format!("file {i}").as_bytes())).await;
+    }
+    assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), KEEP_BLOBS);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_small_file_that_is_new_goes_along_to_who_takes_it() {
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let (_, device) = fake(&a, vec![answer("200 OK", &[FILES], TAKEN); 8]).await;
+    a.copy("so that it says what it takes").await;
+    let fits = a.file("fits", &[b'a'; 1000]);
+    a.push(fits.clone()).await;
+    a.push(a.node.new_clip_again(fits.clone())).await;
+    a.push(a.file("the same", &[b'a'; 1000])).await;
+    a.push(a.file("too large", &[b'b'; 1001])).await;
+    a.push(a.file("empty", b"")).await;
+    let changed = a.file("changed", b"as it was");
+    std::fs::write(a.dir.join("changed"), b"as it is!").unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(5);
+    std::fs::File::options().write(true).open(a.dir.join("changed")).unwrap().set_modified(later).unwrap();
+    a.push(changed).await;
+    // One that came from another device before.
+    let theirs = Clip { id: "x".into(), origin: "b".into(), stamp: u64::MAX / 2, sha256: sha256_hex(b"received"), size: 8, ..fits.clone() };
+    ask(&a, "POST /v1/clip", &["X-TailClip-File: 8"], &[&serde_json::to_vec(&theirs).unwrap()[..], b"received"].concat()).await;
+    a.push(a.file("received", b"received")).await;
+
+    let sent = device.await.unwrap();
+    let along: Vec<_> = sent.iter().map(|(head, _)| header_of(head, "x-tailclip-file")).collect();
+    assert_eq!(along, [None, Some("1000".into()), None, None, None, None, None, None]);
+    let (head, body) = &sent[1];
+    assert!(body.ends_with(&[b'a'; 1000]) && header_of(head, "x-tailclip-encoding").is_none());
+    assert_eq!(serde_json::from_slice::<Clip>(&body[..body.len() - 1000]).unwrap(), fits);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clip_whose_file_isnt_wanted_after_all_goes_without() {
+    // An empty answer is a connection that ends without one.
+    for (status, again) in [("400 Bad Request", true), ("422 Unprocessable Entity", true), ("", true), ("413 Payload Too Large", false), ("401 Unauthorized", false), ("500 Internal Server Error", false)] {
+        let a = Device::start(&GroupKey::generate(), "A").await;
+        let first = if status.is_empty() { vec![] } else { answer(status, &[], b"") };
+        let mut answers = vec![answer("200 OK", &[FILES], TAKEN), first];
+        answers.extend(again.then(|| answer("200 OK", &[], TAKEN)));
+        let (_, device) = fake(&a, answers).await;
+        a.copy("first").await;
+        let clip = a.file("small", b"small");
+        let done = a.push(clip.clone()).await;
+        assert_eq!(done[0].is_ok(), again, "{status}: {done:?}");
+        let sent = tokio::time::timeout(Duration::from_secs(5), device).await.expect("asked too rarely").unwrap();
+        assert_eq!(header_of(&sent[1].0, "x-tailclip-file").as_deref(), Some("5"));
+        if again {
+            assert_eq!(header_of(&sent[2].0, "x-tailclip-file"), None);
+            assert_eq!(serde_json::from_slice::<Clip>(&sent[2].1).unwrap(), clip);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_comes_along_is_kept_only_if_all_is_right() {
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let blobs = a.dir.join("blobs");
+    let files = || std::fs::read_dir(&blobs).map_or(0, |d| d.count());
+    let file: &[u8] = b"a file";
+    let clip = |stamp, sha: &str, size| Clip { id: format!("{stamp}"), origin: "b".into(), origin_name: "B".into(), stamp, kind: "file".into(), text: None, name: Some("x".into()), sha256: sha.into(), size, ..Clip::text(String::new()) };
+    let send = async |path: &str, c: &Clip, headers: &[&str], file: &[u8]| {
+        let (head, _) = ask(&a, path, headers, &[&serde_json::to_vec(c).unwrap(), file].concat()).await;
+        head[9..12].parse::<u16>().unwrap()
+    };
+    let right = sha256_hex(file);
+
+    // Not a number, or more than there is: turned down, and nothing is taken.
+    for count in ["", "x", "-1", "+6", "6.0", "100000", "99999999999999999999999"] {
+        assert_eq!(send("POST /v1/clip", &clip(5, &right, 6), &[&format!("X-TailClip-File: {count}")], file).await, 400, "{count:?}");
+    }
+    assert_eq!(send("POST /v1/clip", &clip(5, &right, 6), &["X-TailClip-File: 6", PACKED], file).await, 400, "nothing here is packed");
+    assert!(send("POST /v1/clip", &clip(5, &right, 6), &["X-TailClip-File: 5"], file).await >= 400, "the JSON has a byte too many");
+    assert_eq!((a.node.newest(), files()), (None, 0));
+
+    // Another file than the clip's: the clip is taken, and what came is not.
+    let six = "X-TailClip-File: 6";
+    for (i, (sha, size)) in [(sha256_hex(b"other!"), 6), (right.clone(), 7), ("../../../escaped".into(), 6)].into_iter().enumerate() {
+        let c = clip(10 + i as u64, &sha, size);
+        assert_eq!(send("POST /v1/clip", &c, &[six], file).await, 200);
+        assert_eq!((a.node.newest().unwrap().stamp, files()), (c.stamp, 0));
+        assert_eq!(send("POST /v1/give", &Clip { id: format!("given {i}"), ..c }, &[six], file).await, 200);
+        assert_eq!(files(), 0);
+    }
+    // More than it takes, or none at all.
+    for most in [5, 0] {
+        a.node.take_files(most, &blobs);
+        let stamp = a.node.newest().unwrap().stamp + 1;
+        assert_eq!(send("POST /v1/clip", &clip(stamp, &right, 6), &[six], file).await, 200);
+        assert_eq!((a.node.newest().unwrap().stamp, files()), (stamp, 0));
+    }
+    // One that came too late, and one from a stranger.
+    a.node.take_files(6, &blobs);
+    assert_eq!(send("POST /v1/clip", &clip(1, &right, 6), &[six], file).await, 200);
+    let json = serde_json::to_vec(&clip(100, &right, 6)).unwrap();
+    let head = format!("POST /v1/clip HTTP/1.1\r\nHost: a\r\nX-TailClip-Key: wrong\r\nContent-Type: application/json\r\n{six}\r\nContent-Length: {}\r\n\r\n", json.len() + 6);
+    assert_eq!(answer_to(a.addr, &[head.as_bytes(), &json, file].concat()).await, Some(401));
+    assert_eq!(files(), 0);
+
+    let good = clip(101, &right, 6);
+    assert_eq!(send("POST /v1/clip", &good, &[six], file).await, 200);
+    assert_eq!(std::fs::read(a.node.local_blob(&good, &blobs).unwrap()).unwrap(), file);
+    assert_eq!(files(), 1);
 }
 
 /// Sends raw bytes to a device and returns the status it answers with, or None if it

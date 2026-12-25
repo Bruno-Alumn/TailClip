@@ -61,9 +61,10 @@ all three.
   - Only a file of at most that many bytes, and of at most 1,000,000, that this device didn't
     send or receive before: the other device may have it then.
   - The receiver keeps the bytes if there are as many as the clip's `size` says and their SHA-256 is
-    right, before it takes the clip. Otherwise it goes on without them and fetches the file as usual. A
-    `X-TailClip-File` that isn't a number, or is more than the body has, is a 400.
-  - It keeps them only for a clip that it takes.
+    right, before it takes the clip. Otherwise it goes on without them and fetches the file as usual. That
+    goes for a file larger than it takes, too: it may have changed its mind. An `X-TailClip-File` that isn't
+    a number (digits only), is more than the body has, or comes with `X-TailClip-Encoding` is a 400.
+  - It keeps them only for a clip that it takes, and has them in place before the app hears of the clip.
   - If the connection breaks off before an answer came, or the answer is a 4xx other than 401 and 413,
     send the clip once more without the file.
 - **Only through Tailscale:** before a call to an address in 100.64.0.0/10, check

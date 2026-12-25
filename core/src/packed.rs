@@ -1,24 +1,46 @@
-//! Bodies packed with DEFLATE on their way to another device (docs/design/protocol.md,
-//! "Packed bodies"): a text takes a third of the bytes, which counts on a mobile network.
+//! What goes to another device, in the form it can take (docs/design/protocol.md, "Packed
+//! bodies" and "A small file with its clip"): a text packed with DEFLATE takes a third of the
+//! bytes, and a small file that comes along needn't be asked for.
 
 use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// What a device that can unpack says with every request and answer.
+/// What a device can take, said with every request and answer.
 pub(crate) const ACCEPT: &str = "x-tailclip-accept";
 /// Says that this body is packed.
 pub(crate) const ENCODING: &str = "x-tailclip-encoding";
 pub(crate) const DEFLATE: &str = "deflate";
+/// How many bytes of a file follow the JSON in this body.
+pub(crate) const FILE: &str = "x-tailclip-file";
+/// The largest file that goes along with its clip.
+pub const MAX_ALONG: u64 = 1_000_000;
 /// Below this, there is nothing to gain: it all fits into one or two packets.
 const WORTH_IT: usize = 2_000;
 /// Keeps up with a good Wi-Fi. The default takes three times as long to save another tenth.
 const EFFORT: Compression = Compression::new(2);
 
-/// Whether the device that sent this value of `ACCEPT` can unpack.
-pub(crate) fn accepted(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.split(',').any(|v| v.trim().eq_ignore_ascii_case(DEFLATE)))
+/// What a device said in `ACCEPT`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Accepts {
+    pub deflate: bool,
+    /// The largest file it takes along with a clip.
+    pub file: u64,
+}
+
+impl Accepts {
+    pub fn read(value: Option<&str>) -> Self {
+        let mut all = Self::default();
+        for word in value.unwrap_or_default().split(',').map(str::trim) {
+            all.deflate |= word.eq_ignore_ascii_case(DEFLATE);
+            if let Some(most) = word.strip_prefix("file=").and_then(|n| n.parse().ok()) {
+                all.file = most;
+            }
+        }
+        all
+    }
 }
 
 /// `json` packed, if that is worth it.
@@ -77,20 +99,54 @@ impl Write for Counted {
     }
 }
 
-/// JSON for one device or several, packed once and only if one of them can unpack it.
-pub(crate) struct Json {
-    pub plain: Vec<u8>,
+/// A clip for one device or several. Each other form of it is made once, and only if one of them
+/// can take it.
+pub(crate) struct Outgoing {
+    plain: Vec<u8>,
     packed: OnceLock<Option<Vec<u8>>>,
+    /// The clip's image or file, if it may go along, and its size.
+    file: Option<(PathBuf, u64)>,
+    with_file: OnceLock<Option<Vec<u8>>>,
 }
 
-impl Json {
-    pub fn new(plain: Vec<u8>) -> Self {
-        Self { plain, packed: OnceLock::new() }
+/// One form of a clip.
+#[derive(Clone, Copy)]
+pub(crate) struct Form<'a> {
+    pub body: &'a [u8],
+    pub packed: bool,
+    /// How many bytes of a file are at the end.
+    pub file: usize,
+}
+
+impl Outgoing {
+    pub fn new(json: Vec<u8>, file: Option<(PathBuf, u64)>) -> Self {
+        Self { plain: json, packed: OnceLock::new(), file, with_file: OnceLock::new() }
     }
 
-    pub fn packed(&self) -> Option<&[u8]> {
-        self.packed.get_or_init(|| pack(&self.plain)).as_deref()
+    pub fn plain(&self) -> Form<'_> {
+        Form { body: &self.plain, packed: false, file: 0 }
     }
+
+    /// The form that serves a device best.
+    pub fn best(&self, can: Accepts) -> Form<'_> {
+        if let Some((path, size)) = self.file.as_ref().filter(|f| f.1 <= can.file) {
+            if let Some(body) = self.with_file.get_or_init(|| join(&self.plain, path, *size)) {
+                return Form { body, packed: false, file: *size as usize };
+            }
+        }
+        match if can.deflate { self.packed.get_or_init(|| pack(&self.plain)) } else { &None } {
+            Some(body) => Form { body, packed: true, file: 0 },
+            None => self.plain(),
+        }
+    }
+}
+
+/// The JSON and the file after it. None if the file isn't as long any more: it was changed.
+fn join(json: &[u8], path: &Path, size: u64) -> Option<Vec<u8>> {
+    let mut all = Vec::with_capacity(json.len() + size as usize);
+    all.extend_from_slice(json);
+    File::open(path).ok()?.take(size + 1).read_to_end(&mut all).ok().filter(|n| *n as u64 == size)?;
+    Some(all)
 }
 
 #[cfg(test)]
@@ -145,8 +201,12 @@ mod tests {
 
     #[test]
     fn what_a_device_accepts() {
-        assert!(accepted(Some("deflate")) && accepted(Some("br, Deflate")));
-        assert!(!accepted(None) && !accepted(Some("")) && !accepted(Some("deflate64")));
+        let read = |v: &str| (Accepts::read(Some(v)).deflate, Accepts::read(Some(v)).file);
+        assert_eq!(Accepts::read(None), Accepts::default());
+        for (said, can) in [("", (false, 0)), ("deflate", (true, 0)), ("br, Deflate", (true, 0)), ("deflate64", (false, 0)), ("deflate, file=1000000", (true, 1_000_000)),
+                            ("file=5,later=1", (false, 5)), ("file=", (false, 0)), ("file=-1, deflate", (true, 0)), ("file=99999999999999999999", (false, 0))] {
+            assert_eq!(read(said), can, "{said}");
+        }
     }
 
     fn noise(n: usize) -> Vec<u8> {
