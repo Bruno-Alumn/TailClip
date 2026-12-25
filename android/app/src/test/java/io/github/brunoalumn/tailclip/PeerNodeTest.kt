@@ -1575,6 +1575,45 @@ class PeerNodeTest {
         }
     }
 
+    @Test fun `packed pieces of nothing don't go on for ever`() {
+        val (a, b) = pair()
+        a.node.sendFile("x".repeat(5_000).byteInputStream(), "x.txt", "text/plain")
+        val clip = b.applied.last()
+        // An empty block, over and over: 40 MB of them, if nobody hangs up.
+        val nothing = ByteArray(100_000) { i -> if (i % 5 < 3) 0 else -1 }
+        for (what in listOf("file", "hello")) ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            var sent = 0L
+            val t = thread {
+                server.accept().use { s ->
+                    s.getInputStream().read(ByteArray(8_192))
+                    s.getOutputStream().write("HTTP/1.1 200 OK\r\n$isPacked\r\nConnection: close\r\n\r\n".toByteArray())
+                    runCatching { repeat(400) { s.getOutputStream().write(nothing); sent += nothing.size } }
+                }
+            }
+            val addr = "127.0.0.1:${server.localPort}"
+            if (what == "file") { via(b, "a", addr); assertNull(b.node.fetchBlob(clip)) } else assertFalse(b.node.greet(addr))
+            t.join(10_000)
+            assertTrue("$what: $sent bytes", sent < if (what == "file") 8_000_000 else 30_000_000)
+        }
+        assertEquals(emptyList<String>(), b.blobDir.list()!!.toList())
+        assertEquals("x.txt", b.node.newest!!.getString("name"))
+    }
+
+    @Test fun `a packed hello with the longest clip in it is read`() {
+        val (a, _) = pair()
+        fun hello(size: Int): ByteArray {
+            val clip = JSONObject().put("id", "x").put("origin", "z").put("origin_name", "Z").put("stamp", Long.MAX_VALUE - 1).put("kind", "text").put("size", 5).put("sha256", "x").put("text", "")
+            val rest = JSONObject().put("me", PeerNode.PeerInfo("z", "Z", "linux", "").json()).put("clock", 0).put("newest", clip).put("peers", JSONArray()).toString()
+            return deflated(rest.replace("\"text\":\"\"", "\"text\":\"" + "x".repeat(size - rest.length) + "\"").toByteArray())
+        }
+        // The clip alone can be as long as a body, 16 MiB.
+        val body = 16 * 1024 * 1024
+        assertFalse(a.node.greet(scripted(answer("200 OK", hello(body + 70_000), isPacked)).first))
+        assertEquals("first", a.text)
+        assertTrue(a.node.greet(scripted(answer("200 OK", hello(body + 60_000), isPacked)).first))
+        assertTrue(a.text!!.length > body)
+    }
+
     @Test fun `the bytes of a text are counted without making them`() {
         for (s in listOf("", "plain", "ünïcode ✓", "🙂 and 請求書", "\u007f\u0080\u07ff\u0800\uffff")) assertEquals(s, s.toByteArray().size, utf8Size(s))
     }

@@ -376,7 +376,7 @@ class PeerNode(
         DataInputStream(input).readFully(bytes)
         return when (encoding) {
             null -> String(bytes, Charsets.UTF_8)
-            DEFLATE -> try { unpack(ByteArrayInputStream(bytes), length.toLong()) } catch (_: EOFException) { throw ZipException("ends early") }
+            DEFLATE -> try { unpack(ByteArrayInputStream(bytes), length.toLong(), MAX_BODY) } catch (_: EOFException) { throw ZipException("ends early") }
             else -> throw ZipException("packed some other way")
         }
     }
@@ -726,7 +726,7 @@ class PeerNode(
 
     private fun json(c: HttpURLConnection, progress: Arriving? = null): JSONObject {
         val packed = isPacked(c)
-        return JSONObject((progress?.of(c.inputStream) ?: c.inputStream).use { if (packed) unpack(it, c.contentLengthLong) else it.readBytes().toString(Charsets.UTF_8) } ?: throw IOException("too long"))
+        return JSONObject((progress?.of(c.inputStream) ?: c.inputStream).use { if (packed) unpack(it, c.contentLengthLong, MAX_ANSWER) else it.readBytes().toString(Charsets.UTF_8) } ?: throw IOException("too long"))
     }
 
     /**
@@ -1086,7 +1086,7 @@ class PeerNode(
                 else -> { c.disconnect(); return false }
             }
             val packed = isPacked(c)
-            c.inputStream.let { if (packed) Unpacking(it) else it }.use { from ->
+            c.inputStream.let { if (packed) Unpacking(it, size - here) else it }.use { from ->
                 val out = try { FileOutputStream(part, here > 0) } catch (_: IOException) { return false }
                 if (here == 0L) digest = MessageDigest.getInstance("SHA-256")
                 out.use {
@@ -1171,6 +1171,8 @@ class PeerNode(
         const val MAX_RICH_TEXT = 200_000
         const val MAX_HTML = 500_000
         private const val MAX_BODY = 16L * 1024 * 1024
+        /** The longest clip a device takes, and what a hello says besides. */
+        private const val MAX_ANSWER = MAX_BODY + 64 * 1024
         const val MAX_FILE = 2_000_000_000L
         /** The largest file that goes along with its clip. */
         const val MAX_ALONG = 1_000_000L
@@ -1298,23 +1300,32 @@ class PeerNode(
             fun end() = out.write("0\r\n\r\n".toByteArray())
         }
 
-        /** The bytes that were packed. Throws a ZipException if they weren't. */
-        private class Unpacking(from: InputStream) : InflaterInputStream(from, Inflater(true), 16 * 1024) {
+        /** The bytes that were packed, `size` at most. Throws a ZipException if they weren't. */
+        private class Unpacking(from: InputStream, size: Long) : InflaterInputStream(from, Inflater(true), 16 * 1024) {
+            /** Hardly anything gets longer by packing, but pieces with nothing in them could come for ever. */
+            private var left = size + size / 8 + 64 * 1024
+
+            override fun fill() {
+                super.fill()
+                left -= len
+                if (left < 0) throw ZipException("goes on for too long")
+            }
+
             override fun close() { try { super.close() } finally { inf.end() } }
         }
 
-        /** Unpacks JSON that took `length` bytes, if known. Null if there is more of it than a device takes. */
-        private fun unpack(from: InputStream, length: Long): String? {
+        /** Unpacks JSON that took `length` bytes, if known. Null if there are more than `most` of it. */
+        private fun unpack(from: InputStream, length: Long, most: Long): String? {
             // About three times as long, as a rule.
-            var buf = ByteArray((length * 4).coerceIn(8 * 1024, MAX_BODY + 1).toInt())
+            var buf = ByteArray((length * 4).coerceIn(8 * 1024, most + 1).toInt())
             var size = 0
-            Unpacking(from).use {
+            Unpacking(from, most).use {
                 while (true) {
                     val n = it.read(buf, size, buf.size - size)
                     if (n < 0) break
                     size += n
-                    if (size > MAX_BODY) return null
-                    if (size == buf.size) buf = buf.copyOf(minOf(2L * size, MAX_BODY + 1).toInt())
+                    if (size > most) return null
+                    if (size == buf.size) buf = buf.copyOf(minOf(2L * size, most + 1).toInt())
                 }
             }
             return String(buf, 0, size, Charsets.UTF_8)
