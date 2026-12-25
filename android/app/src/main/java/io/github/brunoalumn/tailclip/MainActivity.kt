@@ -3,6 +3,7 @@ package io.github.brunoalumn.tailclip
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.StatusBarManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
@@ -621,8 +622,7 @@ private suspend fun copyAgain(ctx: Context, clip: Clip, say: (String) -> Unit) {
         return
     }
     // Other apps can only paste a file they can open, and Downloads is where they can.
-    val uris = save(ctx, clip)
-    if (uris == null) { say(whyMissing(ctx)); return }
+    val uris = save(ctx, clip, say) ?: return
     Incoming.setClipboard(ctx, Incoming.clipData(ctx, clip.title, uris))
     say(ctx.getString(R.string.copied))
     // The copy kept for other devices may be gone while the one in Downloads is still there.
@@ -633,9 +633,32 @@ private suspend fun copyAgain(ctx: Context, clip: Clip, say: (String) -> Unit) {
     }
 }
 
-private suspend fun save(ctx: Context, clip: Clip): List<Uri>? = withContext(Dispatchers.IO) {
-    (Prefs(ctx).hub() ?: P2P.source(clip))?.let { runCatching { Incoming.saveToDownloads(ctx, clip, it) }.getOrNull() }
+/** The files that are being saved, by SHA-256. A second tap must not fetch one twice. */
+private val saving = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+/** Saves an image or file into Download/TailClip, or says why it can't be had. */
+private suspend fun save(ctx: Context, clip: Clip, say: (String) -> Unit): List<Uri>? {
+    // It is kept twice while it is on its way to Downloads.
+    val room = Incoming.saved(ctx, clip) != null || !clip.isLarge || ctx.cacheDir.usableSpace > 2 * clip.size
+    if (!room) { say(ctx.getString(R.string.err_no_room)); return null }
+    if (!saving.add(clip.sha256)) { say(ctx.getString(R.string.on_its_way)); return null }
+    val uris = withContext(Dispatchers.IO) {
+        try {
+            (Prefs(ctx).hub() ?: P2P.source(clip))?.let { runCatching { Incoming.saveToDownloads(ctx, clip, it) }.getOrNull() }.also {
+                if (it != null) P2P.saved(Prefs(ctx), clip)
+                // Nobody waits in front of the screen for minutes.
+                if (it != null && clip.isLarge && !inFront()) Incoming.notifySaved(ctx, clip, it)
+            }
+        } finally {
+            saving.remove(clip.sha256)
+        }
+    }
+    if (uris == null) say(whyMissing(ctx))
+    return uris
 }
+
+private fun inFront(): Boolean =
+    ActivityManager.RunningAppProcessInfo().also(ActivityManager::getMyMemoryState).importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
 
 /** Why an image or file couldn't be had. */
 private fun whyMissing(ctx: Context) =
@@ -643,8 +666,7 @@ private fun whyMissing(ctx: Context) =
 
 /** Saves a file clip into Download/TailClip and opens it. */
 private suspend fun saveAndOpen(ctx: Context, clip: Clip, say: (String) -> Unit) {
-    val uris = save(ctx, clip)
-    if (uris == null) { say(whyMissing(ctx)); return }
+    val uris = save(ctx, clip, say) ?: return
     say(ctx.getString(R.string.saved_to_downloads))
     try {
         ctx.startActivity(Incoming.viewer(ctx, clip, uris))
@@ -788,7 +810,8 @@ fun fmtSize(n: Long): String {
     val units = listOf("B", "KB", "MB", "GB")
     var v = n.toDouble()
     var i = 0
-    while (v >= 1024 && i < units.size - 1) { v /= 1024; i++ }
+    // As the computers count, and Android itself.
+    while (v >= 1000 && i < units.size - 1) { v /= 1000; i++ }
     return if (i > 0 && v < 10) String.format(java.util.Locale.getDefault(), "%.1f %s", v, units[i]) else "${v.toLong()} ${units[i]}"
 }
 

@@ -152,7 +152,6 @@ class Latest(private val saved: KMutableProperty0<String>, private val now: () -
 /** Applies clips that arrive from other devices to this phone. */
 object Incoming {
     private const val AUTO_DOWNLOAD_MOBILE = 25L * 1024 * 1024
-    private const val AUTO_DOWNLOAD_MAX = 150L * 1024 * 1024
     private val main = Handler(Looper.getMainLooper())
 
     /** Files saved this session, so opening one again doesn't download a copy. */
@@ -204,26 +203,27 @@ object Incoming {
             Log.w(TAG, "download failed: ${e.message}")
             return false
         }
-        val open = PendingIntent.getActivity(
-            ctx, clip.id.hashCode(),
-            viewer(ctx, clip, uris).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            PendingIntent.FLAG_IMMUTABLE,
-        )
         // An image that took a while must not replace something newer on the clipboard.
         if (clip.isImage && clip.sha256 == prefs.lastSha) {
             prefs.lastReceivedUri = uris[0].toString()
             main.post { setClipboard(ctx, clipData(ctx, name, uris)) }
-            Notifications.received(ctx, clip.id.hashCode(), ctx.getString(R.string.notif_image, clip.device), ctx.getString(R.string.notif_image_text), open)
-        } else {
-            Notifications.received(ctx, clip.id.hashCode(), ctx.getString(R.string.notif_file, name, clip.device), ctx.getString(R.string.notif_file_text), open)
-        }
+            Notifications.received(ctx, clip.id.hashCode(), ctx.getString(R.string.notif_image, clip.device), ctx.getString(R.string.notif_image_text), opening(ctx, clip, uris))
+        } else notifySaved(ctx, clip, uris)
         return true
     }
+
+    private fun opening(ctx: Context, clip: Clip, uris: List<Uri>) = PendingIntent.getActivity(
+        ctx, clip.id.hashCode(), viewer(ctx, clip, uris).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    /** Says that a file is in Downloads. A tap opens it. */
+    fun notifySaved(ctx: Context, clip: Clip, uris: List<Uri>) =
+        Notifications.received(ctx, clip.id.hashCode(), ctx.getString(R.string.notif_file, clip.title, clip.device), ctx.getString(R.string.notif_file_text), opening(ctx, clip, uris))
 
     /** The size of the largest file to fetch without asking, on the network the phone is on. */
     fun largest(ctx: Context, prefs: Prefs): Long {
         val metered = ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
-        return if (metered && !prefs.downloadOnMobile) AUTO_DOWNLOAD_MOBILE else AUTO_DOWNLOAD_MAX
+        return if (metered && !prefs.downloadOnMobile) AUTO_DOWNLOAD_MOBILE else PeerNode.MAX_UNASKED
     }
 
     /** Android refuses clipboard text of about half a million characters and up, by throwing. */

@@ -28,6 +28,9 @@ pub const VERSION: &str = env!("TAILCLIP_VERSION");
 pub const PLATFORM: &str = if cfg!(windows) { "windows" } else { "linux" };
 /// What a recent clip says while its file is on its way.
 const FETCHING: &str = "Fetching…";
+/// The same for a large file that was asked for.
+const COMING: &str = "waiting for the device that has it";
+const NO_ROOM: &str = "not enough space on the disk";
 pub const REPO: &str = "Bruno-Alumn/TailClip";
 /// Apps can write one copy in several steps. It's read once nothing has changed for this long.
 const SETTLE: Duration = Duration::from_millis(50);
@@ -84,6 +87,9 @@ struct App {
     /// Files that were left out of a clip made here because they can't be read: (the clip's
     /// SHA-256, how many).
     left_out: RefCell<Option<(String, usize)>>,
+    /// The large file that was asked for last, and what there is to say about it (its clip's
+    /// SHA-256, the note).
+    asked_for: RefCell<Option<(String, &'static str)>>,
     hub: RefCell<Option<hub::Hub>>,
     hub_ok: Cell<bool>,
     update: RefCell<Option<update::Found>>,
@@ -117,6 +123,8 @@ struct InTray {
     status: String,
     paused: bool,
     latest: Option<String>,
+    /// It is a large file that waits to be asked for.
+    waiting: Option<String>,
     /// Its file, while a large one is on its way, and how much of it is here, in tenths.
     arriving: Option<(String, u8)>,
     /// The latest clip is a web address.
@@ -190,6 +198,7 @@ fn main() {
         recent: Rc::default(),
         recent_note: RefCell::new(None),
         left_out: RefCell::new(None),
+        asked_for: RefCell::new(None),
         hub: RefCell::new(None),
         hub_ok: Cell::new(false),
         update: RefCell::new(None),
@@ -267,6 +276,7 @@ impl App {
 
     fn wire(&self, g: &AppState) {
         g.on_copy_clip(|| with_app(|a| a.copy_clip()));
+        g.on_download(|| with_app(|a| a.download()));
         g.on_copy_recent(|sha| with_app(|a| a.copy_recent(&sha)));
         g.on_clear_recent(|| with_app(|a| a.clear_recent()));
         g.on_close_panel(|| with_app(|a| {
@@ -433,7 +443,8 @@ impl App {
         };
         // None while the newest clip's file is still on its way, or was never fetched.
         let newest_file = newest.as_ref().and_then(|c| self.files_of(c));
-        let arriving = node.as_ref().zip(newest.as_ref()).and_then(|(n, c)| n.arriving(c));
+        let arriving = node.as_ref().zip(newest.as_ref()).and_then(|(n, c)| n.arriving(&c.sha256));
+        let waiting = newest.as_ref().is_some_and(|c| self.can_download(c));
         let online = peers.iter().filter(|p| p.online).count();
         let listening = me.as_ref().is_some_and(|m| !m.addr.is_empty());
         let status = if node.is_none() {
@@ -466,6 +477,7 @@ impl App {
             status: if settings.paused { "Paused".into() } else { status.clone() },
             paused: settings.paused,
             latest: newest.as_ref().filter(|c| c.kind == "text" || newest_file.is_some()).map(core::one_line),
+            waiting: newest.as_ref().filter(|_| waiting).map(|c| format!("{}, {}", core::one_line(c), file_size(c.size))),
             arriving: newest.as_ref().zip(arriving).map(|(c, percent)| (core::one_line(c), percent / 10)),
             link: newest.as_ref().is_some_and(|c| core::link(c).is_some()),
             fix: (!notice_action.is_empty()).then(|| (notice_title.to_string(), notice_action.to_string())),
@@ -489,6 +501,9 @@ impl App {
         show_rows(&self.recent, recent.into_iter().map(|c| RecentRow {
             meta: match &note {
                 Some((sha, note)) if *sha == c.sha256 => (*note).into(),
+                _ if node.as_ref().is_some_and(|n| n.arriving(&c.sha256).is_some()) => {
+                    format!("{} · {}% received", c.origin_name, node.as_ref().and_then(|n| n.arriving(&c.sha256)).unwrap_or_default()).into()
+                }
                 _ => format!("{} · {}", c.origin_name, relative_time(&c.created_at)).into(),
             },
             line: c.line.into(),
@@ -534,9 +549,12 @@ impl App {
                 g.set_clip_name(c.title().into());
                 g.set_clip_is_several(c.items.is_some_and(|n| n > 1));
                 let left_out = self.left_out.borrow().as_ref().filter(|(sha, _)| *sha == c.sha256).map(|(_, n)| format!(" · {n} couldn’t be read"));
-                let more = arriving.map(|percent| format!(" · {percent}% received")).or(left_out).unwrap_or_default();
+                let note = self.asked_for.borrow().as_ref().filter(|(sha, _)| *sha == c.sha256 && newest_file.is_none()).map(|(_, note)| format!(" · {note}"));
+                let more = arriving.map(|percent| format!(" · {percent}% received")).or(note).or(left_out);
+                let more = more.or_else(|| waiting.then(|| format!(" · {}", file_size(c.size)))).unwrap_or_default();
                 g.set_clip_meta(format!("{} · {}{more}", c.origin_name, relative_time(&c.created_at)).into());
                 g.set_clip_has_file(newest_file.is_some());
+                g.set_clip_can_download(waiting);
             }
             g.set_clip_has_thumb(thumb.is_some());
             if let Some(t) = &thumb {
@@ -586,12 +604,12 @@ impl App {
             let Some(c) = n.newest().filter(|c| c.kind != "text") else { return };
             let Some(blob) = n.local_blob(&c, &settings::blob_dir()) else {
                 // It was still on its way when this computer or the app was switched off.
-                if c.origin != n.me().id && is_recent(&c) {
+                if c.origin != n.me().id && is_recent(&c) && !c.is_large() {
                     on_ui(|a| a.apply(c));
                 }
                 return;
             };
-            if let Some(path) = pasteable(&c, blob, false) {
+            if let Some(path) = pasteable(&c, blob, None) {
                 on_ui(move |a| {
                     a.keep_files(&c.sha256, path);
                     a.refresh();
@@ -722,22 +740,70 @@ impl App {
             }
             return;
         }
-        if !settings.sync_files || c.size > 150_000_000 {
+        if !settings.sync_files {
             return;
         }
+        if c.is_large() && self.files_of(&c).is_none() {
+            return notify_waiting(&c);
+        }
+        self.fetch(c, false);
+    }
+
+    /// Whether a clip is a large file that isn't here, and nobody has asked for yet.
+    fn can_download(&self, c: &Clip) -> bool {
+        let coming = self.asked_for.borrow().as_ref().is_some_and(|(sha, note)| *sha == c.sha256 && *note == COMING);
+        let node = self.node.borrow();
+        c.is_large() && !coming && self.files_of(c).is_none() && node.as_ref().is_some_and(|n| c.origin != n.me().id && n.arriving(&c.sha256).is_none())
+    }
+
+    /// Fetches the newest clip's file, which is too large to come unasked.
+    pub fn download(&self) {
+        let newest = self.node.borrow().as_ref().and_then(|n| n.newest());
+        let Some(c) = newest.filter(|c| self.can_download(c)) else { return };
+        let room = settings::free_space().is_none_or(|free| free > c.size + 200_000_000);
+        *self.asked_for.borrow_mut() = Some((c.sha256.clone(), if room { COMING } else { NO_ROOM }));
+        self.refresh();
+        if room {
+            // It goes on the clipboard, unless something else is copied before it is here.
+            self.last_sha.lock().unwrap().clone_from(&c.sha256);
+            self.fetch(c, true);
+        }
+    }
+
+    /// Fetches a clip's image or file and puts it on the clipboard. One that was `asked_for`
+    /// ends up in Downloads in any case.
+    fn fetch(&self, c: Clip, asked_for: bool) {
+        let Some(node) = self.node.borrow().clone() else { return };
+        let hub = self.hub.borrow().clone();
         let last_sha = Arc::clone(&self.last_sha);
         self.rt.spawn(async move {
             // The device that has it may have gone to sleep right after the copy.
-            let Some(blob) = node.fetch_blob_patiently(&c, &settings::blob_dir()).await else { return };
-            if NO_FILES.load(Ordering::SeqCst) {
+            let dir = settings::blob_dir();
+            let blob = if asked_for { node.fetch_blob_asked_for(&c, &dir).await } else { node.fetch_blob_patiently(&c, &dir).await };
+            let sha = c.sha256.clone();
+            let failed = move || {
+                on_ui(move |a| {
+                    a.asked_for.borrow_mut().take_if(|(s, _)| *s == sha);
+                    a.refresh();
+                })
+            };
+            let Some(blob) = blob else { return failed() };
+            if !asked_for && NO_FILES.load(Ordering::SeqCst) {
                 return;
             }
             let busy = Busy::new();
             tokio::task::spawn_blocking(move || {
                 let _busy = busy;
-                let Some(dest) = save_download(&c, &blob) else { return };
+                let Some(dest) = save_download(&c, &blob, &node) else { return failed() };
                 // Not for the hub either once something newer was copied.
                 if !put_files(&dest, is_png(&c), &c.sha256, &last_sha) {
+                    if asked_for {
+                        on_ui(move |a| {
+                            notify_saved(&c, &dest[0]);
+                            a.keep_files(&c.sha256, dest);
+                            a.refresh();
+                        });
+                    }
                     return;
                 }
                 if let Some(h) = hub {
@@ -934,7 +1000,8 @@ impl App {
             }
             return;
         }
-        if self.recent_note.borrow().as_ref().is_some_and(|(s, note)| s == sha && *note == FETCHING) {
+        let noted = |note: &RefCell<Option<(String, &'static str)>>, what| note.borrow().as_ref().is_some_and(|(s, note)| s == sha && *note == what);
+        if noted(&self.recent_note, FETCHING) || noted(&self.asked_for, COMING) {
             return;
         }
         *self.recent_note.borrow_mut() = Some((c.sha256.clone(), FETCHING));
@@ -948,7 +1015,7 @@ impl App {
                 None => core::sha256_file(&p[0]).is_ok_and(|(s, _)| s == c.sha256),
             };
             let blob = to.node.fetch_blob(&c, &settings::blob_dir());
-            let files = known.filter(same).or_else(|| pasteable(&c, blob.clone()?, true));
+            let files = known.filter(same).or_else(|| pasteable(&c, blob.clone()?, Some(&to.node)));
             let Some(files) = files else {
                 on_ui(move |a| {
                     notify_gone(&c);
@@ -1004,6 +1071,7 @@ impl App {
 
     /// Remembers where a clip's files are, for as long as the clip is one of the recent ones.
     fn keep_files(&self, sha: &str, paths: Vec<PathBuf>) {
+        self.asked_for.borrow_mut().take_if(|(s, _)| s == sha);
         let recent = self.node.borrow().as_ref().map(|n| n.recent()).unwrap_or_default();
         let mut files = self.files.borrow_mut();
         files.insert(sha.to_string(), paths);
@@ -1239,7 +1307,9 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
                 }
                 return send_everywhere(clip, Some((b.path, files)), to);
             }
-            let Some(f) = files.into_iter().find(|f| f.metadata().is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= 150_000_000)) else { return not_ours_to_send() };
+            // One that arrives everywhere, or one alone that others can ask for.
+            let most = if files.len() == 1 { core::MAX_FILE } else { core::MAX_UNASKED };
+            let Some(f) = files.into_iter().find(|f| f.metadata().is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= most)) else { return not_ours_to_send() };
             let Ok((sha, size)) = core::sha256_file(&f) else { return };
             let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
             let mime = mime_for(&name);
@@ -1307,23 +1377,32 @@ fn is_recent(c: &Clip) -> bool {
 
 /// Saves a clip's file from TailClip's own folder in Downloads, under the clip's name, or the
 /// files that were copied together. A bundle that can't be unpacked is saved as the ZIP it is.
-fn save_download(c: &Clip, blob: &std::path::Path) -> Option<Vec<PathBuf>> {
+fn save_download(c: &Clip, blob: &Path, node: &Node) -> Option<Vec<PathBuf>> {
     if let Some(files) = c.items.and_then(|_| bundle::unpack(blob, &settings::downloads_dir(), true)) {
         return Some(files);
     }
     let (dest, exists) = settings::unique_download(c.name.as_deref().unwrap_or("clip"), &c.sha256);
-    (exists || std::fs::copy(blob, &dest).is_ok()).then(|| vec![dest])
+    // A large one isn't kept twice.
+    let moves = c.is_large() && blob.starts_with(settings::blob_dir());
+    if !exists && !(moves && std::fs::rename(blob, &dest).is_ok()) {
+        std::fs::copy(blob, &dest).ok()?;
+    }
+    if moves {
+        node.moved(&c.sha256, &dest);
+        let _ = std::fs::remove_file(blob);
+    }
+    Some(vec![dest])
 }
 
 /// A clip's file where it can be pasted from. TailClip's own folder names files by their
 /// hash, which is fine for a picture's contents but not for a file someone pastes; that one
-/// has to be in Downloads, and is put there if `save`.
-fn pasteable(c: &Clip, blob: PathBuf, save: bool) -> Option<Vec<PathBuf>> {
+/// has to be in Downloads, and is put there if `save` has the node that keeps track of it.
+fn pasteable(c: &Clip, blob: PathBuf, save: Option<&Node>) -> Option<Vec<PathBuf>> {
     if is_png(c) || !blob.starts_with(settings::blob_dir()) {
         return Some(vec![blob]);
     }
-    if save {
-        return save_download(c, &blob);
+    if let Some(node) = save {
+        return save_download(c, &blob, node);
     }
     if let Some(files) = c.items.and_then(|_| bundle::unpack(&blob, &settings::downloads_dir(), false)) {
         return Some(files);
@@ -1663,6 +1742,23 @@ fn set_login_item(on: bool) {
 fn notify_gone(c: &Clip) {
     let name = core::safe_file_name(c.title());
     notify(format!("Couldn’t copy {name}"), "None of your devices that are on has it any more.", None);
+}
+
+/// Says that a file is there to be asked for.
+fn notify_waiting(c: &Clip) {
+    let name = core::safe_file_name(c.title());
+    notify(format!("{name} from {}, {}", c.origin_name, file_size(c.size)), "Open TailClip to download it.", None);
+}
+
+/// Says that a file has arrived, but not on the clipboard: something else is there by now.
+fn notify_saved(c: &Clip, file: &Path) {
+    let name = core::safe_file_name(c.title());
+    notify(format!("{name} from {}", c.origin_name), "Saved to Downloads/TailClip.", Some(file.to_path_buf()));
+}
+
+/// "1.2 GB"
+fn file_size(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 { format!("{:.1} GB", bytes as f64 / 1e9) } else { format!("{} MB", bytes.div_ceil(1_000_000)) }
 }
 
 /// Says that not everything that was copied has been sent.

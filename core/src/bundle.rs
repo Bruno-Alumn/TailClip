@@ -9,8 +9,8 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-/// The most a bundle takes up, in bytes, as for a single file.
-pub const MAX_BYTES: u64 = 150_000_000;
+/// The most a bundle takes up, in bytes: every device fetches it without asking.
+pub const MAX_BYTES: u64 = crate::MAX_UNASKED;
 /// The most files and folders in it.
 pub const MAX_ENTRIES: usize = 2_000;
 /// Files that systems leave in folders for themselves.

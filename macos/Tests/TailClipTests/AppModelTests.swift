@@ -276,6 +276,47 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(onClipboard, "secret")
     }
 
+    func testALargeFileWaitsUntilItIsAskedFor() async throws {
+        let file = dir.appendingPathComponent("film.mov")
+        try Data("film".utf8).write(to: file)
+        let big = try FileHandle(forWritingTo: file)
+        try big.truncate(atOffset: maxUnasked + 1)
+        try big.close()
+        // Copied here, it is announced.
+        pb.clearContents()
+        pb.writeObjects([file as NSURL])
+        await until(20) { self.phone.newest?.name == "film.mov" }
+        let sha = try XCTUnwrap(phone.newest?.sha256)
+        XCTAssertEqual(phone.newest?.size, maxUnasked + 1)
+        XCTAssertFalse(app.canDownload, "it is here already")
+        copy("later")
+        await until { self.phone.newest?.text == "later" }
+
+        // From another device, it isn't fetched until someone asks.
+        let other = dir.appendingPathComponent("other.mov")
+        try FileManager.default.copyItem(at: file, to: other)
+        let end = try FileHandle(forWritingTo: other)
+        try end.seekToEnd()
+        try end.write(contentsOf: Data("!".utf8))
+        try end.close()
+        phone.share(kind: "file", file: other, name: "other.mov", mime: "video/quicktime")
+        await until(20) { self.app.newest?.name == "other.mov" }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertFalse(mac.isFetching)
+        XCTAssertEqual(onClipboard, "later")
+        XCTAssertTrue(app.canDownload)
+        app.download()
+        XCTAssertFalse(app.canDownload, "once is enough")
+        await until(30) { self.filesOnClipboard.first?.lastPathComponent == "other.mov" }
+        let there = Storage.downloadsDir.appendingPathComponent("other.mov")
+        XCTAssertEqual(filesOnClipboard.first?.path, there.standardizedFileURL.path)
+        let got = try XCTUnwrap(phone.newest)
+        XCTAssertNotEqual(got.sha256, sha)
+        XCTAssertEqual(mac.heldFile(got.sha256)?.path, there.path, "it is there once, and can be fetched from there")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("mac/blobs/\(got.sha256)").path))
+        XCTAssertNil(app.askedFor)
+    }
+
     func testAHubsBundleIsUnpacked() async throws {
         let zip = try Data(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../docs/design/bundle.zip").standardizedFileURL)
         let sha = zip.sha256Hex, h = HTTPServer()

@@ -26,7 +26,7 @@ open = { version = "5", features = ["shellexecute-on-windows"] }
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.28"
 clipboard-win = "5.5"
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_Security", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_Security", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Storage_FileSystem"] }
 winreg = "0.56"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -38,7 +38,7 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # The clipboard through X11, where there is no data-control: GNOME and X11 desktops. The
 # version the windows (winit) already use.
 x11rb = { version = "0.13", features = ["xfixes"] }
-rustix = { version = "1", features = ["event"] }
+rustix = { version = "1", features = ["event", "fs"] }
 # Tray icon over D-Bus (StatusNotifierItem), no GTK.
 ksni = "0.3"
 # Already used by ksni; reads the desktop's dark or light mode from the XDG portal.

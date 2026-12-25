@@ -157,7 +157,7 @@ and unpacks bundles; phones send files, but no folders.
   from the rest.
   - If nobody has it yet, try again after 5 s, 15 s, 1, 5 and 15 minutes, then
     after a day, and whenever a device comes back in between. Stop once a newer
-    clip arrives. A device that can't be reached for the file counts as
+    clip arrives, unless someone asked for this one. A device that can't be reached for the file counts as
     offline, so that its next hello is noticed as its return.
   - What arrived before a connection broke is kept for a day. The next try, from
     whichever device, asks for the rest with `Range`. A device older than 0.16 answers
@@ -166,12 +166,16 @@ and unpacks bundles; phones send files, but no folders.
   - Keep the bytes only if the SHA-256 of the whole file matches; if it doesn't, throw
     away what was kept too. Ask for and serve only names
     that are 64 lowercase hex digits.
-  - Automatic downloads stop at 150 MB, and phones on mobile data at 25 MB.
+  - Automatic downloads stop at 150,000,000 bytes, and phones on mobile data at 25 MB.
   - A device serves only blobs it holds: its newest clip's, and the ones it
     sent or received recently (20 on computers, 5 on phones), also after a
     restart.
   - `name` comes from another device: save under its last path component only,
     without characters the system refuses.
+- **Large files:** one file can have up to 2,000,000,000 bytes. One of more than
+  150,000,000 is announced like any other, but fetched only when someone asks for it: the app
+  says that it is there and has a button. Asked for, it is fetched to the end, also after a
+  newer clip, and tried again like the others.
 - **Private content:** clips marked secret by password managers are never
   sent:
   - macOS: `org.nspasteboard.ConcealedType` and related types;

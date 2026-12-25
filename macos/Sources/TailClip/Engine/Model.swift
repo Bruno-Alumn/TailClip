@@ -136,6 +136,16 @@ func tick(_ last: UInt64) -> UInt64 {
     return max(now, last == .max ? last : last + 1)
 }
 
+/// The largest file a device sends.
+let maxFile: UInt64 = 2_000_000_000
+/// The largest that is fetched without being asked for.
+let maxUnasked: UInt64 = 150_000_000
+
+extension Clip {
+    /// A file that is only fetched when someone asks for it.
+    var isLarge: Bool { !isText && size > maxUnasked }
+}
+
 /// Whether this is a SHA-256 as clips carry it, and so safe to use as a file name.
 func isSha256(_ s: String) -> Bool {
     s.utf8.count == 64 && s.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }

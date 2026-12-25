@@ -66,7 +66,7 @@ class FileBundle private constructor(private val zip: File, val files: List<Entr
     companion object {
         private const val MAX_ENTRIES = 2_000
         /** The most a bundle takes up, in bytes, as for a single file. */
-        private const val MAX_BYTES = 150_000_000L
+        private const val MAX_BYTES = PeerNode.MAX_UNASKED
 
         /**
          * Packs files into `to`, in this order, to the same bytes as on a computer. Null if they

@@ -36,6 +36,15 @@ final class AppModel {
     private(set) var fetching: Recent.ID?
     /// How much of the latest clip's file is here, in percent, while a large one is on its way.
     private(set) var arriving: Int?
+    /// The same for an older clip.
+    private(set) var arrivingOlder: [Recent.ID: Int] = [:]
+    /// The large file that was asked for last.
+    private(set) var askedFor: AskedFor?
+    struct AskedFor: Equatable {
+        var sha: String
+        /// There is no space for it. Otherwise it is on its way.
+        var noRoom = false
+    }
     /// What went wrong with the last click in that list.
     private(set) var recentNote: String?
     private(set) var listening = false
@@ -194,6 +203,13 @@ final class AppModel {
         arriving = 45
     }
 
+    /// The same with one that waits to be asked for.
+    func loadLargeFileSampleForSnapshot() {
+        newest = Clip(id: "g", origin: "b", originName: "Desktop PC", stamp: 1, kind: "file", name: "Holiday, all of it.mov",
+                      size: 1_840_000_000, sha256: "", createdAt: ISO8601DateFormatter.now())
+        arriving = nil
+    }
+
     /// The same with a newer version to install.
     func loadUpdateSampleForSnapshot() {
         update = Release(sums: "0  TailClip-9.0.0.dmg")
@@ -228,7 +244,7 @@ final class AppModel {
         Storage.deleteKey()
         peers = []
         (newest, recent, fetching, recentNote) = (nil, [], nil, nil)
-        (newestFiles, newestFileSha) = ([], "")
+        (newestFiles, newestFileSha, askedFor) = ([], "", nil)
         (lastSha, awaited) = ("", nil)
         phase = .welcome
     }
@@ -276,7 +292,7 @@ final class AppModel {
         guard let c = n.newest, !c.isText else { return }
         Task {
             // Cut off when the Mac or the app was switched off. An older one nobody waits for any more.
-            if c.origin != n.me.id, c.created.timeIntervalSinceNow > -86_400, await aside({ n.heldFile(c.sha256) == nil }) { return received(c) }
+            if c.origin != n.me.id, !c.isLarge, c.created.timeIntervalSinceNow > -86_400, await aside({ n.heldFile(c.sha256) == nil }) { return received(c) }
             let found: [URL]? = await aside {
                 guard let held = n.heldFile(c.sha256) else { return nil }
                 if !n.isOwnCopy(held) { return [held] }
@@ -301,6 +317,7 @@ final class AppModel {
         }
         set(\.arriving, clip.flatMap(node.arriving))
         let older = node.recent.dropFirst()
+        set(\.arrivingOlder, Dictionary(uniqueKeysWithValues: older.compactMap { c in node.arriving(c).map { (c.id, $0) } }))
         if !older.map(\.id).elementsEqual(recent.map(\.id)) { recent = older.map(Recent.init) }
         set(\.listening, node.listening)
         set(\.portTaken, !listening && Tailnet.localIP() != nil)
@@ -418,7 +435,9 @@ final class AppModel {
                 return notify(b.unreadable == 1 ? "One item wasn’t sent" : "\(b.unreadable) items weren’t sent", "TailClip isn’t allowed to read them. The rest is on your other devices.")
             }
             let found: (URL, Node.Contents)? = await aside {
-                let url = urls.first { u in (1...150_000_000).contains((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+                // One that arrives everywhere, or one alone that others can ask for.
+                let most = Int(urls.count == 1 ? maxFile : maxUnasked)
+                let url = urls.first { u in (1...most).contains((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
                 return url.flatMap { u in Node.Contents(u).map { (u, $0) } }
             }
             guard let node, let (url, contents) = found, contents.sha != lastSha else { return }
@@ -433,7 +452,7 @@ final class AppModel {
         guard node.share(kind: kind, file: file, name: name, mime: mime, contents: contents, items: items, copied: copied) != nil else { return false }
         (lastSha, awaited) = (contents.sha, nil)
         (newestFiles, newestFileSha) = (files ?? [file], contents.sha)
-        if let hub { work { await hub.sendFile(file, name: name, mime: mime, kind: kind) } }
+        if let hub, contents.size <= maxUnasked { work { await hub.sendFile(file, name: name, mime: mime, kind: kind) } }
         return true
     }
 
@@ -464,9 +483,9 @@ final class AppModel {
         let mine = expect(c.sha256)
         // Nothing to say if images and files are turned off: that isn't a file too large.
         guard syncFiles else { return giveUp(mine) }
-        guard c.size <= 150_000_000 else {
+        if c.isLarge, newestFile == nil {
             giveUp(mine)
-            return notify("\(c.title ?? "A file") from \(c.originName)", "Too large to download automatically.")
+            return notify("\(c.title ?? "A file") from \(c.originName), \(fileSize(c.size))", "Open TailClip to download it.")
         }
         Task { [self] in
             // The device that has it may have gone to sleep right after the copy. Syncing may
@@ -476,7 +495,31 @@ final class AppModel {
         }
     }
 
-    private func receive(_ blob: URL, as c: Clip, _ mine: Awaited) async {
+    /// Whether the latest clip is a large file that isn't here, and nobody has asked for yet.
+    var canDownload: Bool {
+        guard let c = newest, c.isLarge, newestFile == nil, arriving == nil else { return false }
+        return c.origin != node?.me.id && (askedFor?.sha != c.sha256 || askedFor?.noRoom == true)
+    }
+
+    /// Fetches the latest clip's file, which is too large to come unasked. It goes on the
+    /// clipboard, unless something else is copied before it is here.
+    func download() {
+        guard let node, let c = newest, canDownload else { return }
+        let free = try? Storage.blobDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
+        askedFor = AskedFor(sha: c.sha256, noRoom: free.map { $0 < Int64(c.size) + 200_000_000 } ?? false)
+        guard askedFor?.noRoom == false else { return }
+        let mine = expect(c.sha256)
+        Task { [self] in
+            let done = { [self] in if askedFor?.sha == c.sha256 { askedFor = nil } }
+            guard let blob = await node.fetchBlobPatiently(c, askedFor: true) else { done(); return giveUp(mine) }
+            work { [self] in
+                await receive(blob, as: c, mine, askedFor: true)
+                done()
+            }
+        }
+    }
+
+    private func receive(_ blob: URL, as c: Clip, _ mine: Awaited, askedFor: Bool = false) async {
         let files = await download(blob, as: c)
         let outcome = await put(files, mine, asPicture: c.isPNG)
         if outcome == .done {
@@ -485,9 +528,11 @@ final class AppModel {
             } else {
                 notify("\(c.items == nil ? files[0].lastPathComponent : c.title ?? "Files") from \(c.originName)", "Saved to Downloads/TailClip. Press ⌘V in Finder to paste \((c.items ?? 1) > 1 ? "them" : "it").", files: files)
             }
+        } else if askedFor {
+            notify("\(files[0].lastPathComponent) from \(c.originName)", "Saved to Downloads/TailClip.", files: files)
         }
         // Last: a hub that is slow or off mustn't hold up the paste.
-        if outcome != .overtaken, let hub {
+        if outcome != .overtaken, !c.isLarge, let hub {
             let (file, name) = c.items == nil ? (files[0], files[0].lastPathComponent) : (blob, c.name ?? "Files.zip")
             await hub.sendFile(file, name: name, mime: c.mime ?? "application/octet-stream", kind: c.kind)
         }
@@ -496,10 +541,18 @@ final class AppModel {
     /// Copies what another device sent to Downloads, under the name it has there. A bundle that
     /// can't be unpacked is saved as the ZIP it is.
     private func download(_ blob: URL, as c: Clip) async -> [URL] {
-        await aside {
+        guard let node else { return [blob] }
+        return await aside {
             if c.items != nil, let files = FileBundle.unpack(blob, into: Storage.downloadsDir) { return files }
             let (dest, exists) = Storage.uniqueDownload(name: c.name ?? "clip", sha: c.sha256)
-            if !exists { try? FileManager.default.copyItem(at: blob, to: dest) }
+            guard c.isLarge, node.isOwnCopy(blob) else {
+                if !exists { try? FileManager.default.copyItem(at: blob, to: dest) }
+                return [dest]
+            }
+            // A large one isn't kept twice, or it would go on taking up space once it's deleted there.
+            let moved = exists ? (try? FileManager.default.removeItem(at: blob)) != nil : (try? FileManager.default.moveItem(at: blob, to: dest)) != nil
+            guard moved || exists else { return [blob] }
+            node.moved(c.sha256, to: dest)
             return [dest]
         }
     }
@@ -596,7 +649,7 @@ final class AppModel {
     /// Puts an older clip on the clipboard and makes it the newest one everywhere, as if it had
     /// been copied again now. While syncing is paused, it stays on this Mac, like any copy.
     func copyAgain(_ id: Recent.ID) {
-        guard let node, let c = node.recent.first(where: { $0.id == id }) else { return }
+        guard let node, let c = node.recent.first(where: { $0.id == id }), askedFor != AskedFor(sha: c.sha256) else { return }
         recentNote = nil
         if c.isText, let t = c.text {
             write(text: t, sha: c.sha256)

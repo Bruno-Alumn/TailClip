@@ -120,8 +120,10 @@
         <item quantity="one">Sent %1$d. %2$d file couldn’t be read.</item>
         <item quantity="other">Sent %1$d. %2$d files couldn’t be read.</item>
     </plurals>
+    <string name="err_no_room">There isn’t enough space on this phone for that file</string>
+    <string name="on_its_way">Already on its way</string>
     <string name="err_file_gone">None of the devices online has that file any more</string>
-    <string name="err_too_large_peers">Files over 150 MB can’t be sent</string>
+    <string name="err_too_large_peers">Files over 2 GB can’t be sent</string>
     <string name="err_text_too_long">That text is too long to send. Share it as a file instead.</string>
     <string name="err_offline">Couldn’t reach your devices. Is Tailscale on?</string>
 

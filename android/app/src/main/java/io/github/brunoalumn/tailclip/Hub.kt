@@ -27,6 +27,8 @@ data class Clip(
     val items: Int = 0,
 ) {
     val isText get() = kind == "text"
+    /** A file that is only fetched when someone asks for it. */
+    val isLarge get() = !isText && size > PeerNode.MAX_UNASKED
     val isImage get() = kind == "image" && (mime ?: "").startsWith("image/") && mime != "image/svg+xml"
 
     /** An image or file's name to show. A bundle is called what was copied, not the ZIP file it travels as. */

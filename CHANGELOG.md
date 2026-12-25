@@ -3,6 +3,16 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.17.0] - 2026-12-25
+
+### Added
+- Files up to 2 GB can be sent. One over 150 MB isn't fetched by itself: your other devices say that it is there and have a button to download it. Before, such a file wasn't sent at all.
+- The list of recent clips shows how much of a large file has arrived when you copied something else meanwhile.
+
+### Fixed
+- Android: the phone stays awake until a file has gone through, with the screen off too.
+- Mac: a file on a disk that is pulled out while another device fetches it can't crash TailClip.
+
 ## [0.16.0] - 2026-12-25
 
 ### Added

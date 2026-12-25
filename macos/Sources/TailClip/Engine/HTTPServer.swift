@@ -16,6 +16,8 @@ final class HTTPServer {
         var status: Int
         var contentType = "application/json"
         var body = Data()
+        /// Sent in place of `body`: a file, from where the handle stands, and how many bytes.
+        var file: (handle: FileHandle, count: Int)?
         /// Which part of a file this is.
         var range: String?
 
@@ -222,16 +224,20 @@ final class HTTPServer {
         let reasons = [200: "OK", 206: "Partial Content", 416: "Range Not Satisfiable", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 413: "Content Too Large", 431: "Request Header Fields Too Large"]
         // A file's type comes from the device it was copied on. Nothing in it may start a line of its own.
         let type = r.contentType.filter { ($0.asciiValue ?? 0) >= 0x20 && $0.asciiValue != 0x7F }
-        let head = Data("HTTP/1.1 \(r.status) \(reasons[r.status] ?? "Error")\r\nContent-Type: \(type.isEmpty ? "application/octet-stream" : type)\r\nContent-Length: \(r.body.count)\(r.range.map { "\r\nContent-Range: \($0)" } ?? "")\r\nConnection: close\r\n\r\n".utf8)
-        // Piece by piece: a file is mapped from disk, and shouldn't be copied into memory whole.
-        func send(_ head: Data, from start: Data.Index) {
-            let end = r.body.index(start, offsetBy: 256 * 1024, limitedBy: r.body.endIndex) ?? r.body.endIndex
-            c.send(content: head + r.body[start..<end], completion: .contentProcessed { err in
+        let head = Data("HTTP/1.1 \(r.status) \(reasons[r.status] ?? "Error")\r\nContent-Type: \(type.isEmpty ? "application/octet-stream" : type)\r\nContent-Length: \(r.file?.count ?? r.body.count)\(r.range.map { "\r\nContent-Range: \($0)" } ?? "")\r\nConnection: close\r\n\r\n".utf8)
+        // Piece by piece: a file can be 2 GB, and each piece that is through shows the watchdog
+        // that the other end is there. If a file has become shorter meanwhile, or its disk is
+        // gone, the other device notices that some of it is missing.
+        func send(_ head: Data, left: Int) {
+            let most = min(left, 256 * 1024)
+            let piece = r.file.map { (try? $0.handle.read(upToCount: most)) ?? Data() } ?? Data(r.body.suffix(left).prefix(most))
+            guard !piece.isEmpty || left == 0 else { return c.cancel() }
+            c.send(content: head + piece, completion: .contentProcessed { err in
                 watchdog.progress()
-                if err != nil || end == r.body.endIndex { c.cancel() } else { send(Data(), from: end) }
+                if err != nil || piece.count == left { c.cancel() } else { send(Data(), left: left - piece.count) }
             })
         }
-        send(head, from: r.body.startIndex)
+        send(head, left: r.file?.count ?? r.body.count)
     }
 }
 

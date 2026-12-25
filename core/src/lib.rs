@@ -33,6 +33,10 @@ pub const PORT: u16 = 8788;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The longest text a device sends, in UTF-8 bytes. Longer text stays where it was copied.
 pub const MAX_TEXT: usize = 8_000_000;
+/// The largest file a device sends.
+pub const MAX_FILE: u64 = 2_000_000_000;
+/// The largest file that is fetched without being asked for.
+pub const MAX_UNASKED: u64 = 150_000_000;
 /// The largest request body a device accepts: `MAX_TEXT` with room for JSON's escapes.
 pub const MAX_BODY: usize = 16 * 1024 * 1024;
 /// How many images and files a device keeps for others to fetch.
@@ -132,6 +136,11 @@ impl Clip {
     pub fn title(&self) -> &str {
         let name = self.name.as_deref().unwrap_or_default();
         self.items.and_then(|_| name.strip_suffix(".zip")).unwrap_or(name)
+    }
+
+    /// A file that is only fetched when someone asks for it.
+    pub fn is_large(&self) -> bool {
+        self.kind != "text" && self.size > MAX_UNASKED
     }
 
     /// Total order across devices: the later stamp wins, ties go to the higher origin ID.
@@ -550,6 +559,9 @@ pub struct Node {
 /// How long a file is worth waiting for when no device that is on has it.
 const WORTH_WAITING: Duration = Duration::from_secs(24 * 3600);
 
+/// When to try again for a file.
+const PATIENTLY: [Duration; 6] = [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(60), Duration::from_secs(300), Duration::from_secs(900), WORTH_WAITING];
+
 /// Why a call to another device failed.
 enum CallError {
     /// It didn't answer, or doesn't share our key: it isn't there for us.
@@ -688,6 +700,12 @@ impl Node {
         blobs.push((sha.to_string(), path.to_path_buf()));
         let extra = blobs.len().saturating_sub(KEEP_BLOBS);
         blobs.drain(..extra);
+    }
+
+    /// A clip's image or file is in another place now, where other devices get it from.
+    pub fn moved(&self, sha: &str, to: &Path) {
+        self.keep_blob(sha, to);
+        self.save();
     }
 
     /// The version this node reports to peers (the app's, not the library's).
@@ -1135,15 +1153,19 @@ impl Node {
         }
     }
 
-    /// How much of this clip's file has arrived, in percent, while a large one is on its way.
-    pub fn arriving(&self, clip: &Clip) -> Option<u8> {
-        self.arriving.lock().unwrap().as_ref().filter(|(sha, _)| *sha == clip.sha256).map(|(_, percent)| *percent)
+    /// How much of a clip's file has arrived, in percent, while a large one is on its way.
+    pub fn arriving(&self, clip_sha: &str) -> Option<u8> {
+        self.arriving.lock().unwrap().as_ref().filter(|(sha, _)| sha == clip_sha).map(|(_, percent)| *percent)
     }
 
     /// Fetches an announced image or file, trying again after each of `waits`: the device
     /// that has it may be asleep or still reconnecting. Also tries as soon as a device comes
     /// back. Stops once a newer clip arrives.
     pub async fn fetch_blob_retrying(self: &Arc<Self>, clip: &Clip, dir: &Path, waits: &[Duration]) -> Option<PathBuf> {
+        self.fetch_until(clip, dir, waits, || self.newest().is_none_or(|n| n.id != clip.id)).await
+    }
+
+    async fn fetch_until(self: &Arc<Self>, clip: &Clip, dir: &Path, waits: &[Duration], over: impl Fn() -> bool) -> Option<PathBuf> {
         let mut stirs = self.stirs.subscribe();
         if let Some(path) = self.try_fetch(clip, dir).await {
             return Some(path);
@@ -1152,7 +1174,7 @@ impl Node {
             let end = tokio::time::Instant::now() + *wait;
             loop {
                 let stirred = tokio::time::timeout_at(end, stirs.changed()).await.is_ok();
-                if self.newest().is_none_or(|n| n.id != clip.id) {
+                if over() {
                     return None;
                 }
                 if let Some(path) = self.try_fetch(clip, dir).await {
@@ -1169,7 +1191,12 @@ impl Node {
     /// The same for an app: tries again for a while, then waits up to a day for a device that
     /// has it to come back.
     pub async fn fetch_blob_patiently(self: &Arc<Self>, clip: &Clip, dir: &Path) -> Option<PathBuf> {
-        self.fetch_blob_retrying(clip, dir, &[Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(60), Duration::from_secs(300), Duration::from_secs(900), WORTH_WAITING]).await
+        self.fetch_blob_retrying(clip, dir, &PATIENTLY).await
+    }
+
+    /// The same for a file that someone asked for: a newer clip doesn't end it.
+    pub async fn fetch_blob_asked_for(self: &Arc<Self>, clip: &Clip, dir: &Path) -> Option<PathBuf> {
+        self.fetch_until(clip, dir, &PATIENTLY, || false).await
     }
 
     async fn try_fetch(self: &Arc<Self>, clip: &Clip, dir: &Path) -> Option<PathBuf> {
@@ -1601,7 +1628,7 @@ pub mod server {
         if from > 0 && (from >= size || file.seek(std::io::SeekFrom::Start(from)).await.is_err()) {
             return (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, format!("bytes */{size}"))]).into_response();
         }
-        // Sent piece by piece: a file can be 150 MB, and several devices may ask at once.
+        // Sent piece by piece: a file can be 2 GB, and several devices may ask at once.
         let pieces = futures_util::stream::unfold(file, |mut file| async move {
             let mut buf = vec![0u8; 1 << 16];
             match file.read(&mut buf).await {

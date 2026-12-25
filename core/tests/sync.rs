@@ -335,6 +335,21 @@ async fn a_file_is_fetched_once_its_device_is_back() {
     b.node.new_text_clip("newer".into());
     assert_eq!(fetch.await.unwrap(), None);
     assert!(started.elapsed() < Duration::from_secs(4), "before the next try");
+
+    // But not for one that someone asked for.
+    a.wake().await;
+    a.greet(&b).await;
+    let asked = a.file("asked for.pdf", b"asked for");
+    a.push(asked.clone()).await;
+    a.sleep().await;
+    let (node, dir) = (Arc::clone(&b.node), b.dir.join("blobs"));
+    let fetch = tokio::spawn(async move { node.fetch_blob_asked_for(&asked, &dir).await });
+    given_up_for_now(&b, &a).await;
+    b.node.new_text_clip("newer still".into());
+    a.wake().await;
+    a.greet(&b).await;
+    let got = tokio::time::timeout(Duration::from_secs(20), fetch).await.expect("fetched").unwrap();
+    assert_eq!(std::fs::read(got.unwrap()).unwrap(), b"asked for");
 }
 
 /// A device that answers each request for a file with the next of `answers`, and returns the
@@ -379,7 +394,7 @@ async fn a_file_that_was_cut_off_goes_on_where_it_stopped() {
     assert_eq!(std::fs::read(left(&clip)).unwrap(), &data[..half]);
     assert!(!b.node.state.lock().unwrap().peers["half"].online);
     assert!(matches!(progress.try_recv(), Ok(Event::Arriving)));
-    assert_eq!(b.node.arriving(&clip), None, "nothing is on its way any more");
+    assert_eq!(b.node.arriving(&clip.sha256), None, "nothing is on its way any more");
 
     // The next one has the rest.
     b.greet(&a).await;

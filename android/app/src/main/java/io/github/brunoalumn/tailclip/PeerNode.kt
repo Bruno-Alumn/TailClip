@@ -51,6 +51,9 @@ interface PeerStore {
 
     /** The address of the device this phone joined through, from its invite. */
     val seed: String? get() = null
+
+    /** Runs a transfer that the phone mustn't fall asleep in. */
+    fun <T> awake(work: () -> T): T = work()
 }
 
 /**
@@ -299,7 +302,7 @@ class PeerNode(
         val head = "HTTP/1.1 ${r.status} $reason\r\nContent-Type: ${r.mime}\r\nContent-Length: ${size - r.from}\r\n${range}Connection: close\r\n\r\n".toByteArray()
         // In two parts, or without this, the second would wait for the other side to confirm the first.
         s.tcpNoDelay = true
-        if (r.file != null) Busy.during { out.write(head); r.file.inputStream().use { it.channel.position(r.from); it.copyTo(out, 64 * 1024) } } else out.write(head + json)
+        if (r.file != null) Busy.during { store.awake { out.write(head); r.file.inputStream().use { it.channel.position(r.from); it.copyTo(out, 64 * 1024) } } } else out.write(head + json)
         out.flush()
     }
 
@@ -576,12 +579,12 @@ class PeerNode(
         val recent = System.currentTimeMillis() - KEEP_ALL_MS
         store.blobDir.listFiles { f -> f.name.endsWith(".part") && f.lastModified() < System.currentTimeMillis() - KEEP_PART_MS }?.forEach { it.delete() }
         store.blobDir.listFiles { f -> f != file && !f.name.endsWith(".part") }.orEmpty()
-            .sortedByDescending { it.lastModified() }.drop(KEEP_BLOBS - 1).filter { it.lastModified() < recent }.forEach { it.delete() }
+            .sortedByDescending { it.lastModified() }.filterIndexed { i, f -> (i >= KEEP_BLOBS - 1 || f.length() > MAX_UNASKED) && f.lastModified() < recent }.forEach { it.delete() }
         return file
     }
 
     /** Fetches an announced image or file: from its origin first, then from anyone who has it. */
-    fun fetchBlob(clip: JSONObject): File? = Busy.during { fetch(clip) }
+    fun fetchBlob(clip: JSONObject): File? = Busy.during { store.awake { fetch(clip) } }
 
     private fun fetch(clip: JSONObject): File? {
         val sha = clip.optString("sha256")
@@ -658,9 +661,10 @@ class PeerNode(
     /**
      * Fetches an announced image or file, trying again after each of `waitsMs`: the device
      * that has it may be asleep or still reconnecting. Also tries as soon as a device comes
-     * back. Stops once a newer clip arrives, and skips a try while it isn't `allowed`.
+     * back. Stops once a newer clip arrives, unless someone `asked` for this one, and skips a
+     * try while it isn't `allowed`.
      */
-    fun fetchBlob(clip: JSONObject, waitsMs: List<Long>, allowed: () -> Boolean = { true }): File? {
+    fun fetchBlob(clip: JSONObject, waitsMs: List<Long>, asked: Boolean = false, allowed: () -> Boolean = { true }): File? {
         var seen = waiting.withLock { stirs }
         fetchBlob(clip)?.let { return it }
         for (wait in waitsMs) {
@@ -670,13 +674,16 @@ class PeerNode(
                     while (stirs == seen && left > 0) left = stirred.awaitNanos(left)
                     (stirs != seen).also { seen = stirs }
                 }
-                if (!running || newest?.optString("id") != clip.optString("id")) return null
+                if (!running || !asked && newest?.optString("id") != clip.optString("id")) return null
                 if (allowed()) fetchBlob(clip)?.let { return it }
                 if (!again) break
             }
         }
         return null
     }
+
+    /** Deletes this phone's own copy of a file. */
+    fun drop(sha: String) { blob(sha)?.delete() }
 
     /** Something has changed for those who wait for a file: a device is back, or a newer clip has taken over. */
     fun stir() = waiting.withLock { stirs++; stirred.signalAll() }
@@ -687,7 +694,9 @@ class PeerNode(
         /** The longest text a device sends, in UTF-8 bytes. */
         const val MAX_TEXT = 8_000_000
         private const val MAX_BODY = 16L * 1024 * 1024
-        const val MAX_FILE = 150_000_000L
+        const val MAX_FILE = 2_000_000_000L
+        /** The largest file that is fetched without being asked for. */
+        const val MAX_UNASKED = 150_000_000L
 
         /** Fewer than on a computer: storage on a phone is tighter. */
         private const val KEEP_BLOBS = 5

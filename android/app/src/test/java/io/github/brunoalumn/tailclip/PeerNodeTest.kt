@@ -230,6 +230,20 @@ class PeerNodeTest {
         assertFalse(ended.isAlive)
         assertNull(got)
         assertTrue(System.currentTimeMillis() - started < 30_000)
+
+        // But not for one that someone asked for.
+        a.wake()
+        a.node.greet(b.addr)
+        a.node.sendFile("asked for".byteInputStream(), "asked for.pdf", "application/pdf")
+        val asked = b.applied.last()
+        a.sleep()
+        val wanted = thread { got = b.node.fetchBlob(asked, listOf(60_000L), asked = true) }
+        until("B notices that A is gone") { !b.sees(a) }
+        b.node.sendText("newer still")
+        a.wake()
+        a.node.greet(b.addr)
+        wanted.join(20_000)
+        assertEquals("asked for", got?.readText())
     }
 
     /** A device `on` knows that answers one request with `answer`, and hangs up once `enough`. Returns what it was sent. */

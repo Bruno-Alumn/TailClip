@@ -6,7 +6,7 @@ import zlib
 /// files and folders"). The same as `core/src/bundle.rs`: the same files give the same bytes.
 enum FileBundle {
     /// The most a bundle takes up, in bytes, as for a single file.
-    static let maxBytes: UInt64 = 150_000_000
+    static let maxBytes = maxUnasked
     /// The most files and folders in it.
     static let maxEntries = 2_000
     /// Files that systems leave in folders for themselves.

@@ -477,6 +477,45 @@ class Check:
             json.dump(dict(state, newest=clip, clock=clip["stamp"]), f)
         return clip
 
+    def large_file_waits(self):
+        """A file too large to come unasked is announced both ways, and fetched by nobody."""
+        path = self.path("large.mov")
+        with open(path, "wb") as f:
+            f.write(b"theirs")
+            f.truncate(150_000_001)
+        self.send(path=path)
+        here = lambda: [os.path.basename(f) for f in self.clip.files()] == ["large.mov"]
+        time.sleep(3)
+        if here():
+            raise Failed("the large file was fetched without being asked for")
+        self.screenshot("large file waits")
+        if not WINDOWS and shutil.which("gdbus"):
+            self.click_in_the_tray_menu("Download “large.mov, 151 MB”")
+            until("the file that was asked for is on the clipboard", here, 60)
+            if os.path.getsize(self.clip.files()[0]) != 150_000_001:
+                raise Failed("the large file arrived cut off")
+        path = self.path("my large.mov")
+        with open(path, "wb") as f:
+            f.write(b"mine")
+            f.truncate(150_000_001)
+        self.clip.set_file(path)
+        self.copied_here("the daemon knows of the large file", kind="file", name="my large.mov", size=150_000_001)
+
+    def click_in_the_tray_menu(self, label):
+        """As the desktop does it: over D-Bus, with the item's number."""
+        menu = ["gdbus", "call", "--session", "--dest", f"org.kde.StatusNotifierItem-{self.app.pid}-1", "--object-path", "/MenuBar", "--method"]
+
+        def item():
+            r = subprocess.run([*menu, "com.canonical.dbusmenu.GetLayout", "--", "0", "-1", "[]"], capture_output=True, text=True)
+            found = re.search(r"\((\d+), \{[^{}]*'label': <'" + re.escape(label) + "'>", r.stdout)
+            self.menu = r.stdout or r.stderr
+            return found and found.group(1)
+        try:
+            number = until(f"the tray menu has “{label}”", item, 5)
+        except Failed as e:
+            raise Failed(f"{e}; it is {self.menu}") from None
+        subprocess.run([*menu, "com.canonical.dbusmenu.Event", "--", number, "clicked", "<0>", "0"], check=True, capture_output=True)
+
     def password_stays(self):
         before = self.newest().get("id")
         self.clip.set_secret("a password")
@@ -540,7 +579,7 @@ class Check:
         checks = [self.text_arrives, self.text_leaves, self.copy_right_after_a_clip, self.received_text_is_not_sent_back,
                   self.picture_arrives, self.picture_leaves, self.file_arrives, self.file_leaves, self.several_files_leave,
                   self.several_files_arrive, self.edited_files_leave, self.cut_off_file_arrives_after_a_restart,
-                  self.late_file_arrives_with_its_device, self.long_text]
+                  self.late_file_arrives_with_its_device, self.large_file_waits, self.long_text]
         if self.clip.set_secret:
             checks += [self.password_stays, self.cells_are_text]
         if not WINDOWS and shutil.which("dunstctl"):  # A notification service that takes orders.

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 
@@ -265,14 +266,15 @@ final class Node {
         case ("GET", _) where path.hasPrefix("/v1/blob/"):
             let sha = String(path.dropFirst("/v1/blob/".count))
             guard let blob = q.sync(execute: { blobs.last { $0.sha == sha } }),
-                  let data = try? Data(contentsOf: URL(fileURLWithPath: blob.path), options: .mappedIfSafe) else { return .notFound }
+                  let file = FileHandle(forReadingAtPath: blob.path), let size = (try? file.seekToEnd()).map(Int.init) else { return .notFound }
             let mime = q.sync { newestClip?.sha256 == sha ? newestClip?.mime : nil } ?? "application/octet-stream"
             // "bytes=1000-": the device has the first 1000 from an earlier try.
-            guard let range = r.headers["range"], range.hasPrefix("bytes="), range.hasSuffix("-"), let from = UInt64(range.dropFirst(6).dropLast()), from > 0 else {
-                return HTTPServer.Response(status: 200, contentType: mime, body: data)
-            }
-            guard from < UInt64(data.count) else { return HTTPServer.Response(status: 416, range: "bytes */\(data.count)") }
-            return HTTPServer.Response(status: 206, contentType: mime, body: data[Int(from)...], range: "bytes \(from)-\(data.count - 1)/\(data.count)")
+            let range = r.headers["range"].flatMap { $0.hasPrefix("bytes=") && $0.hasSuffix("-") ? UInt64($0.dropFirst(6).dropLast()) : nil } ?? 0
+            guard range == 0 || range < UInt64(size) else { return HTTPServer.Response(status: 416, range: "bytes */\(size)") }
+            guard size > 0, (try? file.seek(toOffset: range)) != nil else { return HTTPServer.Response(status: 200, contentType: mime) }
+            let rest = (file, size - Int(range))
+            guard range > 0 else { return HTTPServer.Response(status: 200, contentType: mime, file: rest) }
+            return HTTPServer.Response(status: 206, contentType: mime, file: rest, range: "bytes \(range)-\(size - 1)/\(size)")
         default: return .notFound
         }
     }
@@ -443,8 +445,19 @@ final class Node {
         init(_ d: Data) { sha = d.sha256Hex; size = UInt64(d.count) }
         init(_ text: String) { self.init(Data(text.utf8)) }
         init?(_ file: URL) {
-            guard let d = try? Data(contentsOf: file, options: .mappedIfSafe) else { return nil }
-            self.init(d)
+            // Piece by piece: a file can be 2 GB, on a disk that is pulled out meanwhile.
+            guard let from = try? FileHandle(forReadingFrom: file) else { return nil }
+            defer { try? from.close() }
+            var hash = SHA256(), size = 0
+            do {
+                while try autoreleasepool(invoking: {
+                    let piece = try from.read(upToCount: 1 << 20) ?? Data()
+                    hash.update(data: piece)
+                    size += piece.count
+                    return !piece.isEmpty
+                }) {}
+            } catch { return nil }
+            (sha, self.size) = (Data(hash.finalize()).hex, UInt64(size))
         }
     }
 
@@ -680,8 +693,8 @@ final class Node {
 
     /// Fetches an announced image or file, trying again after each of `waits` (seconds): the
     /// device that has it may be asleep or still reconnecting. Also tries as soon as a device
-    /// comes back. Stops once a newer clip arrives.
-    func fetchBlob(_ clip: Clip, retryingAfter waits: [TimeInterval]) async -> URL? {
+    /// comes back. Stops once a newer clip arrives, unless someone asked for this one.
+    func fetchBlob(_ clip: Clip, retryingAfter waits: [TimeInterval], askedFor: Bool = false) async -> URL? {
         var seen = q.sync { stirs }
         if let url = await fetchBlob(clip) { return url }
         for wait in waits {
@@ -689,7 +702,7 @@ final class Node {
             while true {
                 let stirred = await nap(until: end, since: seen)
                 seen = q.sync { stirs }
-                guard newest?.id == clip.id else { return nil }
+                guard askedFor || newest?.id == clip.id else { return nil }
                 if let url = await fetchBlob(clip) { return url }
                 if !stirred { break }
             }
@@ -699,7 +712,15 @@ final class Node {
 
     /// The same for the app: tries again for a while, then waits up to a day for a device that
     /// has it to come back.
-    func fetchBlobPatiently(_ clip: Clip) async -> URL? { await fetchBlob(clip, retryingAfter: [5, 15, 60, 300, 900, 86_400]) }
+    func fetchBlobPatiently(_ clip: Clip, askedFor: Bool = false) async -> URL? {
+        await fetchBlob(clip, retryingAfter: [5, 15, 60, 300, 900, 86_400], askedFor: askedFor)
+    }
+
+    /// An image or file is in another place now, where other devices get it from.
+    func moved(_ sha: String, to file: URL) {
+        keepBlob(sha, file)
+        save()
+    }
 
     /// Makes an image or file available to other devices, in place of the oldest one.
     private func keepBlob(_ sha: String, _ file: URL) {

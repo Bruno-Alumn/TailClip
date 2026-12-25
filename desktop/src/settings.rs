@@ -71,6 +71,27 @@ pub fn downloads_dir() -> PathBuf {
     d
 }
 
+/// How many bytes are left for TailClip's files, if the system says.
+#[cfg(windows)]
+pub fn free_space() -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let dir: Vec<u16> = blob_dir().as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(dir.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(target_os = "linux")]
+pub fn free_space() -> Option<u64> {
+    rustix::fs::statvfs(blob_dir()).ok().map(|s| s.f_bavail * s.f_frsize)
+}
+
+/// The app is only built here to check the code.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn free_space() -> Option<u64> {
+    None
+}
+
 /// A path in Downloads/TailClip that doesn't overwrite a different file of the same name.
 pub fn unique_download(name: &str, sha: &str) -> (PathBuf, bool) {
     let dir = downloads_dir();

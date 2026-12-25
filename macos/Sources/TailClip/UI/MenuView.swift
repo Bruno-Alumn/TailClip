@@ -123,7 +123,7 @@ struct MenuView: View {
                         thumb(c).frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         VStack(alignment: .leading, spacing: 2) {
                             Text(c.title ?? "File").font(.system(size: 12.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                            Text(model.arriving.map { "\($0)% of \(fileSize(c.size))" } ?? fileSize(c.size)).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                            Text(size(of: c)).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
                             if let percent = model.arriving {
                                 ProgressView(value: Double(percent), total: 100).controlSize(.small).accessibilityLabel("Receiving")
                             }
@@ -138,9 +138,13 @@ struct MenuView: View {
                     if c.link != nil {
                         Button("Open Link") { model.openLink() }.controlSize(.small)
                     }
-                    // An image or file can only be copied once it has arrived here.
-                    Button(c.isText ? "Copy" : (c.items ?? 1) > 1 ? "Copy Files" : "Copy File") { model.copyNewest() }.controlSize(.small).keyboardShortcut(.defaultAction)
-                        .disabled(!c.isText && model.newestFile == nil)
+                    if model.canDownload {
+                        Button("Download") { model.download() }.controlSize(.small).keyboardShortcut(.defaultAction)
+                    } else {
+                        // An image or file can only be copied once it has arrived here.
+                        Button(c.isText ? "Copy" : (c.items ?? 1) > 1 ? "Copy Files" : "Copy File") { model.copyNewest() }.controlSize(.small).keyboardShortcut(.defaultAction)
+                            .disabled(!c.isText && model.newestFile == nil)
+                    }
                 }
             }
             .padding(11)
@@ -154,6 +158,14 @@ struct MenuView: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 14)
         }
+    }
+
+    /// A file's size, and what keeps it from being here.
+    private func size(of c: Clip) -> String {
+        let size = fileSize(c.size)
+        if let percent = model.arriving { return "\(percent)% of \(size)" }
+        guard c.isLarge, model.newestFile == nil, let asked = model.askedFor, asked.sha == c.sha256 else { return size }
+        return "\(size) · \(asked.noRoom ? "Not enough space on this Mac" : "Waiting for the device that has it")"
     }
 
     private var recentList: some View {
@@ -170,7 +182,7 @@ struct MenuView: View {
             ScrollView {
                 VStack(spacing: 0) {
                     ForEach(Array(model.recent.enumerated()), id: \.element.id) { i, clip in
-                        RecentRow(clip: clip, fetching: model.fetching == clip.id) { model.copyAgain(clip.id) }
+                        RecentRow(clip: clip, fetching: model.fetching == clip.id, arriving: model.arrivingOlder[clip.id]) { model.copyAgain(clip.id) }
                             .keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: .command)
                             .help("Copy again (⌘\(i + 1))")
                     }
@@ -223,6 +235,8 @@ struct RecentRow: View {
     static let height: CGFloat = 36
     var clip: AppModel.Recent
     var fetching: Bool
+    /// How much of its file is here, in percent, while it is on its way.
+    var arriving: Int?
     var perform: () -> Void
     @State private var hover = false
 
@@ -240,7 +254,7 @@ struct RecentRow: View {
                 Image(systemName: symbol).font(.system(size: 12)).frame(width: 16).foregroundStyle(hover ? .white : .secondary)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(clip.line).font(.system(size: 12.5)).lineLimit(1).truncationMode(clip.kind == "text" ? .tail : .middle)
-                    Text("\(clip.from) · \(relativeTime(clip.created))").font(.system(size: 10.5)).lineLimit(1)
+                    Text("\(clip.from) · \(arriving.map { "\($0)% received" } ?? relativeTime(clip.created))").font(.system(size: 10.5)).lineLimit(1)
                         .foregroundStyle(hover ? .white.opacity(0.8) : .secondary)
                 }
                 Spacer(minLength: 0)

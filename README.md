@@ -36,7 +36,7 @@ server to keep running.
 **Copy on one device, paste on another**
 
 - Text, screenshots and copied images reach your other devices' clipboards in a second or two.
-- Copy a file in Finder, Explorer or your Linux file manager and paste the real file on another computer, up to 150 MB. Copy several files or a whole folder, and all of it arrives. Share several photos from your phone and paste them all at once.
+- Copy a file in Finder, Explorer or your Linux file manager and paste the real file on another computer. Files up to 150 MB arrive by themselves; larger ones, up to 2 GB, wait for a click on **Download**. Copy several files or a whole folder, and all of it arrives. Share several photos from your phone and paste them all at once.
 - Every file you receive is also saved in `Downloads/TailClip`.
 - A notification tells you when an image or file has arrived.
 - If a device goes to sleep right after you copy a file there, the file arrives on your others as soon as that device is back. One that was cut off halfway goes on where it stopped.
@@ -216,8 +216,10 @@ phone for the first time.
 
 <br>
 
-The apps send files up to 150 MB. On mobile data, the Android app waits with
-files over 25 MB until you tap them or turn on **Download large files on mobile
+The apps send files up to 2 GB; several files copied together, or a folder, up to
+150 MB. A file over 150 MB is downloaded only when you ask for it: open TailClip
+and choose **Download** (**Save** on Android). On mobile data, the Android app waits
+with files over 25 MB until you tap them or turn on **Download large files on mobile
 data**. While a large file is on its way, the app shows how much of it is here.
 If the device that has the file went offline, the others fetch it, or the rest of
 it, as soon as it's back, for up to a day, as long as you don't copy something newer.

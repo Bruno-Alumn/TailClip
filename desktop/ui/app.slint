@@ -33,6 +33,7 @@ export global AppState {
     in-out property <image> clip-thumb;
     in-out property <bool> clip-has-thumb;
     in-out property <bool> clip-has-file;
+    in-out property <bool> clip-can-download;
     in-out property <[RecentRow]> recent;
     // Goes up each time the panel opens.
     in-out property <int> openings;
@@ -61,6 +62,7 @@ export global AppState {
     in-out property <string> tray-hint: "TailClip lives in the notification area, next to the clock. Click its icon to see the latest clip, or to add your phone and other computers.";
 
     callback copy-clip();
+    callback download();
     callback copy-recent(string);
     callback clear-recent();
     callback close-panel();
@@ -304,7 +306,8 @@ export component Flyout inherits Window {
                                 spacing: 6px;
                                 if AppState.clip-is-link: Button { text: "Open Link"; clicked => { AppState.open-link(); } }
                                 if !AppState.clip-is-text && AppState.clip-has-file: Button { text: "Show in Folder"; clicked => { AppState.show-file(); } }
-                                Button { text: AppState.clip-is-text ? "Copy" : AppState.clip-is-several ? "Copy Files" : "Copy File"; primary: true; enabled: AppState.clip-is-text || AppState.clip-has-file; clicked => { AppState.copy-clip(); } }
+                                if AppState.clip-can-download: Button { text: "Download"; primary: true; clicked => { AppState.download(); } }
+                                if !AppState.clip-can-download: Button { text: AppState.clip-is-text ? "Copy" : AppState.clip-is-several ? "Copy Files" : "Copy File"; primary: true; enabled: AppState.clip-is-text || AppState.clip-has-file; clicked => { AppState.copy-clip(); } }
                             }
                         }
                     }
@@ -432,7 +435,7 @@ export component SettingsWindow inherits Window {
                         }
                         Row {
                             label: "Sync images and files";
-                            hint: "Files up to 150 MB arrive on the clipboard and in the TailClip folder in Downloads. Text always syncs.";
+                            hint: "Files up to 150 MB arrive on the clipboard and in the TailClip folder in Downloads. Larger ones, up to 2 GB, wait until you download them. Text always syncs.";
                             Switch { checked <=> AppState.sync-files; toggled => { AppState.set-sync-files(self.checked); } }
                         }
                     }

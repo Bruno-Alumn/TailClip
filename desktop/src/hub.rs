@@ -122,6 +122,9 @@ impl Hub {
 
     /// Sends a clip to the hub, with its file if it isn't text. Doesn't wait for it.
     pub fn send(&self, clip: Clip, path: Option<PathBuf>) {
+        if clip.is_large() {
+            return; // More than a hub accepts.
+        }
         let what = match (clip.text, path) {
             (Some(text), _) => What::Text(text),
             (None, Some(path)) => What::File {
@@ -242,7 +245,7 @@ impl Hub {
     }
 
     fn send_file(&self, path: &Path, name: &str, mime: &str, kind: &str, overtaken: impl Fn() -> bool) -> bool {
-        // Sent piece by piece: a file can be 150 MB.
+        // Sent piece by piece: a file can be large.
         let Ok(file) = std::fs::File::open(path) else { return true };
         let Ok(size) = file.metadata().map(|m| m.len()) else { return true };
         self.agent

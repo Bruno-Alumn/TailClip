@@ -38,7 +38,7 @@ private struct GeneralTab: View {
             Section("Syncing") {
                 Toggle("Pause syncing", isOn: $model.paused)
                 Toggle("Sync images and files", isOn: $model.syncFiles)
-                Text("Files up to 150 MB arrive in Downloads › TailClip and on the clipboard. Text always syncs.")
+                Text("Files up to 150 MB arrive in Downloads › TailClip and on the clipboard. Larger ones, up to 2 GB, wait until you download them. Text always syncs.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             Section("Clipboard access") {

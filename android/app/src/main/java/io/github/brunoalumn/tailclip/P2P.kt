@@ -1,6 +1,7 @@
 package io.github.brunoalumn.tailclip
 
 import android.content.Context
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,7 +48,16 @@ object P2P {
         override val blobDir = File(ctx.cacheDir, "blobs")
         override fun address() = tailscaleIp()
         override val seed get() = prefs.p2pSeed
+
+        /** With the screen off, the phone falls asleep in the middle of a large file otherwise. */
+        override fun <T> awake(work: () -> T): T {
+            val lock = ctx.getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TailClip:transfer")
+            lock.acquire(AWAKE_MS)
+            try { return work() } finally { if (lock.isHeld) lock.release() }
+        }
     }
+
+    private const val AWAKE_MS = 30 * 60_000L
 
     /** Starts the node if this phone is in a group. Blocking; call off the main thread. */
     @Synchronized
@@ -136,6 +146,8 @@ object P2P {
     /** Makes a clip on screen the newest one everywhere. Blocking; whether a device has it, or null if its image or file is nowhere to be found. */
     fun sendAgain(prefs: Prefs, clip: Clip): Boolean? {
         val c = find(clip) ?: return null
+        // The one in Downloads can be sent, without fetching it a second time.
+        if (clip.isLarge && node?.blob(clip.sha256) == null) return null
         prefs.latest.sending(clip.sha256)
         val reached = node?.sendAgain(c)
         if (reached != true) prefs.latest.notSent(clip.sha256)
@@ -145,14 +157,17 @@ object P2P {
     private fun find(clip: Clip) = recent.clips.find { it.optString("id") == clip.id }
 
     /** Where the bytes of a peer's image or file come from. */
-    private fun source(clip: JSONObject, retriesMs: List<Long>, allowed: () -> Boolean = { true }) = ClipSource {
-        val file = node?.fetchBlob(clip, retriesMs, allowed) ?: throw IOException("no device has the file")
+    private fun source(clip: JSONObject, retriesMs: List<Long>, asked: Boolean = false, allowed: () -> Boolean = { true }) = ClipSource {
+        val file = node?.fetchBlob(clip, retriesMs, asked, allowed) ?: throw IOException("no device has the file")
         fetched.update { it + 1 }
         file.inputStream()
     }
 
-    /** The same for a clip on screen, asked for once. */
-    fun source(clip: Clip): ClipSource? = find(clip)?.let { source(it, emptyList()) }
+    /** The same for a clip on screen. A large file goes on after the connection was gone for a moment. */
+    fun source(clip: Clip): ClipSource? = find(clip)?.let { source(it, if (clip.isLarge) listOf(5_000, 15_000, 60_000) else emptyList(), asked = true) }
+
+    /** A large file that is in Downloads now isn't kept a second time, unless it came from this phone: the others get it here. */
+    fun saved(prefs: Prefs, clip: Clip) { if (clip.isLarge && !Incoming.isMine(prefs, clip)) node?.drop(clip.sha256) }
 
     val anyoneOnline: Boolean get() = node?.peers?.value?.values?.any { it.online } == true
 

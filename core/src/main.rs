@@ -154,6 +154,7 @@ async fn run() {
             // The apps put this on the clipboard; the daemon only reports it.
             match e {
                 Event::Received(c) if c.kind == "text" => log(format!("→ newest is now \"{}\"", preview(&c))),
+                Event::Received(c) if c.is_large() => log(format!("→ {} waits to be asked for", c.title())),
                 Event::Received(c) => match n.fetch_blob_retrying(&c, &config_dir().join("blobs"), &[Duration::from_secs(5)]).await {
                     Some(path) => {
                         log(format!("→ fetched {} to {}", c.title(), path.display()));
