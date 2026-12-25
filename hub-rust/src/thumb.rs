@@ -1,15 +1,15 @@
 //! Small versions of the pictures in the history. The web app's list shows each one in a
 //! 44-pixel square, for which a phone would otherwise fetch megabytes per screenshot.
 
-use image::{imageops, DynamicImage, GenericImageView, ImageDecoder, ImageReader, Limits};
+use image::{imageops, DynamicImage, GenericImageView, ImageDecoder, ImageReader};
 use std::io::{BufReader, Cursor};
 use std::path::Path;
 
 /// 44 pixels on a screen with three real ones to each.
 const SIDE: u32 = 132;
-/// Pictures come from any device on the tailnet: one that says it is enormous is not opened.
-const MAX_PIXELS: u64 = 64_000_000;
-const MAX_MEMORY: u64 = 300 * 1024 * 1024;
+/// The most memory to open a picture in, enough for 48 megapixels from a phone. A small
+/// file can say it is a picture of any size.
+const MAX_BYTES: u64 = 200 * 1024 * 1024;
 
 pub struct Thumb {
     pub mime: &'static str,
@@ -20,15 +20,15 @@ pub struct Thumb {
 /// can't read and for pictures that are small already: then the file itself has to do.
 /// Blocking, and takes the memory of the whole picture while it works.
 pub fn make(path: &Path) -> Option<Thumb> {
+    make_within(path, MAX_BYTES)
+}
+
+fn make_within(path: &Path, max_bytes: u64) -> Option<Thumb> {
     let file = BufReader::new(std::fs::File::open(path).ok()?);
-    let mut reader = ImageReader::new(file).with_guessed_format().ok()?;
-    let mut limits = Limits::default();
-    limits.max_alloc = Some(MAX_MEMORY);
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder().ok()?;
+    let mut decoder = ImageReader::new(file).with_guessed_format().ok()?.into_decoder().ok()?;
     let (w, h) = decoder.dimensions();
     let side = w.min(h);
-    if side <= SIDE || u64::from(w) * u64::from(h) > MAX_PIXELS {
+    if side <= SIDE || decoder.total_bytes() > max_bytes {
         return None;
     }
     // Which way up the camera was, and what its colours mean.
@@ -76,9 +76,13 @@ mod tests {
     }
 
     fn made_from(name: &str, bytes: &[u8]) -> Option<Thumb> {
+        made_within(name, bytes, MAX_BYTES)
+    }
+
+    fn made_within(name: &str, bytes: &[u8], max_bytes: u64) -> Option<Thumb> {
         let path = std::env::temp_dir().join(format!("tc-thumb-{}-{name}", uuid::Uuid::new_v4().simple()));
         std::fs::write(&path, bytes).unwrap();
-        let thumb = make(&path);
+        let thumb = make_within(&path, max_bytes);
         std::fs::remove_file(path).unwrap();
         thumb
     }
@@ -128,15 +132,8 @@ mod tests {
         assert!(made_from("small.png", &bytes(&picture(255).crop_imm(0, 0, 600, 100), ImageFormat::Png)).is_none());
         assert!(made_from("cut.png", &png[..60]).is_none());
         assert!(made_from("text.png", b"not a picture").is_none());
-        // Says it is 60000 pixels wide and high.
-        let mut huge = png;
-        huge[16..24].copy_from_slice(&[0, 0, 0xea, 0x60, 0, 0, 0xea, 0x60]);
-        let crc = crc32(&huge[12..29]);
-        huge[29..33].copy_from_slice(&crc.to_be_bytes());
-        assert!(made_from("huge.png", &huge).is_none());
-    }
-
-    fn crc32(data: &[u8]) -> u32 {
-        !data.iter().fold(!0u32, |c, b| (0..8).fold(c ^ u32::from(*b), |c, _| if c & 1 == 1 { c >> 1 ^ 0xedb88320 } else { c >> 1 }))
+        // 600 by 400 pixels of four bytes each.
+        assert!(made_within("fits.png", &png, 960_000).is_some());
+        assert!(made_within("large.png", &png, 959_999).is_none());
     }
 }
