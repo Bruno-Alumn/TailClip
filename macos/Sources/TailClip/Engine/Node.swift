@@ -51,6 +51,8 @@ final class Node {
     /// IDs of the devices taken off the list, see `remove`.
     private var removed: Set<String> = []
     private var notTailClip: [String: Date] = [:]
+    /// IDs of the devices that can unpack what is sent packed, going by what came from them last.
+    private var unpackers: Set<String> = []
     /// Images and files this Mac can hand out, newest last.
     private var blobs: [Storage.Blob] = []
     /// Those of them that have other contents by now, as they were when that was noticed.
@@ -275,15 +277,19 @@ final class Node {
         if let h = r.headers["x-tailclip-peer"], let d = Data(base64urlNoPad: h), var info = try? JSONDecoder().decode(PeerInfo.self, from: d) {
             if let ip = r.remoteIP, !ip.hasPrefix("127.") { info.addr = "\(ip):\(peerPort)" }
             if !info.addr.isEmpty { learn(info, seen: true) }
+            heard(from: info.id, r.headers[Packing.accept.lowercased()])
         }
         let path = r.path.split(separator: "?").first.map(String.init) ?? r.path
         switch (r.method, path) {
-        case ("GET", "/v1/hello"): return .json(hello())
+        case ("GET", "/v1/hello"):
+            var h = hello()
+            if let theirs = r.headers["x-tailclip-have"].flatMap(Clip.Place.init(header:)) { h.newest = h.newest?.forOne(at: theirs) }
+            return .json(h)
         case ("GET", "/v1/newest"): return .json(hello().newest)
         case ("POST", "/v1/clip"):
             guard let clip = try? JSONDecoder().decode(Clip.self, from: r.body) else { return HTTPServer.Response(status: 400) }
             let accepted = accept(clip, how: "received")
-            return .json(PushReply(accepted: accepted, newest: accepted ? nil : hello().newest))
+            return .json(PushReply(accepted: accepted, newest: accepted ? nil : hello().newest?.forOne(at: clip.place)))
         case ("POST", "/v1/give"):
             guard let clip = try? JSONDecoder().decode(Clip.self, from: r.body) else { return HTTPServer.Response(status: 400) }
             acceptGiven(clip)
@@ -303,6 +309,13 @@ final class Node {
         }
     }
 
+    /// Remembers whether a device can unpack, by the `X-TailClip-Accept` it sent last.
+    private func heard(from id: String, _ accept: String?) {
+        q.sync { if Packing.isAccepted(accept) { unpackers.insert(id) } else { unpackers.remove(id) } }
+    }
+
+    func canUnpack(_ id: String) -> Bool { q.sync { unpackers.contains(id) } }
+
     private func hello() -> Hello {
         q.sync { Hello(me: myself, clock: clock, newest: sharedClip, peers: peerMap.values.map(\.info)) }
     }
@@ -319,7 +332,7 @@ final class Node {
         let (isNew, firstEver, late): (Bool, Bool, Bool) = q.sync {
             guard !left else { return (false, false, false) }
             clock = max(clock, clip.stamp)
-            guard clip.isNewer(than: sharedClip) else { return (false, false, false) }
+            guard clip.isWhole, clip.isNewer(than: sharedClip) else { return (false, false, false) }
             let first = sharedClip == nil
             recents.add(clip)
             // Something was given to this Mac since: that stays on the clipboard.
@@ -345,7 +358,7 @@ final class Node {
     func acceptGiven(_ clip: Clip) {
         let given: Clip? = q.sync {
             // The sender didn't hear that it had arrived, and tried again.
-            guard !left, !recents.had(clip.id) else { return nil }
+            guard !left, clip.isWhole, !recents.had(clip.id) else { return nil }
             clock = max(clip.stamp, clock + 1)
             var c = clip
             (c.stamp, c.to) = (clock, myself.id)
@@ -426,26 +439,38 @@ final class Node {
         r.httpMethod = method
         r.setValue(token, forHTTPHeaderField: "X-TailClip-Key")
         r.setValue((try? jsonEncoder.encode(me))?.base64urlNoPad, forHTTPHeaderField: "X-TailClip-Peer")
+        r.setValue(Packing.name, forHTTPHeaderField: Packing.accept)
         if let body { r.httpBody = body; r.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         return r
+    }
+
+    /// The answer to a request, unpacked if it came packed. Nothing if it can't be.
+    private func ask(_ r: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let (data, resp) = try await session.data(for: r)
+        guard let resp = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard let packed = resp.value(forHTTPHeaderField: Packing.encoding) else { return (data, resp) }
+        return (packed.lowercased() == Packing.name ? (try? Packing.unpack(data, atMost: HTTPServer.maxBody)) ?? Data() : Data(), resp)
     }
 
     /// Says hello: learns the peer and those it knows, and whichever of the two has the
     /// older clip gets the newer one.
     @discardableResult
     func greet(_ addr: String) async -> Bool {
-        guard let (data, resp) = try? await session.data(for: request(addr, "/v1/hello")),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
+        guard var r = try? request(addr, "/v1/hello") else { return false }
+        // It needn't send a text that this Mac has or wouldn't take.
+        r.setValue(hello().newest?.place.header, forHTTPHeaderField: "X-TailClip-Have")
+        guard let (data, resp) = try? await ask(r), resp.statusCode == 200,
               let h = try? JSONDecoder().decode(Hello.self, from: data) else { return false }
         var info = h.me
         if info.addr.isEmpty { info.addr = addr }
         learn(info, seen: true)
+        heard(from: info.id, resp.value(forHTTPHeaderField: Packing.accept))
         for p in h.peers { learn(p, seen: false) }
         q.sync { clock = max(clock, h.clock) }
         if let c = h.newest { accept(c, how: "caught up from \(info.name)") }
         // It was away when we sent our newest clip. A device without any clip has only just
         // joined: it takes its first one as a starting point, from its own hello.
-        if let theirs = h.newest, let mine = hello().newest, mine.isNewer(than: theirs), let json = try? jsonEncoder.encode(mine) { await push(json, to: info) }
+        if let theirs = h.newest, let mine = hello().newest, mine.isNewer(than: theirs), let body = Body(mine, pack: canUnpack(info.id)) { await push(body, to: info) }
         return true
     }
 
@@ -572,22 +597,50 @@ final class Node {
         return made
     }
 
-    private func push(_ clip: Clip) async {
-        let targets = q.sync { peerMap.values.filter { !$0.info.addr.isEmpty }.map(\.info) }
-        guard !targets.isEmpty, let json = try? jsonEncoder.encode(clip) else { return }
-        await withTaskGroup(of: Void.self) { g in
-            for p in targets { g.addTask { await self.push(json, to: p) } }
+    /// A clip on its way to several devices. It is packed once for all of them, aside: those that
+    /// can't unpack don't wait for it.
+    private struct Body {
+        let plain: Data
+        let packed: Task<Data?, Never>?
+
+        init?(_ clip: Clip, pack: Bool) {
+            guard let json = try? jsonEncoder.encode(clip) else { return nil }
+            plain = json
+            packed = pack && json.count >= Packing.least ? Task { Packing.pack(json) } : nil
         }
     }
 
-    private func push(_ clip: Data, to p: PeerInfo) async {
+    private func push(_ clip: Clip) async {
+        let targets = q.sync { peerMap.values.filter { !$0.info.addr.isEmpty }.map(\.info) }
+        guard !targets.isEmpty, let body = Body(clip, pack: targets.contains { canUnpack($0.id) }) else { return }
+        await withTaskGroup(of: Void.self) { g in
+            for p in targets { g.addTask { await self.push(body, to: p) } }
+        }
+    }
+
+    private func push(_ clip: Body, to p: PeerInfo) async {
         let started = Date()
-        // A long text on a slow connection is still on its way after it has been handed over.
-        guard let (data, resp) = try? await session.data(for: request(p.addr, "/v1/clip", method: "POST", body: clip, timeout: 3 + Double(clip.count) / 100_000)) else {
+        func send(_ body: Data, packed: Bool) async -> (Data, HTTPURLResponse)? {
+            // A long text on a slow connection is still on its way after it has been handed over.
+            guard var r = try? request(p.addr, "/v1/clip", method: "POST", body: body, timeout: 3 + Double(body.count) / 100_000) else { return nil }
+            if packed { r.setValue(Packing.name, forHTTPHeaderField: Packing.encoding) }
+            guard let (data, resp) = try? await ask(r) else { return nil }
+            heard(from: p.id, resp.value(forHTTPHeaderField: Packing.accept))
+            return (data, resp)
+        }
+        var answer: (Data, HTTPURLResponse)?
+        if canUnpack(p.id), let packed = await clip.packed?.value {
+            answer = await send(packed, packed: true)
+            // Another TailClip runs there by now, or something is wrong with the packing.
+            if let status = answer?.1.statusCode, (400..<500).contains(status), status != 401, status != 413 { answer = await send(clip.plain, packed: false) }
+        } else {
+            answer = await send(clip.plain, packed: false)
+        }
+        guard let (data, resp) = answer else {
             if !Task.isCancelled { markOffline(p.id) }
             return
         }
-        switch (resp as? HTTPURLResponse)?.statusCode {
+        switch resp.statusCode {
         case 200:
             learn(PeerInfo(id: p.id, name: p.name, platform: p.platform, addr: p.addr), seen: true)
             Log.info("sent to \(p.name) in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
@@ -595,7 +648,7 @@ final class Node {
                 accept(newer, how: "\(p.name) had newer")
             }
         case 401: markOffline(p.id)  // not in this group any more
-        case let status: Log.info("\(p.name) turned the clip down (\(status ?? 0))")
+        case let status: Log.info("\(p.name) turned the clip down (\(status))")
         }
     }
 
@@ -693,7 +746,9 @@ final class Node {
         guard var r = try? request(p.addr, "/v1/blob/\(clip.sha256)", timeout: 30) else { return false }
         if here > 0 { r.setValue("bytes=\(here)-", forHTTPHeaderField: "Range") }
         let arrival = Arrival(into: part, here: here, size: clip.size) { [weak self] in self?.hasArrived(clip, $0) }
-        switch await arrival.run(files.dataTask(with: r)) {
+        let end = await arrival.run(files.dataTask(with: r))
+        if let answer = arrival.answer { heard(from: p.id, answer.value(forHTTPHeaderField: Packing.accept)) }
+        switch end {
         case .broken(let e):
             // So that its next hello counts as coming back.
             if [.cannotConnectToHost, .timedOut, .networkConnectionLost, .notConnectedToInternet].contains(e?.code) { markOffline(p.id) }
@@ -738,6 +793,10 @@ final class Node {
         // Only on the session's queue, one call after another.
         private var here: UInt64
         private var out: FileHandle?
+        /// If it comes packed.
+        private var flow: PackFlow?
+        /// To read once it has ended.
+        private(set) var answer: HTTPURLResponse?
         private var end: End?
         private var done: CheckedContinuation<End, Never>?
 
@@ -754,6 +813,7 @@ final class Node {
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
             let r = response as? HTTPURLResponse
+            answer = r
             switch r?.statusCode {
             case 206 where here > 0 && r?.value(forHTTPHeaderField: "Content-Range")?.hasPrefix("bytes \(here)-") == true:
                 out = try? FileHandle(forWritingTo: part)
@@ -767,22 +827,36 @@ final class Node {
             default: end = .refused
             }
             if out == nil, end == nil { end = .refused }
+            if end == nil, let packed = r?.value(forHTTPHeaderField: Packing.encoding) {
+                flow = packed.lowercased() == Packing.name ? try? PackFlow(packing: false) : nil
+                if flow == nil { end = .refused }
+            }
             completionHandler(end == nil ? .allow : .cancel)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
             guard end == nil else { return }
-            guard here + UInt64(data.count) <= size, let out, (try? out.write(contentsOf: data)) != nil else {
+            do {
+                if let flow { try flow.feed(data) { try write(Data($0)) } } else { try write(data) }
+            } catch {
                 end = .useless
                 return dataTask.cancel()
             }
-            here += UInt64(data.count)
             progress(here)
+        }
+
+        /// Never more than the clip says there is: a few kB can unpack to gigabytes.
+        private func write(_ d: Data) throws {
+            guard here + UInt64(d.count) <= size, let out else { throw Packing.TooMuch() }
+            try out.write(contentsOf: d)
+            here += UInt64(d.count)
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             try? out?.close()
-            done?.resume(returning: end ?? (error == nil && here == size ? .complete : .broken(error as? URLError)))
+            // Packed bytes that stop too early are a broken connection, whatever the system says.
+            let cut = flow?.ended == false
+            done?.resume(returning: end ?? (error == nil && here == size && !cut ? .complete : .broken(error as? URLError ?? (cut ? URLError(.networkConnectionLost) : nil))))
             done = nil
         }
     }

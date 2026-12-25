@@ -39,8 +39,33 @@ struct Clip: Codable, Equatable, Identifiable {
     /// Newer means a later stamp; ties go to the higher origin ID.
     func isNewer(than other: Clip?) -> Bool {
         guard let o = other else { return true }
-        return stamp != o.stamp ? stamp > o.stamp : origin > o.origin
+        return place.isAfter(o.place)
     }
+
+    /// Where a clip stands among all others, as it goes in `X-TailClip-Have`.
+    struct Place {
+        var stamp: UInt64
+        var origin: String
+
+        func isAfter(_ o: Place) -> Bool { stamp != o.stamp ? stamp > o.stamp : origin > o.origin }
+
+        /// `<stamp>-<origin>`
+        var header: String { "\(stamp)-\(origin)" }
+    }
+
+    var place: Place { Place(stamp: stamp, origin: origin) }
+
+    /// The clip for a device that has one at `theirs`: without what it wouldn't take anyway, if
+    /// this one isn't newer.
+    func forOne(at theirs: Place) -> Clip {
+        guard !place.isAfter(theirs) else { return self }
+        var c = self
+        (c.text, c.html) = (nil, nil)
+        return c
+    }
+
+    /// A text that came without its text says only which clip another device has.
+    var isWhole: Bool { !isText || text != nil }
 
     var isText: Bool { kind == "text" }
     var isImage: Bool { kind == "image" }
@@ -50,6 +75,15 @@ struct Clip: Codable, Equatable, Identifiable {
     /// travels as.
     var title: String? { items != nil && name?.hasSuffix(".zip") == true ? name.map { String($0.dropLast(4)) } : name }
     var created: Date { ISO8601DateFormatter.lenient(createdAt) ?? Date() }
+}
+
+extension Clip.Place {
+    init?(header: String) {
+        // The first dash: an ID may have more of them.
+        let parts = header.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[1].isEmpty, let stamp = UInt64(parts[0]) else { return nil }
+        self.init(stamp: stamp, origin: String(parts[1]))
+    }
 }
 
 struct PeerInfo: Codable, Equatable, Hashable {

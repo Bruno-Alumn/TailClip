@@ -50,4 +50,48 @@ final class ProtocolTests: XCTestCase {
         XCTAssertTrue(json.contains("\"origin_name\":\"Mac\""))
         XCTAssertTrue(json.contains("\"created_at\":\"t\""))
     }
+
+    func testPackingIsRawDeflate() throws {
+        let text = Data(String(repeating: "Zug um 9, übrigens. ", count: 200).utf8)
+        // Made by zlib with a window of -15.
+        let theirs = "edc8a10d00200c45c155fe0004cf2a9524a4418080743b1c8b3103fe9d3c0b570c95a47beaeadee6ce329224499224499224499224c9ff7c"
+        let bytes = Data(stride(from: 0, to: theirs.count, by: 2).map { UInt8(theirs.dropFirst($0).prefix(2), radix: 16)! })
+        XCTAssertEqual(try Packing.unpack(bytes, atMost: text.count), text)
+        XCTAssertThrowsError(try Packing.unpack(bytes, atMost: text.count - 1)) { XCTAssertTrue($0 is Packing.TooMuch) }
+        XCTAssertThrowsError(try Packing.unpack(bytes.dropLast(3), atMost: text.count)) { XCTAssertTrue($0 is Packing.Damaged) }
+        let ours = try XCTUnwrap(Packing.pack(text))
+        XCTAssertLessThan(ours.count, 100)
+        XCTAssertEqual(try Packing.unpack(ours, atMost: text.count), text)
+        // Not worth it: short, or already packed.
+        XCTAssertNil(Packing.pack(text.prefix(1_999)))
+        XCTAssertNil(Packing.pack(Data(SystemRandomNumberGenerator.bytes(5_000))))
+    }
+
+    func testUnpackingStopsWhereItIsTold() throws {
+        let bomb = try XCTUnwrap(Packing.pack(Data(count: 50_000_000)))
+        struct Enough: Error {}
+        var most = 0, pieces = 0
+        XCTAssertThrowsError(try PackFlow(packing: false).feed(bomb) { piece in
+            (most, pieces) = (max(most, piece.count), pieces + 1)
+            if pieces == 3 { throw Enough() }
+        }) { XCTAssertTrue($0 is Enough) }
+        XCTAssertEqual(pieces, 3, "all of it came at once")
+        XCTAssertLessThanOrEqual(most, 64 * 1024)
+    }
+
+    func testWhatADeviceHasIsAStampAndAnOrigin() {
+        let c = Clip(id: "i", origin: "a-b", originName: "Mac", stamp: 5, kind: "text", text: "hi", size: 2, sha256: "s", createdAt: "t")
+        XCTAssertEqual(c.place.header, "5-a-b")
+        let back = Clip.Place(header: "5-a-b")
+        XCTAssertEqual(back?.stamp, 5)
+        XCTAssertEqual(back?.origin, "a-b")
+        for bad in ["", "-", "5", "5-", "-a", "x-a", "-1-a", "18446744073709551616-a"] { XCTAssertNil(Clip.Place(header: bad), bad) }
+    }
+}
+
+private extension SystemRandomNumberGenerator {
+    static func bytes(_ n: Int) -> [UInt8] {
+        var g = SystemRandomNumberGenerator()
+        return (0..<n).map { _ in g.next() }
+    }
 }

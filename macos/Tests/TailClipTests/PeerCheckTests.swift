@@ -15,16 +15,27 @@ final class PeerCheckTests: XCTestCase {
         await node.startLocal()
         let port = node.server.port!
 
-        func ask(_ path: String, _ body: (any Encodable)? = nil) async throws -> (Int, Data) {
+        // What the daemon says in its requests.
+        var heard: [[String: String]] = []
+        let lock = NSLock(), allows = node.server.allows
+        node.server.allows = { h in lock.withLock { heard.append(h) }; return allows(h) }
+        func requests() -> [[String: String]] { lock.withLock { heard } }
+
+        func raw(_ path: String, _ headers: [String: String] = [:], body: Data? = nil) async throws -> (HTTPURLResponse, Data) {
             var r = URLRequest(url: URL(string: "http://\(daemon)\(path)")!)
             r.setValue(key.requestToken, forHTTPHeaderField: "X-TailClip-Key")
+            for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
             if let body {
                 r.httpMethod = "POST"
                 r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                r.httpBody = try JSONEncoder().encode(body)
+                r.httpBody = body
             }
             let (d, resp) = try await URLSession.shared.data(for: r)
-            return ((resp as! HTTPURLResponse).statusCode, d)
+            return (resp as! HTTPURLResponse, d)
+        }
+        func ask(_ path: String, _ body: (any Encodable)? = nil) async throws -> (Int, Data) {
+            let (r, d) = try await raw(path, body: body.map { try JSONEncoder().encode($0) })
+            return (r.statusCode, d)
         }
         func until(_ what: String, _ done: () async throws -> Bool) async throws {
             for _ in 0..<200 {
@@ -92,5 +103,72 @@ final class PeerCheckTests: XCTestCase {
         XCTAssertNotEqual(node.newest?.text, "while the Mac slept")
         await node.startLocal(port: port)
         try await until("the missed clip") { node.newest?.text == "while the Mac slept" }
+
+        // Packed bodies, and hellos without what this Mac has. A daemon from before 0.28 gets and
+        // sends everything plain, so all the checks above have to do for it.
+        let deflate = ["X-TailClip-Accept": "deflate"], encoding = "X-TailClip-Encoding"
+        let knows = Packing.isAccepted(try await raw("/v1/newest", deflate).0.value(forHTTPHeaderField: "X-TailClip-Accept"))
+        await node.greet(daemon)
+        let rust = try XCTUnwrap(node.peers.first { $0.info.name == "Rust" }?.info)
+        XCTAssertEqual(node.canUnpack(rust.id), knows)
+        print("the daemon \(knows ? "packs" : "is from before packed bodies")")
+
+        // A long text, there and back.
+        let long = (0..<3_000).map { "line \($0 * 7919 % 10_007), ünïcode ✓\n" }.joined()
+        node.share(kind: "text", text: long)
+        try await until("the daemon has the long text") {
+            try JSONDecoder().decode(Clip?.self, from: await ask("/v1/newest").1)?.text == long
+        }
+        _ = try await ask("/local/send", ["text": long + "from Rust"])
+        try await until("the Mac has the long text") { node.newest?.text == long + "from Rust" }
+        XCTAssertEqual(requests().last?[encoding.lowercased()], knows ? "deflate" : nil)
+        let text = try XCTUnwrap(node.newest)
+
+        // A hello from one that has this clip, one that has none, and one that has an older one.
+        for (have, whole) in [(text.place.header, !knows), (nil, true), ("1-a", true)] {
+            let (r, d) = try await raw("/v1/hello", deflate.merging(have.map { ["X-TailClip-Have": $0] } ?? [:]) { $1 })
+            let packed = r.value(forHTTPHeaderField: encoding) != nil
+            XCTAssertEqual(packed, knows && whole, "\(have ?? "none")")
+            let newest = try JSONDecoder().decode(Hello.self, from: packed ? Packing.unpack(d, atMost: 1_000_000) : d).newest
+            XCTAssertEqual(newest?.id, text.id)
+            XCTAssertEqual(newest?.text, whole ? text.text : nil, "\(have ?? "none")")
+        }
+        let answers = await node.greet(daemon)
+        XCTAssertTrue(answers)
+        XCTAssertEqual(node.newest, text, "still with its text")
+        if knows { XCTAssertTrue(requests().contains { $0["x-tailclip-have"] != nil }, "the daemon says what it has") }
+
+        // Packed here, unpacked there.
+        if knows {
+            var mine = text
+            (mine.id, mine.stamp, mine.origin, mine.text) = ("packed", text.stamp + 1, node.me.id, long)
+            (mine.size, mine.sha256) = (UInt64(long.utf8.count), Data(long.utf8).sha256Hex)
+            let body = try XCTUnwrap(Packing.pack(jsonEncoder.encode(mine)))
+            let (r, d) = try await raw("/v1/clip", [encoding: "deflate"], body: body)
+            XCTAssertEqual(r.statusCode, 200)
+            XCTAssertTrue(try JSONDecoder().decode(PushReply.self, from: d).accepted)
+            let bomb = try XCTUnwrap(Packing.pack(Data(count: 100_000_000)))
+            let refused = try await raw("/v1/clip", [encoding: "deflate"], body: bomb).0.statusCode
+            XCTAssertEqual(refused, 413)
+        }
+
+        // Files that shrink, there and back, and one that is here in part.
+        let log = Data(String(repeating: long, count: 10).utf8)
+        let ours = dir.appendingPathComponent("swift.log"), rusts = dir.appendingPathComponent("rust.log")
+        try log.write(to: ours)
+        try (log + Data("from Rust".utf8)).write(to: rusts)
+        let shared = try XCTUnwrap(node.share(kind: "file", file: ours, name: "swift.log", mime: "text/plain"))
+        try await until("the daemon has the log") { try await ask("/v1/blob/\(shared.sha256)").1 == log }
+        XCTAssertEqual(requests().last { $0["x-tailclip-accept"] != nil } != nil, knows)
+        _ = try await ask("/local/send", ["path": rusts.path])
+        try await until("the Mac has the log's clip") { node.newest?.name == "rust.log" }
+        let theirLog = try XCTUnwrap(node.newest)
+        let (r, d) = try await raw("/v1/blob/\(theirLog.sha256)", deflate.merging(["Range": "bytes=1000-"]) { $1 })
+        XCTAssertEqual(r.statusCode, 206)
+        XCTAssertEqual(r.value(forHTTPHeaderField: encoding), knows ? "deflate" : nil)
+        XCTAssertEqual(try knows ? Packing.unpack(d, atMost: 10_000_000) : d, try Data(contentsOf: rusts).dropFirst(1000))
+        try Data(contentsOf: rusts).prefix(500_000).write(to: dir.appendingPathComponent("blobs/\(theirLog.sha256).part"))
+        let gotLog = await node.fetchBlob(theirLog)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(gotLog)), try Data(contentsOf: rusts))
     }
 }
