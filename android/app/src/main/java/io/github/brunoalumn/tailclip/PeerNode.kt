@@ -63,6 +63,9 @@ interface PeerStore {
     var newest: String?
     var peers: String?
 
+    /** The ID of the last text that was given to the app. Kept even if Android ends the app right after. */
+    var lastApplied: String?
+
     /** IDs of the devices taken off the list, see [PeerNode.remove]. */
     var removed: Set<String>
 
@@ -247,6 +250,8 @@ class PeerNode(
     private var behind: JSONObject? = null
     /** The newest clip that every device has: the one to compare and hand over. */
     private val shared get() = if (newestClip?.has("to") == true) behind else newestClip
+    /** The clip that the store has. To use with `saving` held. */
+    private var onDisk = newestClip
 
     init {
         val saved = runCatching { JSONArray(store.peers ?: "[]") }.getOrDefault(JSONArray())
@@ -314,7 +319,11 @@ class PeerNode(
     @Synchronized
     fun stop() {
         // An answer that is still on its way must not bring a clip back after leaving the group.
-        synchronized(saving) { synchronized(lock) { running = false } }
+        // One that is here already, and not on the disk yet, would be news again after a restart.
+        synchronized(saving) {
+            val last = synchronized(lock) { shared.takeIf { running }.also { running = false } }
+            if (last != null && last !== onDisk) { store.newest = last.toString(); onDisk = last }
+        }
         stir()
         hangUp()
     }
@@ -579,7 +588,7 @@ class PeerNode(
         stir()
         // The clipboard first: someone may be waiting to paste. The disk and the screen can follow.
         // Just joined: what we caught up on is the starting point, not news to paste.
-        if (!(firstEver && how.startsWith("caught up")) && clip.optString("origin") != store.id) onClip(clip)
+        if (!(firstEver && how.startsWith("caught up")) && clip.optString("origin") != store.id) apply(clip)
         save(clip, json ?: clip.toString())
         Log.i(TAG, "$how: ${clip.optString("kind")} from ${clip.optString("origin_name")} (t=${clip.optLong("stamp")})")
         onChange()
@@ -591,7 +600,21 @@ class PeerNode(
 
     /** Keeps a clip for the next start, unless there is a newer one by now, or the phone has left the group. */
     private fun save(clip: JSONObject, json: String) = synchronized(saving) {
-        if (synchronized(lock) { running && shared === clip }) store.newest = json
+        if (synchronized(lock) { running && shared === clip }) { store.newest = json; onDisk = clip }
+    }
+
+    /**
+     * Gives a clip to the app. Android can end the app before a long text is on the disk. It comes
+     * again after that, and must not replace what was copied on the phone since. Files take longer
+     * to fetch than their clip takes to save.
+     */
+    private fun apply(clip: JSONObject) {
+        if (clip.optString("kind", "text") == "text") {
+            val id = clip.optString("id")
+            if (id.isNotEmpty() && store.lastApplied == id) return
+            store.lastApplied = id
+        }
+        onClip(clip)
     }
 
     /** Takes a clip that another device gave to this phone only. */
@@ -607,7 +630,7 @@ class PeerNode(
             recent.add(clip)
         }
         stir()
-        onClip(clip)
+        apply(clip)
         Log.i(TAG, "given: ${clip.optString("kind")} from ${clip.optString("origin_name")}")
         onChange()
     }

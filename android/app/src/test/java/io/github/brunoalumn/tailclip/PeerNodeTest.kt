@@ -32,6 +32,7 @@ class TestDevice(override val key: String, override val name: String) : PeerStor
     override var clock = 0L
     override var newest: String? = null
     override var peers: String? = null
+    override var lastApplied: String? = null
     override var removed = emptySet<String>()
     val dir: File = Files.createTempDirectory("tailclip-test").toFile()
     override val blobDir = File(dir, "blobs")
@@ -1663,6 +1664,48 @@ class PeerNodeTest {
                 assertTrue(status, runCatching { elsewhere.accept() }.isFailure)
             }
         }
+    }
+
+    @Test fun `a clip that was applied isn't applied again after a restart`() {
+        val saved = device("Saved"); val b = device("B")
+        b.node.greet(saved.addr)
+        b.node.sendText("first")
+        saved.sleep()
+        var alive = true
+        val store = object : PeerStore by saved {
+            override var newest: String?
+                get() = saved.newest
+                set(v) { if (alive) saved.newest = v }
+        }
+        val applied = CopyOnWriteArrayList<String>()
+        fun start(onClip: (PeerNode) -> Unit = {}): PeerNode {
+            lateinit var node: PeerNode
+            node = PeerNode(store, 0, onClip = { applied += it.getString("text"); onClip(node) })
+            node.listen()
+            assertTrue(node.greet(b.addr))
+            return node
+        }
+        // Android ends the app when a text is on the clipboard, and not on the disk yet.
+        var node = start { alive = false }
+        b.node.sendText("second")
+        node.stop()
+        assertEquals("first", JSONObject(saved.newest!!).getString("text"))
+        alive = true
+        node = start()
+        assertEquals("second", node.newest!!.getString("text"))
+        assertEquals("second", JSONObject(saved.newest!!).getString("text"))
+        assertEquals(listOf("second"), applied)
+        // The same copied again is news.
+        b.node.sendText("second")
+        assertEquals(listOf("second", "second"), applied)
+        node.stop()
+
+        // The service ends at that moment: the clip is saved all the same.
+        node = start { it.stop() }
+        b.node.sendText("third")
+        assertEquals("third", applied.last())
+        assertEquals("third", JSONObject(saved.newest!!).getString("text"))
+        node.stop()
     }
 
     @Test fun `the bytes of a text are counted without making them`() {

@@ -48,6 +48,7 @@ object P2P {
         override var clock by prefs::p2pClock
         override var newest by prefs::p2pNewest
         override var peers by prefs::p2pPeers
+        override var lastApplied by prefs::p2pLastApplied
         override var removed by prefs::p2pRemoved
         override val blobDir = File(ctx.cacheDir, "blobs")
         override fun address() = tailscaleIp()
