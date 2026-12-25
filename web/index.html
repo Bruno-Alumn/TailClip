@@ -11,10 +11,6 @@
 <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png">
 <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <title>TailClip</title>
-<script>
-// Asked for while the rest of this page is still arriving; boot() takes them from here.
-var first = { info: fetch("/api/info"), history: fetch("/api/history") };
-</script>
 <style>
 :root {
   color-scheme: light dark;
@@ -1170,9 +1166,9 @@ $("#loginForm").addEventListener("submit", async (e) => {
 
 // ---------- start ----------
 async function boot() {
-  const { info, history } = first || { info: fetch("/api/info"), history: fetch("/api/history") };
-  first = null;
-  history.catch(() => {}); // reported by info, or tried again once connected
+  // Both at once: one after the other is another trip to the hub before the list shows.
+  const info = fetch("/api/info"), history = fetch("/api/history");
+  history.catch(() => {}); // info fails as well then, or it is tried again once connected
   const r = await info;
   if (r.status === 401) { showLogin(); return; }
   state.info = await r.json();
