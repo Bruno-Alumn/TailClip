@@ -199,5 +199,17 @@ final class PeerCheckTests: XCTestCase {
             try JSONDecoder().decode(Clip?.self, from: await ask("/v1/newest").1)?.text == "over a connection made before"
         }
         XCTAssertTrue(node.peers.contains { $0.info.id == rust.id && $0.online })
+        // Had such a connection failed, the clip would have gone again on another.
+        let made = await Connection(to: daemon)
+        var r1 = URLRequest(url: URL(string: "http://\(daemon)/v1/clip")!, timeoutInterval: 3)
+        r1.httpMethod = "POST"
+        r1.setValue(key.requestToken, forHTTPHeaderField: "X-TailClip-Key")
+        r1.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var next = try XCTUnwrap(node.newest)
+        (next.id, next.stamp) = ("early", next.stamp + 1)
+        r1.httpBody = try jsonEncoder.encode(next)
+        let (said, how) = try await XCTUnwrap(made).send(r1)
+        XCTAssertEqual((how as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertTrue(try JSONDecoder().decode(PushReply.self, from: said).accepted)
     }
 }

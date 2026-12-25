@@ -1128,6 +1128,21 @@ final class SyncTests: XCTestCase {
         XCTAssertTrue(ended)
     }
 
+    func testAnAnswerThatGoesOnForEverComesToAnEnd() async throws {
+        let nothing = Data((0..<20_000).flatMap { _ in [0, 0, 0, 0xFF, 0xFF] as [UInt8] })
+        for (header, more) in [("", Data(count: 100_000)), ("X-TailClip-Encoding: deflate\r\n", nothing)] {
+            let a = await device(.generate(), "A"), o = try await other(of: a, .forever(Data("HTTP/1.1 200 OK\r\n\(header)\r\n".utf8), more))
+            defer { o.stop() }
+            var ended = false
+            Task { _ = await a.greet("127.0.0.1:\(o.port)"); ended = true }
+            await until { ended }
+            XCTAssertTrue(ended, "a hello, \(header)")
+            a.share(kind: "text", text: "hi")
+            await until { a.peers.map(\.online) == [false] }
+            XCTAssertEqual(a.peers.map(\.online), [false], "a clip, \(header)")
+        }
+    }
+
     func testAHelloWithTheLongestClipIsReadPackedToo() async throws {
         let (a, b) = await pair(.generate())
         var clip = Clip(id: "long", origin: "z", originName: "Z", stamp: a.stampNow() + 1000, kind: "text", text: "", name: nil, mime: nil, size: 0, sha256: "", createdAt: "")
@@ -1239,7 +1254,10 @@ final class SyncTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(50))
                 XCTAssertEqual(o.requests.count, again ? 2 : 1, "\(answer)")
                 XCTAssertEqual(o.connections, o.requests.count, "\(answer)")
-                if hasFile { XCTAssertEqual(o.requests.map(\.file), again ? [700, nil] : [700], "\(answer)") }
+                if hasFile {
+                    XCTAssertEqual(o.requests.map(\.file), again ? [700, nil] : [700], "\(answer)")
+                    if again { XCTAssertEqual(a.taken(by: "other").file, 1_000_000, "not because of the file") }
+                }
                 XCTAssertEqual(a.peers.map(\.online), [true], "\(answer)")
             }
         }

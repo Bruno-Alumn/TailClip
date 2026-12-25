@@ -56,7 +56,7 @@ final class Node {
     private var notTailClip: [String: Date] = [:]
     /// What each device can take, by its ID, going by what came from it last.
     private var takes: [String: Accepts] = [:]
-    /// Until when a device gets no files along with clips, by its ID: one didn't get through.
+    /// Until when a device gets no files along with clips, by its ID: one took too long.
     private var withoutFiles: [String: Date] = [:]
     /// Whether an image or file is fetched here without anyone asking for it. A small one can then
     /// come along with its clip.
@@ -510,9 +510,39 @@ final class Node {
         }
     }
 
+    /// Collects an answer, if it isn't longer than one can be. It could go on for ever.
+    private final class Answer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        // Only on the session's queue, one call after another.
+        private var all = Data()
+        private var tooLong = false
+        private var done: CheckedContinuation<(Data, URLResponse), Error>?
+
+        func to(_ r: URLRequest, _ session: URLSession) async throws -> (Data, URLResponse) {
+            let task = session.dataTask(with: r)
+            task.delegate = self
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { done = $0; task.resume() }
+            } onCancel: { task.cancel() }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            tooLong = tooLong || all.count + data.count > HTTPServer.maxAnswer
+            if tooLong { dataTask.cancel() } else { all += data }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let response = task.response, error == nil, !tooLong {
+                done?.resume(returning: (all, response))
+            } else {
+                done?.resume(throwing: tooLong ? URLError(.dataLengthExceedsMaximum) : error ?? URLError(.badServerResponse))
+            }
+            done = nil
+        }
+    }
+
     /// The answer to a request, unpacked if it came packed. Nothing if it can't be.
     private func ask(_ r: URLRequest, on early: Connection? = nil) async throws -> (Data, HTTPURLResponse) {
-        let (data, resp) = if let early { try await early.send(r) } else { try await session.data(for: r) }
+        let (data, resp) = if let early { try await early.send(r) } else { try await Answer().to(r, session) }
         guard let resp = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         guard let packed = resp.value(forHTTPHeaderField: Packing.encoding) else { return (data, resp) }
         return (packed.lowercased() == Packing.name ? (try? Packing.unpack(data, atMost: HTTPServer.maxAnswer)) ?? Data() : Data(), resp)
@@ -735,7 +765,7 @@ final class Node {
             heard(from: p.id, answer.1.value(forHTTPHeaderField: Packing.accept))
             return answer
         }
-        var answer: (Data, HTTPURLResponse)?, fileFailed = false
+        var answer: (Data, HTTPURLResponse)?, tooSlow = false
         var form = await clip.best(for: taken(by: p.id)), connection = await early.take(p.addr)
         while true {
             let early = connection
@@ -750,16 +780,17 @@ final class Node {
                 // An early connection that fails says nothing about the device, and a clip that
                 // arrives twice changes nothing. With a file, it may have broken off because of
                 // that, or the file takes too long on a slow link.
-                let aboutFile = form.hasFile && [.networkConnectionLost, .cannotParseResponse, .timedOut].contains((error as? URLError)?.code)
+                let code = (error as? URLError)?.code
+                let aboutFile = form.hasFile && [.networkConnectionLost, .cannotParseResponse, .timedOut].contains(code)
                 guard early != nil || aboutFile else { break }
-                if form.hasFile { (form, fileFailed) = (clip.plain, true) }
+                if form.hasFile { (form, tooSlow) = (clip.plain, code == .timedOut) }
             }
         }
         guard let (data, resp) = answer else {
             if !Task.isCancelled { markOffline(p.id) }
             return
         }
-        if fileFailed { q.sync { withoutFiles[p.id] = Date() + 600 } }
+        if tooSlow { q.sync { withoutFiles[p.id] = Date() + 600 } }
         switch resp.statusCode {
         case 200:
             learn(PeerInfo(id: p.id, name: p.name, platform: p.platform, addr: p.addr), seen: true)
