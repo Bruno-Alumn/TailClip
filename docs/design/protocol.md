@@ -238,7 +238,8 @@ and unpacks bundles; phones send files, but no folders.
   app, and when the screen turns on (phones).
   - When only its screen turned on, a phone asks the computers first, and the other phones only if no
     computer answered within a second or if it still waits for a file from one of them. Each screen would
-    otherwise wake every other phone. A device that was away says hello itself when it is back.
+    otherwise wake every other phone. A computer whose newest clip is older than the phone's doesn't
+    count as an answer. A device that was away says hello itself when it is back.
 - **Handing over:** the caller of `/v1/hello` compares the answer's `newest`
   with its own.
   - The peer's is newer: take it.
