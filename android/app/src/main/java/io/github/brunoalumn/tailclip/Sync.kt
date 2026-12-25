@@ -496,7 +496,7 @@ class SyncService : Service() {
             darkSince = null
             againIfDue()
             // Android may have held back pushes while the phone dozed; ask peers for news.
-            thread { P2P.catchUp("screen on") }
+            thread { P2P.catchUp("screen on", onlyScreen = true) }
         }
     }
 

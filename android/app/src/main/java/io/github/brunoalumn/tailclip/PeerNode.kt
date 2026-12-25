@@ -31,6 +31,7 @@ import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
@@ -229,6 +230,9 @@ class PeerNode(
 
     /** By the device's ID, as it said last. */
     private val abilities = ConcurrentHashMap<String, Accepts>()
+
+    /** The devices whose files this phone waits for, by ID. The same one can be there twice. */
+    private val awaited = CopyOnWriteArrayList<String>()
 
     val peers = MutableStateFlow<Map<String, Peer>>(emptyMap())
     private var clock: Long = store.clock
@@ -709,14 +713,16 @@ class PeerNode(
      * Says hello to a peer: learns it and the peers it knows, and whichever of the two has
      * the older clip gets the newer one.
      */
-    fun greet(addr: String): Boolean = greet(addr, patient = true)
+    fun greet(addr: String): Boolean = greet(addr, patient = true) {}
 
-    /** `patient` waits for a long text that another device is sending already. */
-    private fun greet(addr: String, patient: Boolean): Boolean = try {
+    /** `patient` waits for a long text that another device is sending already. `answered` is called before the answer is read. */
+    private fun greet(addr: String, patient: Boolean, answered: () -> Unit): Boolean = try {
         val c = open(addr, "/v1/hello")
         val mine = synchronized(lock) { shared }
         mine?.let(::have)?.let { c.setRequestProperty("X-TailClip-Have", it) }
-        if (c.responseCode != 200) { c.disconnect(); false }
+        val ok = c.responseCode == 200
+        if (ok) answered()
+        if (!ok) { c.disconnect(); false }
         // An older version answers like that every time: there is nothing to wait for.
         else if (!patient || c.contentLengthLong <= LONG_ANSWER || !accepts(c.getHeaderField(ACCEPT)).packed) { met(addr, c)?.let(::handOver); true }
         else if (synchronized(lock) { shared } === mine && longAnswers.tryLock()) {
@@ -727,7 +733,7 @@ class PeerNode(
             // for too long: the other one may be slow.
             c.disconnect()
             if (longAnswers.tryLock(requestTimeoutMs.toLong(), TimeUnit.MILLISECONDS)) longAnswers.unlock()
-            greet(addr, patient = false)
+            greet(addr, patient = false, answered)
         }
     } catch (e: Exception) {
         // Unreachable, or an answer that isn't TailClip's.
@@ -760,13 +766,26 @@ class PeerNode(
      * until it has answered: it may have been out of reach when the invite was scanned, and
      * until then nobody else knows this phone.
      */
-    fun catchUp(reason: String) {
+    fun catchUp(reason: String, whom: Whom = Whom.Everyone) {
         onChange()
         val all = peers.value.values.map { it.info }.filter { it.addr.isNotEmpty() }
-        Log.i(TAG, "catching up ($reason) with ${all.size} peers")
-        for (p in all) pool.execute { if (!greet(p.addr)) markOffline(p.id) }
-        store.seed?.takeIf { seed -> all.none { it.addr == seed } }?.let { seed -> pool.execute { greet(seed) } }
+        val (phones, computers) = all.partition { it.platform == PLATFORM }
+        // Each hello wakes a phone.
+        val (now, later) = when (whom) {
+            Whom.Everyone -> all to emptyList()
+            Whom.Phones -> phones to emptyList()
+            Whom.ComputersFirst -> if (computers.isEmpty()) all to emptyList() else phones.partition { it.id in awaited }.let { (waitedFor, rest) -> computers + waitedFor to rest }
+        }
+        Log.i(TAG, "catching up ($reason) with ${now.size} of ${all.size} peers")
+        val answered = CountDownLatch(1)
+        fun ask(p: PeerInfo) = pool.execute { if (!greet(p.addr, patient = true) { if (p.platform != PLATFORM) answered.countDown() }) markOffline(p.id) }
+        now.forEach(::ask)
+        store.seed?.takeIf { seed -> whom != Whom.Phones && all.none { it.addr == seed } }?.let { seed -> pool.execute { greet(seed) } }
+        if (later.isNotEmpty()) pool.execute { if (!answered.await(1, TimeUnit.SECONDS)) later.forEach(::ask) }
     }
+
+    /** Who to ask for news. With `ComputersFirst`, other phones only if no computer answers, or if one of them has a file this phone waits for. */
+    enum class Whom { Everyone, ComputersFirst, Phones }
 
     /** Sends a clip to one peer, with its file if that goes `along`. True if it's there now. */
     private fun push(p: PeerInfo, body: Body, along: File? = null) = post(p, "/v1/clip", body, along) == 200
@@ -1072,8 +1091,15 @@ class PeerNode(
      * it isn't `allowed`.
      */
     fun fetchBlob(clip: JSONObject, waitsMs: List<Long>, asked: Boolean = false, allowed: () -> Boolean = { true }): File? {
-        var seen = waiting.withLock { stirs }
+        val seen = waiting.withLock { stirs }
         fetchBlob(clip)?.let { return it }
+        val origin = clip.optString("origin")
+        awaited += origin
+        try { return await(clip, seen, waitsMs, asked, allowed) } finally { awaited -= origin }
+    }
+
+    private fun await(clip: JSONObject, since: Int, waitsMs: List<Long>, asked: Boolean, allowed: () -> Boolean): File? {
+        var seen = since
         for (wait in waitsMs) {
             var left = TimeUnit.MILLISECONDS.toNanos(wait)
             while (true) {

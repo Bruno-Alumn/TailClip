@@ -1415,6 +1415,81 @@ class PeerNodeTest {
         assertTrue(a.sees(b))
     }
 
+    @Test fun `only its screen turned on, so a phone asks the computers first`() {
+        val phone = device("Phone"); val other = device("Other")
+        /** A computer that answers a hello after so long. */
+        fun computer(id: String, afterMs: Long): Pair<PeerNode.PeerInfo, AtomicInteger> {
+            val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+            val info = PeerNode.PeerInfo(id, id, "linux", "127.0.0.1:${server.localPort}")
+            val hello = JSONObject().put("me", info.json()).put("clock", 0).put("newest", JSONObject.NULL).put("peers", JSONArray())
+            val asked = AtomicInteger()
+            thread(isDaemon = true) {
+                while (true) server.accept().use { s ->
+                    asked.incrementAndGet()
+                    val input = s.getInputStream().bufferedReader()
+                    while (input.readLine()?.isNotEmpty() == true) Unit
+                    Thread.sleep(afterMs)
+                    runCatching { s.getOutputStream().write(answer("200 OK", hello.toString().toByteArray())) }
+                }
+            }
+            return info to asked
+        }
+        Relay(other.addr).use { wire ->
+            val tablet = PeerNode.PeerInfo("other", "Other", "android", wire.addr)
+            fun knows(vararg all: PeerNode.PeerInfo) { phone.node.peers.value = all.associate { it.id to PeerNode.Peer(it, true) } }
+            fun screenOn() = phone.node.catchUp("screen on", PeerNode.Whom.ComputersFirst)
+
+            // One computer answers, if not both: the other phone sleeps on.
+            val (quick, asked) = computer("quick", 0)
+            val (slow, askedToo) = computer("slow", 2_500)
+            knows(quick, slow, tablet)
+            screenOn()
+            Thread.sleep(1_500)
+            assertEquals(listOf(1, 1, 0), listOf(asked.get(), askedToo.get(), wire.calls.size))
+            // Everything else asks everyone.
+            phone.node.catchUp("opened")
+            until("the other phone was asked") { wire.calls.size == 1 }
+
+            // No computer answers within a second, or one is gone.
+            for (away in listOf(slow, PeerNode.PeerInfo("gone", "Gone", "linux", "127.0.0.1:1"))) {
+                val before = wire.calls.size
+                knows(away, tablet)
+                screenOn()
+                Thread.sleep(600)
+                assertEquals("not yet", before, wire.calls.size)
+                until("the other phone was asked") { wire.calls.size == before + 1 }
+            }
+            // There is none.
+            var before = wire.calls.size
+            knows(tablet)
+            screenOn()
+            Thread.sleep(600)
+            assertEquals(before + 1, wire.calls.size)
+
+            // The phone waits for a file from the other one, and for as long as it does.
+            knows(quick, tablet)
+            val clip = JSONObject().put("id", "x").put("origin", "other").put("stamp", Long.MAX_VALUE - 1).put("kind", "file").put("name", "x").put("size", 5).put("sha256", "0".repeat(64))
+            assertTrue(phone.node.accept(clip, "test"))
+            val waits = thread { phone.node.fetchBlob(clip, listOf(60_000L)) }
+            until("it has looked for the file once") { wire.calls.any { "/v1/blob/" in it.first.head } }
+            Thread.sleep(200)
+            fun hellos() = wire.calls.count { "/v1/hello" in it.first.head }
+            before = hellos()
+            knows(quick, tablet)
+            screenOn()
+            Thread.sleep(600)
+            assertEquals(before + 1, hellos())
+            phone.node.sendText("newer")
+            waits.join(10_000)
+            assertFalse(waits.isAlive)
+            before = hellos()
+            knows(quick, tablet)
+            screenOn()
+            Thread.sleep(1_300)
+            assertEquals(before, hellos())
+        }
+    }
+
     @Test fun `the bytes of a text are counted without making them`() {
         for (s in listOf("", "plain", "ünïcode ✓", "🙂 and 請求書", "\u007f\u0080\u07ff\u0800\uffff")) assertEquals(s, s.toByteArray().size, utf8Size(s))
     }
