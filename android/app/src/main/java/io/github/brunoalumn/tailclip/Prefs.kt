@@ -132,7 +132,7 @@ class Prefs(context: Context) {
             ?: sp.getString("p2p_newest", null)?.also { p2pNewest = it }
         set(v) {
             try {
-                if (v == null) newestFile.delete() else File(newestFile.path + ".tmp").let { it.writeBytes(v.toByteArray()); it.renameTo(newestFile) }
+                if (v == null) newestFile.delete() else File(newestFile.path + ".tmp").let { it.writeText(v); it.renameTo(newestFile) }
             } catch (_: IOException) {
                 // Storage is full. After a restart the phone gets this clip from its peers again.
             }
