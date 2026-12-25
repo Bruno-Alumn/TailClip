@@ -20,6 +20,7 @@ all three.
     connection came from instead of the one claimed.
 - Requests and replies are JSON (`Content-Type: application/json`) except
   `/v1/blob`.
+- **Redirects:** never follow one. The key would go along, to wherever it points.
 - **Sizes:** a device sends text of at most 8,000,000 bytes (UTF-8), and accepts
   request bodies up to 16 MiB, enough for that text with every byte escaped. It
   answers 413 above that. It checks the key, then the declared length, before it
@@ -51,7 +52,12 @@ all three.
     sample of it shrinks to under 80%: photos, films and ZIP files of them don't. Use a fast
     level: the others take several times as long to save a little more.
   - The limits count unpacked bytes: stop unpacking JSON at 16 MiB (413), and a blob at its clip's `size`.
-    A request body that can't be unpacked is a 400.
+    A request body that can't be unpacked is a 400. An answer to `/v1/hello` has more around its clip: read
+    64 KiB beyond the 16 MiB, packed or not.
+  - Limit the packed bytes as well, since blocks that unpack to nothing could go on for ever: those of a
+    blob to the bytes that are still missing, an eighth more and 64 KiB; those of JSON as if it weren't packed.
+    One that takes more is wrong, and what came of it is thrown away.
+  - Whoever has more to pack than it can do at once sends the rest plain.
   - The declared length of a packed answer isn't known when it starts, so a packed blob is sent
     chunked. `Range` and `Content-Range` count the bytes of the file, not the packed ones: the
     answer to `bytes=<n>-` is what comes after the first `n` bytes, packed by itself.
@@ -67,9 +73,11 @@ all three.
     goes for a file larger than it takes, too: it may have changed its mind. An `X-TailClip-File` that isn't
     a number (digits only), is more than the body has, or comes with `X-TailClip-Encoding` is a 400.
   - It keeps them only for a clip that it takes, and has them in place before the app hears of the clip.
-  - If the connection breaks off before an answer came, or the answer is a 4xx other than 401 and 413,
-    send the clip once more without the file. If that was a connection made early, this is also its
-    second try: there is no third with the file.
+  - If the connection breaks off, no answer comes in time, or it is a 4xx other than 401 and 413,
+    send the clip once more without the file, before the peer counts as offline. If that was a
+    connection made early, this is also its second try: there is no third with the file.
+  - If no answer came in time, what is left of the file may still be in front of the second try: give that
+    as much longer. For the next 10 minutes, that peer gets its clips without files.
 - **Only through Tailscale:** before a call to an address in 100.64.0.0/10, check
   that the system would send it from this device's own Tailscale address (connect
   a UDP socket and read its local address; that sends nothing). With Tailscale

@@ -64,6 +64,25 @@ pub(crate) fn packer<W: Write>(to: W) -> DeflateEncoder<W> {
     DeflateEncoder::new(to, EFFORT)
 }
 
+/// Reads what a file of `size` bytes can take up packed, and fails if there is more: empty blocks
+/// unpack to nothing, and could go on for ever.
+pub(crate) struct NoMore<R>(io::Take<R>);
+
+impl<R: Read> NoMore<R> {
+    pub fn than(size: u64, from: R) -> Self {
+        Self(from.take(size.saturating_add(size / 8 + 64 * 1024)))
+    }
+}
+
+impl<R: Read> Read for NoMore<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.0.limit() == 0 && !buf.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "it goes on for too long"));
+        }
+        self.0.read(buf)
+    }
+}
+
 pub(crate) fn unpacker<R: Read>(from: R) -> DeflateDecoder<R> {
     DeflateDecoder::new(from)
 }

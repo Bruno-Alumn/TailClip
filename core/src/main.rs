@@ -26,6 +26,7 @@ fn local(path: &str, body: Option<serde_json::Value>) -> serde_json::Value {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
         .proxy(None)
+        .max_redirects(0)
         .http_status_as_error(false)
         .build()
         .into();
@@ -144,6 +145,7 @@ async fn run() {
         .or_else(|| net.as_ref().and_then(|n| n.self_name.clone()))
         .unwrap_or_else(|| "device".into());
     let node = Node::open(key, name);
+    node.take_files(1_000_000, &config_dir().join("blobs"));
     let ip = net.as_ref().and_then(|n| n.self_ip.clone());
     log(format!("{} ({}) starting, {}", node.me().name, platform(), if ip.is_some() { "Tailscale is up" } else { "no Tailscale address" }));
 

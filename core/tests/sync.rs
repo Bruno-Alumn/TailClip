@@ -18,9 +18,15 @@ struct Device {
 impl Device {
     async fn start(key: &GroupKey, name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("tailclip-test-{}", uuid::Uuid::new_v4()));
-        let mut d = Self { node: Node::open_in(dir.clone(), key.clone(), name.into()), addr: ([127, 0, 0, 1], 0).into(), dir, server: None };
+        let mut d = Self { node: Self::open(&dir, key, name.into()), addr: ([127, 0, 0, 1], 0).into(), dir, server: None };
         d.wake().await;
         d
+    }
+
+    fn open(dir: &Path, key: &GroupKey, name: String) -> Arc<Node> {
+        let node = Node::open_in(dir.into(), key.clone(), name);
+        node.take_files(1_000_000, &dir.join("blobs"));
+        node
     }
 
     /// Listens, on the same port as before if it had one.
@@ -45,7 +51,7 @@ impl Device {
     async fn restart(&mut self, key: &GroupKey) {
         self.sleep().await;
         self.node.flush();
-        self.node = Node::open_in(self.dir.clone(), key.clone(), self.node.me().name);
+        self.node = Self::open(&self.dir, key, self.node.me().name);
         self.wake().await;
     }
 
@@ -1158,6 +1164,241 @@ async fn a_file_that_comes_along_is_kept_only_if_all_is_right() {
     assert_eq!(send("POST /v1/clip", &good, &[six], file).await, 200);
     assert_eq!(std::fs::read(a.node.local_blob(&good, &blobs).unwrap()).unwrap(), file);
     assert_eq!(files(), 1);
+}
+
+/// Reads a request, the head in lower case and the body.
+async fn read_request(s: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(s.read_u8().await.unwrap());
+    }
+    let head = String::from_utf8(head).unwrap().to_lowercase();
+    let mut body = vec![0; header_of(&head, "content-length").map_or(0, |n| n.parse().unwrap())];
+    s.read_exact(&mut body).await.unwrap();
+    (head, body)
+}
+
+/// On a slow connection, the file takes longer than anyone waits for an answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clip_whose_file_takes_too_long_goes_without_it() {
+    use tokio::io::AsyncWriteExt;
+    let tries = [false, true].map(|given| {
+        tokio::spawn(async move {
+            let a = Device::start(&GroupKey::generate(), "A").await;
+            let listener = known(&a).await;
+            let answer_next = async |headers: &[&str]| {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let sent = read_request(&mut s).await;
+                s.write_all(&answer("200 OK", headers, TAKEN)).await.unwrap();
+                sent
+            };
+            let send = async |clip: &Clip| {
+                if !given {
+                    return a.push(clip.clone()).await[0].clone().map(drop);
+                }
+                let (n, c) = (Arc::clone(&a.node), clip.clone());
+                tokio::task::spawn_blocking(move || n.give("fake", c)).await.unwrap()
+            };
+            let _ = tokio::join!(a.copy("so that it says what it takes"), answer_next(&[FILES]));
+
+            let clip = a.file("small", b"small");
+            let (done, _) = tokio::join!(send(&clip), async {
+                let (mut slow, _) = listener.accept().await.unwrap();
+                assert_eq!(header_of(&read_request(&mut slow).await.0, "x-tailclip-file").as_deref(), Some("5"));
+                let (head, body) = tokio::time::timeout(Duration::from_secs(10), answer_next(&[FILES])).await.expect("a second try");
+                assert_eq!(header_of(&head, "x-tailclip-file"), None);
+                assert_eq!(serde_json::from_slice::<Clip>(&body).unwrap().sha256, clip.sha256);
+            });
+            assert_eq!(done, Ok(()));
+            assert!(a.node.state.lock().unwrap().peers["fake"].online);
+
+            // Nobody waits for that a second time.
+            let next = a.file("next", b"next");
+            let (done, (head, _)) = tokio::join!(send(&next), answer_next(&[FILES]));
+            assert_eq!((done, header_of(&head, "x-tailclip-file")), (Ok(()), None));
+        })
+    });
+    for t in tries {
+        t.await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_packed_file_that_never_ends_is_given_up() {
+    use tokio::io::AsyncWriteExt;
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let clip = a.file("small", b"small");
+    std::fs::remove_file(a.dir.join("small")).unwrap();
+    let listener = known(&a).await;
+    // Blocks that hold nothing, at the start and after all of the file.
+    for start in [&b""[..], b"\x00\x05\x00\xfa\xffsmall"] {
+        let device = async {
+            let (mut s, _) = listener.accept().await.unwrap();
+            read_request(&mut s).await;
+            s.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{PACKED}\r\n\r\n").as_bytes()).await.unwrap();
+            s.write_all(start).await.unwrap();
+            let empty = b"\x00\x00\x00\xff\xff".repeat(1_000);
+            let mut sent = 0;
+            while s.write_all(&empty).await.is_ok() {
+                sent += empty.len();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            sent
+        };
+        let (got, _) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(a.fetch(&clip), device) }).await.expect("it ends");
+        assert_eq!(got, None);
+        assert_eq!(std::fs::read_dir(a.dir.join("blobs")).unwrap().count(), 0, "nothing of it is kept");
+    }
+}
+
+/// As long ago as this many minutes.
+fn age(path: &Path, minutes: u64) {
+    let then = std::time::SystemTime::now() - Duration::from_secs(60 * minutes);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(then).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_newest_clips_keep_their_files_whatever_else_comes() {
+    let key = GroupKey::generate();
+    let (a, b) = pair(&key).await;
+    let blobs = a.dir.join("blobs");
+    let send = async |path: &str, stamp, file: &str| {
+        let clip = Clip { id: file.into(), origin: "b".into(), stamp, kind: "file".into(), text: None, sha256: sha256_hex(file.as_bytes()), size: file.len() as u64, ..Clip::text(String::new()) };
+        ask(&a, path, &[&format!("X-TailClip-File: {}", file.len())], &[&serde_json::to_vec(&clip).unwrap()[..], file.as_bytes()].concat()).await;
+        clip.sha256
+    };
+    // The newest came long ago, and many others were fetched since.
+    let newest = blobs.join(send("POST /v1/clip", u64::MAX / 2, "the newest").await);
+    age(&newest, 600);
+    let others = || {
+        for i in 0..KEEP_BLOBS + 5 {
+            std::fs::write(blobs.join(format!("other {i}")), "x").unwrap();
+            age(&blobs.join(format!("other {i}")), i as u64);
+        }
+    };
+    others();
+    let refused = send("POST /v1/clip", 1, "too old").await;
+    assert!(newest.exists() && !blobs.join(refused).exists());
+    assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), KEEP_BLOBS + 6, "nothing came, so nothing has to go");
+
+    // For this device alone: the group's newest is still that one.
+    let given = blobs.join(send("POST /v1/give", 1, "given").await);
+    assert!(newest.exists() && given.exists());
+    assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), KEEP_BLOBS);
+
+    // Nor does one that is fetched push them out.
+    age(&given, 600);
+    others();
+    let clip = b.file("fetched", b"fetched");
+    assert_eq!(a.fetch(&clip).await, Some(blobs.join(&clip.sha256)));
+    assert!(newest.exists() && given.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_edited_right_after_it_was_read_isnt_the_copy() {
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let (_, device) = fake(&a, vec![answer("200 OK", &[FILES], TAKEN); 2]).await;
+    a.copy("so that it says what it takes").await;
+    let file = a.dir.join("notes.txt");
+    std::fs::write(&file, "first").unwrap();
+    age(&file, 5);
+    let (sha, size) = sha256_file(&file).unwrap();
+    std::fs::write(&file, "other").unwrap();
+    let clip = a.node.new_clip_since(a.node.stamp_now(), Clip::file("file", "notes.txt".into(), "text/plain".into(), sha, size), Some(&file)).unwrap();
+    assert_eq!(a.node.local_blob(&clip, &a.dir.join("blobs")), None);
+
+    std::fs::write(&file, "first").unwrap();
+    age(&file, 5);
+    let (sha, size) = sha256_file(&file).unwrap();
+    std::fs::write(&file, "other").unwrap();
+    let clip = a.node.new_hashed_file_clip("file", &file, "notes.txt".into(), "text/plain".into(), sha, size);
+    let (head, _) = ask(&a, &format!("GET /v1/blob/{}", clip.sha256), &[], b"").await;
+    assert!(head.starts_with("http/1.1 404"), "{head}");
+    a.push(clip).await;
+    assert_eq!(header_of(&device.await.unwrap()[1].0, "x-tailclip-file"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hello_may_be_as_long_packed_as_it_may_be_plain() {
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let json = serde_json::json!({"me": {"id": "fake", "name": "Fake", "platform": "linux"}, "clock": 5, "newest": null, "peers": []}).to_string();
+    let hello = |size: usize| [json.as_bytes(), &vec![b' '; size - json.len()]].concat();
+    let (fits, too_long) = (hello(MAX_BODY + 65_536), hello(MAX_BODY + 65_537));
+    let answers = vec![answer("200 OK", &[], &fits), answer("200 OK", &[PACKED], &deflate(&fits)), answer("200 OK", &[], &too_long), answer("200 OK", &[PACKED], &deflate(&too_long))];
+    let (addr, device) = fake(&a, answers).await;
+    for fits in [true, true, false, false] {
+        let (n, addr) = (Arc::clone(&a.node), addr.clone());
+        let done = tokio::task::spawn_blocking(move || n.greet(&addr)).await.unwrap();
+        assert_eq!(done.is_ok(), fits, "{:?}", done.err());
+    }
+    device.await.unwrap();
+}
+
+/// Each file that is packed for someone takes a thread until it is read, and there are only so many.
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_readers_leave_room_for_others() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    // Digits pack to about half, which is still more than fits on the way.
+    let mut x = 1u64;
+    let data: Vec<u8> = (0..60_000_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            b'0' + (x % 10) as u8
+        })
+        .collect();
+    let clip = a.file("digits.txt", &data);
+    let ask_for_it = async || {
+        let mut s = tokio::net::TcpStream::connect(a.addr).await.unwrap();
+        s.write_all(format!("GET /v1/blob/{} HTTP/1.1\r\nHost: a\r\nX-TailClip-Key: {}\r\n{ACCEPT}\r\n\r\n", clip.sha256, a.node.token).as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(s.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap().to_lowercase();
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        (header_of(&head, "x-tailclip-encoding").is_some(), s)
+    };
+    let mut readers = vec![];
+    for _ in 0..12 {
+        readers.push(ask_for_it().await);
+    }
+    assert_eq!(readers.iter().map(|r| r.0).collect::<Vec<_>>(), [[true; 8].as_slice(), &[false; 4]].concat());
+    // The next one gets a plain one, whole, and a packed one again once somebody is done.
+    let (packed, mut s) = ask_for_it().await;
+    let mut all = Vec::new();
+    s.read_to_end(&mut all).await.unwrap();
+    assert!(!packed && all == data);
+    drop(readers);
+    for _ in 0..200 {
+        if ask_for_it().await.0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("nothing is packed any more");
+}
+
+/// The key would go along.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_is_not_followed() {
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let clip = a.file("small", b"small");
+    std::fs::remove_file(a.dir.join("small")).unwrap();
+    let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = format!("Location: http://{}/", elsewhere.local_addr().unwrap());
+    for status in ["301 Moved Permanently", "302 Found", "303 See Other", "307 Temporary Redirect", "308 Permanent Redirect"] {
+        let (addr, device) = fake(&a, vec![answer(status, &[&to], b""); 3]).await;
+        let n = Arc::clone(&a.node);
+        assert!(tokio::task::spawn_blocking(move || n.greet(&addr)).await.unwrap().is_err());
+        assert!(a.copy("somewhere else").await[0].is_err());
+        assert_eq!(a.fetch(&clip).await, None);
+        tokio::time::timeout(Duration::from_secs(5), device).await.expect("three requests").unwrap();
+    }
+    assert!(nobody(&elsewhere).await);
 }
 
 /// Sends raw bytes to a device and returns the status it answers with, or None if it
