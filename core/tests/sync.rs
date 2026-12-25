@@ -458,6 +458,330 @@ async fn a_file_that_was_cut_off_goes_on_where_it_stopped() {
     assert!(std::fs::read(b.fetch(&clip).await.expect("fetched")).unwrap() == data);
 }
 
+/// A device that isn't one of ours: it answers each request with the next of `answers`, and
+/// returns what it was sent, the head in lower case and the body. `b` knows it as "fake".
+async fn fake(b: &Device, answers: Vec<Vec<u8>>) -> (String, tokio::task::JoinHandle<Vec<(String, Vec<u8>)>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let info = PeerInfo { id: "fake".into(), name: "Fake".into(), platform: "linux".into(), addr: addr.clone(), version: String::new() };
+    b.node.state.lock().unwrap().peers.insert(info.id.clone(), Peer { info, online: true, lost: None });
+    let sent = tokio::spawn(async move {
+        let mut sent = vec![];
+        for answer in answers {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(s.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap().to_lowercase();
+            let mut body = vec![0; header_of(&head, "content-length").map_or(0, |n| n.parse().unwrap())];
+            s.read_exact(&mut body).await.unwrap();
+            sent.push((head, body));
+            // It may have enough before all of a long answer is out.
+            let _ = s.write_all(&answer).await;
+        }
+        sent
+    });
+    (addr, sent)
+}
+
+fn header_of(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(": ")).map(str::to_string)
+}
+
+/// An answer with these headers, whose length is said.
+fn answer(status: &str, headers: &[&str], body: &[u8]) -> Vec<u8> {
+    let headers: String = headers.iter().map(|h| format!("{h}\r\n")).collect();
+    [format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n", body.len()).as_bytes(), body].concat()
+}
+
+const ACCEPT: &str = "X-TailClip-Accept: deflate";
+const PACKED: &str = "X-TailClip-Encoding: deflate";
+
+fn deflate(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    out.write_all(data).unwrap();
+    out.finish().unwrap()
+}
+
+fn inflate(data: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let mut all = Vec::new();
+    flate2::read::DeflateDecoder::new(data).read_to_end(&mut all).unwrap();
+    all
+}
+
+/// Asks a device and returns the head of its answer, in lower case, and the body.
+async fn ask(d: &Device, first: &str, headers: &[&str], body: &[u8]) -> (String, Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let headers: String = headers.iter().map(|h| format!("{h}\r\n")).collect();
+    let head = format!("{first} HTTP/1.1\r\nHost: a\r\nX-TailClip-Key: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n", d.node.token, body.len());
+    let mut s = tokio::net::TcpStream::connect(d.addr).await.unwrap();
+    s.write_all(&[head.as_bytes(), body].concat()).await.unwrap();
+    let mut all = Vec::new();
+    s.read_to_end(&mut all).await.unwrap();
+    let end = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let body = all.split_off(end);
+    let head = String::from_utf8(all).unwrap().to_lowercase();
+    (head.clone(), if header_of(&head, "transfer-encoding").is_some() { unchunked(&body) } else { body })
+}
+
+fn unchunked(mut body: &[u8]) -> Vec<u8> {
+    let mut all = Vec::new();
+    loop {
+        let line = body.windows(2).position(|w| w == b"\r\n").unwrap();
+        let n = usize::from_str_radix(std::str::from_utf8(&body[..line]).unwrap(), 16).unwrap();
+        if n == 0 {
+            return all;
+        }
+        all.extend_from_slice(&body[line + 2..line + 2 + n]);
+        body = &body[line + 4 + n..];
+    }
+}
+
+fn long_text() -> String {
+    (0..5_000).map(|i| format!("line {i} of a text that is worth packing\n")).collect()
+}
+
+const TAKEN: &[u8] = br#"{"accepted":true,"newest":null}"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_text_travels_packed_to_a_device_that_can_unpack_it() {
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let text = long_text();
+    let as_sent = |body: &[u8]| serde_json::from_slice::<Clip>(body).unwrap().text;
+    // The first three answers say that it can, then one says it can't, as after going back to an older version.
+    let answers = vec![answer("200 OK", &[ACCEPT], TAKEN), answer("200 OK", &[ACCEPT], TAKEN), answer("200 OK", &[ACCEPT], TAKEN), answer("200 OK", &[], TAKEN), answer("200 OK", &[], TAKEN)];
+    let (_, device) = fake(&a, answers).await;
+    for t in [text.as_str(), &text, "short", &text, &text] {
+        assert_eq!(a.copy(t).await, [Ok(true)]);
+    }
+    let sent = device.await.unwrap();
+    assert!(sent.iter().all(|(head, _)| header_of(head, "x-tailclip-accept").as_deref() == Some("deflate")));
+    let packed: Vec<bool> = sent.iter().map(|(head, _)| header_of(head, "x-tailclip-encoding").as_deref() == Some("deflate")).collect();
+    assert_eq!(packed, [false, true, false, true, false], "it wasn't known yet, it was, it was too short, it still was, and it no longer could");
+    assert!(sent[1].1.len() < text.len() / 5, "{} bytes", sent[1].1.len());
+    assert_eq!(as_sent(&inflate(&sent[1].1)).as_ref(), Some(&text));
+    assert_eq!(as_sent(&sent[4].1).as_ref(), Some(&text));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_packed_text_that_is_turned_down_is_sent_again_as_it_is() {
+    for (status, again) in [("400 Bad Request", true), ("415 Unsupported Media Type", true), ("413 Payload Too Large", false), ("401 Unauthorized", false), ("500 Internal Server Error", false)] {
+        let a = Device::start(&GroupKey::generate(), "A").await;
+        let mut answers = vec![answer("200 OK", &[ACCEPT], TAKEN), answer(status, &[], b"")];
+        answers.extend(again.then(|| answer("200 OK", &[], TAKEN)));
+        let (_, device) = fake(&a, answers).await;
+        a.copy("first").await;
+        let done = a.copy(&long_text()).await;
+        assert_eq!(done[0].is_ok(), again, "{status}: {done:?}");
+        let sent = tokio::time::timeout(Duration::from_secs(5), device).await.expect("asked too rarely").unwrap();
+        assert!(header_of(&sent[1].0, "x-tailclip-encoding").is_some());
+        if again {
+            assert_eq!(header_of(&sent[2].0, "x-tailclip-encoding"), None);
+            assert_eq!(sent[2].1, inflate(&sent[1].1));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_packed_answer_is_understood_and_one_without_end_is_not_read() {
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let text = long_text();
+    let theirs = Clip { id: "x".into(), origin: "fake".into(), origin_name: "Fake".into(), stamp: 5, ..Clip::text(text.clone()) };
+    let hello = |c: &Clip, pad: usize| {
+        let json = serde_json::json!({"me": {"id": "fake", "name": "Fake", "platform": "linux"}, "clock": 5, "newest": c, "peers": []});
+        deflate(&[json.to_string().into_bytes(), vec![b' '; pad]].concat())
+    };
+    // Spaces after the JSON, which harm nothing until it is too much of them.
+    let too_long = hello(&Clip { stamp: 6, ..theirs.clone() }, MAX_BODY);
+    let (addr, device) = fake(&a, vec![answer("200 OK", &[ACCEPT, PACKED], &hello(&theirs, 100_000)), answer("200 OK", &[ACCEPT, PACKED], &too_long), answer("200 OK", &["X-TailClip-Encoding: br"], b"{}")]).await;
+    let greet = async || {
+        let (n, addr) = (Arc::clone(&a.node), addr.clone());
+        tokio::task::spawn_blocking(move || n.greet(&addr)).await.unwrap()
+    };
+    greet().await.unwrap();
+    assert_eq!(a.text().as_ref(), Some(&text));
+    assert!(greet().await.is_err_and(|e| e.contains("too long")));
+    assert!(greet().await.is_err_and(|e| e.contains("br")));
+    assert_eq!(a.node.newest().unwrap().stamp, 5);
+    device.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_unpacks_what_it_is_sent_and_packs_only_for_who_can_unpack() {
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let text = long_text();
+    let clip = |stamp| serde_json::to_vec(&Clip { id: format!("{stamp}"), origin: "b".into(), origin_name: "B".into(), stamp, ..Clip::text(text.clone()) }).unwrap();
+    let status = |head: &str| head[9..12].parse::<u16>().unwrap();
+
+    let (head, body) = ask(&a, "POST /v1/clip", &[ACCEPT, PACKED], &deflate(&clip(5))).await;
+    assert_eq!((status(&head), &body[..]), (200, TAKEN), "a short answer isn't packed");
+    assert_eq!(header_of(&head, "x-tailclip-encoding"), None);
+    assert_eq!(a.text().as_ref(), Some(&text));
+    ask(&a, "POST /v1/give", &[PACKED], &deflate(&clip(6))).await;
+    assert!(a.node.newest().unwrap().to.is_some());
+
+    for path in ["GET /v1/hello", "GET /v1/newest"] {
+        let (head, plain) = ask(&a, path, &[], b"").await;
+        assert_eq!((header_of(&head, "x-tailclip-encoding"), header_of(&head, "x-tailclip-accept").as_deref()), (None, Some("deflate")), "{path}");
+        let (head, packed) = ask(&a, path, &[ACCEPT], b"").await;
+        assert_eq!(header_of(&head, "x-tailclip-encoding").as_deref(), Some("deflate"), "{path}");
+        assert_eq!(header_of(&head, "content-type").as_deref(), Some("application/json"));
+        assert!(packed.len() < plain.len() / 5);
+        assert_eq!(inflate(&packed), plain);
+    }
+
+    // Too much once it is unpacked, not packed at all, cut off, and packed in a way nobody agreed on.
+    let mut long = clip(7);
+    long.resize(MAX_BODY + 1, b' ');
+    assert_eq!(status(&ask(&a, "POST /v1/clip", &[PACKED], &deflate(&long)).await.0), 413);
+    long.pop();
+    assert_eq!(status(&ask(&a, "POST /v1/clip", &[PACKED], &deflate(&long)).await.0), 200, "just short enough");
+    let packed = deflate(&clip(8));
+    for (headers, body) in [(PACKED, &clip(8)[..]), (PACKED, &packed[..packed.len() / 2]), (PACKED, b""), ("X-TailClip-Encoding: gzip", &packed)] {
+        let (head, _) = ask(&a, "POST /v1/clip", &[headers], body).await;
+        assert!(matches!(status(&head), 400 | 415), "{head}");
+        assert!(header_of(&head, "x-tailclip-accept").is_some());
+    }
+    assert_eq!(a.node.newest().unwrap().stamp, 7);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hello_leaves_out_the_text_that_the_other_has() {
+    let key = GroupKey::generate();
+    let (a, b) = pair(&key).await;
+    let text = long_text();
+    a.push(a.node.new_clip_again(Clip::rich(text.clone(), Some("<b>x</b>".into())))).await;
+    let newest = a.node.newest().unwrap();
+    let asked = async |have: Option<String>| {
+        let have = have.map(|h| format!("X-TailClip-Have: {h}"));
+        let (_, body) = ask(&a, "GET /v1/hello", have.as_deref().as_slice(), b"").await;
+        serde_json::from_slice::<Hello>(&body).unwrap().newest.unwrap()
+    };
+    let lean = Clip { text: None, html: None, ..newest.clone() };
+    let (stamp, origin) = (newest.stamp, newest.origin.as_str());
+    assert_eq!(asked(Some(format!("{stamp}-{origin}"))).await, lean);
+    assert_eq!(asked(Some(format!("{}-a", stamp + 1))).await, lean, "the caller's is newer");
+    assert_eq!(asked(Some(format!("{stamp}-~-~"))).await, lean, "an origin may have dashes");
+    for older in [Some(format!("{}-{origin}", stamp - 1)), Some(format!("{stamp}-")), Some("nonsense".into()), Some(format!("x{stamp}-{origin}")), None] {
+        assert_eq!(asked(older.clone()).await, newest, "{older:?}");
+    }
+
+    // The two of them, as every round does it: nothing changes, and nothing is pasted.
+    let mut events = b.node.events.subscribe();
+    b.greet(&a).await;
+    a.greet(&b).await;
+    assert_eq!((a.node.newest(), b.node.newest()), (Some(newest.clone()), Some(newest.clone())));
+    while let Ok(e) = events.try_recv() {
+        assert!(!matches!(e, Event::Received(_)));
+    }
+
+    // A clip that was given to this device alone isn't what it has of the group's.
+    let (addr, device) = fake(&b, vec![answer("200 OK", &[], b"")]).await;
+    b.node.accept_given(Clip { id: "given".into(), ..Clip::text("for B".into()) });
+    let n = Arc::clone(&b.node);
+    let _ = tokio::task::spawn_blocking(move || n.greet(&addr)).await.unwrap();
+    assert_eq!(header_of(&device.await.unwrap()[0].0, "x-tailclip-have"), Some(format!("{stamp}-{origin}")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_without_its_text_is_never_taken() {
+    let key = GroupKey::generate();
+    let (a, _b) = pair(&key).await;
+    let newest = a.node.newest().unwrap();
+    let push = async |path: &str, c: &Clip| {
+        let (_, body) = ask(&a, path, &[], &serde_json::to_vec(c).unwrap()).await;
+        serde_json::from_slice::<PushReply>(&body).unwrap()
+    };
+    let hollow = Clip { id: "hollow".into(), stamp: newest.stamp + 5, text: None, ..newest.clone() };
+    assert!(!push("POST /v1/clip", &hollow).await.accepted);
+    push("POST /v1/give", &hollow).await;
+    assert_eq!(a.node.newest(), Some(newest.clone()));
+
+    // What a push is answered with: the text only if it is news to whoever sent the clip.
+    let same = push("POST /v1/clip", &newest).await;
+    assert_eq!((same.accepted, same.newest), (false, Some(Clip { text: None, ..newest.clone() })));
+    let old = push("POST /v1/clip", &Clip { stamp: 1, ..newest.clone() }).await;
+    assert_eq!((old.accepted, old.newest), (false, Some(newest)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_shrinks_travels_packed_and_goes_on_where_it_stopped() {
+    let key = GroupKey::generate();
+    let (a, b) = pair(&key).await;
+    let data = long_text().repeat(20).into_bytes();
+    let clip = a.file("server.log", &data);
+    let path = format!("GET /v1/blob/{}", clip.sha256);
+
+    // Whole and in part, for a device that can unpack and one that can't.
+    let (head, body) = ask(&a, &path, &[], b"").await;
+    assert_eq!(header_of(&head, "content-length"), Some(data.len().to_string()));
+    assert!(header_of(&head, "x-tailclip-encoding").is_none() && body == data);
+    let (head, packed) = ask(&a, &path, &[ACCEPT], b"").await;
+    assert_eq!((header_of(&head, "x-tailclip-encoding").as_deref(), header_of(&head, "content-length")), (Some("deflate"), None));
+    assert!(packed.len() < data.len() / 4 && inflate(&packed) == data);
+    let (head, rest) = ask(&a, &path, &[ACCEPT, "Range: bytes=1000001-"], b"").await;
+    assert!(head.starts_with("http/1.1 206") && inflate(&rest) == data[1_000_001..]);
+    assert_eq!(header_of(&head, "content-range"), Some(format!("bytes 1000001-{}/{}", data.len() - 1, data.len())));
+
+    // The connection breaks partway: what could be unpacked by then is kept, and the rest is asked for.
+    b.node.state.lock().unwrap().peers.clear();
+    let left = b.dir.join("blobs").join(format!("{}.part", clip.sha256));
+    let chunked = |status: &str, body: &[u8]| [format!("HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n{PACKED}\r\n\r\n{:x}\r\n", packed.len()).as_bytes(), body].concat();
+    let (_, device) = fake(&b, vec![chunked("200 OK", &packed[..packed.len() / 2])]).await;
+    assert_eq!(b.fetch(&clip).await, None);
+    device.await.unwrap();
+    assert!(!b.node.state.lock().unwrap().peers["fake"].online);
+    let here = std::fs::read(&left).unwrap();
+    assert!(here.len() > data.len() / 4 && here.len() < data.len() && here == data[..here.len()], "{} bytes", here.len());
+
+    b.node.state.lock().unwrap().peers.clear();
+    let from = format!("content-range: bytes {}-{}/{}", here.len(), data.len() - 1, data.len());
+    let (_, device) = fake(&b, vec![answer("206 Partial Content", &[PACKED, &from], &deflate(&data[here.len()..]))]).await;
+    let got = b.fetch(&clip).await.expect("the rest");
+    assert!(std::fs::read(&got).unwrap() == data);
+    let asked = device.await.unwrap();
+    assert_eq!(header_of(&asked[0].0, "range"), Some(format!("bytes={}-", here.len())));
+    assert_eq!(header_of(&asked[0].0, "x-tailclip-accept").as_deref(), Some("deflate"));
+
+    // The same between two of ours.
+    std::fs::remove_file(&got).unwrap();
+    std::fs::write(&left, &here).unwrap();
+    b.node.state.lock().unwrap().peers.clear();
+    b.greet(&a).await;
+    assert!(std::fs::read(b.fetch(&clip).await.expect("the rest")).unwrap() == data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_packed_file_that_is_too_long_or_damaged_is_thrown_away() {
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let data = long_text().into_bytes();
+    let clip = a.file("server.log", &data);
+    std::fs::remove_file(a.dir.join("server.log")).unwrap();
+    // Good up to the middle, and then a kind of block that doesn't exist.
+    let damaged = {
+        use std::io::Write;
+        let mut out = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        out.write_all(&data[..data.len() / 2]).unwrap();
+        out.flush().unwrap();
+        [&out.get_ref()[..], &[0xff; 100]].concat()
+    };
+    // The first is a hundred times what was announced, in a fraction of it.
+    for body in [deflate(&data.repeat(100)), damaged, deflate(&vec![b'x'; data.len()])] {
+        let (_, device) = fake(&a, vec![answer("200 OK", &[PACKED], &body)]).await;
+        assert_eq!(a.fetch(&clip).await, None);
+        device.await.unwrap();
+        assert_eq!(std::fs::read_dir(a.dir.join("blobs")).unwrap().count(), 0);
+        assert!(a.node.state.lock().unwrap().peers["fake"].online, "it answered");
+    }
+    let (_, device) = fake(&a, vec![answer("200 OK", &[PACKED], &deflate(&data))]).await;
+    assert!(std::fs::read(a.fetch(&clip).await.unwrap()).unwrap() == data);
+    device.await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hash_that_isnt_one_never_reaches_the_disk() {
     let key = GroupKey::generate();
