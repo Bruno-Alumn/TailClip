@@ -894,9 +894,10 @@ impl Node {
         }
     }
 
-    /// Where an image or file is that another device asks for, unless the file was edited since it was copied: that device
-    /// would fetch all of it, again and again, to find that it isn't the one. A file that was
-    /// only saved again is offered once it has been read, which can take longer than anyone waits for an answer.
+    /// Where an image or file is that another device asks for, unless it was edited since it was
+    /// copied: that device would fetch all of it, again and again, to find that it isn't the one.
+    /// A file that was only saved again is offered once it has been read, which can take longer
+    /// than anyone waits for an answer.
     fn offered(self: &Arc<Self>, sha: &str) -> Option<PathBuf> {
         let mut blobs = self.blobs.lock().unwrap();
         let held = blobs.iter_mut().find(|b| b.sha == sha)?;
@@ -1718,14 +1719,12 @@ fn header<'a, T>(res: &'a ureq::http::Response<T>, name: &str) -> Option<&'a str
 fn read_reply<T: serde::de::DeserializeOwned>(res: &mut ureq::http::Response<ureq::Body>) -> Result<T, String> {
     let packed = header(res, packed::ENCODING).map(str::to_string);
     let body = res.body_mut().with_config().limit(MAX_BODY as u64 + 65_536);
-    match packed.as_deref() {
-        None => body.read_json().map_err(|e| e.to_string()),
-        Some(packed::DEFLATE) => {
-            let json = packed::unpack(body.reader(), MAX_BODY).map_err(|e| e.to_string())?.ok_or("the answer is too long")?;
-            serde_json::from_slice(&json).map_err(|e| e.to_string())
-        }
-        Some(other) => Err(format!("the answer is packed as {other}")),
-    }
+    let json = match packed.as_deref() {
+        None => body.read_to_vec().map_err(|e| e.to_string())?,
+        Some(packed::DEFLATE) => packed::unpack(body.reader(), MAX_BODY).map_err(|e| e.to_string())?.ok_or("the answer is too long")?,
+        Some(other) => return Err(format!("the answer is packed as {other}")),
+    };
+    serde_json::from_slice(&json).map_err(|e| e.to_string())
 }
 
 /// Next hybrid-logical-clock stamp: now in milliseconds, or one past the last stamp seen
@@ -2111,7 +2110,8 @@ pub mod server {
     /// The rest of a file, piece by piece: it can be 2 GB, and several devices may ask at once.
     fn plain_pieces(file: tokio::fs::File) -> Body {
         let pieces = futures_util::stream::unfold(file, |mut file| async move {
-            let mut buf = vec![0u8; 1 << 16];
+            // Each one is a trip to a thread that may wait for the disk and back.
+            let mut buf = vec![0u8; 1 << 18];
             match file.read(&mut buf).await {
                 Ok(0) => None,
                 Ok(n) => {
