@@ -624,21 +624,25 @@ class PeerNode(
      * Says hello to a peer: learns it and the peers it knows, and whichever of the two has
      * the older clip gets the newer one.
      */
-    fun greet(addr: String): Boolean = try {
+    fun greet(addr: String): Boolean = greet(addr, patient = true)
+
+    /** `patient` waits for a long text that another device is sending already. */
+    private fun greet(addr: String, patient: Boolean): Boolean = try {
         val c = open(addr, "/v1/hello")
         val mine = synchronized(lock) { shared }
         mine?.let(::have)?.let { c.setRequestProperty("X-TailClip-Have", it) }
         if (c.responseCode != 200) { c.disconnect(); false }
-        else if (c.contentLengthLong in 0..LONG_ANSWER) { met(addr, c)?.let(::handOver); true }
-        else {
-            // It brings a long text, as others may that were asked at the same time. One of them is
-            // enough: the next waits for it, but not for long, or a slow one would hold up all.
-            val turn = longAnswers.tryLock(requestTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
-            val here = synchronized(lock) { shared } !== mine
-            val behind = try { if (here) null else met(addr, c) } finally { if (turn) longAnswers.unlock() }
-            behind?.let(::handOver)
-            // Asked again, it leaves out what is here by now.
-            if (here) { c.disconnect(); greet(addr) } else true
+        // An older version answers like that every time: there is nothing to wait for.
+        else if (!patient || c.contentLengthLong <= LONG_ANSWER || !unpacks(c.getHeaderField(ACCEPT))) { met(addr, c)?.let(::handOver); true }
+        else if (synchronized(lock) { shared } === mine && longAnswers.tryLock()) {
+            try { met(addr, c) } finally { longAnswers.unlock() }?.let(::handOver)
+            true
+        } else {
+            // Most likely the same text. Asked again once it is here, this device leaves it out. Not
+            // for too long: the other one may be slow.
+            c.disconnect()
+            if (longAnswers.tryLock(requestTimeoutMs.toLong(), TimeUnit.MILLISECONDS)) longAnswers.unlock()
+            greet(addr, patient = false)
         }
     } catch (e: Exception) {
         // Unreachable, or an answer that isn't TailClip's.

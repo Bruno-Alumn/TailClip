@@ -899,6 +899,12 @@ class PeerNodeTest {
             assertTrue(wire.last.first.packed)
             assertTrue("${wire.last.first.size} bytes", wire.last.first.size < long.length / 2)
             assertEquals(JSONObject(a.newest!!).toString(), wire.last.first.json.toString())
+            // It is packed in pieces, and one ends in the middle of a sign, whichever way they fall.
+            for (start in listOf("", "x")) {
+                assertTrue(a.node.sendText(start + "🙂".repeat(50_000)))
+                assertTrue(wire.last.first.packed)
+                assertEquals(start + "🙂".repeat(50_000), b.text)
+            }
 
             // The answer to a hello.
             a.node.stop()
@@ -1135,7 +1141,7 @@ class PeerNodeTest {
 
         // One that has begun to answer and doesn't go on isn't waited for.
         val late = device("Late")
-        val head = "HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\n\r\n".toByteArray()
+        val head = "HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\n$unpacks\r\n\r\n".toByteArray()
         ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { slow ->
             val stuck = thread { late.node.greet("127.0.0.1:${slow.localPort}") }
             slow.accept().use { s ->
