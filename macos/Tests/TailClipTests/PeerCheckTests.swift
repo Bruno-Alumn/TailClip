@@ -20,6 +20,10 @@ final class PeerCheckTests: XCTestCase {
         let lock = NSLock(), allows = node.server.allows
         node.server.allows = { h in lock.withLock { heard.append(h) }; return allows(h) }
         func requests() -> [[String: String]] { lock.withLock { heard } }
+        // What it asked for, and how much of a file it sent along.
+        var asked: [(path: String, file: Int?)] = []
+        let handler = node.server.handler
+        node.server.handler = { r in lock.withLock { asked.append((r.path, r.file?.count)) }; return handler(r) }
 
         func raw(_ path: String, _ headers: [String: String] = [:], body: Data? = nil) async throws -> (HTTPURLResponse, Data) {
             var r = URLRequest(url: URL(string: "http://\(daemon)\(path)")!)
@@ -170,5 +174,30 @@ final class PeerCheckTests: XCTestCase {
         try Data(contentsOf: rusts).prefix(500_000).write(to: dir.appendingPathComponent("blobs/\(theirLog.sha256).part"))
         let gotLog = await node.fetchBlob(theirLog)
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(gotLog)), try Data(contentsOf: rusts))
+
+        // A small file, there and back: along with its clip, and over a connection made before.
+        // A daemon from before 0.28 fetches it, and has it fetched.
+        let takes = node.taken(by: rust.id).file
+        XCTAssertEqual(takes, knows ? 1_000_000 : 0)
+        let small = dir.appendingPathComponent("small.png"), theirSmall = dir.appendingPathComponent("their small.png")
+        try log.prefix(30_000).write(to: small)
+        try log.prefix(40_000).write(to: theirSmall)
+        node.getReady()
+        let ourSmall = try XCTUnwrap(node.share(kind: "image", file: small, name: "small.png", mime: "image/png"))
+        try await until("the daemon has the small file") { try await ask("/v1/blob/\(ourSmall.sha256)").1 == log.prefix(30_000) }
+        if knows { XCTAssertFalse(lock.withLock { asked.contains { $0.path.hasSuffix(ourSmall.sha256) } }, "it came along") }
+        _ = try await ask("/local/send", ["path": theirSmall.path])
+        try await until("the Mac has the small file's clip") { node.newest?.name == "their small.png" }
+        let last = try XCTUnwrap(node.newest)
+        XCTAssertEqual(node.heldFile(last.sha256) != nil, knows)
+        XCTAssertEqual(lock.withLock { asked.last { $0.path == "/v1/clip" }?.file }, knows ? 40_000 : nil)
+        let gotSmall = await node.fetchBlob(last)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(gotSmall)), log.prefix(40_000))
+        node.getReady()
+        node.share(kind: "text", text: "over a connection made before")
+        try await until("the daemon has the last text") {
+            try JSONDecoder().decode(Clip?.self, from: await ask("/v1/newest").1)?.text == "over a connection made before"
+        }
+        XCTAssertTrue(node.peers.contains { $0.info.id == rust.id && $0.online })
     }
 }

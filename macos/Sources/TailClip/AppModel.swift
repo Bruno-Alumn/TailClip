@@ -200,6 +200,10 @@ final class AppModel {
         shortcut = UserDefaults.standard.string(forKey: "shortcut").flatMap(Shortcut.init) ?? .off
         deviceName = UserDefaults.standard.string(forKey: "deviceName") ?? Host.current().localizedName ?? "Mac"
         watcher.onCopy = { [weak self] c in self?.copiedHere(c) }
+        watcher.willRead = { [weak self] app in
+            guard let self, app.map(isSilent) != true else { return }
+            node?.getReady()
+        }
         watcher.mayRead = { [weak self] app in self?.copied(in: app) ?? false }
     }
 

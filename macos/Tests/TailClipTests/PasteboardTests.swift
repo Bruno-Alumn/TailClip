@@ -49,6 +49,36 @@ final class PasteboardTests: XCTestCase {
         XCTAssertEqual(texts, (0..<5).map { "copy \($0)" })
     }
 
+    func testWhatIsAboutToBeReadIsSaidUnlessItStaysHere() async {
+        let front = PasteboardWatcher.Source(id: "a.b", name: "AB")
+        var said: [PasteboardWatcher.Source?] = []
+        watcher = PasteboardWatcher(pb, idle: { 0 }, inFront: { front })
+        watcher.onCopy = { [unowned self] in copied.append($0) }
+        watcher.willRead = { [unowned self] in XCTAssertTrue(copied.isEmpty); said.append($0) }
+        watcher.start()
+        func copy(_ type: String?, _ value: String = "") async {
+            copied = []
+            pb.clearContents()
+            pb.setString("text", forType: .string)
+            if let type { pb.setString(value, forType: .init(type)) }
+            XCTAssertTrue(watcher.isBehind())
+            await until(0.3) { !watcher.isBehind() }
+        }
+        await copy(nil)
+        XCTAssertEqual(said, [front])
+        XCTAssertEqual(texts, ["text"])
+        await copy("com.apple.is-remote-clipboard")
+        XCTAssertEqual(said, [front, nil], "from another device, whatever is in front here")
+        for type in PasteboardWatcher.privateTypes { await copy(type) }
+        await copy("org.nspasteboard.source", "c.d")
+        watcher.write(text: "from another device")
+        watcher.paused = true
+        pb.clearContents()
+        pb.setString("while paused", forType: .string)
+        XCTAssertFalse(watcher.isBehind())
+        XCTAssertEqual(said.count, 2)
+    }
+
     func testACopyIsNoticedWhileNobodyTouchesTheMac() async {
         watch(idle: 3600)
         pb.clearContents()

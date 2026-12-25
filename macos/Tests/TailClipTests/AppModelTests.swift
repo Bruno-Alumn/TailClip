@@ -1,5 +1,6 @@
 import Carbon.HIToolbox
 import AppKit
+import Network
 import SwiftUI
 import XCTest
 @testable import TailClip
@@ -136,6 +137,32 @@ final class AppModelTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(500))
         XCTAssertNil(pb.data(forType: .png), "an older picture landed on the clipboard")
         XCTAssertEqual(phone.newest?.text, "my own copy")
+    }
+
+    func testItConnectsWhileACopyIsReadUnlessTheAppIsTurnedOff() async throws {
+        let other = try NWListener(using: .tcp, on: .any)
+        var connections = 0
+        other.newConnectionHandler = { _ in connections += 1 }
+        other.start(queue: .main)
+        defer { other.cancel() }
+        await until { (other.port?.rawValue ?? 0) != 0 }
+        mac.learn(PeerInfo(id: "x", name: "X", platform: "linux", addr: "127.0.0.1:\(other.port!.rawValue)"), seen: true)
+        let chat = PasteboardWatcher.Source(id: "a.chat", name: "Chat")
+        app.setSends(false, from: chat)
+        defer { app.setSends(true, from: chat) }
+        // What was sent last isn't sent again, so all that connects is this.
+        front = chat
+        copy("start")
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(connections, 0)
+        front = PasteboardWatcher.Source(id: "a.mail", name: "Mail")
+        copy("start")
+        await until { connections == 1 }
+        XCTAssertEqual(connections, 1)
+        app.paused = true
+        copy("start")
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(connections, 1)
     }
 
     func testASmallFileComesAlongOnlyWhileTheAppWouldFetchIt() {

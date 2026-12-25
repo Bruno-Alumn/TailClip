@@ -1073,6 +1073,18 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(heard.last, "\(stamp)")
     }
 
+    func testAFileThatTakesTooLongIsLeftOutForAWhile() async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .silence, .status(200))
+        defer { o.stop() }
+        a.share(kind: "file", file: try file(700).url, name: "f", mime: "x/y")
+        await until { o.requests.count == 2 }
+        XCTAssertEqual(o.requests.map(\.file), [700, nil])
+        a.share(kind: "file", file: try file(600).url, name: "f", mime: "x/y")
+        await until { o.requests.count == 3 }
+        XCTAssertEqual(o.requests.map(\.file), [700, nil, nil])
+        XCTAssertEqual(a.peers.map(\.online), [true])
+    }
+
     func testAFileEditedWhileItIsSharedIsntTrusted() async throws {
         let a = await device(.generate(), "A"), o = try await other(of: a, .status(200)), f = try file(700)
         defer { o.stop() }
@@ -1158,5 +1170,122 @@ final class SyncTests: XCTestCase {
         let started = Date(), got = await b.fetchBlob(clip)
         XCTAssertEqual(try got.map { try Data(contentsOf: $0) }, log)
         XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+    }
+
+    // MARK: connecting early
+
+    func testAClipGoesOverTheConnectionThatWasMadeForIt() async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .status(200))
+        defer { o.stop() }
+        for _ in 0..<50 { a.getReady() }
+        await until { o.connections > 0 }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(o.connections, 1, "one is enough")
+        a.share(kind: "text", text: "first \(long)")
+        await until { o.requests.count == 1 }
+        a.share(kind: "text", text: "second")
+        await until { o.requests.count == 2 }
+        XCTAssertEqual(o.connections, 2, "it is for one request")
+        XCTAssertTrue(o.requests[0].head.hasPrefix("POST /v1/clip HTTP/1.1\r\n"), o.requests[0].head)
+        XCTAssertTrue(o.requests[0].head.contains("X-TailClip-Encoding: deflate\r\n"))
+        XCTAssertEqual(try JSONDecoder().decode(Clip.self, from: Packing.unpack(o.requests[0].body, atMost: 1_000_000)).text, "first \(long)")
+
+        // Ready again, and then nothing to send: closed before a phone would hang up.
+        a.getReady()
+        await until { o.connections == 3 }
+        try await Task.sleep(for: .seconds(3))
+        XCTAssertEqual(o.unused, 0)
+        await until(1.9) { o.unused == 1 }
+        XCTAssertEqual(o.unused, 1)
+        // None are left behind either.
+        a.getReady()
+        await until { o.connections == 4 }
+        a.stop()
+        await until(1) { o.unused == 2 }
+        XCTAssertEqual(o.unused, 2)
+    }
+
+    func testAnAnswerOnAnEarlyConnectionIsReadHoweverItComes() async throws {
+        let a = await device(.generate(), "A")
+        let newer = Clip(id: "newer", origin: "z", originName: "Z", stamp: a.stampNow() + 1_000_000, kind: "text", text: "newer", name: nil, mime: nil, size: 5, sha256: "", createdAt: "")
+        let reply = try jsonEncoder.encode(PushReply(accepted: false, newest: newer))
+        let o = try await other(of: a, .slowly(Data("HTTP/1.1 200 OK\r\ncontent-length: \(reply.count)\r\nx-tailclip-accept: file=7\r\n\r\n".utf8) + reply))
+        defer { o.stop() }
+        a.getReady()
+        a.share(kind: "text", text: "older")
+        await until { a.newest?.id == "newer" }
+        XCTAssertEqual(a.newest?.text, "newer")
+        XCTAssertEqual(a.taken(by: "other"), Accepts(file: 7))
+        XCTAssertEqual([o.connections, o.requests.count], [1, 1])
+    }
+
+    func testAClipIsSentAgainIfTheEarlyConnectionFails() async throws {
+        func bytes(_ s: String) -> Other.Answer { .bytes(Data(s.utf8)) }
+        let ok = "HTTP/1.1 200 OK\r\n", most = HTTPServer.maxAnswer
+        let answers: [(Other.Answer, again: Bool)] = [
+            (bytes(""), true), (bytes("HTTP/1.1 20"), true), (bytes("\(ok)Content-Length: 50\r\n\r\nabc"), true), (bytes("SSH-2.0-x\r\n\r\n"), true),
+            (bytes("\(ok)\r\nabc"), true), (bytes("\(ok)Content-Length: -5\r\n\r\n"), true), (bytes("\(ok)Content-Length: \(most + 1)\r\n\r\n"), true),
+            (.forever(Data(ok.utf8), Data("X: \(String(repeating: "x", count: 10_000))\r\n".utf8)), true), (.silence, true), (.status(500), false),
+        ]
+        for (answer, again) in answers {
+            for hasFile in [false, true] {
+                if hasFile, case .silence = answer { continue }  // It takes 3 seconds.
+                let a = await device(.generate(), "A"), o = try await other(of: a, answer, .status(200))
+                defer { o.stop() }
+                a.getReady()
+                await until { o.connections == 1 }
+                if hasFile { a.share(kind: "file", file: try file(700).url, name: "f", mime: "x/y") } else { a.share(kind: "text", text: "hi") }
+                await until { o.requests.count == (again ? 2 : 1) }
+                try await Task.sleep(for: .milliseconds(50))
+                XCTAssertEqual(o.requests.count, again ? 2 : 1, "\(answer)")
+                XCTAssertEqual(o.connections, o.requests.count, "\(answer)")
+                if hasFile { XCTAssertEqual(o.requests.map(\.file), again ? [700, nil] : [700], "\(answer)") }
+                XCTAssertEqual(a.peers.map(\.online), [true], "\(answer)")
+            }
+        }
+    }
+
+    func testGettingReadyForADeviceThatIsGoneChangesNothing() async throws {
+        let a = await device(.generate(), "A"), gone = try await other(of: a, .status(200)), away = Other([.status(200)])
+        defer { away.stop() }
+        await until { away.port != 0 }
+        a.learn(PeerInfo(id: "away", name: "Away", platform: "linux", addr: "127.0.0.1:\(away.port)"), seen: false)
+        gone.stop()
+        a.getReady()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(away.connections, 0, "it is offline")
+        XCTAssertEqual(a.peers.filter(\.online).map(\.info.id), ["other"], "that says nothing about it")
+        a.share(kind: "text", text: "hi")
+        await until { !a.peers.contains(where: \.online) || away.requests.count == 1 }
+        await until { a.peers.first { $0.info.id == "other" }?.online == false }
+        XCTAssertEqual(a.peers.first { $0.info.id == "other" }?.online, false, "but this does")
+    }
+
+    func testAClipWaitsForTheConnectionThatIsBeingMade() async {
+        let early = Early(), started = Date()
+        let none = await early.take("127.0.0.1:1")
+        XCTAssertNil(none)
+        let l = Other([.status(200)])
+        defer { l.stop() }
+        await until { l.port != 0 }
+        let addr = "127.0.0.1:\(l.port)"
+        for works in [true, false, true] {
+            early.open(addr) { addr in
+                try? await Task.sleep(for: .milliseconds(200))
+                return works ? await Connection(to: addr) : nil
+            }
+            early.open(addr) { _ in XCTFail("one is on its way"); return nil }
+            let before = Date(), got = await early.take(addr)
+            XCTAssertEqual(got != nil, works)
+            XCTAssertGreaterThan(Date().timeIntervalSince(before), 0.15)
+            let again = await early.take(addr)
+            XCTAssertNil(again, "it is for one request")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 3)
+        // Only addresses, and nothing that asks for names.
+        for bad in ["localhost:80", "1.2.3:80", "127.0.0.1", "127.0.0.1:x", "127.0.0.1:99999", ""] {
+            let made = await Connection(to: bad)
+            XCTAssertNil(made, bad)
+        }
     }
 }

@@ -25,6 +25,7 @@ final class Node {
     private let session: URLSession
     /// For images and files.
     private let files: URLSession
+    private let early = Early()
     private var monitor: NWPathMonitor?
     private var timer: DispatchSourceTimer?
     private var networkChange: DispatchWorkItem?
@@ -55,6 +56,8 @@ final class Node {
     private var notTailClip: [String: Date] = [:]
     /// What each device can take, by its ID, going by what came from it last.
     private var takes: [String: Accepts] = [:]
+    /// Until when a device gets no files along with clips, by its ID: one didn't get through.
+    private var withoutFiles: [String: Date] = [:]
     /// Whether an image or file is fetched here without anyone asking for it. A small one can then
     /// come along with its clip.
     var fetchesFiles: Bool {
@@ -231,6 +234,7 @@ final class Node {
         // A network change that is still settling would start listening again.
         q.sync { networkChange?.cancel(); asking?.cancel() }
         server.stop()
+        early.closeAll()
         disk.sync {}
     }
 
@@ -337,7 +341,13 @@ final class Node {
     private func heard(from id: String, _ accept: String?) { q.sync { takes[id] = Accepts(accept) } }
 
     /// What a device can take, as far as is known.
-    func taken(by id: String) -> Accepts { q.sync { takes[id] } ?? Accepts() }
+    func taken(by id: String) -> Accepts {
+        q.sync {
+            var all = takes[id] ?? Accepts()
+            if let until = withoutFiles[id], until > Date() { all.file = 0 }
+            return all
+        }
+    }
 
     /// Writes the file that came along with a clip next to where it belongs, if it is wanted and
     /// the right one. `settle` puts it there once the clip is taken.
@@ -473,6 +483,7 @@ final class Node {
 
     func forgetAll() {
         q.sync { left = true; peerMap = [:]; removed = []; newestClip = nil; behind = nil; recents = RecentClips(); clock = 0; blobs = []; stir() }
+        early.closeAll()
         save()
         changed()
     }
@@ -500,8 +511,8 @@ final class Node {
     }
 
     /// The answer to a request, unpacked if it came packed. Nothing if it can't be.
-    private func ask(_ r: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, resp) = try await session.data(for: r)
+    private func ask(_ r: URLRequest, on early: Connection? = nil) async throws -> (Data, HTTPURLResponse) {
+        let (data, resp) = if let early { try await early.send(r) } else { try await session.data(for: r) }
         guard let resp = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         guard let packed = resp.value(forHTTPHeaderField: Packing.encoding) else { return (data, resp) }
         return (packed.lowercased() == Packing.name ? (try? Packing.unpack(data, atMost: HTTPServer.maxAnswer)) ?? Data() : Data(), resp)
@@ -625,6 +636,15 @@ final class Node {
         }
     }
 
+    /// Something was copied, and is about to be read and shared: connects to the devices that are
+    /// online, so that the clip needn't wait for that. Returns at once. Not for a copy that is
+    /// private or won't be sent.
+    func getReady() {
+        q.async { [self] in
+            for p in peerMap.values where p.online && !p.info.addr.isEmpty { early.open(p.info.addr) }
+        }
+    }
+
     /// Makes a clip from something copied on this Mac and pushes it to every peer. Quick if
     /// `contents` is known already. Nil if another device's clip has come after `copied`: then
     /// it is only listed among the recent ones. If that one was for this Mac only, the others still
@@ -660,24 +680,29 @@ final class Node {
     /// A clip on its way to several devices, in each form that one of them can take. It is packed
     /// once for all of them, aside: those that can't unpack don't wait for it.
     private struct Body {
-        enum Form { case plain, packed(Data), withFile(Data) }
+        struct Form {
+            let body: Data
+            /// Says what the body is, if it isn't just the clip.
+            var header: (name: String, value: String)?
+            var hasFile: Bool { header?.name == Packing.file }
+        }
 
-        let plain: Data
+        let plain: Form
         let packed: Task<Data?, Never>?
         let file: Data?
 
         init?(_ clip: Clip, for takers: [Accepts], file: Data? = nil) {
             guard let json = try? jsonEncoder.encode(clip) else { return nil }
-            plain = json
+            plain = Form(body: json)
             self.file = file
             packed = json.count >= Packing.least && takers.contains(where: \.deflate) ? Task { Packing.pack(json) } : nil
         }
 
         /// The form that serves a device best.
         func best(for taker: Accepts) async -> Form {
-            if let file, file.count <= taker.file { return .withFile(file) }
-            if taker.deflate, let packed = await packed?.value { return .packed(packed) }
-            return .plain
+            if let file, file.count <= taker.file { return Form(body: plain.body + file, header: (Packing.file, "\(file.count)")) }
+            if taker.deflate, let packed = await packed?.value { return Form(body: packed, header: (Packing.encoding, Packing.name)) }
+            return plain
         }
     }
 
@@ -702,36 +727,39 @@ final class Node {
 
     private func push(_ clip: Body, to p: PeerInfo) async {
         let started = Date()
-        func send(_ form: Body.Form) async throws -> (Data, HTTPURLResponse) {
-            var body = clip.plain, header: (String, String)?
-            switch form {
-            case .plain: break
-            case .packed(let packed): (body, header) = (packed, (Packing.encoding, Packing.name))
-            case .withFile(let file): (body, header) = (body + file, (Packing.file, "\(file.count)"))
-            }
+        func send(_ form: Body.Form, on early: Connection?) async throws -> (Data, HTTPURLResponse) {
             // A long text on a slow connection is still on its way after it has been handed over.
-            var r = try request(p.addr, "/v1/clip", method: "POST", body: body, timeout: 3 + Double(body.count) / 100_000)
-            if let (name, value) = header { r.setValue(value, forHTTPHeaderField: name) }
-            let answer = try await ask(r)
+            var r = try request(p.addr, "/v1/clip", method: "POST", body: form.body, timeout: 3 + Double(form.body.count) / 100_000)
+            if let (name, value) = form.header { r.setValue(value, forHTTPHeaderField: name) }
+            let answer = try await ask(r, on: early)
             heard(from: p.id, answer.1.value(forHTTPHeaderField: Packing.accept))
             return answer
         }
-        var answer: (Data, HTTPURLResponse)?
-        let best = await clip.best(for: taken(by: p.id))
-        do {
-            answer = try await send(best)
-            // Another TailClip runs there by now, or something is wrong with the packing or the file.
-            if let status = answer?.1.statusCode, (400..<500).contains(status), status != 401, status != 413 {
-                if case .plain = best {} else { answer = try await send(.plain) }
+        var answer: (Data, HTTPURLResponse)?, fileFailed = false
+        var form = await clip.best(for: taken(by: p.id)), connection = await early.take(p.addr)
+        while true {
+            let early = connection
+            connection = nil
+            do {
+                answer = try await send(form, on: early)
+                // Another TailClip runs there by now, or something is wrong with the packing or the file.
+                guard form.header != nil, let status = answer?.1.statusCode, (400..<500).contains(status), status != 401, status != 413 else { break }
+                form = clip.plain
+            } catch {
+                answer = nil
+                // An early connection that fails says nothing about the device, and a clip that
+                // arrives twice changes nothing. With a file, it may have broken off because of
+                // that, or the file takes too long on a slow link.
+                let aboutFile = form.hasFile && [.networkConnectionLost, .cannotParseResponse, .timedOut].contains((error as? URLError)?.code)
+                guard early != nil || aboutFile else { break }
+                if form.hasFile { (form, fileFailed) = (clip.plain, true) }
             }
-        } catch {
-            // The connection broke off before there was an answer, which can be about the file.
-            if case .withFile = best, [.networkConnectionLost, .cannotParseResponse].contains((error as? URLError)?.code) { answer = try? await send(.plain) }
         }
         guard let (data, resp) = answer else {
             if !Task.isCancelled { markOffline(p.id) }
             return
         }
+        if fileFailed { q.sync { withoutFiles[p.id] = Date() + 600 } }
         switch resp.statusCode {
         case 200:
             learn(PeerInfo(id: p.id, name: p.name, platform: p.platform, addr: p.addr), seen: true)

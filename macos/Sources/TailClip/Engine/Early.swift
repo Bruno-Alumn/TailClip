@@ -1,0 +1,141 @@
+import CFNetwork
+import Foundation
+
+/// Connections made while something that was copied is still being read, so that the clip needn't
+/// wait for them (docs/design/protocol.md, "Connecting early"). At most one for each address.
+final class Early {
+    /// Phones hang up on a connection that says nothing for 5 s.
+    private static let hold: Duration = .seconds(4)
+
+    private let lock = NSLock()
+    private var all: [String: (id: UUID, made: Task<Connection?, Never>)] = [:]
+
+    /// Has `connect` make a connection to `addr`, unless there is one or one is being made. It is
+    /// closed if nobody takes it in time.
+    func open(_ addr: String, connect: @escaping @Sendable (String) async -> Connection? = { await Connection(to: $0) }) {
+        let id = UUID()
+        lock.withLock {
+            guard all[addr] == nil else { return }
+            all[addr] = (id, Task {
+                let made = await connect(addr), wait = made == nil ? .zero : Self.hold
+                Task { [weak self] in
+                    try? await Task.sleep(for: wait)
+                    self?.close(addr, id)
+                }
+                return made
+            })
+        }
+    }
+
+    /// The connection to `addr`, for one request. Waits for one that is being made: it has a head
+    /// start on any that would be made now.
+    func take(_ addr: String) async -> Connection? { await lock.withLock { all.removeValue(forKey: addr) }?.made.value }
+
+    private func close(_ addr: String, _ id: UUID) { lock.withLock { if all[addr]?.id == id { all[addr] = nil } } }
+
+    func closeAll() { lock.withLock { all = [:] } }
+}
+
+/// One of them, closed when nobody has it any more. URLSession can't send on a connection that is
+/// there already, so this speaks the little HTTP that a clip takes. A plain socket, because
+/// Network.framework may go through a proxy, which must not get a clip.
+final class Connection: Sendable {
+    private static let queue = DispatchQueue(label: "tailclip.early", qos: .userInitiated, attributes: .concurrent)
+    private static let maxHead = 64 * 1024
+    private let socket: Int32
+
+    private init(_ socket: Int32) { self.socket = socket }
+    deinit { close(socket) }
+
+    /// Nil if it can't be made within `limit` seconds, or would leave Tailscale.
+    convenience init?(to addr: String, limit: TimeInterval = 3) async {
+        let made: Int32? = await Self.aside {
+            let parts = addr.split(separator: ":")
+            var to = sockaddr_in()
+            to.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            to.sin_family = sa_family_t(AF_INET)
+            guard parts.count == 2, let port = UInt16(parts[1]), inet_pton(AF_INET, String(parts[0]), &to.sin_addr) == 1, Tailnet.staysInside(addr) else { return nil }
+            to.sin_port = port.bigEndian
+            let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard s >= 0 else { return nil }
+            // A device that hangs up must not end the app, and the end of a clip must not wait
+            // until its start is confirmed.
+            var on: Int32 = 1, failed: Int32 = 0, size = socklen_t(MemoryLayout<Int32>.size)
+            setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, size)
+            setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &on, size)
+            _ = fcntl(s, F_SETFL, O_NONBLOCK)
+            let begun = withUnsafePointer(to: &to) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+            } == 0 || errno == EINPROGRESS
+            guard begun, Self.wait(s, for: POLLOUT, until: Date() + limit), getsockopt(s, SOL_SOCKET, SO_ERROR, &failed, &size) == 0, failed == 0 else {
+                Darwin.close(s)
+                return nil
+            }
+            return s
+        }
+        guard let made else { return nil }
+        self.init(made)
+    }
+
+    /// The answer to a request. Fails if there was none, or not a plain and whole one: the request
+    /// is then to be made again in the usual way. `r`'s time limit is for each step of sending it, and
+    /// for the answer, which gets longer if there is a lot of it.
+    func send(_ r: URLRequest) async throws -> (Data, URLResponse) {
+        guard let url = r.url, let host = url.host, let port = url.port else { throw URLError(.badURL) }
+        let body = r.httpBody ?? Data(), limit = r.timeoutInterval
+        let headers = (r.allHTTPHeaderFields ?? [:]).map { "\($0): \($1)\r\n" }.joined()
+        let all = Data("\(r.httpMethod ?? "GET") \(url.path) HTTP/1.1\r\nHost: \(host):\(port)\r\nConnection: close\r\nContent-Length: \(body.count)\r\n\(headers)\r\n".utf8) + body
+        return try await Self.aside { [self] in
+            Result {
+                try write(all, limit)
+                return try answer(limit, from: url)
+            }
+        }.get()
+    }
+
+    private func write(_ all: Data, _ limit: TimeInterval) throws {
+        try all.withUnsafeBytes { all in
+            var done = 0
+            while done < all.count {
+                guard Self.wait(socket, for: POLLOUT, until: Date() + limit) else { throw URLError(.timedOut) }
+                let n = Darwin.send(socket, all.baseAddress! + done, all.count - done, 0)
+                if n > 0 { done += n } else if errno != EAGAIN { throw URLError(.networkConnectionLost) }
+            }
+        }
+    }
+
+    private func answer(_ limit: TimeInterval, from url: URL) throws -> (Data, URLResponse) {
+        let end = Date() + limit
+        var all = Data(), piece = Data(count: 64 * 1024), response: HTTPURLResponse?, start = 0, length = 0
+        while true {
+            guard Self.wait(socket, for: POLLIN, until: end + Double(all.count) / 100_000) else { throw URLError(.timedOut) }
+            let n = piece.withUnsafeMutableBytes { recv(socket, $0.baseAddress, $0.count, 0) }
+            if n < 0, errno == EAGAIN { continue }
+            guard n > 0 else { throw URLError(.networkConnectionLost) }
+            all += piece.prefix(n)
+            if response == nil {
+                guard let blank = all.range(of: Data("\r\n\r\n".utf8)) else {
+                    if all.count > Self.maxHead { throw URLError(.badServerResponse) }
+                    continue
+                }
+                let head = CFHTTPMessageCreateEmpty(nil, false).takeRetainedValue(), bytes = [UInt8](all[..<blank.upperBound])
+                guard CFHTTPMessageAppendBytes(head, bytes, bytes.count), CFHTTPMessageIsHeaderComplete(head),
+                      let fields = CFHTTPMessageCopyAllHeaderFields(head)?.takeRetainedValue() as? [String: String],
+                      let r = HTTPURLResponse(url: url, statusCode: CFHTTPMessageGetResponseStatusCode(head), httpVersion: nil, headerFields: fields), r.statusCode >= 200,
+                      r.value(forHTTPHeaderField: "Transfer-Encoding") == nil,
+                      let count = r.value(forHTTPHeaderField: "Content-Length").flatMap({ Int($0) }), (0...HTTPServer.maxAnswer).contains(count) else { throw URLError(.badServerResponse) }
+                (response, start, length) = (r, blank.upperBound, count)
+            }
+            if let response, all.count - start >= length { return (all.subdata(in: start..<start + length), response) }
+        }
+    }
+
+    private static func wait(_ socket: Int32, for what: Int32, until end: Date) -> Bool {
+        var p = pollfd(fd: socket, events: Int16(what), revents: 0)
+        return poll(&p, 1, Int32(max(0, min(end.timeIntervalSinceNow, 86_400)) * 1000)) > 0
+    }
+
+    private static func aside<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { c in queue.async { c.resume(returning: work()) } }
+    }
+}
