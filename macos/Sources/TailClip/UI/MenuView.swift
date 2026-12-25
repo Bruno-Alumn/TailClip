@@ -207,10 +207,16 @@ struct MenuView: View {
             // Half a row shows that there is more to scroll to.
             ScrollView {
                 VStack(spacing: 0) {
-                    ForEach(Array(model.recent.enumerated()), id: \.element.id) { i, clip in
-                        RecentRow(clip: clip, fetching: model.fetching == clip.id, arriving: model.arrivingOlder[clip.id], pin: { model.togglePin(clip.id) }) { model.copyAgain(clip.id) }
-                            .keyboardShortcut(i < 9 ? KeyboardShortcut(KeyEquivalent(Character("\(i + 1)"))) : nil)
-                            .help(i < 9 ? "Copy again (⌘\(i + 1))" : "Copy again")
+                    let clips = Array(model.recent.enumerated())
+                    // Those with a shortcut have to be there for it to work. The others are made when they
+                    // come into view.
+                    ForEach(clips.prefix(9), id: \.element.id) { i, clip in
+                        row(clip).keyboardShortcut(KeyEquivalent(Character("\(i + 1)"))).help("Copy again (⌘\(i + 1))")
+                    }
+                    if clips.count > 9 {
+                        LazyVStack(spacing: 0) {
+                            ForEach(clips.dropFirst(9), id: \.element.id) { _, clip in row(clip).help("Copy again") }
+                        }
                     }
                 }
             }
@@ -222,6 +228,10 @@ struct MenuView: View {
                 Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 2)
             }
         }
+    }
+
+    private func row(_ clip: AppModel.Recent) -> RecentRow {
+        RecentRow(clip: clip, fetching: model.fetching == clip.id, arriving: model.arrivingOlder[clip.id], pin: { model.togglePin(clip.id) }) { model.copyAgain(clip.id) }
     }
 
     @ViewBuilder private func thumb(_ c: Clip) -> some View {

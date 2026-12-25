@@ -1,5 +1,6 @@
 import Carbon.HIToolbox
 import AppKit
+import SwiftUI
 import XCTest
 @testable import TailClip
 
@@ -652,6 +653,49 @@ final class AppModelTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertNotNil(after)
+    }
+
+    func testASearchKeepsUpWithWhatIsCopied() async {
+        copy("apple one")
+        await until { self.app.newest?.text == "apple one" }
+        let list = QuickList(app)
+        list.search = "apple"
+        XCTAssertEqual(list.clips.map(\.line), ["apple one"])
+        phone.share(kind: "text", text: "apple two")
+        await until { self.app.newest?.text == "apple two" }
+        XCTAssertEqual(list.clips.map(\.line), ["apple two", "apple one"])
+        list.select(1)
+        XCTAssertTrue(list.pin())
+        await until { self.app.recent.first?.pinned == true }
+        XCTAssertEqual(list.clips.map(\.pinned), [false, true])
+        list.search = "apple t"
+        XCTAssertEqual(list.clips.map(\.line), ["apple two"])
+        list.search = ""
+        XCTAssertEqual(list.clips.map(\.line), ["apple two", "apple one", "start"])
+    }
+
+    /// The rows that aren't in view don't exist, and a list can't scroll to those by itself.
+    func testASearchStartsAtTheTopOfTheList() async throws {
+        for i in 0..<40 { mac.share(kind: "text", text: "clip \(i)") }
+        await until { self.app.recent.count == 40 }
+        let list = QuickList(app), view = NSHostingView(rootView: QuickView(list: list).environment(app))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.close() }
+        func scrolled(_ v: NSView) -> NSScrollView? { (v as? NSScrollView) ?? v.subviews.lazy.compactMap(scrolled).first }
+        view.layoutSubtreeIfNeeded()
+        let top = try XCTUnwrap(scrolled(view)).contentView
+        try? await Task.sleep(for: .milliseconds(200))
+        for _ in 0..<30 {
+            _ = list.press(kVK_DownArrow)
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        await until { top.bounds.minY > 500 }
+        XCTAssertGreaterThan(top.bounds.minY, 500)
+        list.search = "clip 1"
+        await until(2) { top.bounds.minY < 1 }
+        XCTAssertLessThan(top.bounds.minY, 1)
     }
 
     func testAPinnedTextIsThereAfterARestart() async throws {

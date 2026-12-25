@@ -42,6 +42,8 @@ final class AppModel {
     /// The clips before the newest one, for the panel's list.
     private(set) var recent: [Recent] = []
     private(set) var newestPinned = false
+    /// The rows made so far, by the clip's ID. Making one takes a moment: it reads a date.
+    @ObservationIgnored private var rows: [Clip.ID: Recent] = [:]
     /// The older image or file that is on its way back to the clipboard.
     private(set) var fetching: Recent.ID?
     /// How much of the latest clip's file is here, in percent, while a large one is on its way.
@@ -330,7 +332,7 @@ final class AppModel {
         watch()
         Storage.deleteKey()
         peers = []
-        (newest, recent, fetching, recentNote) = (nil, [], nil, nil)
+        (newest, recent, rows, fetching, recentNote) = (nil, [], [:], nil, nil)
         (newestFiles, newestFileSha, askedFor) = ([], "", nil)
         (lastSha, awaited) = ("", nil)
         phase = .welcome
@@ -414,7 +416,9 @@ final class AppModel {
         set(\.newestPinned, clip.map { pinned.contains($0.sha256) } ?? false)
         set(\.arrivingOlder, Dictionary(uniqueKeysWithValues: older.compactMap { c in node.arriving(c).map { (c.id, $0) } }))
         if !older.map(\.id).elementsEqual(recent.map(\.id)) || !older.map({ pinned.contains($0.sha256) }).elementsEqual(recent.map(\.pinned)) {
-            recent = older.map { Recent($0, pinned: pinned.contains($0.sha256)) }
+            recent = older.map { row($0, pinned: pinned.contains($0.sha256)) }
+            let listed = Set(recent.map(\.id) + [clip?.id].compactMap { $0 })
+            rows = rows.filter { listed.contains($0.key) }
         }
         set(\.listening, node.listening)
         set(\.portTaken, !listening && Tailnet.localIP() != nil)
@@ -422,6 +426,16 @@ final class AppModel {
         // An address on a Tailscale interface says as much as finding its command line tool.
         set(\.tailscaleInstalled, listening || portTaken || Tailnet.cli != nil)
     }
+
+    private func row(_ c: Clip, pinned: Bool) -> Recent {
+        var r = rows[c.id].flatMap { $0.sha == c.sha256 ? $0 : nil } ?? Recent(c)
+        r.pinned = pinned
+        rows[c.id] = r
+        return r
+    }
+
+    /// The newest clip as a list shows it.
+    var newestRow: Recent? { newest.map { row($0, pinned: newestPinned) } }
 
     private func opened() {
         access = watcher.access
@@ -857,7 +871,7 @@ final class AppModel {
     func find(_ words: String) -> [Recent] {
         guard let node else { return [] }
         let pinned = node.pinned
-        return node.recent.filter { $0.has(words) }.map { Recent($0, pinned: pinned.contains($0.sha256)) }
+        return node.recent.filter { $0.has(words) }.map { row($0, pinned: pinned.contains($0.sha256)) }
     }
 
     /// Pins a text, so that it stays in the list and is there after a restart, or takes it off again.
