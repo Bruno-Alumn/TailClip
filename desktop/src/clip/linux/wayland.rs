@@ -119,12 +119,23 @@ impl Watch {
     }
 }
 
+/// Tells what is there now, and doesn't wait if that is nothing.
+fn now() -> Option<Watcher> {
+    let clipboard = Watcher::new(ClipboardType::Regular, Seat::Unspecified).ok()?;
+    clipboard.cancel_handle().cancel();
+    Some(clipboard)
+}
+
+/// Whether it may be a password. Only looks at the kinds that are offered.
+pub fn may_be_private() -> bool {
+    let Some(mut clipboard) = now() else { return true };
+    !matches!(clipboard.next_event(), Ok(Some(ClipboardEvent::Changed { mime_types, .. })) if !mime_types.iter().any(|t| t == SECRET_HINT))
+}
+
 /// What is on the clipboard, all from one offer: what is copied while this reads must not
 /// slip in without its own types, and so its password mark, having been looked at.
 pub fn read() -> Option<Copied> {
-    let mut clipboard = Watcher::new(ClipboardType::Regular, Seat::Unspecified).ok()?;
-    // Only what is there now: don't wait if that is nothing.
-    clipboard.cancel_handle().cancel();
+    let mut clipboard = now()?;
     let ClipboardEvent::Changed { mime_types, mut offer, .. } = clipboard.next_event().ok()?? else { return None };
     let mut get = |mime: &str| read_all(offer.receive(mime).ok()?, PATIENCE);
     if is_secret(&mime_types, &mut get) {

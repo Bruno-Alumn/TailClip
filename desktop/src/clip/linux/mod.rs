@@ -108,6 +108,20 @@ pub fn read() -> Option<Copied> {
     }
 }
 
+/// Whether what was copied may be private, as far as that shows in the kinds its app offers.
+/// Waits for that app.
+pub fn may_be_private() -> bool {
+    let x11 = match &*VIA.lock().unwrap() {
+        Via::Nothing(_) => return true,
+        Via::DataControl => None,
+        Via::X11(clipboard) => Some(Arc::clone(clipboard)),
+    };
+    match x11 {
+        None => wayland::may_be_private(),
+        Some(clipboard) => clipboard.may_be_private(),
+    }
+}
+
 /// A `secret` text is kept out of the clipboard history. These return false if the clipboard
 /// can't be written to right now, which only happens on Windows.
 pub fn write_text(text: &str, html: Option<&str>, secret: bool) -> bool {

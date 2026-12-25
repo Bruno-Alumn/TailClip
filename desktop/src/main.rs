@@ -329,7 +329,8 @@ fn main() {
         {
             *SOURCE.lock().unwrap() = clip::source();
         }
-        SETTLING.with(|t| t.start(slint::TimerMode::SingleShot, SETTLE, || with_app(|a| a.on_local_copy())))
+        SETTLING.with(|t| t.start(slint::TimerMode::SingleShot, SETTLE, || with_app(|a| a.on_local_copy())));
+        on_ui(|a| a.get_ready());
     });
 
     app.hear_shortcut();
@@ -370,7 +371,11 @@ fn main() {
         })
     });
 
-    if let Err(e) = slint::run_event_loop_until_quit() {
+    let ended = slint::run_event_loop_until_quit();
+    if let Some(node) = app.node.take() {
+        node.flush();
+    }
+    if let Err(e) = ended {
         // The compositor is gone. systemd starts TailClip again for the next one, if it's told.
         core::log(format!("the windows stopped working: {e}"));
         std::process::exit(1);
@@ -792,6 +797,7 @@ impl App {
         let name = self.settings.borrow().name.clone().or_else(|| core::tailnet().and_then(|t| t.self_name)).unwrap_or_else(hostname);
         let node = Node::open(key, name);
         node.set_version(VERSION);
+        node.take_files(most_along(&self.settings.borrow()), &settings::blob_dir());
         let mut events = node.events.subscribe();
         let n = Arc::clone(&node);
         self.rt.spawn(async move {
@@ -867,6 +873,10 @@ impl App {
     }
 
     fn leave_group(&self) {
+        // Nothing is left to write when the app ends, which would bring the file below back.
+        if let Some(node) = self.node.take() {
+            node.flush();
+        }
         let _ = std::fs::remove_file(core::config_dir().join("group.key"));
         let _ = std::fs::remove_file(core::config_dir().join("state.json"));
         // The node keeps running until restart; quitting is the clean way out.
@@ -912,6 +922,29 @@ impl App {
 
     // ------------------------------------------------------------------ copying here → everywhere
 
+    /// Something was copied, and is sent once the clipboard has settled: connects to the other
+    /// devices meanwhile. Not for what stays here.
+    fn get_ready(&self) {
+        /// Someone is looking at what was copied. Its app may take long to answer.
+        static LOOKING: AtomicBool = AtomicBool::new(false);
+        let Some(node) = self.node.borrow().clone() else { return };
+        let source = SOURCE.lock().unwrap().clone();
+        if self.settings.borrow().paused || self.is_silent(source.as_ref()) || LOOKING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        std::thread::spawn(move || {
+            if !clip::may_be_private() {
+                node.get_ready();
+            }
+            LOOKING.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// Whether what is copied in this app stays here.
+    fn is_silent(&self, app: Option<&Source>) -> bool {
+        app.is_some_and(|s| self.settings.borrow().silent_apps.iter().any(|a| a.id == s.id))
+    }
+
     fn on_local_copy(&self) {
         let Some(node) = self.node.borrow().clone() else { return };
         let settings = self.settings.borrow();
@@ -920,7 +953,7 @@ impl App {
             self.last_sha.lock().unwrap().clear();
         }
         let source = SOURCE.lock().unwrap().clone();
-        let silent = source.clone().filter(|s| settings.silent_apps.iter().any(|a| a.id == s.id)).map(|s| s.name);
+        let silent = source.clone().filter(|s| self.is_silent(Some(s))).map(|s| s.name);
         let _ = self.copied.send(CopiedHere { stamp: node.stamp_now(), node, hub: self.hub.borrow().clone(), sync_files: settings.sync_files, paused: settings.paused, silent, changes: CHANGES.load(Ordering::SeqCst) });
         drop(settings);
         if let Some(app) = source {
@@ -1392,14 +1425,23 @@ impl App {
         let paused = !self.settings.borrow().paused;
         self.settings.borrow_mut().paused = paused;
         self.settings.borrow().save();
-        NO_FILES.store(paused || !self.settings.borrow().sync_files, Ordering::SeqCst);
+        self.want_files();
         self.refresh();
     }
 
     fn set_sync_files(&self, v: bool) {
         self.settings.borrow_mut().sync_files = v;
         self.settings.borrow().save();
-        NO_FILES.store(!v || self.settings.borrow().paused, Ordering::SeqCst);
+        self.want_files();
+    }
+
+    /// Images and files are wanted from now on, or not any more.
+    fn want_files(&self) {
+        let most = most_along(&self.settings.borrow());
+        NO_FILES.store(most == 0, Ordering::SeqCst);
+        if let Some(n) = self.node.borrow().as_ref() {
+            n.take_files(most, &settings::blob_dir());
+        }
     }
 
     fn set_auto_update(&self, v: bool) {
@@ -1634,6 +1676,15 @@ impl App {
         self.updating.set(true);
         self.each(|g| g.set_update_note("".into()));
         self.refresh();
+        let node = self.node.borrow().clone();
+        // The installer may end this process.
+        let ready = move || {
+            let now = ready();
+            if let Some(n) = node.as_ref().filter(|_| now) {
+                n.flush();
+            }
+            now
+        };
         self.rt.spawn_blocking(move || {
             let done = update::install(&found, ready);
             on_ui(move |a| {
@@ -2034,6 +2085,11 @@ fn cached<K: PartialEq + Clone, V: Clone>(slot: &RefCell<Option<(K, V)>>, key: &
     let v = make(key);
     *slot.borrow_mut() = Some((key.clone(), v.clone()));
     v
+}
+
+/// The largest image or file that may come along with its clip: none where they aren't fetched.
+fn most_along(settings: &Settings) -> u64 {
+    if settings.sync_files && !settings.paused { 1_000_000 } else { 0 }
 }
 
 fn thumbnail(path: &Path) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
@@ -2476,6 +2532,12 @@ mod tests {
         };
         // Twice in a row, as only the second is kept without it. Tried again if other tests got in between.
         assert!((0..5).any(|_| given_back() && given_back()));
+    }
+
+    #[test]
+    fn files_come_along_only_where_they_are_fetched() {
+        let most = |sync_files, paused| most_along(&Settings { sync_files, paused, ..Default::default() });
+        assert_eq!([most(true, false), most(true, true), most(false, false), most(false, true)], [1_000_000, 0, 0, 0]);
     }
 
     #[test]
