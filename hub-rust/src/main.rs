@@ -399,7 +399,7 @@ struct AppState {
     /// Small pictures for the web app's list by `file_id`, `None` where there can't be one.
     thumbs: Mutex<HashMap<String, Option<Arc<thumb::Thumb>>>>,
     /// Making one takes the memory of the whole picture, so it is one at a time.
-    making_thumb: tokio::sync::Semaphore,
+    making_thumb: Mutex<()>,
     tx: broadcast::Sender<SseBroadcast>,
     updater: update::Updater,
 }
@@ -465,7 +465,7 @@ impl AppState {
             }),
             saved: Mutex::new(0),
             thumbs: Mutex::new(HashMap::new()),
-            making_thumb: tokio::sync::Semaphore::new(1),
+            making_thumb: Mutex::new(()),
             tx,
             updater: update::Updater::new(),
         })
@@ -779,7 +779,8 @@ async fn handle_info(
         AppState::peers_locked(&g.peers)
     };
     let ts_ip = state.ts_ip();
-    Json(json!({
+    // Not to be kept by the browser: the pairing link has the token in it.
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({
         "host": ts_ip,
         "port": state.port,
         "url": format!("http://{}:{}", ts_ip, state.port),
@@ -789,8 +790,8 @@ async fn handle_info(
         "max_upload_mb": state.max_upload_bytes / (1024 * 1024),
         "version": VERSION,
         "update": state.updater.status(),
-    }))
-    .into_response()
+    })))
+        .into_response()
 }
 
 async fn handle_latest(
@@ -989,7 +990,8 @@ async fn handle_get_file(
     let fpath = state.files_dir.join(&fid);
     let cache = "private, max-age=3600";
     if qs.contains_key("thumb") && item.kind == "image" {
-        if let Some(small) = thumb_of(&state, &fid, &fpath).await {
+        let (st, name) = (Arc::clone(&state), fid.clone());
+        if let Ok(Some(small)) = tokio::task::spawn_blocking(move || thumb_of(&st, &name)).await {
             return (
                 [
                     (header::CONTENT_TYPE, small.mime),
@@ -1047,19 +1049,18 @@ async fn handle_get_file(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// The small version of a picture, made the first time a list asks for it.
-async fn thumb_of(state: &Arc<AppState>, fid: &str, path: &Path) -> Option<Arc<thumb::Thumb>> {
+/// The small version of a picture, made the first time a list asks for it. Blocking.
+fn thumb_of(state: &AppState, fid: &str) -> Option<Arc<thumb::Thumb>> {
     let ready = || state.thumbs.lock().unwrap().get(fid).cloned();
-    if let Some(t) = ready() {
-        return t;
+    if let Some(thumb) = ready() {
+        return thumb;
     }
-    let _turn = state.making_thumb.acquire().await.ok()?;
+    let _turn = state.making_thumb.lock().unwrap_or_else(|e| e.into_inner());
     // Another request may have made it while this one waited.
-    if let Some(t) = ready() {
-        return t;
+    if let Some(thumb) = ready() {
+        return thumb;
     }
-    let path = path.to_path_buf();
-    let made = tokio::task::spawn_blocking(move || thumb::make(&path)).await.ok()?.map(Arc::new);
+    let made = thumb::make(&state.files_dir.join(fid)).map(Arc::new);
     state.thumbs.lock().unwrap().insert(fid.to_string(), made.clone());
     made
 }
