@@ -1722,6 +1722,32 @@ class PeerNodeTest {
         }
     }
 
+    @Test fun `a device that answers byte by byte isn't listened to for ever`() {
+        val (a, _) = pair()
+        fun watching() = Thread.getAllStackTraces().values.any { all -> all.any { "ScheduledThreadPoolExecutor" in it.className } }
+        val starts = listOf("HTTP/1.1 200 OK\r\nX: ", "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n{", "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n$isPacked\r\n\r\n")
+        val calls = starts.map { start ->
+            val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+            thread(isDaemon = true) {
+                runCatching {
+                    server.accept().use { s ->
+                        s.getInputStream().read(ByteArray(8_192))
+                        s.getOutputStream().write(start.toByteArray())
+                        // Empty blocks, where it is packed.
+                        repeat(60) { i -> Thread.sleep(500); s.getOutputStream().write(if (isPacked in start) (if (i % 5 < 3) 0 else 255) else ' '.code) }
+                    }
+                }
+            }
+            thread { assertFalse(a.node.greet("127.0.0.1:${server.localPort}")) }
+        }
+        val end = System.nanoTime() + 13_000_000_000
+        for ((start, call) in starts.zip(calls)) {
+            call.join(maxOf(1, (end - System.nanoTime()) / 1_000_000))
+            assertFalse(start, call.isAlive)
+        }
+        until("nobody watches them any more") { !watching() }
+    }
+
     @Test fun `the bytes of a text are counted without making them`() {
         for (s in listOf("", "plain", "ünïcode ✓", "🙂 and 請求書", "\u007f\u0080\u07ff\u0800\uffff")) assertEquals(s, s.toByteArray().size, utf8Size(s))
     }

@@ -37,6 +37,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -218,6 +219,8 @@ class PeerNode(
     // 0.4.1 skipped stray characters in a pasted invite's key and saved them with it.
     private val token: String = requestToken(Base64.getUrlDecoder().decode(store.key.filter { it in KEY_CHARS }))
     private val pool = Executors.newCachedThreadPool()
+    /** Ends calls that get no answer in time. Its thread is only there while there are any. */
+    private val alarm = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true; setKeepAliveTime(1, TimeUnit.SECONDS); allowCoreThreadTimeOut(true) }
     @Volatile private var server: ServerSocket? = null
     private var accepting: Future<*>? = null
     @Volatile private var running = false
@@ -712,14 +715,20 @@ class PeerNode(
     private val longAnswers = ReentrantLock()
     @Volatile private var longAnswer: Arriving? = null
 
-    /** How far a long answer is. */
+    /** How far an answer is. Ends one that takes too long: the read timeout alone starts again with every byte. */
     private class Arriving(private val size: Long) {
         private val started = System.nanoTime()
         @Volatile private var here = 0L
 
         fun of(from: InputStream) = object : FilterInputStream(from) {
-            override fun read() = super.read().also { if (it >= 0) here++ }
-            override fun read(b: ByteArray, off: Int, len: Int) = super.read(b, off, len).also { if (it > 0) here += it }
+            override fun read() = super.read().also { came(if (it >= 0) 1 else 0) }
+            override fun read(b: ByteArray, off: Int, len: Int) = super.read(b, off, len).also { came(it) }
+        }
+
+        private fun came(n: Int) {
+            if (n > 0) here += n
+            val most = ANSWER_MS + (if (size in 0..MAX_ANSWER) size else MAX_ANSWER) / SLOWEST
+            if (System.nanoTime() - started > TimeUnit.MILLISECONDS.toNanos(most)) throw IOException("too slow")
         }
 
         /** Whether it will be here within so many milliseconds of its start, if it goes on like this. */
@@ -743,6 +752,12 @@ class PeerNode(
         return c
     }
 
+    /** Hangs up if `work`, which must not read a body, takes longer. */
+    private fun <T> within(ms: Long, c: HttpURLConnection, work: () -> T): T {
+        val end = alarm.schedule({ c.disconnect() }, ms, TimeUnit.MILLISECONDS)
+        try { return work() } finally { end.cancel(false) }
+    }
+
     /** Whether what a device answered with came packed. */
     private fun isPacked(c: HttpURLConnection): Boolean = when (c.getHeaderField(ENCODING)) {
         null -> false
@@ -750,10 +765,10 @@ class PeerNode(
         else -> throw IOException("packed some other way")
     }
 
-    private fun json(c: HttpURLConnection, progress: Arriving? = null): JSONObject {
+    private fun json(c: HttpURLConnection, progress: Arriving = Arriving(c.contentLengthLong)): JSONObject {
         val packed = isPacked(c)
         val length = c.contentLengthLong
-        return JSONObject((progress?.of(c.inputStream) ?: c.inputStream).use { if (packed) unpack(it, length, MAX_ANSWER) else read(it, length + 1, MAX_ANSWER) } ?: throw IOException("too long"))
+        return JSONObject(progress.of(c.inputStream).use { if (packed) unpack(it, length, MAX_ANSWER) else read(it, length + 1, MAX_ANSWER) } ?: throw IOException("too long"))
     }
 
     /**
@@ -767,7 +782,7 @@ class PeerNode(
         val c = open(addr, "/v1/hello")
         val mine = synchronized(lock) { shared }
         mine?.let(::have)?.let { c.setRequestProperty("X-TailClip-Have", it) }
-        if (c.responseCode != 200) { c.disconnect(); false }
+        if (within(2 * ANSWER_MS, c) { c.responseCode } != 200) { c.disconnect(); false }
         // An older version answers like that every time: there is nothing to wait for.
         else if (!patient || c.contentLengthLong <= LONG_ANSWER || !accepts(c.getHeaderField(ACCEPT)).packed) {
             met(addr, c, answered = answered)?.let(::handOver)
@@ -794,7 +809,7 @@ class PeerNode(
     }
 
     /** Takes what a device answered to a hello. `answered` is as for `greet`. Returns that device if its newest clip is older than ours. */
-    private fun met(addr: String, c: HttpURLConnection, progress: Arriving? = null, answered: () -> Unit = {}): PeerInfo? {
+    private fun met(addr: String, c: HttpURLConnection, progress: Arriving = Arriving(c.contentLengthLong), answered: () -> Unit = {}): PeerInfo? {
         val h = json(c, progress)
         val info = PeerInfo.from(h.getJSONObject("me")).let { if (it.addr.isEmpty()) it.copy(addr = addr) else it }
         heard(info.id, c)
@@ -900,20 +915,19 @@ class PeerNode(
         c.readTimeout += ((before + size) / 100).toInt()
         c.connect()
         val started = System.nanoTime()
-        val done = CountDownLatch(1)
-        // The clip shouldn't wait for long, and nothing else ends a write that goes on slowly or is stuck.
-        if (file != null) pool.execute { if (!done.await(ALONG_MS, TimeUnit.MILLISECONDS)) c.disconnect() }
-        try {
+        fun send(): Int {
             c.outputStream.use { out -> out.write(body); file?.inputStream()?.use { it.copyTo(out, 64 * 1024) } }
-            c.responseCode
+            return c.responseCode
+        }
+        try {
+            // The clip shouldn't wait for long, and nothing else ends a write that goes on slowly or is stuck.
+            if (file != null) within(ALONG_MS, c, ::send) else send()
         } catch (e: IOException) {
             // Java makes an exception of a 401 here.
             if (file == null || e is HttpRetryException) throw e
             if (System.nanoTime() - started >= TimeUnit.MILLISECONDS.toNanos(ALONG_MS)) tooSlow[p.id] = System.nanoTime()
             c.disconnect()
             return null
-        } finally {
-            done.countDown()
         }
         heard(p.id, c)
         return c
@@ -1228,6 +1242,9 @@ class PeerNode(
         private const val KEEP_PART_MS = 24 * 3_600_000L
         /** Smaller files are here before anyone could read how far they are. */
         private const val LARGE = 5_000_000L
+        /** An answer has so long to come, and a millisecond more for so many bytes: 10 kB/s. Its head has twice that, with the connection. */
+        private const val ANSWER_MS = 5_000L
+        private const val SLOWEST = 10L
         /** An answer to a hello with a long text in it, in bytes as it travels. */
         private const val LONG_ANSWER = 64 * 1024L
         /** How many seconds it may take before others are asked for the same. */
