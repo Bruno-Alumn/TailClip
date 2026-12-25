@@ -130,7 +130,7 @@ struct App {
     /// The newest image's thumbnail and the invite's QR code, by what they show: the panel
     /// refreshes every 30 s, and decoding a screenshot that often is real work. The thumbnail is
     /// None until it is made, or if it can't be.
-    thumb: RefCell<Option<(PathBuf, Option<slint::Image>)>>,
+    thumb: RefCell<Option<(String, Option<slint::Image>)>>,
     qr: RefCell<Option<(String, Option<slint::Image>)>>,
     flyout_hidden_at: Cell<Option<Instant>>,
     /// The panel has had focus since it was shown: only then does losing it close the panel.
@@ -701,11 +701,8 @@ impl App {
                 online: p.online,
             })
             .collect();
-        let thumb = newest
-            .as_ref()
-            .filter(|c| c.kind == "image")
-            .and(newest_file.as_ref().and_then(|f| f.first()))
-            .and_then(|p| self.thumb_of(p));
+        let picture = newest.as_ref().filter(|c| c.kind == "image").zip(newest_file.as_ref().and_then(|f| f.first()));
+        let thumb = picture.and_then(|(c, p)| self.thumb_of(&c.sha256, p));
         let invite = node.as_ref().map(|n| core::invite_link(&n.key, &n.me().addr));
         let qr = invite.as_ref().and_then(|i| cached(&self.qr, i, |i| qr_image(i)));
         let hub_status = self
@@ -770,19 +767,19 @@ impl App {
         });
     }
 
-    /// The thumbnail of a picture. None the first time: decoding a large one takes a while, and
-    /// the panel opens without it.
-    fn thumb_of(&self, path: &PathBuf) -> Option<slint::Image> {
-        if let Some((_, made)) = self.thumb.borrow().as_ref().filter(|(of, _)| of == path) {
+    /// The thumbnail of a picture, by its SHA-256: a file can be edited and copied again. None the
+    /// first time: decoding a large one takes a while, and the panel opens without it.
+    fn thumb_of(&self, sha: &str, path: &Path) -> Option<slint::Image> {
+        if let Some((_, made)) = self.thumb.borrow().as_ref().filter(|(of, _)| of == sha) {
             return made.clone();
         }
-        *self.thumb.borrow_mut() = Some((path.clone(), None));
-        let path = path.clone();
+        *self.thumb.borrow_mut() = Some((sha.to_string(), None));
+        let (sha, path) = (sha.to_string(), path.to_path_buf());
         self.rt.spawn_blocking(move || {
             let Some(pixels) = thumbnail(&path) else { return };
             on_ui(move |a| {
                 // Unless another picture was copied by now.
-                if let Some((_, made)) = a.thumb.borrow_mut().as_mut().filter(|(of, _)| *of == path) {
+                if let Some((_, made)) = a.thumb.borrow_mut().as_mut().filter(|(of, _)| *of == sha) {
                     *made = Some(slint::Image::from_rgba8(pixels));
                 }
                 a.refresh();
@@ -929,7 +926,9 @@ impl App {
         static LOOKING: AtomicBool = AtomicBool::new(false);
         let Some(node) = self.node.borrow().clone() else { return };
         let source = SOURCE.lock().unwrap().clone();
-        if self.settings.borrow().paused || self.is_silent(source.as_ref()) || LOOKING.swap(true, Ordering::SeqCst) {
+        // Without images and files, what was copied may be one, and stays here as well.
+        let sends_all = !self.settings.borrow().paused && self.settings.borrow().sync_files;
+        if !sends_all || self.is_silent(source.as_ref()) || LOOKING.swap(true, Ordering::SeqCst) {
             return;
         }
         std::thread::spawn(move || {

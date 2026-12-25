@@ -126,10 +126,15 @@ fn now() -> Option<Watcher> {
     Some(clipboard)
 }
 
-/// Whether it may be a password. Only looks at the kinds that are offered.
+/// Whether it may be a password, or a picture that TailClip put there, see `write`. Only looks at
+/// the kinds that are offered.
 pub fn may_be_private() -> bool {
     let Some(mut clipboard) = now() else { return true };
-    !matches!(clipboard.next_event(), Ok(Some(ClipboardEvent::Changed { mime_types, .. })) if !mime_types.iter().any(|t| t == SECRET_HINT))
+    !matches!(clipboard.next_event(), Ok(Some(ClipboardEvent::Changed { mime_types, .. })) if may_be_sent(&mime_types))
+}
+
+fn may_be_sent(kinds: &[String]) -> bool {
+    kinds != ["image/png"] && !kinds.iter().any(|t| t == SECRET_HINT)
 }
 
 /// What is on the clipboard, all from one offer: what is copied while this reads must not
@@ -201,6 +206,13 @@ fn mark() -> MimeSource {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_password_or_a_picture_of_ours_is_no_reason_to_get_ready() {
+        let may = |kinds: &[&str]| may_be_sent(&kinds.iter().map(|k| k.to_string()).collect::<Vec<_>>());
+        assert!(may(&["text/plain", "UTF8_STRING"]) && may(&["image/png", "image/bmp"]));
+        assert!(!may(&["image/png"]) && !may(&["text/plain", SECRET_HINT]));
+    }
 
     #[test]
     fn an_app_that_hangs_is_given_up_on() {
