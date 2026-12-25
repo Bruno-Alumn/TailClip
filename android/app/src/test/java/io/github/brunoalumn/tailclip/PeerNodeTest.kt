@@ -1490,6 +1490,39 @@ class PeerNodeTest {
         }
     }
 
+    @Test fun `a long text is waited for as long as it comes fast enough`() {
+        val text = Base64.getEncoder().encodeToString(some(900_000, 1))
+        val pc = device("PC")
+        pc.node.sendText(text)
+        val body = JSONObject().put("me", PeerNode.PeerInfo("slow", "Slow", "linux", "").json()).put("clock", 0).put("newest", pc.node.newest).put("peers", JSONArray()).toString().toByteArray()
+        // A second is a fifth of the time a device gets to answer: 100 ms here.
+        for ((takesMs, asksTheOther) in listOf(900L to false, 6_000L to true)) {
+            val phone = device("Phone $takesMs")
+            ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { server ->
+                val slow = thread { phone.node.greet("127.0.0.1:${server.localPort}") }
+                val sends = thread {
+                    server.accept().use { s ->
+                        s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\n$unpacks\r\n\r\n".toByteArray())
+                        val pieces = 60
+                        val piece = body.size / pieces + 1
+                        for (i in 0 until pieces) {
+                            if (phone.text == text) break
+                            Thread.sleep(takesMs / pieces)
+                            s.getOutputStream().write(body, i * piece, minOf(piece, body.size - i * piece))
+                        }
+                    }
+                }
+                Thread.sleep(100)
+                Relay(pc.addr).use { wire ->
+                    assertTrue(phone.node.greet(wire.addr))
+                    assertEquals(text, phone.text)
+                    assertEquals("$takesMs ms", asksTheOther, wire.last.second.size > 100_000)
+                }
+                sends.join(10_000); slow.join(10_000)
+            }
+        }
+    }
+
     @Test fun `the bytes of a text are counted without making them`() {
         for (s in listOf("", "plain", "ünïcode ✓", "🙂 and 請求書", "\u007f\u0080\u07ff\u0800\uffff")) assertEquals(s, s.toByteArray().size, utf8Size(s))
     }

@@ -12,6 +12,7 @@ import java.io.DataInputStream
 import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -681,6 +682,21 @@ class PeerNode(
 
     /** Held while a long answer to a hello is read. */
     private val longAnswers = ReentrantLock()
+    @Volatile private var longAnswer: Arriving? = null
+
+    /** How far a long answer is. */
+    private class Arriving(private val size: Long) {
+        private val started = System.nanoTime()
+        @Volatile private var here = 0L
+
+        fun of(from: InputStream) = object : FilterInputStream(from) {
+            override fun read() = super.read().also { if (it >= 0) here++ }
+            override fun read(b: ByteArray, off: Int, len: Int) = super.read(b, off, len).also { if (it > 0) here += it }
+        }
+
+        /** Whether it will be here within so many milliseconds of its start, if it goes on like this. */
+        fun isInTime(ms: Long) = here.toDouble() * ms >= size.toDouble() * (System.nanoTime() - started) / 1_000_000
+    }
 
     private fun open(addr: String, path: String, method: String = "GET"): HttpURLConnection {
         if (!staysInside(addr, { store.address()?.address })) throw IOException("Tailscale isn't carrying calls to $addr")
@@ -704,9 +720,9 @@ class PeerNode(
         else -> throw IOException("packed some other way")
     }
 
-    private fun json(c: HttpURLConnection): JSONObject {
+    private fun json(c: HttpURLConnection, progress: Arriving? = null): JSONObject {
         val packed = isPacked(c)
-        return JSONObject(c.inputStream.use { if (packed) unpack(it, c.contentLengthLong) else it.readBytes().toString(Charsets.UTF_8) } ?: throw IOException("too long"))
+        return JSONObject((progress?.of(c.inputStream) ?: c.inputStream).use { if (packed) unpack(it, c.contentLengthLong) else it.readBytes().toString(Charsets.UTF_8) } ?: throw IOException("too long"))
     }
 
     /**
@@ -726,13 +742,17 @@ class PeerNode(
         // An older version answers like that every time: there is nothing to wait for.
         else if (!patient || c.contentLengthLong <= LONG_ANSWER || !accepts(c.getHeaderField(ACCEPT)).packed) { met(addr, c)?.let(::handOver); true }
         else if (synchronized(lock) { shared } === mine && longAnswers.tryLock()) {
-            try { met(addr, c) } finally { longAnswers.unlock() }?.let(::handOver)
+            try { met(addr, c, Arriving(c.contentLengthLong).also { longAnswer = it }) } finally { longAnswers.unlock() }?.let(::handOver)
             true
         } else {
-            // Most likely the same text. Asked again once it is here, this device leaves it out. Not
-            // for too long: the other one may be slow.
+            // Most likely the same text. Asked again once it is here, this device leaves it out.
             c.disconnect()
-            if (longAnswers.tryLock(requestTimeoutMs.toLong(), TimeUnit.MILLISECONDS)) longAnswers.unlock()
+            // Unless that one is slow: this device may be faster.
+            val second = requestTimeoutMs / 5L
+            while (synchronized(lock) { shared } === mine) {
+                if (longAnswers.tryLock(second, TimeUnit.MILLISECONDS)) { longAnswers.unlock(); break }
+                if (longAnswer?.isInTime(IN_TIME * second) != true) break
+            }
             greet(addr, patient = false, answered)
         }
     } catch (e: Exception) {
@@ -741,8 +761,8 @@ class PeerNode(
     }
 
     /** Takes what a device answered to a hello. Returns that device if its newest clip is older than ours. */
-    private fun met(addr: String, c: HttpURLConnection): PeerInfo? {
-        val h = json(c)
+    private fun met(addr: String, c: HttpURLConnection, progress: Arriving? = null): PeerInfo? {
+        val h = json(c, progress)
         val info = PeerInfo.from(h.getJSONObject("me")).let { if (it.addr.isEmpty()) it.copy(addr = addr) else it }
         heard(info.id, c)
         var news = learn(info, seen = true)
@@ -1152,6 +1172,8 @@ class PeerNode(
         private const val LARGE = 5_000_000L
         /** An answer to a hello with a long text in it, in bytes as it travels. */
         private const val LONG_ANSWER = 64 * 1024L
+        /** How many seconds it may take before others are asked for the same. */
+        private const val IN_TIME = 15
         private const val HEX = "0123456789abcdef"
         private val SHA256 = Regex("[0-9a-f]{64}")
         private val KEY_CHARS = (('A'..'Z') + ('a'..'z') + ('0'..'9') + '-' + '_').toSet()
