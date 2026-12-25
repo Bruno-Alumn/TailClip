@@ -38,6 +38,7 @@ import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
@@ -810,10 +811,17 @@ class PeerNode(
         }
         Log.i(TAG, "catching up ($reason) with ${now.size} of ${all.size} peers")
         val answered = CountDownLatch(1)
-        fun ask(p: PeerInfo) = pool.execute { if (!greet(p.addr, patient = true) { if (p.platform != PLATFORM) answered.countDown() }) markOffline(p.id) }
-        now.forEach(::ask)
+        fun ask(p: PeerInfo, counts: () -> Unit = {}, failed: () -> Unit = {}) = pool.execute { if (!greet(p.addr, patient = true, counts)) { markOffline(p.id); failed() } }
+        val asked = AtomicBoolean()
+        fun askLater() { if (!asked.getAndSet(true)) for (p in later) ask(p) }
+        for (p in now) {
+            if (p.platform == PLATFORM) { ask(p); continue }
+            var counted = false
+            // A long answer can still break off.
+            ask(p, { counted = true; answered.countDown() }) { if (counted) askLater() }
+        }
         store.seed?.takeIf { seed -> whom != Whom.Phones && all.none { it.addr == seed } }?.let { seed -> pool.execute { greet(seed) } }
-        if (later.isNotEmpty()) pool.execute { if (!answered.await(1, TimeUnit.SECONDS)) later.forEach(::ask) }
+        if (later.isNotEmpty()) pool.execute { if (!answered.await(1, TimeUnit.SECONDS)) askLater() }
     }
 
     /** Who to ask for news. With `ComputersFirst`, other phones only if no computer answers, or if one of them has a file this phone waits for. */

@@ -1514,6 +1514,19 @@ class PeerNodeTest {
                 assertEquals("not yet", before, wire.calls.size)
                 until("the other phone was asked") { wire.calls.size == before + 1 }
             }
+            // One has begun with a long answer, and it breaks off.
+            ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { server ->
+                val before = wire.calls.size
+                knows(PeerNode.PeerInfo("cut", "Cut", "linux", "127.0.0.1:${server.localPort}"), tablet)
+                screenOn()
+                server.accept().use { s ->
+                    s.getInputStream().read(ByteArray(8_192))
+                    s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\n$unpacks\r\n\r\n{".toByteArray())
+                    Thread.sleep(1_300)
+                    assertEquals("not yet", before, wire.calls.size)
+                }
+                until("the other phone was asked") { wire.calls.size == before + 1 }
+            }
             // There is none.
             var before = wire.calls.size
             knows(tablet)
