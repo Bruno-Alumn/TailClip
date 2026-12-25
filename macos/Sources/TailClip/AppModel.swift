@@ -187,8 +187,7 @@ final class AppModel {
 
     /// The same with a newer version to install.
     func loadUpdateSampleForSnapshot() {
-        let answer = ["tag_name": "v9.0.0", "assets": [["name": "TailClip-9.0.0.dmg", "browser_download_url": Release.home + "download/v9.0.0/TailClip-9.0.0.dmg"]]] as [String: Any]
-        update = (try? JSONSerialization.data(withJSONObject: answer)).flatMap { Release(github: $0) }
+        update = Release(sums: "0  TailClip-9.0.0.dmg")
     }
 
     // MARK: group
@@ -665,14 +664,13 @@ final class AppModel {
         Task {
             defer { checkingUpdate = false }
             var r = URLRequest(url: Release.latest)
-            r.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             r.setValue("TailClip-macOS/\(appVersion)", forHTTPHeaderField: "User-Agent")
             guard let (d, answer) = try? await URLSession.shared.data(for: r), (answer as? HTTPURLResponse)?.statusCode == 200 else {
                 updateNote = "Couldn’t check for updates."
                 return
             }
             updateChecked = Date()
-            if let found = Release(github: d), found.isNewer(than: appVersion) {
+            if let found = Release(sums: String(decoding: d, as: UTF8.self)), found.isNewer(than: appVersion) {
                 // One that couldn't be installed gets another chance.
                 updateByHand = Updater.own() == nil
                 update = found

@@ -11,9 +11,10 @@ class StartupTest {
     private var connected = false
     private var closed = false
     private var off = false
+    private var alone = false
     private var asks = 0
     private var looks = 0
-    private val settler = Settler({ up }, { may }, { connected }, { asks++ }, { looks++ }, { closed }, { off = it })
+    private val settler = Settler({ up }, { may }, { connected }, { asks++ }, { looks++ }, { closed }, { off = it }, { alone })
 
     @Test
     fun `after a reboot Tailscale is asked to connect, then devices are looked for until one answers`() {
@@ -64,6 +65,27 @@ class StartupTest {
         assertEquals(Settler.Loss.None, settler.networkChanged())
         assertTrue(settler.step())
         assertEquals(0, asks)
+    }
+
+    @Test
+    fun `what went off with nobody there was not switched off`() {
+        up = true; settler.networkChanged()
+        alone = true
+        assertEquals(Settler.Loss.None, settler.networkChanged())
+        up = false
+        assertEquals(Settler.Loss.Closed, settler.networkChanged())
+        settler.stillOff()
+        assertFalse(off)
+
+        // Switched off by hand, and the phone put away before it's certain.
+        alone = false
+        up = true; settler.networkChanged()
+        up = false
+        assertEquals(Settler.Loss.MaybeSwitchedOff, settler.networkChanged())
+        alone = true
+        assertEquals(Settler.Loss.None, settler.networkChanged())
+        settler.stillOff()
+        assertTrue(off)
     }
 
     /** Tailscale was on, went off, and is off still when it's time to be sure. */

@@ -36,15 +36,15 @@ final class UpdaterTests: XCTestCase {
     }
 
     private func release(_ version: String, of app: URL, damaged: Bool = false) throws -> Release {
-        let dmg = dir.appendingPathComponent("TailClip-\(version).dmg")
+        let folder = dir.appendingPathComponent("download/v\(version)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let dmg = folder.appendingPathComponent("TailClip-\(version).dmg")
         // `hdiutil create`, which the real one is made with, takes 5 seconds.
         XCTAssertEqual(try run("/usr/bin/hdiutil", "makehybrid", "-quiet", "-hfs", "-hfs-volume-name", "TailClip test", "-o", dmg.path, app.deletingLastPathComponent().path), 0)
-        let sums = dir.appendingPathComponent("SHA256SUMS-\(version)")
         let sha = damaged ? String(repeating: "0", count: 64) : try Data(contentsOf: dmg).sha256Hex
-        try "\(String(repeating: "1", count: 64))  other.apk\n\(sha)  \(dmg.lastPathComponent)\n".write(to: sums, atomically: true, encoding: .utf8)
-        let answer: [String: Any] = ["tag_name": "v\(version)", "assets": [["name": dmg.lastPathComponent, "browser_download_url": dmg.absoluteString],
-                                                                          ["name": "SHA256SUMS", "browser_download_url": sums.absoluteString]]]
-        return try XCTUnwrap(Release(github: JSONSerialization.data(withJSONObject: answer), home: "file://"))
+        let list = "\(String(repeating: "1", count: 64))  other.apk\n\(sha)  \(dmg.lastPathComponent)\n"
+        try list.write(to: folder.appendingPathComponent("SHA256SUMS"), atomically: true, encoding: .utf8)
+        return try XCTUnwrap(Release(sums: list, home: dir))
     }
 
     private func version(of app: URL) -> String? {
@@ -94,7 +94,7 @@ final class UpdaterTests: XCTestCase {
     func testTheRealRelease() async throws {
         guard let team = ProcessInfo.processInfo.environment["TAILCLIP_UPDATE_TEAM"] else { throw XCTSkip("set TAILCLIP_UPDATE_TEAM") }
         let (answer, _) = try await URLSession.shared.data(from: Release.latest)
-        let release = try XCTUnwrap(Release(github: answer))
+        let release = try XCTUnwrap(Release(sums: String(decoding: answer, as: UTF8.self)))
         let installed = try app("0.0.1", in: "installed")
         func updater(_ team: String) -> Updater {
             Updater(app: installed, requirement: "anchor apple generic and identifier \"io.github.brunoalumn.tailclip\" and certificate leaf[subject.OU] = \"\(team)\"", current: "0.0.1")
@@ -108,15 +108,17 @@ final class UpdaterTests: XCTestCase {
         XCTAssertEqual(try run("/usr/sbin/spctl", "-a", installed.path), 0)
     }
 
-    func testOnlyThisProjectsReleasesCount() throws {
-        func answer(_ url: String) throws -> Data {
-            try JSONSerialization.data(withJSONObject: ["tag_name": "v1.0.0", "assets": [["name": "TailClip-1.0.0.dmg", "browser_download_url": url]]])
+    func testTheListOfChecksumsLeadsToTheMacApp() {
+        let sha = String(repeating: "a", count: 64)
+        let found = Release(sums: "\(sha)  TailClip-1.10.0-linux-amd64.deb\n\(sha) *TailClip-1.10.0.dmg\n\(sha)  tailclip-android.apk\n")
+        XCTAssertEqual(found?.version, "1.10.0")
+        XCTAssertEqual(found?.dmg.absoluteString, "https://github.com/Bruno-Alumn/TailClip/releases/download/v1.10.0/TailClip-1.10.0.dmg")
+        XCTAssertEqual(found?.sums.absoluteString, "https://github.com/Bruno-Alumn/TailClip/releases/download/v1.10.0/SHA256SUMS")
+        // Published, but the Mac app isn't attached yet; something else than the list; names that lead elsewhere.
+        for other in ["\(sha)  TailClip-1.10.0-linux-amd64.deb", "", "<html>TailClip-9.0.0.dmg</html>",
+                      "\(sha)  TailClip-../../x/1.0.dmg", "\(sha)  TailClip-1..0.dmg", "\(sha)  TailClip-.dmg"] {
+            XCTAssertNil(Release(sums: other), other)
         }
-        let ours = Release(github: try answer("https://github.com/Bruno-Alumn/TailClip/releases/download/v1.0.0/TailClip-1.0.0.dmg"))
-        XCTAssertEqual(ours?.version, "1.0.0")
-        XCTAssertNil(ours?.sums)
-        XCTAssertNil(Release(github: try answer("https://github.com/someone/else/releases/download/v1.0.0/TailClip-1.0.0.dmg")))
-        XCTAssertNil(Release(github: Data("{}".utf8)))
     }
 
     func testAnUpdateInstallsItselfOnceAndOnlyWhileNobodyIsThere() {

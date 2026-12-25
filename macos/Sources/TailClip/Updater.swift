@@ -6,23 +6,27 @@ import Security
 struct Release: Equatable, Sendable {
     var version: String
     var dmg: URL
-    var sums: URL?
+    var sums: URL
 
-    static let latest = URL(string: "https://api.github.com/repos/Bruno-Alumn/TailClip/releases/latest")!
-    /// Downloads come from this project's own releases, whatever GitHub's answer says.
-    static let home = "https://github.com/Bruno-Alumn/TailClip/releases/"
+    static let home = URL(string: "https://github.com/Bruno-Alumn/TailClip/releases/")!
+    /// The newest release's checksums, which name every file in it. Unlike GitHub's API this
+    /// isn't limited to 60 answers an hour for a whole network.
+    static let latest = home.appendingPathComponent("latest/download/SHA256SUMS")
 
-    /// The release in GitHub's answer. Nil if there is no Mac app in it (yet).
-    init?(github d: Data, home: String = Release.home) {
-        guard let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let tag = o["tag_name"] as? String else { return nil }
-        func asset(_ matches: (String) -> Bool) -> URL? {
-            (o["assets"] as? [[String: Any]])?.first { ($0["name"] as? String).map(matches) == true }
-                .flatMap { $0["browser_download_url"] as? String }.flatMap { $0.hasPrefix(home) ? URL(string: $0) : nil }
+    /// The release whose checksums these are. Nil if there is no Mac app in it (yet). The
+    /// addresses are made here: only ever this project's.
+    init?(sums list: String, home: URL = Release.home) {
+        for line in list.split(whereSeparator: \.isNewline) {
+            guard let name = line.split(whereSeparator: { $0 == " " || $0 == "*" }).last, name.hasPrefix("TailClip-"), name.hasSuffix(".dmg") else { continue }
+            let v = name.dropFirst("TailClip-".count).dropLast(".dmg".count)
+            guard !v.isEmpty, v.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }) else { continue }
+            version = String(v)
+            let folder = home.appendingPathComponent("download/v\(v)")
+            dmg = folder.appendingPathComponent(String(name))
+            sums = folder.appendingPathComponent("SHA256SUMS")
+            return
         }
-        guard let dmg = asset({ $0.hasSuffix(".dmg") }) else { return nil }
-        version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-        self.dmg = dmg
-        sums = asset { $0 == "SHA256SUMS" }
+        return nil
     }
 
     func isNewer(than current: String) -> Bool { version.compare(current, options: .numeric) == .orderedDescending }
@@ -69,7 +73,7 @@ struct Updater: Sendable {
     /// Downloads and checks `release` and puts it in the app's place. The running app goes on
     /// from memory until it is restarted. `ready` is called before that, and can wait for a good moment.
     func install(_ release: Release, session: URLSession = .shared, ready: @Sendable () async -> Void = {}) async throws {
-        guard let sums = release.sums, let list = try? await fetch(sums, session) else { throw Problem.download }
+        guard let list = try? await fetch(release.sums, session) else { throw Problem.download }
         // Files are added to a release one after another, the list last.
         guard let want = Self.checksum(of: release.dmg.lastPathComponent, in: list) else { throw Problem.download }
         guard let (file, answer) = try? await session.download(from: release.dmg), Self.isFine(answer) else { throw Problem.download }

@@ -26,7 +26,7 @@ function Write-Log([string]$Msg) {
     } catch {}
 }
 
-$AgentVersion = "0.14.0"
+$AgentVersion = "0.15.0"
 $AgentFile = $PSCommandPath
 
 # One agent at a time. A restarted or updated agent waits for the old one to exit.

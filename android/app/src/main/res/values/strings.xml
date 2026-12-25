@@ -91,6 +91,7 @@
     <string name="ts_missing_title">Tailscale isn’t installed</string>
     <string name="ts_off_body">TailClip reaches your other devices through Tailscale.</string>
     <string name="ts_turn_on">Turn on</string>
+    <string name="ts_notif_turn_on">Turn on Tailscale</string>
     <string name="ts_get">Get Tailscale</string>
     <string name="hint_startup_title">Start with your phone</string>
     <string name="hint_startup_body">Check the settings that bring TailClip and Tailscale back after a restart.</string>
@@ -136,7 +137,7 @@
     <string name="set_battery_help">Android may pause TailClip while the screen is off.</string>
     <string name="set_startup">Start with your phone</string>
     <string name="set_ts_start">Turn on Tailscale</string>
-    <string name="set_ts_start_help">TailClip turns Tailscale on after a restart, or when the phone has closed it. If you turn it off yourself, it stays off until the next restart.</string>
+    <string name="set_ts_start_help">TailClip turns Tailscale on after a restart, or when it went off with the screen off. If you turn it off yourself, it stays off until the next restart.</string>
     <string name="set_always_on">Always-on VPN</string>
     <string name="set_always_on_help">Tap the gear next to Tailscale and turn on Always-on VPN. Android then starts Tailscale with the phone.</string>
     <string name="open">Open</string>

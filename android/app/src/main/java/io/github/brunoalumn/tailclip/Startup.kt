@@ -1,5 +1,6 @@
 package io.github.brunoalumn.tailclip
 
+import android.app.PendingIntent
 import android.app.job.JobInfo
 import android.app.job.JobParameters
 import android.app.job.JobScheduler
@@ -78,10 +79,13 @@ object Tailscale {
     /** Asks Tailscale to connect. It does so without a screen if it has been set up on this phone. */
     fun connect(ctx: Context) {
         Log.i(TAG, "asking Tailscale to connect")
-        ctx.sendBroadcast(
-            Intent("$APP.CONNECT_VPN").setClassName(APP, "$APP.IPNReceiver").addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES),
-        )
+        ctx.sendBroadcast(CONNECT)
     }
+
+    /** The same from a button outside the app. */
+    fun connectButton(ctx: Context): PendingIntent = PendingIntent.getBroadcast(ctx, 2, CONNECT, PendingIntent.FLAG_IMMUTABLE)
+
+    private val CONNECT get() = Intent("$APP.CONNECT_VPN").setClassName(APP, "$APP.IPNReceiver").addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
 
     /**
      * Whether Tailscale went away without anyone switching it off: the phone closed the whole
@@ -125,6 +129,8 @@ class Settler(
     private val closedSince: (Long) -> Boolean = { false },
     /** Remembers whether a person switched Tailscale off, for when TailClip itself starts again. */
     private val switchedOff: (Boolean) -> Unit = {},
+    /** Whether nobody can have switched Tailscale off just now: the screen has been off for a while. */
+    private val nobodyThere: () -> Boolean = { false },
 ) {
     /** What became of Tailscale since the last look. */
     enum class Loss { None, Closed, MaybeSwitchedOff }
@@ -148,7 +154,7 @@ class Settler(
         val since = seenUp
         seenUp = 0
         if (since == 0L) return Loss.None
-        if (closedSince(since)) return Loss.Closed
+        if (closedSince(since) || nobodyThere()) return Loss.Closed
         lost = since
         return Loss.MaybeSwitchedOff
     }
@@ -198,6 +204,10 @@ class Settler(
         const val MAX_ASKS = 3
         /** How long Tailscale is off before that counts as someone's choice. */
         const val SURE_MS = 15_000L
+        /** How long the screen has been off before nobody can have touched the phone. */
+        const val DARK_MS = 10_000L
+        /** Something else than a person may switch it off each time, such as a routine. */
+        const val AGAIN_MS = 3_600_000L
         val WAITS_MS = listOf(3_000L, 7_000L, 20_000L, 30_000L, 60_000L, 120_000L, 300_000L)
     }
 }

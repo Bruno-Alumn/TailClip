@@ -3,6 +3,15 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.15.0] - 2026-12-25
+
+### Added
+- Android: when Tailscale is off, TailClip's notification has a button that turns it on.
+
+### Changed
+- Android: if Tailscale goes off while the screen is off, TailClip turns it on again. Before, it took this for someone switching Tailscale off, and nothing synced until the phone restarted.
+- The apps look for updates in a way GitHub doesn't limit. Where many devices share one internet address, the check could fail with "Couldn't check for updates".
+
 ## [0.14.0] - 2026-12-25
 
 ### Added

@@ -186,6 +186,27 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # Beside the app's own job, which would take minutes longer. On a Mac this code isn't even compiled.
+  desktop-linux-lint:
+    name: Linux app (lint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: System and Rust version, for the cache
+        id: rust
+        run: echo "version=$ImageOS-$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            desktop/target
+          key: cargo-linux-lint-${{ steps.rust.outputs.version }}-${{ hashFiles('core/Cargo.*', 'desktop/Cargo.*') }}
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libwayland-dev libfontconfig1-dev libdbus-1-dev
+      - working-directory: desktop
+        run: cargo clippy --locked --all-targets -- -D warnings
+
   desktop-linux:
     name: Linux app
     runs-on: ubuntu-latest

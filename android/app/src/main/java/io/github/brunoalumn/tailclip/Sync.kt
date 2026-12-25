@@ -13,6 +13,7 @@ import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
@@ -23,6 +24,8 @@ import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import android.webkit.MimeTypeMap
@@ -360,7 +363,8 @@ class SyncService : Service() {
             watchNetwork()
             P2P.onChange = { updateNotification() }
             thread(name = "tailclip-p2p-start") { P2P.start(this) }
-            registerReceiver(screenOn, android.content.IntentFilter(Intent.ACTION_SCREEN_ON))
+            if (!getSystemService(PowerManager::class.java).isInteractive) darkSince = SystemClock.elapsedRealtime()
+            registerReceiver(screen, IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) })
             if (prefs.needsTailscale) settle(prefs)
         }
         return START_STICKY
@@ -385,17 +389,29 @@ class SyncService : Service() {
         },
         closedSince = { Tailscale.wasClosed(this, it) },
         switchedOff = { prefs.tailscaleSwitchedOff = it },
+        nobodyThere = {
+            val now = SystemClock.elapsedRealtime()
+            val dark = darkSince?.let { now - it >= Settler.DARK_MS } == true
+            (dark && revivedAt?.let { now - it < Settler.AGAIN_MS } != true).also { if (it) revivedAt = now }
+        },
     )
 
-    private val screenOn = object : BroadcastReceiver() {
+    /** When the screen went off, or null while it's on. */
+    @Volatile private var darkSince: Long? = null
+    /** When Tailscale was last turned on again because it went off with nobody there. */
+    @Volatile private var revivedAt: Long? = null
+
+    private val screen = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_SCREEN_OFF) { darkSince = SystemClock.elapsedRealtime(); return }
+            darkSince = null
             // Android may have held back pushes while the phone dozed; ask peers for news.
             thread { P2P.catchUp("screen on") }
         }
     }
 
     override fun onDestroy() {
-        runCatching { unregisterReceiver(screenOn) }
+        runCatching { unregisterReceiver(screen) }
         P2P.stop()
         P2P.onChange = null
         running = false
@@ -460,6 +476,7 @@ class SyncService : Service() {
                 }
                 else -> Unit
             }
+            updateNotification()
             P2P.catchUp("network", always = true)
         }
     }
@@ -590,8 +607,12 @@ class SyncService : Service() {
             Conn.Connected -> if (others == 0) getString(R.string.status_connected_alone)
                 else resources.getQuantityString(R.plurals.status_connected, others, others)
             Conn.Unauthorized -> getString(R.string.status_unauthorized)
-            Conn.Offline -> getString(if (Prefs(this).needsTailscale && P2P.tailscaleIp() == null) R.string.status_tailscale_off else R.string.status_offline)
-            else -> getString(R.string.status_connecting)
+            // Also between two tries: the button that turns it on must not come and go.
+            else -> getString(when {
+                Prefs(this).needsTailscale && P2P.tailscaleIp() == null -> R.string.status_tailscale_off
+                s.conn == Conn.Offline -> R.string.status_offline
+                else -> R.string.status_connecting
+            })
         }
     }
 
@@ -606,6 +627,7 @@ class SyncService : Service() {
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(text)
             .setContentIntent(Notifications.openApp(this))
+            .apply { if (text == getString(R.string.status_tailscale_off) && Tailscale.installed(this@SyncService)) addAction(0, getString(R.string.ts_notif_turn_on), Tailscale.connectButton(this@SyncService)) }
             .addAction(0, getString(R.string.tile_label), sendClipboard)
             .setOngoing(true)
             .setSilent(true)

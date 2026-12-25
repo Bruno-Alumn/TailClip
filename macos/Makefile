@@ -37,6 +37,9 @@ dmg: bundle
 	ln -s /Applications dist/dmg/Applications
 	hdiutil create -quiet -volname "$(APP)" -srcfolder dist/dmg -ov -format ULFO $(DMG)
 	rm -rf dist/dmg
+	@# On a busy Mac hdiutil can leave its working disk attached. Its lock on the image would
+	@# hold up notarytool for good.
+	@hdiutil info | awk -v f="$(CURDIR)/$(DMG)" '/^image-path/ { ours = index($$0, f) > 0 } ours && /^\/dev\/disk[0-9]+[ \t]/ { print $$1; ours = 0 }' | xargs -n 1 hdiutil detach
 	scripts/sign_app.sh $(DMG)
 	scripts/notarize.sh $(DMG)
 	@ls -la $(DMG)

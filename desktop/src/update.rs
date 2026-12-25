@@ -155,11 +155,11 @@ fn run_installer(file: &Path) -> Result<(), Failed> {
     next.map(|_| ()).map_err(|e| Failed::Other(e.to_string()))
 }
 
-/// GitHub's latest release, if it's newer than this one.
+/// GitHub's latest release, if it's newer than this one. The list of checksums names every
+/// file in it, and unlike GitHub's API isn't limited to 60 answers an hour for a whole network.
 pub fn latest() -> Result<Option<Found>, String> {
-    let answer = get_https(&format!("https://api.github.com/repos/{REPO}/releases/latest"))?;
-    let release = serde_json::from_slice(&answer).map_err(|e| e.to_string())?;
-    Ok(newer_release(&release, VERSION, &installer_suffix()))
+    let list = get_https(&format!("https://github.com/{REPO}/releases/latest/download/SHA256SUMS"))?;
+    Ok(newer_release(&String::from_utf8_lossy(&list), VERSION, &installer_suffix()))
 }
 
 /// How long nobody has used the keyboard or mouse before an update installs itself.
@@ -206,7 +206,7 @@ pub fn check_due(answered: i64, tried: Option<Duration>) -> bool {
 /// systems, as the hub does. The app's own HTTP client has no encryption built in: between
 /// devices, Tailscale does that.
 fn get_https(url: &str) -> Result<Vec<u8>, String> {
-    curl(&["--max-time", "15", "--max-filesize", "4000000", "-H", "Accept: application/vnd.github+json"], url)
+    curl(&["--max-time", "15", "--max-filesize", "4000000"], url)
 }
 
 fn curl(options: &[&str], url: &str) -> Result<Vec<u8>, String> {
@@ -225,30 +225,27 @@ fn curl(options: &[&str], url: &str) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
-/// `v`, a release as GitHub describes it, if it's newer than `current`, with the installer
-/// whose name ends with `want`. Only ever addresses of this project.
-fn newer_release(v: &serde_json::Value, current: &str, want: &str) -> Option<Found> {
-    let tag = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v');
-    let parts = |s: &str| s.split('.').map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-    if parts(tag) <= parts(current) {
+/// The release whose checksums `list` holds, if it's newer than `current`, with the installer
+/// whose name ends with `want`. The addresses are made here: only ever this project's.
+fn newer_release(list: &str, current: &str, want: &str) -> Option<Found> {
+    let parts = |s: &str| s.split('.').map(|x| x.parse::<u64>().ok()).collect::<Option<Vec<_>>>();
+    // "TailClip-1.2.3-linux-amd64.deb", "TailClip-Setup-1.2.3-windows-x64.exe"
+    let version = |name: &str| {
+        let rest = name.strip_prefix("TailClip-")?;
+        rest.strip_prefix("Setup-").unwrap_or(rest).split_once('-').map(|(v, _)| v.to_string()).filter(|v| parts(v).is_some())
+    };
+    let names = || list.lines().filter_map(|l| l.split_whitespace().nth(1)).map(|n| n.trim_start_matches('*'));
+    let new = names().find_map(version)?;
+    if parts(&new) <= parts(current) {
         return None;
     }
-    let ours = |u: &serde_json::Value| u.as_str().filter(|u| is_our_page(u)).map(str::to_string);
-    let asset = |matches: &dyn Fn(&str) -> bool| {
-        let found = v["assets"].as_array()?.iter().find(|x| x["name"].as_str().is_some_and(matches))?;
-        ours(&found["browser_download_url"])
-    };
-    Some(match asset(&|n| n.starts_with("TailClip-") && n.ends_with(want)) {
-        Some(url) => Found { url, sums: asset(&|n| n == "SHA256SUMS") },
+    let releases = format!("https://github.com/{REPO}/releases");
+    let plain = |n: &&str| n.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c));
+    Some(match names().filter(plain).find(|n| n.ends_with(want) && version(n).as_ref() == Some(&new)) {
+        Some(name) => Found { url: format!("{releases}/download/v{new}/{name}"), sums: Some(format!("{releases}/download/v{new}/SHA256SUMS")) },
         // No installer of this kind in the release: send the user to the release page.
-        None => Found { url: ours(&v["html_url"]).unwrap_or_else(|| format!("https://github.com/{REPO}/releases/latest")), sums: None },
+        None => Found { url: format!("{releases}/tag/v{new}"), sums: None },
     })
-}
-
-/// Whether an address the browser will open is on this project's pages on GitHub.
-fn is_our_page(url: &str) -> bool {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "-._~+/".contains(c);
-    url.strip_prefix("https://github.com/").and_then(|u| u.strip_prefix(REPO)).and_then(|u| u.strip_prefix('/')).is_some_and(|rest| rest.chars().all(plain) && !rest.contains(".."))
 }
 
 /// The end of the installer's file name for this computer, e.g. "windows-x64.exe",
@@ -307,39 +304,26 @@ mod tests {
 
     #[test]
     fn a_newer_release_leads_to_this_systems_installer() {
-        let ours = |p: &str| format!("https://github.com/{REPO}/releases/{p}");
-        let release = |page: String, x64: String| {
-            serde_json::json!({
-                "tag_name": "v1.10.0",
-                "html_url": page,
-                "assets": [
-                    { "name": "tailclip-x86_64", "browser_download_url": ours("download/v1.10.0/tailclip-x86_64") },
-                    { "name": "TailClip-Setup-1.10.0-windows-x64.exe", "browser_download_url": x64 },
-                ],
-            })
-        };
-        let (page, x64) = (ours("tag/v1.10.0"), ours("download/v1.10.0/TailClip-Setup-1.10.0-windows-x64.exe"));
-        let v = release(page.clone(), x64.clone());
-        let found = |current, want| newer_release(&v, current, want).map(|f| f.url);
-        assert_eq!(found("1.9.3", "windows-x64.exe"), Some(x64));
-        assert_eq!(found("1.9.3", "windows-arm64.exe"), Some(page.clone()));
-        assert_eq!(found("1.10.0", "windows-x64.exe"), None);
-        assert_eq!(found("2.0.0", "windows-x64.exe"), None);
-        assert_eq!(newer_release(&serde_json::json!({ "message": "rate limited" }), "1.0.0", "windows-x64.exe"), None);
+        let at = |p: &str| Some(format!("https://github.com/{REPO}/releases/{p}"));
+        let sha = "a".repeat(64);
+        let list = |names: &[&str]| names.iter().map(|n| format!("{sha}  {n}\n")).collect::<String>();
+        let all = list(&["TailClip-1.10.0-linux-amd64.deb", "tailclip-android.apk", "tailclip-rs-x86_64-linux", "TailClip-Setup-1.10.0-windows-x64.exe", "TailClip-1.10.0.dmg"]);
+        let found = |list: &str, current, want| newer_release(list, current, want).map(|f| f.url);
+        let x64 = newer_release(&all, "1.9.3", "windows-x64.exe").unwrap();
+        assert_eq!(Some(x64.url), at("download/v1.10.0/TailClip-Setup-1.10.0-windows-x64.exe"));
+        assert_eq!(x64.sums, at("download/v1.10.0/SHA256SUMS"));
+        assert_eq!(found(&all, "1.9.3", "linux-amd64.deb"), at("download/v1.10.0/TailClip-1.10.0-linux-amd64.deb"));
+        assert_eq!(found(&all, "1.9.3", "windows-arm64.exe"), at("tag/v1.10.0"));
+        assert_eq!(found(&all, "1.10.0", "windows-x64.exe"), None);
+        assert_eq!(found(&all, "2.0.0", "windows-x64.exe"), None);
 
-        // A link that leads anywhere else is never opened.
-        let elsewhere = [
-            "https://example.com/TailClip.exe".to_string(),
-            format!("http://github.com/{REPO}/releases/x.exe"),
-            format!("https://github.com/{REPO}-fake/releases/x.exe"),
-            format!("https://github.com/{REPO}/../../someone/else/x.exe"),
-            format!("https://github.com/{REPO}/%2e%2e/%2e%2e/someone/else/x.exe"),
-            format!("https://github.com/{REPO}\\..\\x.exe"),
-            "file:///C:/Windows/System32/calc.exe".to_string(),
-        ];
-        for bad in elsewhere {
-            assert_eq!(newer_release(&release(page.clone(), bad.clone()), "1.0.0", "windows-x64.exe").map(|f| f.url), Some(page.clone()), "{bad}");
-            assert_eq!(newer_release(&release(bad.clone(), bad), "1.0.0", "windows-x64.exe").map(|f| f.url), Some(ours("latest")));
+        // Something else than the list, as from a network that wants a sign-in first.
+        for other in ["", "Not Found", "<html><body>TailClip-9.0.0-windows-x64.exe</body></html>", &list(&["TailClip-x.y-windows-x64.exe"])] {
+            assert_eq!(found(other, "1.0.0", "windows-x64.exe"), None, "{other}");
+        }
+        // A name that would lead anywhere else is never opened.
+        for bad in ["TailClip-Setup-9.0.0-/../../../../x/windows-x64.exe", "TailClip-Setup-9.0.0-%2e%2e%2fwindows-x64.exe", "TailClip-Setup-9.0.0-\\windows-x64.exe"] {
+            assert_eq!(found(&list(&[bad]), "1.0.0", "windows-x64.exe"), at("tag/v9.0.0"), "{bad}");
         }
     }
 
@@ -369,6 +353,12 @@ mod tests {
         assert!(matches!(download(&Found { url: at("TailClip-0.6.0-other.exe"), sums: Some(at("SHA256SUMS")) }, &dir), Err(Failed::Offline(_))));
         assert!(matches!(download(&Found { url: at(&installer), sums: Some(at("SHA256SUM")) }, &dir), Err(Failed::Offline(_))));
         let _ = std::fs::remove_dir_all(dir);
+
+        // The newest release, as the app asks for it, seen from an older version.
+        assert_eq!(latest().map(|_| ()), Ok(()));
+        let list = get_https(&format!("https://github.com/{REPO}/releases/latest/download/SHA256SUMS")).expect("the list");
+        let newest = newer_release(&String::from_utf8_lossy(&list), "0.6.0", &installer_suffix()).expect("a newer release");
+        assert!(newest.url.ends_with(&installer_suffix()), "{newest:?}");
     }
 
     #[cfg(not(windows))]

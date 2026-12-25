@@ -68,9 +68,11 @@ matters more than most small projects'.
   against a damaged download, not against someone who controls this
   repository's releases. Releases are built by GitHub Actions from tagged
   commits.
-- The apps check the same GitHub release every 6 hours, and download and install it
-  only when the user presses **Update**. Downloads come only from this repository's
-  releases, over HTTPS, and have to match the release's `SHA256SUMS`. On top of that:
+- The apps fetch the `SHA256SUMS` of this repository's latest release from
+  `github.com` every 6 hours. They download and install a newer one only when the
+  user presses **Update**, or has switched on **Install updates automatically**.
+  Downloads come only from this repository's releases, over HTTPS, and have to
+  match the release's `SHA256SUMS`. On top of that:
   - Android's installer and the Mac app itself verify the signature, so only an
     app signed with the owner's key replaces the installed one. The Mac app also
     refuses a version older than its own.

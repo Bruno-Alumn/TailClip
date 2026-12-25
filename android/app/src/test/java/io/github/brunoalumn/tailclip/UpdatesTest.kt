@@ -1,22 +1,23 @@
 package io.github.brunoalumn.tailclip
 
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UpdatesTest {
-    private fun release(vararg assets: Pair<String, String>) = JSONObject(mapOf("tag_name" to "v1.2.0", "assets" to assets.map { mapOf("name" to it.first, "browser_download_url" to it.second) }))
+    private fun list(vararg names: String) = names.joinToString("") { "${"a".repeat(64)}  $it\n" }
 
-    @Test fun onlyThisProjectsReleasesCount() {
-        val home = "https://github.com/Bruno-Alumn/TailClip/releases/download/v1.2.0"
-        assertEquals(Updates.Available("1.2.0", "$home/tailclip-android.apk", "$home/SHA256SUMS"),
-            Updates.read(release("SHA256SUMS" to "$home/SHA256SUMS", "tailclip-android.apk" to "$home/tailclip-android.apk")))
-        assertNull(Updates.read(release("tailclip-android.apk" to "https://github.com/someone/else/releases/download/v1.2.0/tailclip-android.apk")))
+    @Test fun theListOfChecksumsLeadsToTheApp() {
+        val home = "https://github.com/Bruno-Alumn/TailClip/releases/download/v1.20.0"
+        val found = Updates.Available("1.20.0", "$home/tailclip-android.apk", "$home/SHA256SUMS")
+        for (other in listOf("TailClip-1.20.0-linux-amd64.deb", "TailClip-Setup-1.20.0-windows-x64.exe", "TailClip-1.20.0.dmg")) {
+            assertEquals(found, Updates.read(list("tailclip-rs-x86_64-linux", other, "tailclip-android.apk")))
+        }
         // Published, but the app isn't attached yet.
-        assertNull(Updates.read(release("SHA256SUMS" to "$home/SHA256SUMS")))
-        assertNull(Updates.read(JSONObject("""{"tag_name":"v1.2.0"}""")))
+        assertNull(Updates.read(list("TailClip-1.20.0-linux-amd64.deb")))
+        assertNull(Updates.read(list("tailclip-android.apk")))
+        for (other in listOf("", "Not Found", "<html>TailClip-9.0.0-x tailclip-android.apk</html>", list("TailClip-../x-1", "tailclip-android.apk"))) assertNull(other, Updates.read(other))
     }
 
     @Test fun checksumsAreFoundByName() {

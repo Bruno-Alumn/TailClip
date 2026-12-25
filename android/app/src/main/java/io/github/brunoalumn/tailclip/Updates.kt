@@ -16,7 +16,6 @@ import android.util.Log
 import android.util.LruCache
 import androidx.core.content.IntentCompat
 import kotlinx.coroutines.flow.MutableStateFlow
-import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -28,11 +27,12 @@ import kotlin.concurrent.thread
  * replaces an app with one signed with the same key.
  */
 object Updates {
-    data class Available(val version: String, val apkUrl: String, val sumsUrl: String?)
+    data class Available(val version: String, val apkUrl: String, val sumsUrl: String)
 
     const val APK_NAME = "tailclip-android.apk"
-    private const val API = BuildConfig.UPDATE_API
     private const val HOME = BuildConfig.UPDATE_HOME
+    /** Names every file of the newest release. Unlike GitHub's API it isn't limited to 60 answers an hour for a whole network. */
+    private const val LATEST = HOME + "latest/download/SHA256SUMS"
     private const val EVERY_MS = 6L * 60 * 60 * 1000
     private const val AGAIN_MS = 60L * 60 * 1000
     private const val MAX_BYTES = 200L * 1024 * 1024
@@ -57,7 +57,7 @@ object Updates {
         checking.value = true
         thread {
             try {
-                val found = read(JSONObject(get(API).inputStream.use { it.readBytes().toString(Charsets.UTF_8) }))
+                val found = read(get(LATEST).inputStream.use { it.readBytes().toString(Charsets.UTF_8) })
                 checkedAt = SystemClock.elapsedRealtime()
                 val newer = found?.takeIf { compareVersions(it.version, BuildConfig.VERSION_NAME) > 0 }
                 // One that couldn't be installed gets another chance.
@@ -72,12 +72,15 @@ object Updates {
         }
     }
 
-    /** The release in GitHub's answer; null while it has no Android app. Only this project's downloads count. */
-    fun read(o: JSONObject): Available? {
-        val assets = o.optJSONArray("assets") ?: return null
-        fun url(name: String) = (0 until assets.length()).map { assets.getJSONObject(it) }
-            .firstOrNull { it.optString("name") == name }?.optString("browser_download_url")?.takeIf { it.startsWith(HOME) }
-        return Available(o.getString("tag_name").removePrefix("v"), url(APK_NAME) ?: return null, url("SHA256SUMS"))
+    /** The version is in the names of the other apps' files. */
+    private val VERSIONED = Regex("(?m)^[0-9a-f]{64} [ *]TailClip-(?:Setup-)?(\\d+(?:\\.\\d+)*)(?:-|\\.dmg$)")
+
+    /** The release whose checksums these are; null while it has no Android app. The addresses are made here: only this project's. */
+    fun read(list: String): Available? {
+        val version = VERSIONED.find(list)?.groupValues?.get(1) ?: return null
+        checksum(APK_NAME, list) ?: return null
+        val folder = "${HOME}download/v$version/"
+        return Available(version, folder + APK_NAME, folder + "SHA256SUMS")
     }
 
     /** [name]'s SHA-256 in a SHA256SUMS file. */
@@ -89,7 +92,6 @@ object Updates {
         connectTimeout = 10_000
         readTimeout = 15_000
         setRequestProperty("User-Agent", "TailClip-Android/${BuildConfig.VERSION_NAME}")
-        if (url == API) setRequestProperty("Accept", "application/vnd.github+json")
         if (responseCode != 200) throw java.io.IOException("status $responseCode")
     }
 
@@ -105,7 +107,7 @@ object Updates {
         if (!CAN_BE_ALONE || !prefs.autoUpdate) return
         check(ctx)
         val u = available.value ?: return
-        if (byHand.value || u.sumsUrl == null || installing.value != null || prefs.autoTried == u.version) return
+        if (byHand.value || installing.value != null || prefs.autoTried == u.version) return
         if (inFront || ctx.getSystemService(PowerManager::class.java).isInteractive) return
         if (brokeOffAt?.let { SystemClock.elapsedRealtime() - it < AGAIN_MS } == true) return
         // As for files from other devices: someone pays for this connection by the megabyte.
@@ -122,7 +124,7 @@ object Updates {
     fun install(ctx: Context, alone: Boolean = false) {
         val app = ctx.applicationContext
         val u = available.value ?: return
-        if (byHand.value || u.sumsUrl == null) {
+        if (byHand.value) {
             runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u.apkUrl))) }
             return
         }
