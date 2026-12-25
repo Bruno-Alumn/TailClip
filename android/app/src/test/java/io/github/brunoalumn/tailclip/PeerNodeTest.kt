@@ -1313,18 +1313,62 @@ class PeerNodeTest {
             assertEquals(listOf(true, false), asked.map { "X-TailClip-File: 1000000" in it })
             assertTrue(a.node.peers.value["b"]!!.online)
         }
+    }
 
-        // Silence isn't an answer that the file is too much: the device is away.
-        ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { silent ->
-            via(a, "b", scripted(answer("200 OK", took, takes)).first)
-            a.node.sendText("short again")
-            via(a, "b", "127.0.0.1:${silent.localPort}")
-            assertFalse(a.send(some(1_000, 100), "silent.png").second)
-            assertFalse(a.node.peers.value["b"]!!.online)
-            silent.accept().close()
-            silent.soTimeout = 100
-            assertTrue("asked once", runCatching { silent.accept() }.isFailure)
+    @Test fun `a clip whose file takes too long goes without`() {
+        /** A device that takes a connection and does nothing with it, and the same `again` or an answer to the next, `afterMs`. Returns what each began with. */
+        fun slow(again: Boolean, afterMs: Long = 0): Pair<String, List<String>> {
+            val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+            val asked = CopyOnWriteArrayList<String>()
+            thread(isDaemon = true) {
+                val open = mutableListOf<Socket>()
+                while (true) {
+                    val s = server.accept().also { open += it }
+                    val head = StringBuilder()
+                    while (!head.endsWith("\r\n\r\n")) head.append(s.getInputStream().read().toChar())
+                    asked += head.toString()
+                    if (asked.size > 1 && !again) { s.getInputStream().readNBytes(100); if (asked.size == 2) Thread.sleep(afterMs); s.getOutputStream().write(answer("200 OK", took, "X-TailClip-Accept: deflate, file=1000000")); s.close() }
+                }
+            }
+            return "127.0.0.1:${server.localPort}" to asked
         }
+        val failed = CopyOnWriteArrayList<Throwable>()
+        // More than fits on the way, so that writing it gets stuck, and less than that, for all and for one.
+        val all = listOf(1_000_000 to false, 1_000_000 to true, 1_000 to false, 1_000 to true).mapIndexed { i, (size, give) ->
+            val a = device("A$i")
+            thread {
+                runCatching {
+                    // The rest of a large one is still on its way when the clip goes again.
+                    val late = if (size > 100_000) 6_000L else 0
+                    val (addr, asked) = slow(again = false, late)
+                    via(a, "b", scripted(answer("200 OK", took, "X-TailClip-Accept: deflate, file=1000000")).first)
+                    a.node.sendText("short")
+                    via(a, "b", addr)
+                    val to = a.node.peers.value["b"]!!.info.takeIf { give }
+                    val started = System.nanoTime()
+                    assertTrue(a.node.sendFile(some(size, 1).inputStream(), "x.png", "image/png", to).second)
+                    assertTrue("nobody waits for long", (System.nanoTime() - started) / 1_000_000 < 9_000 + late)
+                    assertTrue(a.node.peers.value["b"]!!.online)
+                    // Nor does the next one go along.
+                    assertTrue(a.node.sendFile(some(1_000, 2).inputStream(), "y.png", "image/png", to).second)
+                    assertEquals(listOf(true, false, false), asked.map { "X-TailClip-File" in it })
+                }.onFailure { failed += it }
+            }
+        } + thread {
+            runCatching {
+                // One that doesn't take it either way is away.
+                val c = device("C")
+                val (addr, asked) = slow(again = true)
+                via(c, "b", scripted(answer("200 OK", took, "X-TailClip-Accept: deflate, file=1000000")).first)
+                c.node.sendText("short")
+                via(c, "b", addr)
+                assertFalse(c.send(some(1_000, 3), "silent.png").second)
+                assertFalse(c.node.peers.value["b"]!!.online)
+                assertEquals(listOf(true, false), asked.map { "X-TailClip-File" in it })
+            }.onFailure { failed += it }
+        }
+        all.forEach { it.join(30_000) }
+        failed.firstOrNull()?.let { throw it }
     }
 
     @Test fun `a file that comes along is kept only if all is right`() {
@@ -1362,8 +1406,16 @@ class PeerNodeTest {
         assertEquals(emptyList<String>(), b.complete)
         assertFalse(File(b.dir, "../escaped").exists())
 
-        // A clip that is late, or from a stranger, leaves nothing behind.
+        // A clip that is late, or from a stranger, leaves nothing behind, and nothing has to go for it.
+        val long = System.currentTimeMillis() - 3_600_000
+        val here = (1..7).map { i -> some(9, i.toLong()).let { File(b.blobDir, PeerNode.sha256Hex(it)).apply { writeBytes(it); setLastModified(long + i * 1_000) } } }
         assertFalse(post(clip { put("stamp", 1) }).json.getBoolean("accepted"))
+        assertEquals(here.map { it.name }.toSet(), b.files)
+        // The oldest is announced again: it stays, as the group's newest, when something is given to this phone.
+        assertEquals(200, post(clip { put("size", 9).put("sha256", here[0].name) }, "0", file = ByteArray(0)).status)
+        assertEquals(200, post(clip(), path = "give").status)
+        assertEquals((here.takeLast(3) + here[0]).map { it.name }.toSet() + sha, b.files)
+        b.blobDir.listFiles()!!.forEach { it.delete() }
         runCatching { post(clip(), "${data.size}", "X-TailClip-Key: wrong") }
         assertEquals(emptySet<String>(), b.files)
         // Nor does one that breaks off in the file: it isn't taken either.

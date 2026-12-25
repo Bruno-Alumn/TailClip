@@ -232,6 +232,9 @@ class PeerNode(
     /** By the device's ID, as it said last. */
     private val abilities = ConcurrentHashMap<String, Accepts>()
 
+    /** When a file took too long to go along to a device, by its ID. */
+    private val tooSlow = ConcurrentHashMap<String, Long>()
+
     /** The devices whose files this phone waits for, by ID. The same one can be there twice. */
     private val awaited = CopyOnWriteArrayList<String>()
 
@@ -432,9 +435,10 @@ class PeerNode(
         try { return take(file) } finally { if (file != null && !file.delete()) blob(clip.optString("sha256"))?.let(::clearOut) }
     }
 
-    /** Puts a file that came along where it will be looked for, once its clip is taken. */
+    /** Puts a file that came along, if one did, where it will be looked for, once its clip is taken. */
     private fun settle(clip: JSONObject, file: File?) {
-        if (file == null) return
+        // One that is here already is as good as new: the clean-up goes by age.
+        if (file == null) { blob(clip.optString("sha256"))?.setLastModified(System.currentTimeMillis()); return }
         file.setLastModified(System.currentTimeMillis())
         if (!file.renameTo(File(store.blobDir, clip.optString("sha256")))) Log.i(TAG, "couldn't keep a file that came along")
     }
@@ -814,13 +818,15 @@ class PeerNode(
     private fun post(p: PeerInfo, path: String, body: Body, along: File? = null): Int = try {
         val started = System.currentTimeMillis()
         val can = abilities[p.id]
-        val file = along?.takeIf { can != null && it.length() <= can.file }
+        val slow = tooSlow[p.id]?.let { System.nanoTime() - it < TimeUnit.MINUTES.toNanos(SLOW_MIN) } == true
+        val file = along?.takeIf { can != null && it.length() <= can.file && !slow }
         val packed = if (file == null && can?.packed == true) body.packed else null
         var c = post(p, path, packed ?: body.plain, packed != null, file)
-        // An older version may be there since, or it can't read this after all.
+        // An older version may be there since, it can't read this after all, or the file takes too long.
         if (c == null || (packed != null || file != null) && c.responseCode in 400..499 && c.responseCode != 401 && c.responseCode != 413) {
             c?.disconnect()
-            c = post(p, path, body.plain, false, null)!!
+            // What is left of the file may still be in front of it.
+            c = post(p, path, body.plain, false, null, before = if (c == null) file!!.length() else 0)!!
         }
         c.responseCode.also { code ->
             if (code == 200) {
@@ -841,8 +847,8 @@ class PeerNode(
         0
     }
 
-    /** Hands a body over, and a file after it, and waits for the answer. Null if the connection broke off with a file on it. */
-    private fun post(p: PeerInfo, path: String, body: ByteArray, packed: Boolean, file: File?): HttpURLConnection? {
+    /** Hands a body over, and a file after it, and waits for the answer. Null if that failed with a file on it. `before` is how much an earlier try left on the way. */
+    private fun post(p: PeerInfo, path: String, body: ByteArray, packed: Boolean, file: File?, before: Long = 0): HttpURLConnection? {
         val c = open(p.addr, path, "POST")
         val size = body.size + (file?.length() ?: 0)
         c.doOutput = true
@@ -850,17 +856,25 @@ class PeerNode(
         c.setRequestProperty("Content-Type", "application/json")
         if (packed) c.setRequestProperty(ENCODING, DEFLATE)
         if (file != null) c.setRequestProperty(FILE, "${file.length()}")
+        c.connectTimeout += (before / 100).toInt()
         // A long text on a slow connection is still on its way after it has been handed over.
-        c.readTimeout += (size / 100).toInt()
+        c.readTimeout += ((before + size) / 100).toInt()
         c.connect()
+        val started = System.nanoTime()
+        val done = CountDownLatch(1)
+        // The clip shouldn't wait for long, and nothing else ends a write that goes on slowly or is stuck.
+        if (file != null) pool.execute { if (!done.await(ALONG_MS, TimeUnit.MILLISECONDS)) c.disconnect() }
         try {
             c.outputStream.use { out -> out.write(body); file?.inputStream()?.use { it.copyTo(out, 64 * 1024) } }
             c.responseCode
         } catch (e: IOException) {
-            // Silence isn't that, nor is a 401, which Java makes an exception of here.
-            if (file == null || e is SocketTimeoutException || e is HttpRetryException) throw e
+            // Java makes an exception of a 401 here.
+            if (file == null || e is HttpRetryException) throw e
+            if (System.nanoTime() - started >= TimeUnit.MILLISECONDS.toNanos(ALONG_MS)) tooSlow[p.id] = System.nanoTime()
             c.disconnect()
             return null
+        } finally {
+            done.countDown()
         }
         heard(p.id, c)
         return c
@@ -1160,6 +1174,9 @@ class PeerNode(
         const val MAX_FILE = 2_000_000_000L
         /** The largest file that goes along with its clip. */
         const val MAX_ALONG = 1_000_000L
+        /** How long that may take before the clip goes without it, and for how many minutes the next ones do as well. */
+        private const val ALONG_MS = 5_000L
+        private const val SLOW_MIN = 10L
         /** The largest file that is fetched without being asked for. */
         const val MAX_UNASKED = 150_000_000L
 
