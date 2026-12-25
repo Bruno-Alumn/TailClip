@@ -40,6 +40,10 @@ final class RecentTests: XCTestCase {
         XCTAssertFalse(letter.has("option bob"))
         XCTAssertTrue(pdf.has("ÜBERSICHT .pdf"))
         XCTAssertTrue(letter.has(" "))
+        XCTAssertTrue(letter.has("us.") && letter.has("DEAR"), "at the very end and start")
+        XCTAssertFalse(letter.has("us.x") || clip("a").has("ab") || clip("").has("a"))
+        XCTAssertTrue(clip("[x] ÄRGER").has("[X] ärger"))
+        XCTAssertFalse(clip("{x}").has("[x]"), "only letters have a case")
         XCTAssertFalse(clip(String(repeating: "x", count: 10_000) + "needle").has("needle"), "too far into a long text")
     }
 
