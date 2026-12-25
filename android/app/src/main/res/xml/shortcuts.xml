@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What the launcher offers when the app's icon is held. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="send"
+        android:icon="@mipmap/ic_send"
+        android:shortcutShortLabel="@string/tile_label"
+        android:shortcutLongLabel="@string/shortcut_send_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="io.github.brunoalumn.tailclip"
+            android:targetClass="io.github.brunoalumn.tailclip.SendClipboardActivity" />
+    </shortcut>
+</shortcuts>

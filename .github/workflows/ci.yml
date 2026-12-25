@@ -204,7 +204,7 @@ jobs:
             desktop/target
           key: cargo-linux-${{ steps.rust.outputs.version }}-${{ hashFiles('core/Cargo.*', 'desktop/Cargo.*') }}
       - name: Libraries
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libwayland-dev libfontconfig1-dev libdbus-1-dev xvfb xclip openbox imagemagick
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libwayland-dev libfontconfig1-dev libdbus-1-dev xvfb xclip openbox imagemagick dunst
       - name: Test the engine
         working-directory: core
         run: cargo test --locked
@@ -222,7 +222,7 @@ jobs:
           packaging/linux/package.sh deb desktop/target/release/TailClip "$(cat VERSION)" amd64
           sudo apt-get install -y -qq --no-install-recommends ./dist/TailClip-*.deb
           xvfb-run -a -s "-noreset -screen 0 1280x900x24" dbus-run-session -- sh -c '
-            openbox & sleep 1
+            openbox & dunst & sleep 1
             python3 scripts/app-check.py /usr/bin/tailclip-app core/target/debug/tailclipd shots'
       # What "Update and restart" runs as root. An app that calls itself 0.0.1 is updated to the
       # real 0.6.0; anything that isn't a newer release is turned down.

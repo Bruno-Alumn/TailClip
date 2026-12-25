@@ -255,9 +255,23 @@ fn is_our_page(url: &str) -> bool {
 /// "linux-amd64.deb", "linux-x86_64.rpm" or "linux-x86_64.pkg.tar.zst" (see packaging/).
 fn installer_suffix() -> String {
     let arm = cfg!(target_arch = "aarch64");
-    if cfg!(windows) {
-        return if arm { "windows-arm64.exe" } else { "windows-x64.exe" }.into();
-    }
+    #[cfg(windows)]
+    return if arm || on_arm() { "windows-arm64.exe" } else { "windows-x64.exe" }.into();
+    #[cfg(not(windows))]
+    linux_suffix(arm)
+}
+
+/// Whether the PC has an ARM processor, on which the x64 app runs too, but slower.
+#[cfg(windows)]
+fn on_arm() -> bool {
+    use windows_sys::Win32::System::{SystemInformation::IMAGE_FILE_MACHINE_ARM64, Threading::{GetCurrentProcess, IsWow64Process2}};
+    let (mut app, mut pc) = (0, 0);
+    // SAFETY: Windows writes the two numbers it is given room for.
+    (unsafe { IsWow64Process2(GetCurrentProcess(), &mut app, &mut pc) }) != 0 && pc == IMAGE_FILE_MACHINE_ARM64
+}
+
+#[cfg(not(windows))]
+fn linux_suffix(arm: bool) -> String {
     let has = |p: &str| std::path::Path::new(p).exists();
     let cpu = if arm { "aarch64" } else { "x86_64" };
     if has("/usr/bin/pacman") {
@@ -273,6 +287,12 @@ fn installer_suffix() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn an_arm_pc_is_told_from_one_that_isnt() {
+        assert_eq!(on_arm(), std::env::var("PROCESSOR_ARCHITEW6432").or_else(|_| std::env::var("PROCESSOR_ARCHITECTURE")).unwrap() == "ARM64");
+    }
 
     #[test]
     fn an_update_installs_itself_once_and_only_while_nobody_is_there() {

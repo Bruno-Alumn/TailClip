@@ -3,6 +3,19 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.14.0] - 2026-12-25
+
+### Added
+- Android: select text in any app and choose TailClip in the menu over it to send it, without copying it first. In some apps the entry is under ⋮.
+- Android: "Send clipboard" is also in TailClip's notification, and in the menu when you hold the app's icon.
+- Mac, Windows and Linux: click the notification of an image or file that arrived to see it in its folder.
+
+### Fixed
+- Windows: "Show in Folder" opened Documents instead for a file with a space in its name.
+
+### Changed
+- Windows on ARM: an app installed with the x64 installer updates to the ARM version, which runs faster.
+
 ## [0.13.0] - 2026-12-25
 
 ### Added

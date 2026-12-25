@@ -37,6 +37,7 @@ impl App {
             .with_menu_on_left_click(false)
             .build()
             .expect("tray icon");
+        hear_clicks(&tray);
         *self.tray.borrow_mut() = Some(tray);
 
         tray_icon::TrayIconEvent::set_event_handler(Some(|e: tray_icon::TrayIconEvent| {
@@ -64,13 +65,36 @@ impl App {
     }
 }
 
-/// Shows a notification on the tray icon.
+/// What a click on the notification shows. Windows has one at a time for an icon.
 #[cfg(windows)]
-pub fn notify(tray: &Handle, title: &str, body: &str) {
+static CLICK_SHOWS: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// tray-icon doesn't pass on clicks on a notification, so its window is listened to here.
+#[cfg(windows)]
+fn hear_clicks(tray: &Handle) {
+    use windows_sys::Win32::{Foundation::{HWND, LPARAM, LRESULT, WPARAM}, UI::{Shell::{DefSubclassProc, SetWindowSubclass, NIN_BALLOONUSERCLICK}, WindowsAndMessaging::WM_USER}};
+    unsafe extern "system" fn heard(window: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+        // What happens to the icon comes as a message of tray-icon's own.
+        if message >= WM_USER && l as u32 == NIN_BALLOONUSERCLICK {
+            if let Some(file) = CLICK_SHOWS.lock().unwrap().take() {
+                crate::reveal(&file);
+            }
+        }
+        // SAFETY: handed on as it came.
+        unsafe { DefSubclassProc(window, message, w, l) }
+    }
+    // SAFETY: the window belongs to this thread, and the function is there as long as the app.
+    unsafe { SetWindowSubclass(tray.window_handle(), Some(heard), 1, 0) };
+}
+
+/// Shows a notification on the tray icon. A click on it shows `file` in its folder.
+#[cfg(windows)]
+pub fn notify(tray: &Handle, title: &str, body: &str, file: Option<std::path::PathBuf>) {
     use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIM_MODIFY, NOTIFYICONDATAW};
     let mut data = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: tray.window_handle(), uFlags: NIF_INFO, ..Default::default() };
     data.szInfoTitle = fit(title);
     data.szInfo = fit(body);
+    *CLICK_SHOWS.lock().unwrap() = file;
     // tray-icon keeps to itself which number it gave the icon: a low one. Windows turns down
     // the ones it doesn't know.
     let shown = (1..=16).any(|id| {
@@ -133,7 +157,7 @@ fn draw_glyph(dark: bool) -> Vec<ksni::Icon> {
         .map(|png| {
             let (rgba, w, h) = icon_rgba(png);
             let v = if dark { 255 } else { 0 };
-            let data = rgba.chunks_exact(4).flat_map(|p| [p[3], v, v, v]).collect();
+            let data = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[3], v, v, v]).collect();
             ksni::Icon { width: w as i32, height: h as i32, data }
         })
         .collect()

@@ -221,7 +221,7 @@ fun sha256(text: String): String =
 private fun toast(ctx: Context, msg: String) =
     Toast.makeText(ctx, msg, if (msg.length > 40) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
 
-/** "Share to TailClip" from any app: text, links, photos and files. */
+/** "Share to TailClip" from any app: text, links, photos and files, and TailClip in the menu over selected text. */
 class ShareActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -235,7 +235,8 @@ class ShareActivity : Activity() {
             Intent.ACTION_SEND_MULTIPLE -> intent.parcelableList(Intent.EXTRA_STREAM)
             else -> emptyList()
         }
-        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+        val selected = intent.action == Intent.ACTION_PROCESS_TEXT
+        val text = intent.getCharSequenceExtra(if (selected) Intent.EXTRA_PROCESS_TEXT else Intent.EXTRA_TEXT)?.toString()
         Toast.makeText(this, R.string.sending, Toast.LENGTH_SHORT).show()
         val app = applicationContext
         thread {
@@ -249,7 +250,10 @@ class ShareActivity : Activity() {
     }
 }
 
-/** Invisible activity the Quick Settings tile opens: it can read the clipboard once it has focus. */
+/**
+ * Invisible activity the Quick Settings tile, the notification and the icon's menu open: it can
+ * read the clipboard once it has focus.
+ */
 class SendClipboardActivity : Activity() {
     private var sent = false
 

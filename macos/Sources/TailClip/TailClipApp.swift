@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UserNotifications
 
 @main
 struct TailClipApp: App {
@@ -34,11 +35,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
                 Snapshot.run(to: args[i + 1])
             }
+            // Before the launch is over, or the click that started the app would be missed.
+            if Bundle.main.bundleURL.pathExtension == "app" { UNUserNotificationCenter.current().delegate = self }
             AppModel.shared.launch()
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated { AppModel.shared.node?.stop() }
+    }
+}
+
+extension AppDelegate: UNUserNotificationCenterDelegate {
+    /// A click on a notification shows what arrived in Finder.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {
+        let paths = response.notification.request.content.userInfo["files"] as? [String] ?? []
+        DispatchQueue.main.async {
+            let files = paths.filter(FileManager.default.fileExists(atPath:)).map(URL.init(fileURLWithPath:))
+            if !files.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(files) }
+            done()
+        }
     }
 }

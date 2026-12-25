@@ -141,7 +141,8 @@ replaced.
 | <kbd>⌘</kbd><kbd>C</kbd> or <kbd>Ctrl</kbd><kbd>C</kbd> | Sends what you copied to every other device |
 | Copy a file in Finder or Explorer | Puts the file itself on the other computers' clipboards |
 | **Share** › **TailClip** on Android | Sends a photo, link, text or file from any app |
-| **Send clipboard** tile on Android | Sends the phone's clipboard to your other devices |
+| Select text on Android, then **TailClip** in the menu over it | Sends the text without copying it first (the entry may be under **⋮**) |
+| **Send clipboard** on Android | Sends the phone's clipboard to your other devices: a Quick Settings tile, a button in TailClip's notification, and in the menu when you hold the app's icon |
 | **Pause Syncing** | Stops sending and receiving until you turn it back on |
 | **Settings › Devices** | Shows your devices, who's online, and the code for adding another |
 
@@ -184,8 +185,9 @@ command again.
 <br>
 
 Android 10 and later let only the app you're using read the clipboard, so no
-app can send what you copy by itself. Send it with the **Send clipboard** tile
-in Quick Settings, the share menu, or the **Clipboard** button in the app.
+app can send what you copy by itself. Select the text and choose **TailClip** in
+the menu over it, or use **Send clipboard** in Quick Settings or in TailClip's
+notification, the share menu, or the **Clipboard** button in the app.
 Receiving works in the background.
 </details>
 

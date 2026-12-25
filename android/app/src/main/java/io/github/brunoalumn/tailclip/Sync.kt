@@ -595,6 +595,10 @@ class SyncService : Service() {
         }
     }
 
+    private val sendClipboard by lazy {
+        PendingIntent.getActivity(this, 1, Intent(this, SendClipboardActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE)
+    }
+
     private fun statusNotification(s: SyncStatus): Notification {
         val text = statusText(s)
         shownStatus = text
@@ -602,6 +606,7 @@ class SyncService : Service() {
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(text)
             .setContentIntent(Notifications.openApp(this))
+            .addAction(0, getString(R.string.tile_label), sendClipboard)
             .setOngoing(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_MIN)

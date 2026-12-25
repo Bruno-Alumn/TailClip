@@ -192,6 +192,11 @@ class Check:
                             XDG_CONFIG_HOME=self.path("config", ""), XDG_CACHE_HOME=self.path("cache", ""),
                             XDG_RUNTIME_DIR=self.path("run", ""))
         os.chmod(self.app_env["XDG_RUNTIME_DIR"], 0o700)
+        if not WINDOWS:  # Notes what the app opens instead of opening it.
+            with open(self.path("bin", "xdg-open"), "w") as f:
+                f.write(f'#!/bin/sh\nprintf %s "$1" > "{self.path("opened")}"\n')
+            os.chmod(self.path("bin", "xdg-open"), 0o755)
+            self.app_env["PATH"] = self.path("bin", "") + os.pathsep + self.app_env["PATH"]
         self.app_env.pop("WAYLAND_DISPLAY", None)
         self.app_log = open(self.path("app.log"), "w+")
         started = time.monotonic()
@@ -327,6 +332,28 @@ class Check:
             with open(self.path("app.log"), encoding="utf-8", errors="replace") as f:
                 if "no notification" in f.read():
                     raise Failed("Windows showed no notification")
+
+    def click_on_a_notification_shows_the_file(self):
+        path = self.path("tickets.pdf")
+        with open(path, "wb") as f:
+            f.write(os.urandom(1000))
+        subprocess.run(["dunstctl", "close-all"], check=True)
+        self.send(path=path)
+
+        def shown():
+            count = subprocess.run(["dunstctl", "count", "displayed"], capture_output=True, text=True, check=True).stdout
+            return int(count or 0) > 0
+        until("a notification appears", shown)
+        self.screenshot("notification")
+        subprocess.run(["dunstctl", "action"], check=True)
+
+        def opened():
+            if os.path.exists(self.path("opened")):
+                with open(self.path("opened"), encoding="utf-8") as f:
+                    return f.read()
+        folder = until("the click opens something", opened)
+        if not os.path.exists(os.path.join(folder, "tickets.pdf")):
+            raise Failed(f"the click opened {folder}")
 
     def file_leaves(self):
         path = self.path("report 1.bin")
@@ -503,6 +530,8 @@ class Check:
                   self.late_file_arrives_with_its_device, self.long_text]
         if self.clip.set_secret:
             checks += [self.password_stays, self.cells_are_text]
+        if not WINDOWS and shutil.which("dunstctl"):  # A notification service that takes orders.
+            checks += [self.click_on_a_notification_shows_the_file]
         checks += [self.second_start_shows_the_window, self.rests]
         bad = 0
         try:

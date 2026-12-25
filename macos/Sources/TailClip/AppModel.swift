@@ -472,9 +472,9 @@ final class AppModel {
         let outcome = await put(files, mine, asPicture: c.isPNG)
         if outcome == .done {
             if c.isPNG {
-                notify("Image from \(c.originName)", "It’s on your clipboard. Press ⌘V to paste.")
+                notify("Image from \(c.originName)", "It’s on your clipboard. Press ⌘V to paste.", files: files)
             } else {
-                notify("\(c.items == nil ? files[0].lastPathComponent : c.title ?? "Files") from \(c.originName)", "Saved to Downloads/TailClip. Press ⌘V in Finder to paste \((c.items ?? 1) > 1 ? "them" : "it").")
+                notify("\(c.items == nil ? files[0].lastPathComponent : c.title ?? "Files") from \(c.originName)", "Saved to Downloads/TailClip. Press ⌘V in Finder to paste \((c.items ?? 1) > 1 ? "them" : "it").", files: files)
             }
         }
         // Last: a hub that is slow or off mustn't hold up the paste.
@@ -567,7 +567,7 @@ final class AppModel {
             }
             let outcome = await put(files, mine, asPicture: item.kind == "image" && item.mime == "image/png")
             if outcome == .done {
-                notify("\(item.kind == "image" ? "Image" : items != nil && name.hasSuffix(".zip") ? String(name.dropLast(4)) : name) from \(item.device)", item.kind == "image" ? "It’s on your clipboard." : "Saved to Downloads/TailClip.")
+                notify("\(item.kind == "image" ? "Image" : items != nil && name.hasSuffix(".zip") ? String(name.dropLast(4)) : name) from \(item.device)", item.kind == "image" ? "It’s on your clipboard." : "Saved to Downloads/TailClip.", files: files)
             }
             if !fromPeer, outcome != .overtaken { await aside { _ = node.share(kind: item.kind, file: dest, name: name, mime: item.mime ?? "application/octet-stream", items: items, copied: copied) } }
         }
@@ -645,12 +645,14 @@ final class AppModel {
         set { try? newValue ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister() }
     }
 
-    private func notify(_ title: String, _ body: String) {
+    /// A click on it shows `files` in Finder.
+    private func notify(_ title: String, _ body: String, files: [URL] = []) {
         // Only an app has notifications; asking for them in a test ends the process.
         guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         let c = UNMutableNotificationContent()
         c.title = title
         c.body = body
+        c.userInfo = ["files": files.map(\.path)]
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
     }
 

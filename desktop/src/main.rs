@@ -739,8 +739,8 @@ impl App {
                     h.send(c.clone(), Some(if c.items.is_some() { blob } else { dest[0].clone() }));
                 }
                 on_ui(move |a| {
+                    notify_received(&c, &dest[0]);
                     a.keep_files(&c.sha256, dest);
-                    notify_received(&c);
                     a.refresh();
                 });
             });
@@ -1657,59 +1657,120 @@ fn set_login_item(on: bool) {
 /// panel to say it in.
 fn notify_gone(c: &Clip) {
     let name = core::safe_file_name(c.title());
-    notify(format!("Couldn’t copy {name}"), "None of your devices that are on has it any more.");
+    notify(format!("Couldn’t copy {name}"), "None of your devices that are on has it any more.", None);
 }
 
 /// Says that not everything that was copied has been sent.
 fn notify_left_out(n: usize) {
-    notify(if n == 1 { "One item wasn’t sent".into() } else { format!("{n} items weren’t sent") }, "TailClip isn’t allowed to read them. The rest is on your other devices.");
+    notify(if n == 1 { "One item wasn’t sent".into() } else { format!("{n} items weren’t sent") }, "TailClip isn’t allowed to read them. The rest is on your other devices.", None);
 }
 
-/// Says that an image or file has arrived, as the system's own notification.
-fn notify_received(c: &Clip) {
+/// Says that an image or file has arrived, as the system's own notification. A click shows it
+/// in its folder.
+fn notify_received(c: &Clip, file: &Path) {
     let name = core::safe_file_name(c.title());
     let (title, body) = if is_png(c) {
         (format!("Image from {}", c.origin_name), "It’s on your clipboard, ready to paste.")
     } else {
         (format!("{name} from {}", c.origin_name), "Saved to Downloads/TailClip and ready to paste.")
     };
-    notify(title, body);
+    notify(title, body, Some(file.to_path_buf()));
 }
 
 #[cfg(not(windows))]
-fn notify(title: String, body: &'static str) {
+fn notify(title: String, body: &'static str, file: Option<PathBuf>) {
     std::thread::spawn(move || {
-        let hints = std::collections::HashMap::<&str, zbus::zvariant::Value>::new();
-        let sent = zbus::blocking::Connection::session().and_then(|bus| {
-            bus.call_method(
-                Some("org.freedesktop.Notifications"),
-                "/org/freedesktop/Notifications",
-                Some("org.freedesktop.Notifications"),
-                "Notify",
-                &("TailClip", 0u32, "tailclip", title.as_str(), body, Vec::<&str>::new(), hints, -1i32),
-            )
-        });
-        if let Err(e) = sent {
+        if let Err(e) = notifications::show(&title, body, file) {
             tailclip_core::log(format!("no notification: {e}"));
         }
     });
 }
 
+/// The desktop's notifications, over D-Bus.
+#[cfg(not(windows))]
+mod notifications {
+    use super::{reveal, HashMap, Mutex, PathBuf};
+    use zbus::blocking::{Connection, MessageIterator};
+
+    const NAME: &str = "org.freedesktop.Notifications";
+    const PATH: &str = "/org/freedesktop/Notifications";
+
+    /// One connection for all notifications: the desktop tells only the one that sent a
+    /// notification about a click on it.
+    static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+    struct Session {
+        bus: Connection,
+        /// What a click on each notification that is still there shows, by the notification's number.
+        files: HashMap<u32, PathBuf>,
+    }
+
+    pub fn show(title: &str, body: &str, file: Option<PathBuf>) -> zbus::Result<()> {
+        // Held until the notification has its number, so that no click comes before that.
+        let mut session = SESSION.lock().unwrap();
+        if session.is_none() {
+            *session = Some(connect()?);
+        }
+        let Some(Session { bus, files }) = session.as_mut() else { return Ok(()) };
+        // Clicking the notification itself is the action called "default".
+        let actions = if file.is_some() { vec!["default", "Show"] } else { vec![] };
+        let hints = HashMap::<&str, zbus::zvariant::Value>::new();
+        let answer = bus.call_method(Some(NAME), PATH, Some(NAME), "Notify", &("TailClip", 0u32, "tailclip", title, body, actions, hints, -1i32))?;
+        if let Some(file) = file {
+            files.insert(answer.body().deserialize()?, file);
+        }
+        Ok(())
+    }
+
+    /// Connects, and hears of clicks from then on.
+    fn connect() -> zbus::Result<Session> {
+        let bus = Connection::session()?;
+        let rule = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).interface(NAME)?.path(PATH)?.build();
+        let signals = MessageIterator::for_match_rule(rule, &bus, None)?;
+        std::thread::spawn(move || {
+            for signal in signals.flatten() {
+                let (header, body) = (signal.header(), signal.body());
+                let gone = |id: u32| SESSION.lock().unwrap().as_mut().and_then(|s| s.files.remove(&id));
+                match header.member().map(|m| m.as_str()) {
+                    Some("ActionInvoked") => {
+                        if let Some(file) = body.deserialize::<(u32, String)>().ok().and_then(|(id, _)| gone(id)) {
+                            reveal(&file);
+                        }
+                    }
+                    Some("NotificationClosed") => {
+                        let _ = body.deserialize::<(u32, u32)>().map(|(id, _)| gone(id));
+                    }
+                    _ => {}
+                }
+            }
+            // The session bus is gone. The next notification connects again.
+            *SESSION.lock().unwrap() = None;
+        });
+        Ok(Session { bus, files: HashMap::new() })
+    }
+}
+
 /// On the tray icon, which Windows shows like any notification, and keeps back while someone
 /// presents or plays a game.
 #[cfg(windows)]
-fn notify(title: String, body: &'static str) {
+fn notify(title: String, body: &'static str, file: Option<PathBuf>) {
     on_ui(move |a| {
         if let Some(tray) = a.tray.borrow().as_ref() {
-            tray::notify(tray, &title, body);
+            tray::notify(tray, &title, body, file);
         }
     });
 }
 
 fn reveal(path: &std::path::Path) {
-    if cfg!(windows) {
-        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
-    } else if let Some(dir) = path.parent() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // The quotes belong around the path alone. With all of it in quotes, as `arg` does for
+        // a name with a space, Explorer opens Documents. No path on Windows has a quote in it.
+        let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+    }
+    #[cfg(not(windows))]
+    if let Some(dir) = path.parent() {
         let _ = open::that_detached(dir);
     }
 }

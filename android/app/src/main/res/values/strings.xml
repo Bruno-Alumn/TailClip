@@ -3,6 +3,7 @@
     <string name="app_name">TailClip</string>
     <string name="share_label">TailClip</string>
     <string name="tile_label">Send clipboard</string>
+    <string name="shortcut_send_long">Send clipboard to your devices</string>
 
     <!-- Notifications -->
     <string name="channel_status">Connection</string>
