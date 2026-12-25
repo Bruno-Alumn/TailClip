@@ -29,6 +29,20 @@ all three.
   it. Send small answers in one piece with `TCP_NODELAY` on, or their end waits
   a round trip for their start to be confirmed. A connection on which nothing
   moves for a while (15 s on computers) is closed.
+- **Packed bodies:** a device that can read them says `X-TailClip-Accept: deflate` on every
+  request and every answer. To such a device, a body may be sent packed, with
+  `X-TailClip-Encoding: deflate`: raw DEFLATE (RFC 1951, no zlib or gzip wrapper). The
+  header is TailClip's own because HTTP libraries unpack `Content-Encoding` by themselves,
+  and not all the same way.
+  - Whether the other device can is known from the last request or answer that came from it, and
+    isn't saved. Without `X-TailClip-Accept` on that, or before there was one, send it plain. If a
+    device turns a packed request body down with a 4xx other than 401 and 413, send it once more, plain.
+  - Pack JSON of 2,000 bytes or more, if that makes it smaller. Pack an image or file only if a
+    sample of it shrinks to under 80%: photos, films and ZIP files of them don't.
+  - The limits count unpacked bytes: stop unpacking JSON at 16 MiB (413), and a blob at its clip's `size`.
+  - The declared length of a packed answer isn't known when it starts, so a packed blob is sent
+    chunked. `Range` and `Content-Range` count the bytes of the file, not the packed ones: the
+    answer to `bytes=<n>-` is what comes after the first `n` bytes, packed by itself.
 - **Only through Tailscale:** before a call to an address in 100.64.0.0/10, check
   that the system would send it from this device's own Tailscale address (connect
   a UDP socket and read its local address; that sends nothing). With Tailscale
@@ -228,6 +242,18 @@ and unpacks bundles; phones send files, but no folders.
   - Windows: `ExcludeClipboardContentFromMonitorProcessing`;
   - Linux: `x-kde-passwordManagerHint`;
   - Android: `EXTRA_IS_SENSITIVE`.
+
+## Not sending what the other device has
+
+A `Hello` names the newest clip, and most of the time the caller has that already. So:
+
+- The caller of `/v1/hello` adds `X-TailClip-Have: <stamp>-<origin>`, for the clip it would name
+  as `newest` in a `Hello` of its own. Without a clip, it leaves the header out.
+- If the answering device's newest clip isn't newer than that, it leaves `text` and `html` out of
+  `newest`, and nothing else. By the ordering, the caller doesn't take such a clip.
+- A `PushReply` leaves them out the same way if its `newest` isn't newer than the clip that was sent.
+- Never take or store a clip of kind `text` that comes without `text`.
+- A device that doesn't know the header sends everything, as before 0.28.
 
 ## Pairing
 
