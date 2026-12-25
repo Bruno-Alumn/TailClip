@@ -129,6 +129,7 @@ class Relay(private val to: String) : AutoCloseable {
     /** Every request with its answer. Whoever asked can be done before the connection is. */
     val calls: List<Pair<Message, Message>> get() { until("all is passed on") { open.get() == 0 }; return done }
     val last get() = calls.last()
+    fun forget() { calls; done.clear() }
 
     init {
         thread(isDaemon = true) {
@@ -1706,6 +1707,19 @@ class PeerNodeTest {
         assertEquals("third", applied.last())
         assertEquals("third", JSONObject(saved.newest!!).getString("text"))
         node.stop()
+    }
+
+    @Test fun `an origin that is too long for a header stays out of it`() {
+        val (a, b) = pair()
+        Relay(b.addr).use { wire ->
+            for ((i, length) in listOf(200, 201, 9_000).withIndex()) {
+                val clip = JSONObject(a.newest!!).put("id", "x$i").put("origin", "z".repeat(length)).put("stamp", a.node.newest!!.getLong("stamp") + 1)
+                assertTrue(a.node.accept(clip, "test"))
+                assertTrue("$length", a.node.greet(wire.addr))
+                assertEquals("$length", length <= 200, wire.calls.first { it.first.head.startsWith("GET") }.first.header("X-TailClip-Have") != null)
+                wire.forget()
+            }
+        }
     }
 
     @Test fun `the bytes of a text are counted without making them`() {

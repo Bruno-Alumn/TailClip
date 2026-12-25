@@ -1371,8 +1371,8 @@ class PeerNode(
             }
         }
 
-        /** What `X-TailClip-Have` says about a clip. Null if its origin, another device's word, doesn't go in a header. */
-        private fun have(clip: JSONObject) = clip.optString("origin").takeIf { it.all { c -> c in '!'..'~' } }?.let { "${clip.optLong("stamp")}-$it" }
+        /** What `X-TailClip-Have` says about a clip. Null if its origin, another device's word, doesn't go in a header, or not with the rest. */
+        private fun have(clip: JSONObject) = clip.optString("origin").takeIf { it.length <= 200 && it.all { c -> c in '!'..'~' } }?.let { "${clip.optLong("stamp")}-$it" }
 
         /** As much of a clip as it takes to compare it, or null if that makes no sense. */
         private fun parseHave(have: String) = have.substringBefore('-', "").toLongOrNull()?.let { JSONObject().put("stamp", it).put("origin", have.substringAfter('-')) }
