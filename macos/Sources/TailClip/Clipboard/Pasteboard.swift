@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 ///
 /// macOS has no change notification for the pasteboard, so this reads `changeCount`,
 /// a plain integer, over and over: often while someone uses the Mac, more often still around
-/// a click or a key that can copy, and rarely while nobody is there. That costs microseconds and doesn't
+/// a click or a key that can copy, and rarely while nobody does. That costs microseconds and doesn't
 /// count as reading the pasteboard for the privacy prompt; contents are read only after
 /// a change.
 @MainActor
@@ -58,8 +58,8 @@ final class PasteboardWatcher {
     ]
 
     /// The pause between two looks: when something may be copied right now, while someone uses the
-    /// Mac, when nobody does, and when nobody has for a while.
-    static let copying: TimeInterval = 0.04, busy: TimeInterval = 0.15, quiet: TimeInterval = 1, away: TimeInterval = 2
+    /// Mac, and when nobody does. Not longer: whoever comes back would wait for their first copy.
+    static let copying: TimeInterval = 0.04, busy: TimeInterval = 0.15, quiet: TimeInterval = 1
     /// Apps can write one copy in several steps. It's read once nothing has changed for this long.
     private static let settle: TimeInterval = 0.05
 
@@ -131,7 +131,7 @@ final class PasteboardWatcher {
     /// How long to wait before the next look.
     func pause(at now: Date = Date()) -> TimeInterval {
         let idle = idle()
-        guard idle < 5 else { return idle < 300 ? Self.quiet : Self.away }
+        guard idle < 5 else { return Self.quiet }
         if mayCopy() { alert = now.addingTimeInterval(0.5) }
         return now < alert ? Self.copying : Self.busy
     }

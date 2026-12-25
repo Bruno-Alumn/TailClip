@@ -53,7 +53,7 @@ final class PasteboardTests: XCTestCase {
         watch(idle: 3600)
         pb.clearContents()
         pb.setString("from a script", forType: .string)
-        await until(6) { !texts.isEmpty }
+        await until { !texts.isEmpty }
         XCTAssertEqual(texts, ["from a script"])
     }
 
@@ -72,7 +72,7 @@ final class PasteboardTests: XCTestCase {
         (idle, held) = (60, true)
         XCTAssertEqual(watcher.pause(at: now + 60), PasteboardWatcher.quiet)
         idle = 3600
-        XCTAssertEqual(watcher.pause(at: now + 3600), PasteboardWatcher.away)
+        XCTAssertEqual(watcher.pause(at: now + 3600), PasteboardWatcher.quiet)
     }
 
     func testTheMacsOwnIdleClockWorks() async {
