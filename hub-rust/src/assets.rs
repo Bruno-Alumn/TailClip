@@ -6,9 +6,12 @@
 
 use std::borrow::Cow;
 use std::env;
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
+use bytes::Bytes;
+use flate2::{write::GzEncoder, Compression};
 use sha2::{Digest, Sha256};
 
 macro_rules! embed {
@@ -51,6 +54,53 @@ pub fn get(path: &str) -> Option<Cow<'static, [u8]>> {
         }
     }
     Some(Cow::Borrowed(embedded))
+}
+
+/// A file of the web app, ready to be sent.
+#[derive(Clone)]
+pub struct Asset {
+    pub data: Bytes,
+    /// `data` packed, where that makes it smaller. Only gzip: on plain HTTP, which is how
+    /// the hub is reached, browsers take nothing better.
+    pub gzip: Option<Bytes>,
+    /// Names this version of the file.
+    pub etag: String,
+}
+
+impl Asset {
+    fn new(path: &str, data: Bytes) -> Self {
+        let packs = path.ends_with(".html") || path.ends_with(".json");
+        Self {
+            gzip: packs.then(|| gzip(&data, 9).into()),
+            // Weak, as it stands for the file both packed and not.
+            etag: format!("W/\"{}\"", &hex::encode(Sha256::digest(&data))[..16]),
+            data,
+        }
+    }
+}
+
+pub fn gzip(data: &[u8], level: u32) -> Vec<u8> {
+    let mut out = GzEncoder::new(Vec::new(), Compression::new(level));
+    let _ = out.write_all(data);
+    out.finish().unwrap_or_default()
+}
+
+/// Returns a file of the web app by its path in the repository. Packing and hashing the
+/// ones in the binary happens once.
+pub fn web(path: &str) -> Option<Asset> {
+    static READY: Mutex<Vec<(String, Asset)>> = Mutex::new(Vec::new());
+    match get(path)? {
+        Cow::Owned(edited) => Some(Asset::new(path, edited.into())),
+        Cow::Borrowed(embedded) => {
+            let mut ready = READY.lock().unwrap();
+            if let Some((_, asset)) = ready.iter().find(|(p, _)| p == path) {
+                return Some(asset.clone());
+            }
+            let asset = Asset::new(path, Bytes::from_static(embedded));
+            ready.push((path.to_string(), asset.clone()));
+            Some(asset)
+        }
+    }
 }
 
 /// SHA-256 of each self-updating agent as this hub serves it. Agents compare this with

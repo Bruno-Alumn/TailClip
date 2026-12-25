@@ -12,6 +12,7 @@ use axum::{
         IntoResponse, Response,
     },
     routing::{delete, get, post},
+    serve::{Listener, ListenerExt},
     Json, Router,
 };
 use chrono::Utc;
@@ -42,6 +43,7 @@ use uuid::Uuid;
 mod assets;
 mod setup;
 mod text_or_picture;
+mod thumb;
 mod update;
 
 use setup::sync_cli_beside_binary;
@@ -198,8 +200,9 @@ fn content_disposition(disp: &str, fname: &str) -> String {
 
 /// Where to save a received file in `dir` without overwriting a different file of the
 /// same name: "report.pdf", then "report (2).pdf", "report (3).pdf"... A file that
-/// already holds the same bytes is reused.
-fn unique_dest(dir: &Path, fname: &str, data: &[u8]) -> PathBuf {
+/// already holds the same bytes as `file` is reused.
+fn unique_dest(dir: &Path, fname: &str, file: &Path) -> PathBuf {
+    let size = fs::metadata(file).map(|m| m.len()).ok();
     let p = Path::new(fname);
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = p.extension().and_then(|s| s.to_str());
@@ -212,8 +215,8 @@ fn unique_dest(dir: &Path, fname: &str, data: &[u8]) -> PathBuf {
         let cand = dir.join(&name);
         match fs::metadata(&cand) {
             Err(_) => return cand,
-            Ok(m) if m.len() == data.len() as u64 => {
-                if fs::read(&cand).map(|d| d == data).unwrap_or(false) {
+            Ok(m) if Some(m.len()) == size => {
+                if same_bytes(&cand, file).unwrap_or(false) {
                     return cand;
                 }
             }
@@ -221,6 +224,30 @@ fn unique_dest(dir: &Path, fname: &str, data: &[u8]) -> PathBuf {
         }
     }
     dir.join(format!("{}-{fname}", Uuid::new_v4().simple()))
+}
+
+/// Compares two files piece by piece: they can be larger than the memory.
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    loop {
+        x.clear();
+        y.clear();
+        Read::by_ref(&mut a).take(1 << 16).read_to_end(&mut x)?;
+        Read::by_ref(&mut b).take(1 << 16).read_to_end(&mut y)?;
+        if x != y {
+            return Ok(false);
+        }
+        if x.is_empty() {
+            return Ok(true);
+        }
+    }
+}
+
+/// Copies a file without reading it into memory. Linux does it in the kernel, and on
+/// file systems that can share the blocks nothing is copied at all.
+fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::io::copy(&mut fs::File::open(from)?, &mut fs::File::create(to)?).map(|_| ())
 }
 
 /// Name for an image copied without a file, like a screenshot.
@@ -292,7 +319,8 @@ struct PeerInfo {
 #[derive(Debug, Clone)]
 struct SseBroadcast {
     event: String,
-    data: String,
+    /// Shared by everyone connected: a text clip can be megabytes long.
+    data: Arc<str>,
 }
 
 /// The most text the history holds in all. Without a limit, 30 long texts (up to 16 MB
@@ -300,7 +328,7 @@ struct SseBroadcast {
 const MAX_HISTORY_TEXT: usize = 32 * 1024 * 1024;
 
 /// Drops the oldest clips over the history's limits. The newest always stays.
-fn trim_history(items: &mut Vec<ClipItem>, max_items: usize, max_text: usize) {
+fn trim_history(items: &mut Vec<Arc<ClipItem>>, max_items: usize, max_text: usize) {
     items.truncate(max_items);
     let mut text = 0;
     let mut first = true;
@@ -311,8 +339,15 @@ fn trim_history(items: &mut Vec<ClipItem>, max_items: usize, max_text: usize) {
     });
 }
 
+/// For writing clips out, which goes through plain references.
+fn refs(items: &[Arc<ClipItem>]) -> Vec<&ClipItem> {
+    items.iter().map(|i| &**i).collect()
+}
+
 struct InnerState {
-    items: Vec<ClipItem>,
+    items: Vec<Arc<ClipItem>>,
+    /// Goes up with every change to `items`, so `save` knows whether the file has it.
+    changes: u64,
     peers: HashMap<String, PeerInfo>,
     /// Files being written that no item points at yet (see `PendingFile`).
     pending: HashSet<String>,
@@ -358,6 +393,13 @@ struct AppState {
     files_dir: PathBuf,
     history_file: PathBuf,
     inner: Mutex<InnerState>,
+    /// The `InnerState::changes` that `history_file` has. Locked while writing it, and
+    /// taken before `inner`.
+    saved: Mutex<u64>,
+    /// Small pictures for the web app's list by `file_id`, `None` where there can't be one.
+    thumbs: Mutex<HashMap<String, Option<Arc<thumb::Thumb>>>>,
+    /// Making one takes the memory of the whole picture, so it is one at a time.
+    making_thumb: tokio::sync::Semaphore,
     tx: broadcast::Sender<SseBroadcast>,
     updater: update::Updater,
 }
@@ -400,7 +442,7 @@ impl AppState {
                             continue;
                         }
                     }
-                    items.push(it);
+                    items.push(Arc::new(it));
                 }
                 trim_history(&mut items, max_history, MAX_HISTORY_TEXT);
             }
@@ -417,9 +459,13 @@ impl AppState {
             history_file,
             inner: Mutex::new(InnerState {
                 items,
+                changes: 0,
                 peers: HashMap::new(),
                 pending: HashSet::new(),
             }),
+            saved: Mutex::new(0),
+            thumbs: Mutex::new(HashMap::new()),
+            making_thumb: tokio::sync::Semaphore::new(1),
             tx,
             updater: update::Updater::new(),
         })
@@ -429,13 +475,36 @@ impl AppState {
         self.ts_ip.lock().unwrap().clone()
     }
 
-    fn save_locked(&self, items: &[ClipItem]) {
-        let tmp = self.history_file.with_extension("json.tmp");
-        if let Ok(s) = serde_json::to_string_pretty(items) {
-            if fs::write(&tmp, s).is_ok() {
-                let _ = fs::rename(&tmp, &self.history_file);
-            }
+    /// Writes the history to its file and removes the files nothing points at any more.
+    /// The clips have gone out to the other devices by then: with long texts in the
+    /// history this takes a while. Blocking. Changes made while another call is writing
+    /// are written together.
+    fn save(&self) {
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        let (items, changes) = {
+            let g = self.inner.lock().unwrap();
+            (g.items.clone(), g.changes)
+        };
+        if *saved == changes {
+            return;
         }
+        let tmp = self.history_file.with_extension("json.tmp");
+        let write = || -> std::io::Result<()> {
+            let mut out = std::io::BufWriter::with_capacity(1 << 16, fs::File::create(&tmp)?);
+            serde_json::to_writer(&mut out, &refs(&items))?;
+            out.flush()?;
+            fs::rename(&tmp, &self.history_file)
+        };
+        if write().is_ok() {
+            *saved = changes;
+        }
+        self.prune_files_locked(&self.inner.lock().unwrap());
+    }
+
+    /// `save` for a request: off the async workers, and finished even if the client goes away.
+    async fn save_soon(self: &Arc<Self>) {
+        let state = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || state.save()).await;
     }
 
     fn prune_files_locked(&self, inner: &InnerState) {
@@ -444,6 +513,7 @@ impl AppState {
             .iter()
             .filter_map(|i| i.file_id.as_deref())
             .collect();
+        self.thumbs.lock().unwrap().retain(|name, _| keep.contains(name.as_str()));
         if let Ok(entries) = fs::read_dir(&self.files_dir) {
             for e in entries.flatten() {
                 let p = e.path();
@@ -476,12 +546,20 @@ impl AppState {
         if let Ok(data) = serde_json::to_string(payload) {
             let _ = self.tx.send(SseBroadcast {
                 event: event.to_string(),
-                data,
+                data: data.into(),
             });
         }
     }
 
-    fn add_item(&self, item: ClipItem) -> (ClipItem, bool) {
+    /// Adds a clip, sends it to everyone connected and saves the history. Blocking.
+    fn add_item(&self, item: ClipItem) -> (Arc<ClipItem>, bool) {
+        let added = self.insert(item);
+        self.save();
+        added
+    }
+
+    /// `add_item` without the saving, which the caller has to see to.
+    fn insert(&self, item: ClipItem) -> (Arc<ClipItem>, bool) {
         let mut g = self.inner.lock().unwrap();
         // From here the item owns its file (or, for a duplicate, it is removed below).
         if let Some(ref fid) = item.file_id {
@@ -497,14 +575,15 @@ impl AppState {
                 return (head.clone(), false);
             }
         }
-        g.items.insert(0, item.clone());
+        let item = Arc::new(item);
+        g.items.insert(0, Arc::clone(&item));
         trim_history(&mut g.items, self.max_history, MAX_HISTORY_TEXT);
-        self.save_locked(&g.items);
-        self.prune_files_locked(&g);
-        self.broadcast("clip", &item);
+        g.changes += 1;
+        self.broadcast("clip", &*item);
         (item, true)
     }
 
+    /// The caller has to save, here and in `clear`.
     fn delete_item(&self, id: &str) -> bool {
         let mut g = self.inner.lock().unwrap();
         let before = g.items.len();
@@ -512,8 +591,7 @@ impl AppState {
         if g.items.len() == before {
             return false;
         }
-        self.save_locked(&g.items);
-        self.prune_files_locked(&g);
+        g.changes += 1;
         self.broadcast("delete", &json!({ "id": id }));
         true
     }
@@ -521,8 +599,7 @@ impl AppState {
     fn clear(&self) {
         let mut g = self.inner.lock().unwrap();
         g.items.clear();
-        self.save_locked(&g.items);
-        self.prune_files_locked(&g);
+        g.changes += 1;
         self.broadcast("clear", &json!({}));
     }
 }
@@ -584,38 +661,66 @@ fn unauthorized() -> Response {
 // ============================================================================
 // HTTP Routes
 // ============================================================================
-fn asset_response(path: &str, ctype: &'static str, cache: &'static str) -> Response {
-    match assets::get(path) {
-        Some(data) => (
-            [(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, cache)],
-            data.into_owned(),
-        )
-            .into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+/// A file of the web app. It is sent in full only to a browser that doesn't have this
+/// version of it yet.
+fn asset_response(headers: &HeaderMap, path: &str, ctype: &'static str, cache: &'static str) -> Response {
+    let Some(asset) = assets::web(path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let common = [
+        (header::CACHE_CONTROL, HeaderValue::from_static(cache)),
+        (header::ETAG, HeaderValue::from_str(&asset.etag).expect("quoted hex")),
+        (header::VARY, HeaderValue::from_static("accept-encoding")),
+    ];
+    if has_already(headers, &asset.etag) {
+        return (StatusCode::NOT_MODIFIED, common).into_response();
+    }
+    match asset.gzip.filter(|_| takes_gzip(headers)) {
+        Some(small) => (common, [(header::CONTENT_TYPE, ctype), (header::CONTENT_ENCODING, "gzip")], small).into_response(),
+        None => (common, [(header::CONTENT_TYPE, ctype)], asset.data).into_response(),
     }
 }
 
-async fn handle_manifest() -> Response {
-    asset_response("web/manifest.json", "application/manifest+json", "no-cache")
+/// Whether the browser says it still has what `etag` names.
+fn has_already(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|t| t.trim() == etag))
+}
+
+fn takes_gzip(headers: &HeaderMap) -> bool {
+    headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|v| {
+        v.split(',').any(|e| {
+            let mut parts = e.split(';').map(str::trim);
+            parts.next().is_some_and(|n| n.eq_ignore_ascii_case("gzip"))
+                && !parts.any(|q| q.strip_prefix("q=").and_then(|q| q.parse().ok()) == Some(0.0))
+        })
+    })
+}
+
+async fn handle_manifest(headers: HeaderMap) -> Response {
+    asset_response(&headers, "web/manifest.json", "application/manifest+json", "no-cache")
 }
 
 /// App icons for the web UI, PWA and browser tab. Public like the manifest; fixed names only.
-async fn handle_icon(AxumPath(name): AxumPath<String>) -> Response {
+async fn handle_icon(AxumPath(name): AxumPath<String>, headers: HeaderMap) -> Response {
     let ctype = match name.as_str() {
         "favicon.ico" => "image/x-icon",
         "favicon-32.png" | "apple-touch-icon.png" | "icon-192.png" | "icon-512.png"
         | "icon-maskable-512.png" => "image/png",
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    asset_response(&format!("web/icons/{name}"), ctype, "public, max-age=86400")
+    asset_response(&headers, &format!("web/icons/{name}"), ctype, "public, max-age=86400")
 }
 
-async fn handle_favicon() -> Response {
-    handle_icon(AxumPath("favicon.ico".to_string())).await
+async fn handle_favicon(headers: HeaderMap) -> Response {
+    handle_icon(AxumPath("favicon.ico".to_string()), headers).await
 }
 
 async fn handle_index(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(qs): Query<HashMap<String, String>>,
 ) -> Response {
     if let Some(tok) = qs.get("token") {
@@ -628,6 +733,7 @@ async fn handle_index(
                 StatusCode::FOUND,
                 [
                     (header::SET_COOKIE, cookie),
+                    (header::CACHE_CONTROL, "no-store".to_string()),
                     (header::LOCATION, "/".to_string()),
                 ],
                 Body::empty(),
@@ -635,7 +741,7 @@ async fn handle_index(
                 .into_response();
         }
     }
-    asset_response("web/index.html", "text/html; charset=utf-8", "no-store")
+    asset_response(&headers, "web/index.html", "text/html; charset=utf-8", "no-cache")
 }
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
@@ -696,7 +802,7 @@ async fn handle_latest(
         return unauthorized();
     }
     let latest = state.inner.lock().unwrap().items.first().cloned();
-    Json(json!({ "item": latest })).into_response()
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "item": latest.as_deref() }))).into_response()
 }
 
 async fn handle_history(
@@ -711,7 +817,34 @@ async fn handle_history(
         let g = state.inner.lock().unwrap();
         (g.items.clone(), AppState::peers_locked(&g.peers))
     };
-    Json(json!({ "items": items, "peers": peers })).into_response()
+    #[derive(Serialize)]
+    struct History<'a> {
+        items: Vec<&'a ClipItem>,
+        peers: Vec<PeerInfo>,
+    }
+    let gzip = takes_gzip(&headers);
+    // Off the async workers: with long texts this is megabytes to write out and pack.
+    let body = tokio::task::spawn_blocking(move || {
+        let json = serde_json::to_vec(&History { items: refs(&items), peers }).unwrap_or_default();
+        if gzip { assets::gzip(&json, 1) } else { json }
+    })
+    .await;
+    let Ok(body) = body else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut resp = (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::VARY, "accept-encoding"),
+        ],
+        body,
+    )
+        .into_response();
+    if gzip {
+        resp.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    resp
 }
 
 struct PeerGuard {
@@ -789,14 +922,19 @@ async fn handle_events(
         );
         let peers = AppState::peers_locked(&g.peers);
         state.broadcast("peers", &peers);
-        json!({
-            "latest": g.items.first(),
+        let mut hello = json!({
             "peers": peers,
             "version": VERSION,
             "agents": assets::agent_hashes(),
             "update": state.updater.status(),
-        })
-        .to_string()
+        });
+        // The web app has a list already, and only wants to know if it is still right.
+        if qs.contains_key("ids") {
+            hello["ids"] = g.items.iter().map(|i| i.id.as_str()).collect();
+        } else {
+            hello["latest"] = json!(g.items.first().map(|i| &**i));
+        }
+        hello.to_string()
     };
 
     let guard = PeerGuard {
@@ -845,10 +983,30 @@ async fn handle_get_file(
     let Some(item) = item else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "File not found" }))).into_response();
     };
-    let Some(fid) = item.file_id else {
+    let Some(fid) = item.file_id.clone() else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "File not found" }))).into_response();
     };
     let fpath = state.files_dir.join(&fid);
+    let cache = "private, max-age=3600";
+    if qs.contains_key("thumb") && item.kind == "image" {
+        if let Some(small) = thumb_of(&state, &fid, &fpath).await {
+            return (
+                [
+                    (header::CONTENT_TYPE, small.mime),
+                    (header::CACHE_CONTROL, cache),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::CONTENT_SECURITY_POLICY, "sandbox; default-src 'none'"),
+                ],
+                small.data.clone(),
+            )
+                .into_response();
+        }
+    }
+    // What an id names never changes, so after its hour a browser only has to ask.
+    let etag = HeaderValue::from_str(&format!("\"{}\"", item.sha256)).ok();
+    if etag.as_ref().and_then(|t| t.to_str().ok()).is_some_and(|t| has_already(&headers, t)) {
+        return (StatusCode::NOT_MODIFIED, [(header::CACHE_CONTROL, cache)]).into_response();
+    }
     let Ok(file) = tokio::fs::File::open(&fpath).await else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "File missing on disk" })))
             .into_response();
@@ -856,6 +1014,7 @@ async fn handle_get_file(
     let size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
     let mime = item
         .mime
+        .clone()
         .filter(|m| HeaderValue::from_str(m).is_ok())
         .unwrap_or_else(|| "application/octet-stream".into());
     let fname = safe_filename(item.filename.as_deref().unwrap_or("file.bin"));
@@ -873,16 +1032,36 @@ async fn handle_get_file(
     };
 
     let stream = ReaderStream::with_capacity(file, 256 * 1024);
-    Response::builder()
-        .status(StatusCode::OK)
+    let mut resp = Response::builder();
+    if let Some(etag) = etag {
+        resp = resp.header(header::ETAG, etag);
+    }
+    resp.status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
         .header(header::CONTENT_LENGTH, size.to_string())
         .header(header::CONTENT_DISPOSITION, content_disposition(disp, &fname))
-        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .header(header::CACHE_CONTROL, cache)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CONTENT_SECURITY_POLICY, "sandbox; default-src 'none'")
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// The small version of a picture, made the first time a list asks for it.
+async fn thumb_of(state: &Arc<AppState>, fid: &str, path: &Path) -> Option<Arc<thumb::Thumb>> {
+    let ready = || state.thumbs.lock().unwrap().get(fid).cloned();
+    if let Some(t) = ready() {
+        return t;
+    }
+    let _turn = state.making_thumb.acquire().await.ok()?;
+    // Another request may have made it while this one waited.
+    if let Some(t) = ready() {
+        return t;
+    }
+    let path = path.to_path_buf();
+    let made = tokio::task::spawn_blocking(move || thumb::make(&path)).await.ok()?.map(Arc::new);
+    state.thumbs.lock().unwrap().insert(fid.to_string(), made.clone());
+    made
 }
 
 async fn handle_install_script(
@@ -934,6 +1113,7 @@ async fn handle_clear(
         return unauthorized();
     }
     state.clear();
+    state.save_soon().await;
     Json(json!({ "ok": true })).into_response()
 }
 
@@ -947,6 +1127,7 @@ async fn handle_delete_item(
         return unauthorized();
     }
     let ok = state.delete_item(&item_id);
+    state.save_soon().await;
     (
         if ok { StatusCode::OK } else { StatusCode::NOT_FOUND },
         Json(json!({ "ok": ok })),
@@ -1185,8 +1366,9 @@ async fn handle_post_clip(
             platform,
             created_at: now_iso,
         };
-        let (saved, is_new) = state.add_item(item);
-        return Json(json!({ "ok": true, "duplicate": !is_new, "item": saved })).into_response();
+        let (saved, is_new) = state.insert(item);
+        state.save_soon().await;
+        return Json(json!({ "ok": true, "duplicate": !is_new, "item": &*saved })).into_response();
     }
 
     // Stream binary upload directly to disk with incremental SHA-256
@@ -1310,8 +1492,9 @@ async fn handle_post_clip(
         platform,
         created_at: now_iso,
     };
-    let (saved, is_new) = state.add_item(item);
-    Json(json!({ "ok": true, "duplicate": !is_new, "item": saved })).into_response()
+    let (saved, is_new) = state.insert(item);
+    state.save_soon().await;
+    Json(json!({ "ok": true, "duplicate": !is_new, "item": &*saved })).into_response()
 }
 
 // ============================================================================
@@ -1430,8 +1613,8 @@ fn send_notify(notify_bin: &str, title: &str, body: &str) {
 /// Returns `None` only when the channel is closed.
 async fn next_clip(
     rx: &mut broadcast::Receiver<SseBroadcast>,
-    head: &impl Fn() -> Option<ClipItem>,
-) -> Option<ClipItem> {
+    head: &impl Fn() -> Option<Arc<ClipItem>>,
+) -> Option<Arc<ClipItem>> {
     loop {
         match rx.recv().await {
             Ok(msg) => {
@@ -1439,7 +1622,7 @@ async fn next_clip(
                     continue;
                 }
                 if let Ok(item) = serde_json::from_str::<ClipItem>(&msg.data) {
-                    return Some(item);
+                    return Some(Arc::new(item));
                 }
             }
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -1461,34 +1644,37 @@ fn apply_remote_item(
     wl_copy: &str,
     notify_bin: &str,
     dl_dir: &Path,
-    item: ClipItem,
+    item: &ClipItem,
 ) {
     if !item.sha256.is_empty() && sync.lock().unwrap().last_sha == item.sha256 {
         return;
     }
     let clip = (item.id.as_str(), item.sha256.as_str());
     if item.kind == "text" {
-        if let Some(txt) = item.text {
+        if let Some(txt) = &item.text {
             put_received(state, sync, wl_copy, clip, "text/plain;charset=utf-8", txt.as_bytes());
         }
         return;
     }
-    let Some(fid) = item.file_id else {
+    let Some(fid) = &item.file_id else {
         return;
     };
-    let Ok(data) = fs::read(state.files_dir.join(&fid)) else {
-        return;
-    };
+    let stored = state.files_dir.join(fid);
     let fname = item
         .filename
+        .clone()
         .unwrap_or_else(|| format!("clip-{}.bin", item.id));
-    let dest = unique_dest(dl_dir, &fname, &data);
-    if !dest.exists() {
-        let _ = fs::write(&dest, &data);
+    let dest = unique_dest(dl_dir, &fname, &stored);
+    if !dest.exists() && copy_file(&stored, &dest).is_err() {
+        let _ = fs::remove_file(&dest);
+        return;
     }
     let is_png = item.kind == "image"
         && (item.mime.as_deref() == Some("image/png") || fname.to_lowercase().ends_with(".png"));
     if is_png {
+        let Ok(data) = fs::read(&stored) else {
+            return;
+        };
         if put_received(state, sync, wl_copy, clip, "image/png", &data) {
             send_notify(
                 notify_bin,
@@ -1601,7 +1787,7 @@ fn start_embedded_agent(state: Arc<AppState>) {
             let dl = dl_rx.clone();
             // Disk I/O and wl-copy writes block, so keep them off the async workers.
             let _ = tokio::task::spawn_blocking(move || {
-                apply_remote_item(&st, &sync, &wl_copy, &notify, &dl, item);
+                apply_remote_item(&st, &sync, &wl_copy, &notify, &dl, &item);
             })
             .await;
         }
@@ -1865,6 +2051,14 @@ fn close_inherited_fds() {
     }
 }
 
+/// Sends every event at once. By default the system holds a small one back while an
+/// earlier one is still on its way, which for a phone is one trip through its network.
+fn prompt(listener: TcpListener) -> impl Listener<Io = tokio::net::TcpStream, Addr = SocketAddr> {
+    listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    })
+}
+
 /// For a hub that started before Tailscale had an address (the machine booted faster
 /// than its network, say): without this it would listen on 127.0.0.1 alone until
 /// someone restarted it. Asks `find` for the address every `every`, and listens there
@@ -1891,7 +2085,7 @@ fn listen_when_tailscale_is_up(
             if let Ok(listener) = TcpListener::bind(addr).await {
                 *state.ts_ip.lock().unwrap() = ip;
                 println!("[TailClip-RS] Tailscale is up: now also on http://{addr}");
-                let _ = axum::serve(listener, app).await;
+                let _ = axum::serve(prompt(listener), app).await;
                 return;
             }
         }
@@ -1994,7 +2188,7 @@ async fn async_main() {
                 on_tailnet |= host != "127.0.0.1";
                 let router = app.clone();
                 handles.push(tokio::spawn(async move {
-                    let _ = axum::serve(listener, router).await;
+                    let _ = axum::serve(prompt(listener), router).await;
                 }));
             }
             Err(e) => eprintln!("[TailClip-RS] Failed to bind {}: {}", addr, e),
@@ -2088,7 +2282,7 @@ mod tests {
     fn send(tx: &broadcast::Sender<SseBroadcast>, event: &str, item: &ClipItem) {
         tx.send(SseBroadcast {
             event: event.into(),
-            data: serde_json::to_string(item).unwrap(),
+            data: serde_json::to_string(item).unwrap().into(),
         })
         .unwrap();
     }
@@ -2165,6 +2359,13 @@ mod tests {
     }
 
     impl Reply {
+        fn header(&self, name: &str) -> Option<String> {
+            self.head.lines().find_map(|l| {
+                let (k, v) = l.split_once(": ")?;
+                k.eq_ignore_ascii_case(name).then(|| v.to_string())
+            })
+        }
+
         fn json(&self) -> Value {
             serde_json::from_slice(&self.body).unwrap()
         }
@@ -2180,6 +2381,26 @@ mod tests {
             head,
             body: raw[split + 4..].to_vec(),
         }
+    }
+
+    fn unpack(gzip: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(gzip).read_to_end(&mut out).unwrap();
+        out
+    }
+
+    /// Opens an event stream and returns it with what came up to the end of `hello`.
+    async fn open_events(hub: &TestHub, path: &str) -> (TcpStream, String) {
+        let mut s = TcpStream::connect(hub.addr).await.unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: test\r\nX-TailClip-Token: {TOKEN}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut seen = String::new();
+        let mut buf = [0; 4096];
+        while !seen.split_once("event: hello").is_some_and(|(_, rest)| rest.contains("\n\n")) {
+            let n = s.read(&mut buf).await.unwrap();
+            assert!(n > 0, "closed after {seen}");
+            seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        (s, seen)
     }
 
     /// One request on its own connection, signed in with the hub's token.
@@ -2301,7 +2522,9 @@ mod tests {
             // Each of these prunes the files no item points at.
             hub.state.add_item(clip("copied-meanwhile"));
             hub.state.delete_item("copied-meanwhile");
+            hub.state.save();
             hub.state.clear();
+            hub.state.save();
             s.write_all(rest).await.unwrap();
             let up = read_reply(&mut s).await;
             assert_eq!(up.status, 200);
@@ -2311,6 +2534,7 @@ mod tests {
             assert!(down.body == data);
             // Once its item is deleted the file goes too, as before.
             hub.state.delete_item(&id);
+            hub.state.save();
             assert!(hub.stored_files().is_empty());
         });
     }
@@ -2339,6 +2563,130 @@ mod tests {
     }
 
     #[test]
+    fn test_a_browser_gets_the_page_packed_and_only_once() {
+        block_on(async {
+            let hub = test_hub().await;
+            let page = assets::get("web/index.html").unwrap();
+            let plain = request(&hub, "GET", "/", &[("Accept-Encoding", "gzip;q=0, br")], b"").await;
+            assert_eq!(plain.body, *page);
+            assert!(plain.header("content-encoding").is_none());
+
+            let packed = request(&hub, "GET", "/", &[("Accept-Encoding", "gzip, deflate")], b"").await;
+            assert_eq!(packed.header("content-encoding").unwrap(), "gzip");
+            assert_eq!(packed.header("vary").unwrap(), "accept-encoding");
+            assert!(packed.body.len() < page.len() / 3, "{}", packed.body.len());
+            assert_eq!(unpack(&packed.body), *page);
+
+            let etag = packed.header("etag").unwrap();
+            for (tag, status) in [(etag.as_str(), 304), ("W/\"another\"", 200)] {
+                assert_eq!(request(&hub, "GET", "/", &[("If-None-Match", tag)], b"").await.status, status);
+            }
+            // The link that signs a browser in is never kept.
+            let signed_in = request(&hub, "GET", &format!("/?token={TOKEN}"), &[], b"").await;
+            assert_eq!((signed_in.status, signed_in.header("cache-control").unwrap()), (302, "no-store".into()));
+        });
+    }
+
+    #[test]
+    fn test_history_is_packed_for_those_who_ask() {
+        block_on(async {
+            let hub = test_hub().await;
+            hub.state.add_item(ClipItem { text: Some("the same words ".repeat(1000)), ..clip("a") });
+            let plain = request(&hub, "GET", "/api/history", &[], b"").await;
+            assert_eq!(plain.json()["items"][0]["id"], "a");
+            assert_eq!(plain.header("cache-control").unwrap(), "no-store");
+            let packed = request(&hub, "GET", "/api/history", &[("Accept-Encoding", "gzip")], b"").await;
+            assert!(packed.body.len() < plain.body.len() / 10);
+            assert_eq!(unpack(&packed.body), plain.body);
+        });
+    }
+
+    #[test]
+    fn test_web_app_is_told_what_the_history_holds_and_others_the_latest_clip() {
+        block_on(async {
+            let hub = test_hub().await;
+            for id in ["a", "b"] {
+                hub.state.add_item(clip(id));
+            }
+            let hello = |path: &'static str| {
+                let hub = &hub;
+                async move {
+                    let raw = open_events(hub, path).await.1;
+                    let data = raw.lines().find_map(|l| l.strip_prefix("data: ")).unwrap().to_string();
+                    serde_json::from_str::<Value>(&data).unwrap()
+                }
+            };
+            let web = hello("/api/events?device=x&ids=1").await;
+            assert_eq!((&web["ids"], &web["latest"]), (&json!(["b", "a"]), &Value::Null));
+            let agent = hello("/api/events?device=x").await;
+            assert_eq!((&agent["ids"], &agent["latest"]["text"]), (&Value::Null, &json!("b")));
+        });
+    }
+
+    #[test]
+    fn test_a_clip_goes_out_before_the_history_is_on_the_disk() {
+        block_on(async {
+            let hub = test_hub().await;
+            let (mut events, _) = open_events(&hub, "/api/events?device=x").await;
+            // As if a long history was being written.
+            let state = Arc::clone(&hub.state);
+            let (let_go, wait) = std::sync::mpsc::channel::<()>();
+            let (busy, is_busy) = tokio::sync::oneshot::channel();
+            let writing = std::thread::spawn(move || {
+                let _disk = state.saved.lock().unwrap();
+                busy.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(10));
+            });
+            is_busy.await.unwrap();
+            let sent = request(&hub, "POST", "/api/clip", &[("Content-Type", "application/json")], br#"{"text": "quick"}"#);
+            let arrives = async {
+                let mut seen = String::new();
+                let mut buf = [0; 4096];
+                while !seen.contains("quick") {
+                    let n = events.read(&mut buf).await.unwrap();
+                    seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+                let saved = fs::read_to_string(&hub.state.history_file).unwrap_or_default();
+                let_go.send(()).unwrap();
+                saved
+            };
+            let (reply, saved) = tokio::join!(sent, tokio::time::timeout(Duration::from_secs(5), arrives));
+            assert!(!saved.expect("it waited for the disk").contains("quick"));
+            // The sender is only told once it is safe.
+            assert_eq!(reply.status, 200);
+            assert!(fs::read_to_string(&hub.state.history_file).unwrap().contains("quick"));
+            writing.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn test_lists_get_a_small_picture_and_a_browser_keeps_what_it_has() {
+        block_on(async {
+            let hub = test_hub().await;
+            let icon = assets::get("web/icons/icon-512.png").unwrap();
+            let up = request(&hub, "POST", "/api/clip", &[("Content-Type", "image/png"), ("X-TailClip-Filename", "a.png")], &icon).await;
+            let path = format!("/api/files/{}?inline=1", up.json()["item"]["id"].as_str().unwrap());
+            let full = request(&hub, "GET", &path, &[], b"").await;
+            assert_eq!(full.body, *icon);
+            let etag = full.header("etag").unwrap();
+            assert_eq!(request(&hub, "GET", &path, &[("If-None-Match", &etag)], b"").await.status, 304);
+
+            let thumb = format!("{path}&thumb=1");
+            let small = request(&hub, "GET", &thumb, &[], b"").await;
+            assert!(small.body.len() < icon.len() / 4, "{}", small.body.len());
+            assert_eq!(small.header("x-content-type-options").unwrap(), "nosniff");
+            assert_eq!(hub.state.thumbs.lock().unwrap().len(), 1);
+            // It goes when its clip does, and something that isn't a picture comes as it is.
+            hub.state.clear();
+            hub.state.save();
+            assert!(hub.state.thumbs.lock().unwrap().is_empty());
+            let up = request(&hub, "POST", "/api/clip", &[("Content-Type", "image/png"), ("X-TailClip-Filename", "b.png")], b"no picture").await;
+            let path = format!("/api/files/{}?inline=1&thumb=1", up.json()["item"]["id"].as_str().unwrap());
+            assert_eq!(request(&hub, "GET", &path, &[], b"").await.body, b"no picture");
+        });
+    }
+
+    #[test]
     fn test_next_clip_survives_lag_and_resyncs_to_head() {
         block_on(async {
             let (tx, mut rx) = broadcast::channel(64);
@@ -2347,14 +2695,14 @@ mod tests {
             }
             send(&tx, "peers", &clip("ignored"));
             send(&tx, "clip", &clip("after"));
-            let head = || Some(clip("head"));
+            let head = || Some(Arc::new(clip("head")));
             // Overflowed receiver must resync to the hub's head, not stop.
             assert_eq!(next_clip(&mut rx, &head).await.unwrap().id, "head");
             // ...and the same receiver keeps delivering the retained backlog,
             // skipping non-clip events, up to the newest message.
             let mut reached_newest = false;
             for _ in 0..64 {
-                let id = next_clip(&mut rx, &head).await.unwrap().id;
+                let id = next_clip(&mut rx, &head).await.unwrap().id.clone();
                 assert_ne!(id, "ignored");
                 if id == "after" {
                     reached_newest = true;
@@ -2370,15 +2718,15 @@ mod tests {
         block_on(async {
             let (tx, mut rx) = broadcast::channel::<SseBroadcast>(4);
             drop(tx);
-            assert!(next_clip(&mut rx, &|| Some(clip("head"))).await.is_none());
+            assert!(next_clip(&mut rx, &|| Some(Arc::new(clip("head")))).await.is_none());
         });
     }
 
     #[test]
     fn test_history_keeps_the_newest_text_and_a_limited_amount_of_the_rest() {
-        let text = |id: &str, len: usize| ClipItem { text: Some("x".repeat(len)), ..clip(id) };
-        let file = |id: &str| ClipItem { text: None, kind: "file".into(), ..clip(id) };
-        let ids = |items: &[ClipItem]| items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        let text = |id: &str, len: usize| Arc::new(ClipItem { text: Some("x".repeat(len)), ..clip(id) });
+        let file = |id: &str| Arc::new(ClipItem { text: None, kind: "file".into(), ..clip(id) });
+        let ids = |items: &[Arc<ClipItem>]| items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
 
         let mut items = vec![text("a", 6), text("b", 4), file("c"), text("d", 1), file("e")];
         trim_history(&mut items, 30, 10);
@@ -2562,7 +2910,7 @@ esac
             };
             touch();
             tokio::time::sleep(Duration::from_millis(2500)).await;
-            let meanwhile = newest().unwrap().id;
+            let meanwhile = newest().unwrap().id.clone();
             // Before any check can fail: the agent waits for this and would never end.
             tokio::task::spawn_blocking(move || fs::write(pipe, "big file")).await.unwrap().unwrap();
             assert_eq!(meanwhile, "file", "the text went out again");
@@ -2607,16 +2955,20 @@ esac
     fn test_unique_dest_never_overwrites_a_different_file() {
         let dir = std::env::temp_dir().join(format!("tailclip-test-{}", Uuid::new_v4().simple()));
         fs::create_dir_all(&dir).unwrap();
-        assert_eq!(unique_dest(&dir, "a.txt", b"one"), dir.join("a.txt"));
+        let dest = |name: &str, bytes: &[u8]| {
+            fs::write(dir.join("received"), bytes).unwrap();
+            unique_dest(&dir, name, &dir.join("received"))
+        };
+        assert_eq!(dest("a.txt", b"one"), dir.join("a.txt"));
         fs::write(dir.join("a.txt"), b"one").unwrap();
         // Same bytes: reuse. Different bytes: next free name.
-        assert_eq!(unique_dest(&dir, "a.txt", b"one"), dir.join("a.txt"));
-        assert_eq!(unique_dest(&dir, "a.txt", b"two"), dir.join("a (2).txt"));
+        assert_eq!(dest("a.txt", b"one"), dir.join("a.txt"));
+        assert_eq!(dest("a.txt", b"two"), dir.join("a (2).txt"));
         fs::write(dir.join("a (2).txt"), b"two").unwrap();
-        assert_eq!(unique_dest(&dir, "a.txt", b"three"), dir.join("a (3).txt"));
-        assert_eq!(unique_dest(&dir, "README", b"x"), dir.join("README"));
+        assert_eq!(dest("a.txt", b"three"), dir.join("a (3).txt"));
+        assert_eq!(dest("README", b"x"), dir.join("README"));
         fs::write(dir.join("README"), b"y").unwrap();
-        assert_eq!(unique_dest(&dir, "README", b"x"), dir.join("README (2)"));
+        assert_eq!(dest("README", b"x"), dir.join("README (2)"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

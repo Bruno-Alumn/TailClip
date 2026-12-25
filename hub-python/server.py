@@ -369,7 +369,13 @@ class TailClipHandler(BaseHTTPRequestHandler):
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
             try:
-                init_payload = {"latest": STATE.latest(), "peers": STATE.peers()}
+                init_payload = {"peers": STATE.peers()}
+                # The web app has a list already, and only wants to know if it is still right.
+                if "ids" in qs:
+                    with STATE.lock:
+                        init_payload["ids"] = [it["id"] for it in STATE.items]
+                else:
+                    init_payload["latest"] = STATE.latest()
                 self.wfile.write(f"event: hello\ndata: {json.dumps(init_payload)}\n\n".encode("utf-8"))
                 self.wfile.flush()
                 while True:
