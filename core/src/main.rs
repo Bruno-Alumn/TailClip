@@ -177,4 +177,5 @@ async fn run() {
         _ = server::run(Arc::clone(&node), Duration::from_secs(every), true) => {},
         _ = tokio::signal::ctrl_c() => log("stopping"),
     }
+    node.flush();
 }

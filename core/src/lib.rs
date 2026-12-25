@@ -29,8 +29,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 8788;
@@ -673,6 +673,9 @@ pub struct Node {
     dir: PathBuf,
     /// Held while writing state.json, so two threads never write it at once.
     saving: Mutex<()>,
+    /// Something changed that state.json doesn't have yet, see `save_soon`.
+    unsaved: AtomicBool,
+    this: Weak<Node>,
     /// Addresses of the devices that can unpack, by what they said last.
     unpack: Mutex<HashSet<String>>,
     look: tokio::sync::Notify,
@@ -744,7 +747,7 @@ impl Node {
             .http_status_as_error(false)
             .build()
             .into();
-        let node = Arc::new(Self {
+        let node = Arc::new_cyclic(|this| Self {
             me: Mutex::new(PeerInfo { id, name, platform: platform().into(), addr: String::new(), version: VERSION.into() }),
             token: key.request_token(),
             key,
@@ -764,6 +767,8 @@ impl Node {
             agent,
             dir,
             saving: Mutex::new(()),
+            unsaved: AtomicBool::new(false),
+            this: this.clone(),
             unpack: Default::default(),
             look: tokio::sync::Notify::new(),
             port_taken: Default::default(),
@@ -844,7 +849,29 @@ impl Node {
     }
 
     fn save(&self) {
+        self.unsaved.store(true, Ordering::SeqCst);
+        self.flush();
+    }
+
+    /// Saves right away, but on another thread: neither the clipboard nor the other devices wait
+    /// for the disk. What changes until it gets there is written along.
+    fn save_soon(&self) {
+        if self.unsaved.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let write = self.this.upgrade().map(|node| std::thread::Builder::new().spawn(move || node.flush()));
+        if !matches!(write, Some(Ok(_))) {
+            self.flush();
+        }
+    }
+
+    /// Writes what isn't on disk yet, and waits for it. A copy or a received clip gets there by
+    /// itself a moment later; this is for an app that is about to end.
+    pub fn flush(&self) {
         let _one_at_a_time = self.saving.lock().unwrap();
+        if !self.unsaved.swap(false, Ordering::SeqCst) {
+            return;
+        }
         let (blobs, read) = {
             let held = self.blobs.lock().unwrap();
             let blobs = held.iter().filter_map(|b| Some((b.sha.clone(), b.path.to_str()?.to_string()))).collect();
@@ -959,7 +986,7 @@ impl Node {
             st.put(clip);
             st.put(given);
             drop(st);
-            self.save();
+            self.save_soon();
             let _ = self.events.send(Event::PeersChanged);
             return true;
         }
@@ -972,7 +999,7 @@ impl Node {
             let _ = self.events.send(Event::Received(clip));
         }
         log(said);
-        self.save();
+        self.save_soon();
         true
     }
 
@@ -991,7 +1018,7 @@ impl Node {
         let said = format!("given: {} from {}", described(&clip), clip.origin_name);
         let _ = self.events.send(Event::Received(clip));
         log(said);
-        self.save();
+        self.save_soon();
     }
 
     /// Takes a device that is away off the list. The others in the group may still name it; it
@@ -1272,7 +1299,7 @@ impl Node {
         }
         drop(st);
         news.then(|| {
-            self.save();
+            self.save_soon();
             clip
         })
     }
@@ -1319,7 +1346,7 @@ impl Node {
         st.put(clip.clone());
         drop(st);
         self.stir();
-        self.save();
+        self.save_soon();
         clip
     }
 
@@ -1328,6 +1355,12 @@ impl Node {
     pub fn local_blob(&self, clip: &Clip, dir: &Path) -> Option<PathBuf> {
         let state = |p: &Path| file_state(p).filter(|now| now.0 == clip.size && p.is_file());
         let known = self.blobs.lock().unwrap().iter().find(|b| b.sha == clip.sha256).map(|b| (b.path.clone(), b.read));
+        // Nothing was written to it since it was last read, so it needn't be read again.
+        if let Some((p, Some((then, true)))) = &known {
+            if state(p) == Some(*then) {
+                return Some(p.clone());
+            }
+        }
         let known = known.map(|(p, _)| p);
         for p in known.iter().chain(&Some(dir.join(&clip.sha256))) {
             let Some(now) = state(p).filter(|_| sha256_file(p).is_ok_and(|(sha, _)| sha == clip.sha256)) else { continue };
@@ -1373,7 +1406,7 @@ impl Node {
         let size = |p: &Path| p.metadata().map_or(0, |m| m.len());
         if found && fs::rename(&part, &dest).is_ok() {
             self.keep_blob(&clip.sha256, &dest);
-            self.save();
+            self.save_soon();
             prune_blobs(dir, Some(&clip.sha256));
             return Some(dest);
         }
@@ -2491,6 +2524,7 @@ mod tests {
         assert_eq!(lines().len(), KEEP_RECENT);
 
         // Never on disk, and down to the newest when cleared.
+        node.flush();
         let state = fs::read_to_string(dir.join("state.json")).unwrap();
         assert!(state.contains("copy 7") && !state.contains("copy 11"), "{state}");
         node.clear_recent();
@@ -2513,6 +2547,7 @@ mod tests {
         assert_eq!((given.id.as_str(), given.stamp, given.to.as_deref()), ("for me", 11, Some(node.me().id.as_str())));
         assert_eq!(ids(&node), ["for me", "for all"]);
         // Nobody else hears of it, and it isn't on the disk.
+        node.flush();
         assert_eq!(node.hello().newest.unwrap().id, "for all");
         let disk = fs::read_to_string(node.dir.join("state.json")).unwrap();
         assert!(disk.contains("for all") && !disk.contains("for me"));
@@ -2627,6 +2662,7 @@ mod tests {
         }
         assert_eq!(lines(&node)[..3], ["later 59", "*address", "*reply"]);
 
+        node.flush();
         let again = Node::open_in(dir.clone(), node.key.clone(), "a".into());
         assert_eq!(lines(&again), ["later 59", "*address", "*reply"]);
         assert!(again.pin(&sha("address"), false));
@@ -2703,6 +2739,53 @@ mod tests {
         fs::write(blobs.join(&clip.sha256), "first").unwrap();
         assert_eq!(node.fetch_blob(&clip, &blobs), Some(blobs.join(&clip.sha256)));
         assert!(listed(&node));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_nobody_wrote_to_is_not_read_again() {
+        let (node, dir) = alone();
+        let file = dir.join("film.mov");
+        fs::write(&file, "first").unwrap();
+        let clip = node.new_file_clip("file", &file, "film.mov".into(), "video/mp4".into()).unwrap();
+        let then = fs::metadata(&file).unwrap().modified().unwrap();
+        let again = |n: &Node, text: &str, later: u64| {
+            fs::write(&file, text).unwrap();
+            fs::File::options().write(true).open(&file).unwrap().set_modified(then + Duration::from_secs(later)).unwrap();
+            n.local_blob(&clip, &dir).is_some()
+        };
+        // Reading it is the only way to tell, and there is no reason to: its time and size say it is the same.
+        assert!(again(&node, "other", 0));
+        node.flush();
+        let after = Node::open_in(dir.clone(), node.key.clone(), "a".into());
+        assert!(again(&after, "other", 0), "nor after a restart");
+        assert!(again(&after, "first", 5), "saved again as it was");
+        assert!(again(&after, "other", 5), "and that was noted");
+        assert!(!again(&after, "other", 10));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_is_copied_gets_to_the_disk_by_itself() {
+        let (node, dir) = alone();
+        let (state, key) = (dir.join("state.json"), node.key.clone());
+        let end = Instant::now() + Duration::from_secs(10);
+        node.new_text_clip("a copy".into());
+        while !fs::read_to_string(&state).unwrap().contains("a copy") {
+            assert!(Instant::now() < end, "never written");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Many at once, and then nobody holds the node any more: the last one counts.
+        for i in 0..200 {
+            node.new_text_clip(format!("copy {i}"));
+        }
+        let this = Arc::downgrade(&node);
+        drop(node);
+        while this.strong_count() > 0 {
+            assert!(Instant::now() < end, "still writing");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(Node::open_in(dir.clone(), key, "a".into()).newest().and_then(|c| c.text).as_deref(), Some("copy 199"));
         let _ = fs::remove_dir_all(dir);
     }
 

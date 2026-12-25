@@ -44,6 +44,7 @@ impl Device {
     /// Quits and starts again from what's on disk.
     async fn restart(&mut self, key: &GroupKey) {
         self.sleep().await;
+        self.node.flush();
         self.node = Node::open_in(self.dir.clone(), key.clone(), self.node.me().name);
         self.wake().await;
     }
@@ -845,6 +846,7 @@ fn saving_from_many_threads_keeps_the_state_readable() {
     for t in threads {
         t.join().unwrap();
     }
+    node.flush();
     let again = Node::open_in(dir.clone(), key, "A".into());
     assert_eq!(again.me().id, id, "an unreadable file would mean a new identity");
     assert_eq!(again.newest(), node.newest());
