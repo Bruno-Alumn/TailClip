@@ -4,10 +4,11 @@
 use image::{imageops, DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::io::{BufReader, Cursor};
 use std::path::Path;
+use zune_jpeg::{zune_core::options::DecoderOptions, JpegDecoder};
 
 /// 44 pixels on a screen with three real ones to each.
 const SIDE: u32 = 132;
-/// The most memory to open a picture in: enough for 13 megapixels in a JPEG and for a
+/// The most memory to open a picture in: enough for a photo of 48 megapixels and for a
 /// screenshot of an 8K screen. A small file can say it is a picture of any size.
 const MAX_BYTES: u64 = 150 * 1024 * 1024;
 /// The most of that for what comes along with a PNG, such as its colour profile, which is
@@ -33,23 +34,20 @@ fn make_within(path: &Path, max_bytes: u64) -> Option<Thumb> {
     let file = std::fs::File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
     let mut reader = ImageReader::new(BufReader::new(file)).with_guessed_format().ok()?;
-    let is_jpeg = reader.format()? == ImageFormat::Jpeg;
-    // A JPEG is read as a whole first, into a buffer that is copied each time it grows.
-    if is_jpeg && size.saturating_mul(3) > max_bytes {
-        return None;
-    }
+    let besides = if reader.format()? == ImageFormat::Jpeg {
+        // It is read as a whole first, into a buffer that is copied each time it grows.
+        if size.saturating_mul(3) > max_bytes {
+            return None;
+        }
+        size + jpeg_parts(path)?
+    } else {
+        MAX_EXTRAS * 2
+    };
     let mut limits = Limits::default();
     limits.max_alloc = Some(MAX_EXTRAS);
     reader.limits(limits);
     let mut decoder = reader.into_decoder().ok()?;
-    let pixels = decoder.total_bytes();
-    let needed = if is_jpeg {
-        // One that gets sharper as it loads is held as numbers of two bytes besides: with the
-        // four colours of print, eight bytes for three of `pixels`.
-        pixels.saturating_mul(11) / 3 + size * 2
-    } else {
-        pixels.saturating_add(MAX_EXTRAS * 2)
-    };
+    let needed = decoder.total_bytes().saturating_add(besides);
     let (w, h) = decoder.dimensions();
     let side = w.min(h);
     if side <= SIDE || needed > max_bytes {
@@ -75,6 +73,24 @@ fn make_within(path: &Path, max_bytes: u64) -> Option<Thumb> {
         "image/png"
     };
     Some(Thumb { mime, data })
+}
+
+/// The memory a JPEG takes besides its file and its pixels. Most are opened a few rows at
+/// a time, but one that gets sharper as it loads, or has its colours one after the other, is
+/// held as the numbers it is made of: two bytes for each (and a bit that says it isn't zero)
+/// or four.
+fn jpeg_parts(path: &Path) -> Option<u64> {
+    let file = BufReader::new(std::fs::File::open(path).ok()?);
+    let options = DecoderOptions::default().set_strict_mode(false).set_max_width(usize::MAX).set_max_height(usize::MAX);
+    let mut decoder = JpegDecoder::new_with_options(file, options);
+    decoder.decode_headers().ok()?;
+    let info = decoder.info()?;
+    let numbers = u64::from(info.width) * u64::from(info.height) * u64::from(info.components);
+    Some(match decoder.buffers_all_coefficients()? {
+        false if info.sof.is_sequential_dct() => 0,
+        true if info.sof.is_progressive() => numbers * 17 / 8,
+        _ => numbers * 4,
+    })
 }
 
 fn encode(mut to: impl image::ImageEncoder, picture: &DynamicImage, colours: Option<Vec<u8>>) -> Option<()> {
@@ -230,20 +246,38 @@ mod tests {
     #[test]
     fn test_no_file_takes_more_memory_than_it_may() {
         let limit = (MAX_BYTES >> 20) as isize;
-        // A small PNG whose profile unpacks to 200 MB.
-        let png = with_profile(200 << 20);
-        assert!(png.len() < 2 << 20);
+        // A small PNG whose profile unpacks to 100 MB.
+        let png = with_profile(100 << 20);
+        assert!(png.len() < 1 << 20);
         let (mb, thumb) = most_memory(|| made_from("profile.png", &png));
         assert!(thumb.is_some() && mb < 40, "{mb} MB");
         drop(png);
 
-        // A JPEG that gets sharper as it loads and says it has 6000 by 6000 pixels.
-        let mut jpeg = bytes(&picture(255).to_rgb8().into(), ImageFormat::Jpeg);
-        let frame = jpeg.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
-        jpeg[frame + 1] = 0xc2;
-        jpeg[frame + 5..frame + 9].copy_from_slice(&[0x17, 0x70, 0x17, 0x70]);
-        let (mb, thumb) = most_memory(|| made_from("large.jpg", &jpeg));
-        assert!(thumb.is_none() && mb < limit, "{mb} MB");
+        // JPEGs that say they are larger than they are: a photo as cameras store it, one that
+        // gets sharper as it loads and one with its colours one after the other.
+        let sized = |side: u16, sharper: bool, apart: bool| {
+            let mut jpeg = bytes(&picture(255).to_rgb8().into(), ImageFormat::Jpeg);
+            let frame = jpeg.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+            jpeg[frame + 1] = if sharper { 0xc2 } else { 0xc0 };
+            jpeg[frame + 5..frame + 7].copy_from_slice(&side.to_be_bytes());
+            jpeg[frame + 7..frame + 9].copy_from_slice(&side.to_be_bytes());
+            if apart {
+                // The first scan has one colour instead of three.
+                let scan = jpeg.windows(5).position(|w| w == [0xff, 0xda, 0, 12, 3]).unwrap();
+                jpeg.splice(scan + 2..scan + 11, [0, 8, 1, jpeg[scan + 5], jpeg[scan + 6]]);
+            }
+            most_memory(|| made_from("sized.jpg", &jpeg))
+        };
+        let (mb, thumb) = sized(6900, false, false);
+        assert!(thumb.is_some() && mb < limit, "{mb} MB");
+        for (side, sharper, apart) in [(4000, true, false), (2800, false, true)] {
+            let (mb, _) = sized(side, sharper, apart);
+            assert!((limit * 2 / 3..limit).contains(&mb), "{mb} MB");
+        }
+        for (side, sharper, apart) in [(7300, false, false), (4200, true, false), (3500, false, true)] {
+            let (mb, thumb) = sized(side, sharper, apart);
+            assert!(thumb.is_none() && mb < 2, "{mb} MB");
+        }
 
         // A small one with a lot of nothing after it.
         let mut jpeg = bytes(&picture(255).to_rgb8().into(), ImageFormat::Jpeg);

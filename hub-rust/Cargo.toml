@@ -11,6 +11,8 @@ flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# What `image` opens a JPEG with: says how much memory one is going to take.
+zune-jpeg = "0.5.19"
 libc = "0.2"
 mime_guess = "2"
 serde = { version = "1", features = ["derive"] }
