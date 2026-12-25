@@ -1,15 +1,21 @@
 //! Small versions of the pictures in the history. The web app's list shows each one in a
 //! 44-pixel square, for which a phone would otherwise fetch megabytes per screenshot.
 
-use image::{imageops, DynamicImage, GenericImageView, ImageDecoder, ImageReader};
+use image::{imageops, DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::io::{BufReader, Cursor};
 use std::path::Path;
 
 /// 44 pixels on a screen with three real ones to each.
 const SIDE: u32 = 132;
-/// The most memory to open a picture in, enough for 48 megapixels from a phone. A small
-/// file can say it is a picture of any size.
-const MAX_BYTES: u64 = 200 * 1024 * 1024;
+/// The most memory to open a picture in: enough for 13 megapixels in a JPEG and for a
+/// screenshot of an 8K screen. A small file can say it is a picture of any size.
+const MAX_BYTES: u64 = 150 * 1024 * 1024;
+/// The most of that for what comes along with a PNG, such as its colour profile, which is
+/// packed and can grow a thousandfold.
+const MAX_EXTRAS: u64 = 8 * 1024 * 1024;
+/// The largest colour profile a thumbnail takes along. Those of screens and cameras have
+/// a few kilobytes.
+const MAX_PROFILE: usize = 64 * 1024;
 
 pub struct Thumb {
     pub mime: &'static str,
@@ -24,16 +30,35 @@ pub fn make(path: &Path) -> Option<Thumb> {
 }
 
 fn make_within(path: &Path, max_bytes: u64) -> Option<Thumb> {
-    let file = BufReader::new(std::fs::File::open(path).ok()?);
-    let mut decoder = ImageReader::new(file).with_guessed_format().ok()?.into_decoder().ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let mut reader = ImageReader::new(BufReader::new(file)).with_guessed_format().ok()?;
+    let is_jpeg = reader.format()? == ImageFormat::Jpeg;
+    // A JPEG is read as a whole first, into a buffer that is copied each time it grows.
+    if is_jpeg && size.saturating_mul(3) > max_bytes {
+        return None;
+    }
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_EXTRAS);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    let pixels = decoder.total_bytes();
+    let needed = if is_jpeg {
+        // One that gets sharper as it loads is held as numbers of two bytes besides: with the
+        // four colours of print, eight bytes for three of `pixels`.
+        pixels.saturating_mul(11) / 3 + size * 2
+    } else {
+        pixels.saturating_add(MAX_EXTRAS * 2)
+    };
     let (w, h) = decoder.dimensions();
     let side = w.min(h);
-    if side <= SIDE || decoder.total_bytes() > max_bytes {
+    if side <= SIDE || needed > max_bytes {
         return None;
     }
     // Which way up the camera was, and what its colours mean.
     let orientation = decoder.orientation().ok()?;
-    let colours = decoder.icc_profile().ok().flatten().filter(|p| p.get(16..20) == Some(b"RGB "));
+    let colours = decoder.icc_profile().ok().flatten();
+    let colours = colours.filter(|p| p.len() <= MAX_PROFILE && p.get(16..20) == Some(b"RGB "));
     let full = DynamicImage::from_decoder(decoder).ok()?;
     let square = full.view((w - side) / 2, (h - side) / 2, side, side);
     let mut small = DynamicImage::ImageRgba8(imageops::thumbnail(&*square, SIDE, SIDE));
@@ -62,7 +87,44 @@ fn encode(mut to: impl image::ImageEncoder, picture: &DynamicImage, colours: Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{ImageFormat, Rgba, RgbaImage};
+    use image::{Rgba, RgbaImage};
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    /// Counts what each thread of the tests has allocated, and the most it had at once.
+    struct Counting;
+    thread_local! {
+        static NOW: Cell<isize> = const { Cell::new(0) };
+        static MOST: Cell<isize> = const { Cell::new(0) };
+    }
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    fn count(bytes: isize) {
+        let _ = NOW.try_with(|now| {
+            now.set(now.get() + bytes);
+            let _ = MOST.try_with(|most| most.set(most.get().max(now.get())));
+        });
+    }
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            count(l.size() as isize);
+            System.alloc(l)
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            count(-(l.size() as isize));
+            System.dealloc(p, l)
+        }
+    }
+
+    /// The most memory `f` had at once, in MB, and what it returned.
+    fn most_memory<T>(f: impl FnOnce() -> T) -> (isize, T) {
+        let before = NOW.get();
+        MOST.set(before);
+        let out = f();
+        ((MOST.get() - before) >> 20, out)
+    }
 
     /// Red on the left, blue on the right, with 100 green pixels at either end that the
     /// square leaves out.
@@ -133,7 +195,61 @@ mod tests {
         assert!(made_from("cut.png", &png[..60]).is_none());
         assert!(made_from("text.png", b"not a picture").is_none());
         // 600 by 400 pixels of four bytes each.
-        assert!(made_within("fits.png", &png, 960_000).is_some());
-        assert!(made_within("large.png", &png, 959_999).is_none());
+        let needed = 960_000 + 2 * MAX_EXTRAS;
+        assert!(made_within("fits.png", &png, needed).is_some());
+        assert!(made_within("large.png", &png, needed - 1).is_none());
+    }
+
+    /// A PNG with a colour profile of `len` bytes, all but its header zeros.
+    fn with_profile(len: usize) -> Vec<u8> {
+        let mut profile = vec![0; len];
+        profile[16..20].copy_from_slice(b"RGB ");
+        let mut chunk = b"iCCPp\0\0".to_vec();
+        let mut packed = flate2::write::ZlibEncoder::new(&mut chunk, flate2::Compression::new(1));
+        std::io::Write::write_all(&mut packed, &profile).unwrap();
+        packed.finish().unwrap();
+        let mut png = bytes(&picture(255), ImageFormat::Png);
+        let mut crc = flate2::Crc::new();
+        crc.update(&chunk);
+        let mut whole = ((chunk.len() - 4) as u32).to_be_bytes().to_vec();
+        whole.extend(chunk);
+        whole.extend(crc.sum().to_be_bytes());
+        // After the signature and the header.
+        png.splice(33..33, whole);
+        png
+    }
+
+    #[test]
+    fn test_only_an_ordinary_colour_profile_comes_along() {
+        let small = made_from("a.png", &with_profile(3000)).unwrap().data;
+        assert!(small.windows(11).any(|w| w == b"ICC_PROFILE"));
+        let large = made_from("a.png", &with_profile(MAX_PROFILE + 1)).unwrap().data;
+        assert!(large.len() < small.len(), "{}", large.len());
+    }
+
+    #[test]
+    fn test_no_file_takes_more_memory_than_it_may() {
+        let limit = (MAX_BYTES >> 20) as isize;
+        // A small PNG whose profile unpacks to 200 MB.
+        let png = with_profile(200 << 20);
+        assert!(png.len() < 2 << 20);
+        let (mb, thumb) = most_memory(|| made_from("profile.png", &png));
+        assert!(thumb.is_some() && mb < 40, "{mb} MB");
+        drop(png);
+
+        // A JPEG that gets sharper as it loads and says it has 6000 by 6000 pixels.
+        let mut jpeg = bytes(&picture(255).to_rgb8().into(), ImageFormat::Jpeg);
+        let frame = jpeg.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+        jpeg[frame + 1] = 0xc2;
+        jpeg[frame + 5..frame + 9].copy_from_slice(&[0x17, 0x70, 0x17, 0x70]);
+        let (mb, thumb) = most_memory(|| made_from("large.jpg", &jpeg));
+        assert!(thumb.is_none() && mb < limit, "{mb} MB");
+
+        // A small one with a lot of nothing after it.
+        let mut jpeg = bytes(&picture(255).to_rgb8().into(), ImageFormat::Jpeg);
+        assert!(made_from("a.jpg", &jpeg).is_some());
+        jpeg.resize(60 << 20, 0);
+        let (mb, thumb) = most_memory(|| made_from("padded.jpg", &jpeg));
+        assert!(thumb.is_none() && mb < 2, "{mb} MB");
     }
 }
