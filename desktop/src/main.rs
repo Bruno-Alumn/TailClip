@@ -221,7 +221,22 @@ impl Drop for OnItsWay {
     }
 }
 
+/// Has freed memory given back at once if it was a megabyte or more. glibc keeps such pieces for
+/// the next time once one of up to 32 MB was freed, and after a few pictures and long texts
+/// TailClip held 200 MB for as long as it ran.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn give_memory_back() {
+    extern "C" {
+        fn mallopt(what: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+    // SAFETY: takes two numbers and only sets a limit, under malloc's own lock.
+    unsafe { mallopt(M_MMAP_THRESHOLD, 1 << 20) };
+}
+
 fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    give_memory_back();
     if !single_instance() {
         return;
     }
@@ -2421,6 +2436,26 @@ fn reveal(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn large_pieces_of_memory_go_back_to_the_system() {
+        give_memory_back();
+        // What the process holds, in kB.
+        let held = || -> usize {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:")).unwrap();
+            line.trim().trim_end_matches(" kB").parse().unwrap()
+        };
+        let given_back = || {
+            let piece = std::hint::black_box(vec![1u8; 30_000_000]);
+            let before = held();
+            drop(piece);
+            before.saturating_sub(held()) > 20_000
+        };
+        // Twice in a row, as only the second is kept without it. Tried again if other tests got in between.
+        assert!((0..5).any(|_| given_back() && given_back()));
+    }
 
     #[test]
     fn lists_the_apps_by_name_and_each_once() {
