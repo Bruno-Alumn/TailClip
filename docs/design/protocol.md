@@ -29,6 +29,14 @@ all three.
   it. Send small answers in one piece with `TCP_NODELAY` on, or their end waits
   a round trip for their start to be confirmed. A connection on which nothing
   moves for a while (15 s on computers) is closed.
+- **Connecting early:** as soon as something is copied, while it is still being read, a device may
+  connect to the peers that are online, and then send the clip's request on that connection.
+  - Not for a copy that won't be sent: first look whether it is private (see "Private content") or
+    from an app that is turned off.
+  - Use it only within 4 s, since phones hang up after 5 s of silence, and for one request like any other
+    connection. If it fails before an answer came, send the request again on a new one: a clip that
+    arrives twice changes nothing. If there is nothing to send after all, close it.
+  - One that can't be made says nothing about the peer. The request itself decides whether it is offline.
 - **Packed bodies:** a device that can read them says `X-TailClip-Accept: deflate` on every
   request and every answer. To such a device, a body may be sent packed, with
   `X-TailClip-Encoding: deflate`: raw DEFLATE (RFC 1951, no zlib or gzip wrapper). The
@@ -45,6 +53,19 @@ all three.
   - The declared length of a packed answer isn't known when it starts, so a packed blob is sent
     chunked. `Range` and `Content-Range` count the bytes of the file, not the packed ones: the
     answer to `bytes=<n>-` is what comes after the first `n` bytes, packed by itself.
+- **A small file with its clip:** a device that takes files along says how large, in bytes, in the
+  same list: `X-TailClip-Accept: deflate, file=1000000`. It says less on a network that is paid for
+  by the byte, and leaves `file` out where it wouldn't fetch images and files by itself. To such a device,
+  `POST /v1/clip` and `/v1/give` may carry the clip's image or file: the body is the JSON and right
+  after it the file's bytes, neither of them packed, with `X-TailClip-File: <number of the file's bytes>`.
+  - Only a file of at most that many bytes, and of at most 1,000,000, that this device didn't
+    send or receive before: the other device may have it then.
+  - The receiver keeps the bytes if there are as many as the clip's `size` says and their SHA-256 is
+    right, before it takes the clip. Otherwise it goes on without them and fetches the file as usual. A
+    `X-TailClip-File` that isn't a number, or is more than the body has, is a 400.
+  - It keeps them only for a clip that it takes.
+  - If the connection breaks off before an answer came, or the answer is a 4xx other than 401 and 413,
+    send the clip once more without the file.
 - **Only through Tailscale:** before a call to an address in 100.64.0.0/10, check
   that the system would send it from this device's own Tailscale address (connect
   a UDP socket and read its local address; that sends nothing). With Tailscale
