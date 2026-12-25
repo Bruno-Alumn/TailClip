@@ -1602,19 +1602,38 @@ class PeerNodeTest {
         assertEquals("x.txt", b.node.newest!!.getString("name"))
     }
 
-    @Test fun `a packed hello with the longest clip in it is read`() {
-        val (a, _) = pair()
+    @Test fun `a hello with the longest clip in it is read, and no longer one`() {
+        val (a, b) = pair()
         fun hello(size: Int): ByteArray {
             val clip = JSONObject().put("id", "x").put("origin", "z").put("origin_name", "Z").put("stamp", Long.MAX_VALUE - 1).put("kind", "text").put("size", 5).put("sha256", "x").put("text", "")
             val rest = JSONObject().put("me", PeerNode.PeerInfo("z", "Z", "linux", "").json()).put("clock", 0).put("newest", clip).put("peers", JSONArray()).toString()
-            return deflated(rest.replace("\"text\":\"\"", "\"text\":\"" + "x".repeat(size - rest.length) + "\"").toByteArray())
+            return rest.replace("\"text\":\"\"", "\"text\":\"" + "x".repeat(size - rest.length) + "\"").toByteArray()
         }
         // The clip alone can be as long as a body, 16 MiB.
         val body = 16 * 1024 * 1024
-        assertFalse(a.node.greet(scripted(answer("200 OK", hello(body + 70_000), isPacked)).first))
-        assertEquals("first", a.text)
-        assertTrue(a.node.greet(scripted(answer("200 OK", hello(body + 60_000), isPacked)).first))
-        assertTrue(a.text!!.length > body)
+        for ((d, packed) in listOf(a to true, b to false)) {
+            fun answer(size: Int) = hello(size).let { if (packed) answer("200 OK", deflated(it), isPacked) else answer("200 OK", it) }
+            assertFalse(d.node.greet(scripted(answer(body + 70_000)).first))
+            assertEquals("first", d.text)
+            assertTrue(d.node.greet(scripted(answer(body + 60_000)).first))
+            assertTrue(d.text!!.length > body)
+        }
+
+        // One without an end: 60 MB, if nobody hangs up.
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            var sent = 0
+            val t = thread {
+                server.accept().use { s ->
+                    s.getInputStream().read(ByteArray(8_192))
+                    s.getOutputStream().write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"x\": \"".toByteArray())
+                    val piece = ByteArray(100_000) { 'x'.code.toByte() }
+                    runCatching { repeat(600) { s.getOutputStream().write(piece); sent += piece.size } }
+                }
+            }
+            assertFalse(a.node.greet("127.0.0.1:${server.localPort}"))
+            t.join(10_000)
+            assertTrue("$sent bytes", sent < 40_000_000)
+        }
     }
 
     @Test fun `nobody is sent on to another address`() {

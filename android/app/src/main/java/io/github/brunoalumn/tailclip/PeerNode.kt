@@ -728,7 +728,8 @@ class PeerNode(
 
     private fun json(c: HttpURLConnection, progress: Arriving? = null): JSONObject {
         val packed = isPacked(c)
-        return JSONObject((progress?.of(c.inputStream) ?: c.inputStream).use { if (packed) unpack(it, c.contentLengthLong, MAX_ANSWER) else it.readBytes().toString(Charsets.UTF_8) } ?: throw IOException("too long"))
+        val length = c.contentLengthLong
+        return JSONObject((progress?.of(c.inputStream) ?: c.inputStream).use { if (packed) unpack(it, length, MAX_ANSWER) else read(it, length + 1, MAX_ANSWER) } ?: throw IOException("too long"))
     }
 
     /**
@@ -1320,20 +1321,21 @@ class PeerNode(
         }
 
         /** Unpacks JSON that took `length` bytes, if known. Null if there are more than `most` of it. */
-        private fun unpack(from: InputStream, length: Long, most: Long): String? {
+        private fun unpack(from: InputStream, length: Long, most: Long): String? =
             // About three times as long, as a rule.
-            var buf = ByteArray((length * 4).coerceIn(8 * 1024, most + 1).toInt())
+            Unpacking(from, most).use { read(it, length * 4, most) }
+
+        /** Reads text of about so many bytes. Null if there are more than `most`. */
+        private fun read(from: InputStream, about: Long, most: Long): String? {
+            var buf = ByteArray(about.coerceIn(8 * 1024, most + 1).toInt())
             var size = 0
-            Unpacking(from, most).use {
-                while (true) {
-                    val n = it.read(buf, size, buf.size - size)
-                    if (n < 0) break
-                    size += n
-                    if (size > most) return null
-                    if (size == buf.size) buf = buf.copyOf(minOf(2L * size, most + 1).toInt())
-                }
+            while (true) {
+                val n = from.read(buf, size, buf.size - size)
+                if (n < 0) return String(buf, 0, size, Charsets.UTF_8)
+                size += n
+                if (size > most) return null
+                if (size == buf.size) buf = buf.copyOf(minOf(2L * size, most + 1).toInt())
             }
-            return String(buf, 0, size, Charsets.UTF_8)
         }
 
         /** What `X-TailClip-Have` says about a clip. Null if its origin, another device's word, doesn't go in a header. */
