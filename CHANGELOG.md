@@ -3,6 +3,15 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.19.0] - 2026-12-25
+
+### Added
+- A keyboard shortcut opens your recent clips from any app: choose one with the arrow keys, press Return, and paste. Pick the keys in **Settings › General** on a Mac or on Windows; it is off until you do. On Linux, set up a shortcut in your desktop's settings that runs `tailclip-app --panel`.
+- In the Windows and Linux panel, Enter copies the latest clip and the down arrow goes to the ones before it. Before, that took the mouse or several presses of Tab.
+
+### Fixed
+- Windows and Linux: Escape closes the panel again after you pressed **Download** with the keyboard or a screen reader. The button went away and took the keyboard with it.
+
 ## [0.18.0] - 2026-12-25
 
 ### Added

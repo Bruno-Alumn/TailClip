@@ -1,16 +1,23 @@
 use super::{text_wins, Copied};
 use clipboard_win::{formats, get, raw, register_format, Clipboard, Setter};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::DataExchange::AddClipboardFormatListener;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, RegisterClassW, HWND_MESSAGE, WM_CLIPBOARDUPDATE, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, RegisterClassW, HWND_MESSAGE, WM_CLIPBOARDUPDATE, WM_HOTKEY, WNDCLASSW,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN};
 
 static ON_CHANGE: OnceLock<fn()> = OnceLock::new();
+static ON_KEYS: OnceLock<fn()> = OnceLock::new();
+/// The window that hears of both.
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+/// The keys to choose from, so that there are some that no other app uses. The first is none.
+pub const SHORTCUTS: [&str; 4] = ["Off", "Ctrl+Alt+V", "Win+Alt+V", "Ctrl+Alt+Shift+V"];
 
 /// Put on the clipboard along with everything TailClip writes, to tell it from what other
 /// apps copy.
@@ -35,7 +42,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         return 0;
     }
+    if msg == WM_HOTKEY {
+        if let Some(f) = ON_KEYS.get() {
+            f();
+        }
+        return 0;
+    }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Calls `pressed` on the UI thread when the `which`th of `SHORTCUTS` is pressed in any app,
+/// in place of the one before. Returns false if another app has it.
+pub fn shortcut(which: usize, pressed: fn()) -> bool {
+    let _ = ON_KEYS.set(pressed);
+    let window = WINDOW.load(Ordering::SeqCst) as HWND;
+    let modifiers = match which {
+        1 => MOD_CONTROL | MOD_ALT,
+        2 => MOD_WIN | MOD_ALT,
+        3 => MOD_CONTROL | MOD_ALT | MOD_SHIFT,
+        _ => 0,
+    };
+    // SAFETY: the window belongs to this thread, or is none, which Windows turns down.
+    unsafe {
+        UnregisterHotKey(window, 1);
+        modifiers == 0 || RegisterHotKey(window, 1, modifiers | MOD_NOREPEAT, b'V'.into()) != 0
+    }
 }
 
 /// Calls `on_change` on this (the UI) thread whenever another app changes the clipboard.
@@ -49,6 +80,7 @@ pub fn watch(on_change: fn()) {
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(), hinst, std::ptr::null());
         AddClipboardFormatListener(hwnd);
+        WINDOW.store(hwnd as isize, Ordering::SeqCst);
     }
 }
 

@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import AppKit
 import XCTest
 @testable import TailClip
@@ -174,6 +175,27 @@ final class AppModelTests: XCTestCase {
         app.clearRecent()
         await until { self.app.recent.isEmpty }
         XCTAssertEqual(app.newest?.text, "from the phone")
+    }
+
+    func testAnOlderClipIsChosenWithTheKeyboard() async {
+        for t in ["one", "two"] {
+            copy(t)
+            await until { self.phone.newest?.text == t && self.app.newest?.text == t }
+        }
+        let list = QuickList(app)
+        var closed = 0
+        list.done = { closed += 1 }
+        XCTAssertEqual(list.clips.map(\.line), ["two", "one", "start"])
+        for key in [kVK_UpArrow, kVK_DownArrow, kVK_DownArrow, kVK_DownArrow, kVK_UpArrow] { XCTAssertTrue(list.press(key)) }
+        XCTAssertEqual(list.selected, 1, "it stops at both ends")
+        XCTAssertFalse(list.press(kVK_ANSI_A))
+        XCTAssertEqual(closed, 0)
+        XCTAssertTrue(list.press(kVK_Return))
+        XCTAssertEqual(onClipboard, "one")
+        XCTAssertEqual(closed, 1)
+        await until { self.phone.newest?.text == "one" }
+        XCTAssertEqual(phone.newest?.text, "one")
+        XCTAssertFalse(list.choose(3), "there is no fourth")
     }
 
     func testAnOlderFileIsCopiedAgainOrSaidToBeGone() async throws {

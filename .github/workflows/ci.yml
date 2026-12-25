@@ -225,7 +225,7 @@ jobs:
             desktop/target
           key: cargo-linux-${{ steps.rust.outputs.version }}-${{ hashFiles('core/Cargo.*', 'desktop/Cargo.*') }}
       - name: Libraries
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libwayland-dev libfontconfig1-dev libdbus-1-dev xvfb xclip openbox imagemagick dunst
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libwayland-dev libfontconfig1-dev libdbus-1-dev xvfb xclip openbox imagemagick dunst xdotool
       - name: Test the engine
         working-directory: core
         run: cargo test --locked

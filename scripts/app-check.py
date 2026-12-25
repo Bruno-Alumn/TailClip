@@ -108,6 +108,18 @@ class WindowsClipboard:
                  "[Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location,[Drawing.Point]::Empty,$b.Size);"
                  "$i.Save($env:V_path)", path=path)
 
+    def press(self, *keys):
+        """Presses keys one after another, each as "ctrl+alt+v"."""
+        codes = {"ctrl": 0x11, "alt": 0x12, "v": 0x56, "Down": 0x28, "Return": 0x0D, "Escape": 0x1B}
+        self.run("""
+            $k=Add-Type -PassThru -Name K -Namespace W -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint up, UIntPtr extra);'
+            foreach ($together in $env:V_keys.Split(' ')) {
+                $c=$together.Split('+')|%{[byte]$_}
+                foreach ($x in $c) { $k::keybd_event($x,0,0,[UIntPtr]::Zero) }
+                foreach ($x in $c) { $k::keybd_event($x,0,2,[UIntPtr]::Zero) }
+                Start-Sleep -Milliseconds 300
+            }""", keys=" ".join("+".join(str(codes[k]) for k in together.split("+")) for together in keys))
+
     def click(self, app, name, tab="", tray=False):
         """Clicks the button called `name` in a window of the process `app`, as a screen reader
         would. Before that, it picks the tab called `tab`, or clicks on the app's tray icon.
@@ -135,8 +147,9 @@ class WindowsClipboard:
                 $none=[IntPtr]::Zero; $w=$none; $p=[uint32]0
                 do { $w=[W.U]::FindWindowEx($none,$w,'tray_icon_app',$none); [void][W.U]::GetWindowThreadProcessId($w,[ref]$p) } until ($w -eq $none -or $p -eq $env:V_app)
                 if ($w -eq $none) { throw 'the app has no tray icon' }
-                $i.size=[Runtime.InteropServices.Marshal]::SizeOf($i); $i.window=$w; $i.id=1; $at=[Guid]::Empty
-                if ([W.U]::Shell_NotifyIconGetRect([ref]$i,[ref]$at)) { [Console]::Write('no taskbar'); return }
+                $i.size=[Runtime.InteropServices.Marshal]::SizeOf($i); $i.window=$w; $at=[Guid]::Empty
+                # tray-icon keeps to itself which number it gave the icon: a low one.
+                if (-not (1..16|?{ $i.id=$_; [W.U]::Shell_NotifyIconGetRect([ref]$i,[ref]$at) -eq 0 })) { [Console]::Write('no taskbar'); return }
                 # What Explorer sends when the mouse button goes up over the icon (WM_LBUTTONUP).
                 [void][W.U]::PostMessage($w,6002,[IntPtr]1,[IntPtr]0x202)
             }
@@ -193,6 +206,7 @@ class Check:
         self.dir = tempfile.mkdtemp(prefix="tailclip-app-check-")
         self.clip = WindowsClipboard() if WINDOWS else X11Clipboard()
         self.running = []
+        self.taskbar = True
         self.token = ""
 
     def path(self, *parts):
@@ -233,6 +247,9 @@ class Check:
                 f.write(f'#!/bin/sh\nprintf %s "$1" > "{self.path("opened")}"\n')
             os.chmod(self.path("bin", "xdg-open"), 0o755)
             self.app_env["PATH"] = self.path("bin", "") + os.pathsep + self.app_env["PATH"]
+        if WINDOWS:  # Ctrl+Alt+V opens the panel.
+            with open(self.path("roaming", "TailClip", "app.json"), "w") as f:
+                f.write('{"shortcut": 1}')
         self.app_env.pop("WAYLAND_DISPLAY", None)
         self.app_log = open(self.path("app.log"), "w+")
         started = time.monotonic()
@@ -531,7 +548,7 @@ class Check:
         can_click = WINDOWS or shutil.which("gdbus")
         if WINDOWS:
             # GitHub's ARM computers stop at the first question of a new Windows, before the taskbar.
-            can_click = self.clip.click(self.app.pid, "Download", tray=True)
+            can_click = self.taskbar = self.clip.click(self.app.pid, "Download", tray=True)
             if not can_click:
                 print("::warning::app-check: Windows shows no tray icons here, so Download wasn't clicked")
             self.screenshot("large file is asked for")
@@ -541,6 +558,8 @@ class Check:
             until("the file that was asked for is on the clipboard", here, 60)
             if os.path.getsize(self.clip.files()[0]) != 150_000_001:
                 raise Failed("the large file arrived cut off")
+            if WINDOWS:
+                self.clip.press("Escape")  # The panel stays open, for the next click.
         path = self.path("my large.mov")
         with open(path, "wb") as f:
             f.write(b"mine")
@@ -562,6 +581,26 @@ class Check:
         except Failed as e:
             raise Failed(f"{e}; it is {self.menu}") from None
         subprocess.run([*menu, "com.canonical.dbusmenu.Event", "--", number, "clicked", "<0>", "0"], check=True, capture_output=True)
+
+    def older_clip_is_chosen_with_the_keyboard(self):
+        """The panel opens without a click, and the arrow keys and Enter copy the clip before the latest."""
+        for text in ("an older clip", "the latest clip"):
+            self.send(text=text)
+            until(f"“{text}” is on the clipboard", lambda: self.clip.text() == text)
+        if WINDOWS:
+            if not self.taskbar:
+                print("::warning::app-check: what covers the screen takes the keys, so they weren't pressed")
+                return
+            self.clip.press("ctrl+alt+v")
+            press = self.clip.press
+        else:
+            subprocess.run([self.app_path, "--panel"], env=self.app_env, timeout=20, check=True)
+            press = lambda *keys: subprocess.run(["xdotool", "key", "--delay", "300", *keys], check=True, timeout=20)
+        time.sleep(2)
+        self.screenshot("panel opened with keys")
+        press("Down", "Return")
+        until("the older clip is on the clipboard", lambda: self.clip.text() == "an older clip")
+        self.copied_here("the daemon has the older clip again", kind="text", text="an older clip")
 
     def password_stays(self):
         before = self.newest().get("id")
@@ -644,6 +683,8 @@ class Check:
                   self.picture_arrives, self.picture_leaves, self.file_arrives, self.file_leaves, self.several_files_leave,
                   self.several_files_arrive, self.edited_files_leave, self.cut_off_file_arrives_after_a_restart,
                   self.late_file_arrives_with_its_device, self.large_file_waits, self.long_text]
+        if WINDOWS or shutil.which("xdotool"):
+            checks += [self.older_clip_is_chosen_with_the_keyboard]
         if self.clip.set_secret:
             checks += [self.password_stays, self.cells_are_text]
         if not WINDOWS and shutil.which("dunstctl"):  # A notification service that takes orders.

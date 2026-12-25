@@ -20,6 +20,10 @@ pub struct Settings {
     /// Install updates without being asked, while nobody uses the computer.
     #[serde(default)]
     pub auto_update: bool,
+    /// Which of `clip::SHORTCUTS` opens the panel from any app; 0 is none. Windows only: on
+    /// Linux the desktop runs `tailclip-app --panel` for the keys it is told.
+    #[serde(default)]
+    pub shortcut: usize,
     /// The update last installed that way, whether or not it worked: a failed one isn't tried
     /// again, since the installer then opens this version again.
     #[serde(default)]

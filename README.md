@@ -41,7 +41,7 @@ server to keep running.
 - A notification tells you when an image or file has arrived.
 - If a device goes to sleep right after you copy a file there, the file arrives on your others as soon as that device is back. One that was cut off halfway goes on where it stopped.
 - On Android, the TailClip app puts text from your computers on the phone's clipboard while it sits in the background, saves images and files to `Download/TailClip`, and adds **TailClip** to the share menu and a **Send clipboard** tile to Quick Settings.
-- The last 10 clips are listed in each app, so you can copy an older one again.
+- The last 10 clips are listed in each app, so you can copy an older one again. On a computer, a keyboard shortcut of your choice opens them from any app.
 - Cells from a spreadsheet arrive as text you can edit, not as a picture.
 - Copy a web address on one device and open it on another with one click.
 
@@ -143,8 +143,9 @@ replaced.
 | **Share** › **TailClip** on Android | Sends a photo, link, text or file from any app |
 | Select text on Android, then **TailClip** in the menu over it | Sends the text without copying it first (the entry may be under **⋮**) |
 | **Send clipboard** on Android | Sends the phone's clipboard to your other devices: a Quick Settings tile, a button in TailClip's notification, and in the menu when you hold the app's icon |
+| **Settings › General › Open recent clips with** (Mac) or **Open TailClip with** (Windows) | Sets a keyboard shortcut: choose an older clip with the arrow keys, press Return, and paste. On Linux, have your desktop's shortcut settings run `tailclip-app --panel` |
 | **Pause Syncing** | Stops sending and receiving until you turn it back on |
-| **Settings › Devices** | Shows your devices, who's online, and the code for adding another |
+| **Settings › Devices** | Shows your devices, who's online, and the code for adding another. **Remove** takes an old device off the list |
 
 ## Troubleshooting
 

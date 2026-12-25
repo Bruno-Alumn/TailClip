@@ -237,8 +237,11 @@ struct RecentRow: View {
     var fetching: Bool
     /// How much of its file is here, in percent, while it is on its way.
     var arriving: Int?
+    /// Chosen with the keyboard, where that is possible. The mouse then moves the choice.
+    var selected: Bool?
     var perform: () -> Void
-    @State private var hover = false
+    @State private var pointed = false
+    private var hover: Bool { selected ?? pointed }
 
     private var symbol: String {
         switch clip.kind {
@@ -271,7 +274,7 @@ struct RecentRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover { hover = $0 }
+        .onHover { pointed = $0 }
         .accessibilityLabel("\(clip.line), from \(clip.from), \(relativeTime(clip.created))")
         .accessibilityHint("Copies it again, here and on your other devices")
     }

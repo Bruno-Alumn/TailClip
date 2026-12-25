@@ -1,6 +1,6 @@
 // TailClip for Windows and Linux. Three windows share one state global (Slint creates a
 // copy per window; the Rust side keeps them in step).
-import { Button, Switch, LineEdit, TabWidget, ScrollView, Palette } from "std-widgets.slint";
+import { Button, ComboBox, Switch, LineEdit, TabWidget, ScrollView, Palette } from "std-widgets.slint";
 
 export struct PeerRow {
     id: string,
@@ -38,6 +38,8 @@ export global AppState {
     in-out property <[RecentRow]> recent;
     // Goes up each time the panel opens.
     in-out property <int> openings;
+    // Goes up when an arrow key asks for the list of recent clips.
+    in-out property <int> to-recent;
     // a notice that needs the user (Tailscale off, update available)
     in-out property <string> notice-title;
     in-out property <string> notice-text;
@@ -81,6 +83,12 @@ export global AppState {
     callback copy-invite();
     callback pair-hub(string);
     callback unpair-hub();
+    // The keys that open the panel from any app: what there is to choose from (Windows only),
+    // the one chosen, and whether another app has it.
+    in-out property <[string]> shortcuts;
+    in-out property <int> shortcut;
+    in-out property <bool> shortcut-taken;
+    callback set-shortcut(int);
     callback leave-group();
     callback remove-device(string);
     callback check-updates();
@@ -154,6 +162,8 @@ component RecentClips inherits VerticalLayout {
     property <int> at: -1;
     property <int> openings: AppState.openings;
     changed openings => { root.at = -1; view.content-y = 0; }
+    property <int> asked: AppState.to-recent;
+    changed asked => { root.at = 0; }
     private property <length> row-height: 42px;
     spacing: 2px;
     HorizontalLayout {
@@ -225,8 +235,19 @@ export component Flyout inherits Window {
         clip: true;
 
         panel-keys := FocusScope {
+            // A button that was pressed with the keyboard or by a screen reader has the focus. If
+            // it goes away then, so does the focus, and Escape and the arrow keys would do nothing.
+            property <bool> download: AppState.clip-can-download;
+            changed download => { if (!self.download) { self.focus(); } }
+            property <bool> notice: AppState.notice-action != "";
+            changed notice => { if (!self.notice) { self.focus(); } }
+            property <bool> recent: AppState.recent.length > 0;
+            changed recent => { if (!self.recent) { self.focus(); } }
             key-pressed(event) => {
                 if (event.text == Key.Escape) { AppState.close-panel(); return accept; }
+                // From the keyboard alone: the latest clip, or the ones before it.
+                if (event.text == Key.Return && (AppState.clip-is-text || AppState.clip-has-file)) { AppState.copy-clip(); return accept; }
+                if (event.text == Key.DownArrow) { AppState.to-recent += 1; return accept; }
                 return reject;
             }
 
@@ -423,6 +444,11 @@ export component SettingsWindow inherits Window {
                         Row {
                             label: "Open at login";
                             Switch { checked <=> AppState.open-at-login; toggled => { AppState.set-login(self.checked); } }
+                        }
+                        if AppState.shortcuts.length > 0: Row {
+                            label: "Open TailClip with";
+                            hint: AppState.shortcut-taken ? "Another app uses these keys. Choose others." : "From any app: choose a clip with the arrow keys, press Enter, and paste.";
+                            ComboBox { model: AppState.shortcuts; current-index <=> AppState.shortcut; width: 170px; selected => { AppState.set-shortcut(self.current-index); } }
                         }
                         if AppState.can-auto-update: Row {
                             label: "Install updates automatically";

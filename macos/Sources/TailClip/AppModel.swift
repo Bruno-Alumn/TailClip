@@ -76,6 +76,15 @@ final class AppModel {
             watchForQuiet()
         }
     }
+    /// Opens the recent clips from any app.
+    var shortcut: Shortcut {
+        didSet {
+            UserDefaults.standard.set(shortcut.rawValue, forKey: "shortcut")
+            shortcutTaken = !shortcut.register()
+        }
+    }
+    /// Another app has those keys.
+    private(set) var shortcutTaken = false
     var deviceName: String {
         didSet {
             UserDefaults.standard.set(deviceName, forKey: "deviceName")
@@ -123,6 +132,7 @@ final class AppModel {
         paused = UserDefaults.standard.bool(forKey: "paused")
         syncFiles = UserDefaults.standard.object(forKey: "syncFiles") as? Bool ?? true
         autoUpdate = UserDefaults.standard.bool(forKey: "autoUpdate")
+        shortcut = UserDefaults.standard.string(forKey: "shortcut").flatMap(Shortcut.init) ?? .off
         deviceName = UserDefaults.standard.string(forKey: "deviceName") ?? Host.current().localizedName ?? "Mac"
         watcher.onCopy = { [weak self] c in self?.copiedHere(c) }
     }
@@ -131,6 +141,7 @@ final class AppModel {
         watch()
         watcher.start()
         access = watcher.access
+        shortcutTaken = !shortcut.register()
         if let key = Storage.loadKey() { startNode(key) }
         // `open TailClip.app --args --join <invite>`: joins without the welcome window
         // (scripts and testing; the invite never touches the clipboard).

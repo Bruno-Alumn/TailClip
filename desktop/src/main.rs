@@ -236,6 +236,8 @@ fn main() {
         SETTLING.with(|t| t.start(slint::TimerMode::SingleShot, SETTLE, || with_app(|a| a.on_local_copy())))
     });
 
+    app.hear_shortcut();
+
     // `TailClip --join <invite>`: joins without the welcome window (scripts and testing).
     let args: Vec<String> = std::env::args().collect();
     let join = args.iter().position(|a| a == "--join").and_then(|i| args.get(i + 1)).cloned();
@@ -296,6 +298,7 @@ impl App {
         g.on_pair_hub(|l| with_app(|a| a.pair_hub(l.to_string())));
         g.on_unpair_hub(|| with_app(|a| a.unpair_hub()));
         g.on_leave_group(|| with_app(|a| a.leave_group()));
+        g.on_set_shortcut(|which| with_app(|a| a.set_shortcut(which as usize)));
         g.on_remove_device(|id| with_app(|a| a.remove_device(&id)));
         g.on_check_updates(|| with_app(|a| a.check_updates(true)));
         g.on_open_source(|| {
@@ -1106,6 +1109,45 @@ impl App {
         self.settings.borrow().save();
     }
 
+    /// Windows: the panel opens when these keys are pressed in any app.
+    fn set_shortcut(&self, which: usize) {
+        self.settings.borrow_mut().shortcut = which;
+        self.settings.borrow().save();
+        self.hear_shortcut();
+    }
+
+    fn hear_shortcut(&self) {
+        #[cfg(windows)]
+        {
+            let which = self.settings.borrow().shortcut;
+            let taken = !clip::shortcut(which, || on_ui(|a| a.toggle_panel()));
+            self.each(|g| {
+                g.set_shortcuts(ModelRc::new(VecModel::from(clip::SHORTCUTS.map(SharedString::from).to_vec())));
+                g.set_shortcut(which as i32);
+                g.set_shortcut_taken(taken);
+            });
+        }
+    }
+
+    /// Opens the panel, or closes it, without a click on the tray icon.
+    fn toggle_panel(&self) {
+        if self.node.borrow().is_none() {
+            return self.show_up();
+        }
+        #[cfg(windows)]
+        {
+            // One that is open without the keyboard gets it, and stays.
+            if !self.flyout.window().is_visible() || self.flyout_focused.get() {
+                // Where the tray icons are, as if one at the edge had been clicked.
+                self.toggle_flyout(f64::NAN, f64::INFINITY, f64::INFINITY);
+            }
+            use slint::winit_030::WinitWindowAccessor;
+            self.flyout.window().with_winit_window(|w| w.focus_window());
+        }
+        #[cfg(not(windows))]
+        self.toggle_flyout_here();
+    }
+
     fn set_login(&self, on: bool) {
         set_login_item(on);
         self.refresh();
@@ -1546,6 +1588,13 @@ fn in_background() -> bool {
     std::env::args().any(|a| a == "--background")
 }
 
+/// `tailclip-app --panel` opens the panel of the TailClip that runs already, for a shortcut set up
+/// in the desktop's settings. Windows has them in TailClip's own.
+#[cfg(not(windows))]
+fn asks_for_panel() -> bool {
+    std::env::args().any(|a| a == "--panel")
+}
+
 /// Whether this is the only TailClip running. If not, the one that runs already is asked to
 /// show itself: someone who starts the app again is looking for it.
 #[cfg(windows)]
@@ -1585,7 +1634,7 @@ fn single_instance() -> bool {
         Err(_) => {
             if let Ok(mut running) = UnixStream::connect(&path) {
                 if !in_background() {
-                    let _ = running.write_all(b"show");
+                    let _ = running.write_all(if asks_for_panel() { b"open" } else { b"show" });
                 }
                 return false;
             }
@@ -1601,8 +1650,12 @@ fn single_instance() -> bool {
         for asks in listener.incoming().flatten() {
             let _ = asks.set_read_timeout(Some(Duration::from_secs(1)));
             let mut what = Vec::new();
-            if asks.take(4).read_to_end(&mut what).is_ok() && what == b"show" {
-                on_ui(|a| a.show_up());
+            if asks.take(4).read_to_end(&mut what).is_ok() {
+                match &what[..] {
+                    b"show" => on_ui(|a| a.show_up()),
+                    b"open" => on_ui(|a| a.toggle_panel()),
+                    _ => {}
+                }
             }
         }
     });
