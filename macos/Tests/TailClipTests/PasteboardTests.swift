@@ -20,7 +20,7 @@ final class PasteboardTests: XCTestCase {
     }
 
     private func watch(idle: TimeInterval = 0) {
-        watcher = PasteboardWatcher(pb, idle: { idle })
+        watcher = PasteboardWatcher(pb, idle: { idle }, mayCopy: { false })
         watcher.onCopy = { [unowned self] in copied.append($0) }
         watcher.start()
     }
@@ -53,8 +53,26 @@ final class PasteboardTests: XCTestCase {
         watch(idle: 3600)
         pb.clearContents()
         pb.setString("from a script", forType: .string)
-        await until { !texts.isEmpty }
+        await until(6) { !texts.isEmpty }
         XCTAssertEqual(texts, ["from a script"])
+    }
+
+    func testItLooksMostOftenWhenSomethingMayBeCopied() {
+        var idle: TimeInterval = 0, held = false
+        watcher = PasteboardWatcher(pb, idle: { idle }, mayCopy: { held })
+        let now = Date()
+        XCTAssertEqual(watcher.pause(at: now), PasteboardWatcher.busy)
+        held = true
+        XCTAssertEqual(watcher.pause(at: now), PasteboardWatcher.copying)
+        // ⌘ is let go before a slow app has copied.
+        held = false
+        XCTAssertEqual(watcher.pause(at: now + 0.4), PasteboardWatcher.copying)
+        XCTAssertEqual(watcher.pause(at: now + 0.6), PasteboardWatcher.busy)
+        // Not for ever, if a key is stuck.
+        (idle, held) = (60, true)
+        XCTAssertEqual(watcher.pause(at: now + 60), PasteboardWatcher.quiet)
+        idle = 3600
+        XCTAssertEqual(watcher.pause(at: now + 3600), PasteboardWatcher.away)
     }
 
     func testTheMacsOwnIdleClockWorks() async {
