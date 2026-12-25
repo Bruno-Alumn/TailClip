@@ -104,10 +104,6 @@ final class Node {
         cfg.waitsForConnectivity = false
         // Straight to the device: a proxy set for the web can't reach the tailnet.
         cfg.connectionProxyDictionary = [:]
-        // Nothing here is a web page.
-        cfg.urlCache = nil
-        cfg.httpCookieStorage = nil
-        cfg.urlCredentialStorage = nil
         session = URLSession(configuration: cfg)
         // A large file on a slow link may take its time, as long as it keeps coming.
         cfg.timeoutIntervalForResource = 86_400

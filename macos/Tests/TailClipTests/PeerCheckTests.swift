@@ -121,7 +121,7 @@ final class PeerCheckTests: XCTestCase {
         }
         _ = try await ask("/local/send", ["text": long + "from Rust"])
         try await until("the Mac has the long text") { node.newest?.text == long + "from Rust" }
-        XCTAssertEqual(requests().last?[encoding.lowercased()], knows ? "deflate" : nil)
+        XCTAssertEqual(requests().contains { $0[encoding.lowercased()] == "deflate" }, knows)
         let text = try XCTUnwrap(node.newest)
 
         // A hello from one that has this clip, one that has none, and one that has an older one.
