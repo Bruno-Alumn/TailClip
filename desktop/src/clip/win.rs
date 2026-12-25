@@ -96,9 +96,11 @@ fn format_present(name: &str) -> bool {
     register_format(name).is_some_and(|f| clipboard_win::is_format_avail(f.get()))
 }
 
+const PRIVATE: &str = "ExcludeClipboardContentFromMonitorProcessing";
+
 /// Password managers mark what they copy so clipboard tools leave it alone.
 fn is_private() -> bool {
-    if format_present("ExcludeClipboardContentFromMonitorProcessing") || format_present("Clipboard Viewer Ignore") {
+    if format_present(PRIVATE) || format_present("Clipboard Viewer Ignore") {
         return true;
     }
     for name in ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
@@ -131,7 +133,7 @@ pub fn read() -> Option<Copied> {
     let text = get::<String, _>(formats::Unicode).ok().filter(|t| !t.is_empty());
     // Excel puts a picture of the cells next to their text; browsers and the Snipping Tool
     // put a picture alone or with its address.
-    if text.as_deref().is_some_and(text_wins) {
+    if text.as_deref().is_some_and(|t| text_wins(t, html)) {
         return text.map(with_html);
     }
     if let Some(png) = register_format("PNG") {
@@ -158,55 +160,74 @@ pub fn read() -> Option<Copied> {
 
 /// A text, and its HTML if the app has it. While the clipboard is still open.
 fn with_html(text: String) -> Copied {
-    let html = register_format("HTML Format")
-        .filter(|f| may_be_rich(&text) && clipboard_win::is_format_avail(f.get()))
-        .and_then(|f| get::<Vec<u8>, _>(formats::RawData(f.get())).ok())
-        .and_then(|data| from_html_format(&data));
+    let html = if may_be_rich(&text) { html() } else { None };
     Copied::Text(text, html)
 }
 
-pub fn write_text(text: &str, html: Option<&str>) {
-    // As patient as for pictures and files: a clip that can't be written is lost.
-    if let Ok(_clip) = Clipboard::new_attempts(TRIES) {
+fn html() -> Option<String> {
+    let f = register_format("HTML Format").filter(|f| clipboard_win::is_format_avail(f.get()))?;
+    from_html_format(&get::<Vec<u8>, _>(formats::RawData(f.get())).ok()?)
+}
+
+/// Opens the clipboard, has it filled, and marks what is there as ours. Returns false if another
+/// app has it open all the time.
+fn write(fill: impl FnOnce()) -> bool {
+    let Ok(_open) = Clipboard::new_attempts(TRIES) else { return false };
+    fill();
+    mark_own_write();
+    true
+}
+
+/// A `secret` text is kept out of the clipboard history, and off the user's other PCs.
+pub fn write_text(text: &str, html: Option<&str>, secret: bool) -> bool {
+    write(|| {
         // Empties the clipboard first.
         let _ = formats::Unicode.write_clipboard(&text);
         if let (Some(html), Some(f)) = (html, register_format("HTML Format")) {
             let _ = raw::set_without_clear(f.get(), &to_html_format(html));
         }
-        mark_own_write();
-    }
+        if let Some(f) = register_format(PRIVATE).filter(|_| secret) {
+            let _ = raw::set_without_clear(f.get(), b"1");
+        }
+    })
 }
 
 /// An image ready for the clipboard. Converting a large one takes a moment.
 pub struct Picture {
     png: Vec<u8>,
     bmp: Vec<u8>,
+    /// The file, if it was copied as one: Explorer only pastes files.
+    file: Option<String>,
 }
 
 pub fn picture(png_path: &Path) -> Option<Picture> {
     let png = std::fs::read(png_path).ok()?;
     let bmp = super::flat_bmp(&png)?;
-    Some(Picture { png, bmp })
+    let file = super::was_a_file(png_path).then(|| png_path.to_string_lossy().into_owned());
+    Some(Picture { png, bmp, file })
 }
 
 /// Puts an image on the clipboard as a bitmap (what most apps paste) plus PNG (keeps transparency).
-pub fn write_picture(p: Picture) {
-    if let Ok(_clip) = Clipboard::new_attempts(TRIES) {
+pub fn write_picture(p: &Picture) -> bool {
+    write(|| {
         let _ = raw::empty();
         let _ = formats::Bitmap.write_clipboard(&p.bmp);
         if let Some(f) = register_format("PNG") {
             let _ = raw::set_without_clear(f.get(), &p.png);
         }
-        mark_own_write();
-    }
+        if let Some(file) = &p.file {
+            let _ = raw::set_file_list(std::slice::from_ref(file));
+        }
+    })
 }
 
+
+
 /// Puts files and folders on the clipboard so Explorer pastes the files themselves.
-pub fn write_files(paths: &[PathBuf]) {
+pub fn write_files(paths: &[PathBuf]) -> bool {
     let files: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-    if let Ok(_clip) = Clipboard::new_attempts(TRIES) {
+    write(|| {
         let _ = raw::empty();
-        let _ = formats::FileList.write_clipboard(&files[..]);
-        mark_own_write();
-    }
+        let _ = raw::set_file_list(&files);
+    })
 }

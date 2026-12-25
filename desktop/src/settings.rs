@@ -68,11 +68,61 @@ pub fn blob_dir() -> PathBuf {
     d
 }
 
+/// Where this user's downloads go: another folder than Downloads if they moved it, or if Linux
+/// named it in their language.
+#[cfg(windows)]
+fn users_downloads() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath}};
+    let mut path = std::ptr::null_mut();
+    // SAFETY: Windows makes the string, which ends with a zero and is freed here in any case.
+    unsafe {
+        let found = SHGetKnownFolderPath(&FOLDERID_Downloads, 0, std::ptr::null_mut(), &mut path) == 0 && !path.is_null();
+        let dir = found.then(|| {
+            let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+            std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, len)).into()
+        });
+        CoTaskMemFree(path.cast());
+        dir
+    }
+}
+
+#[cfg(not(windows))]
+fn users_downloads() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var("HOME").ok()?);
+    let config = std::env::var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|_| home.join(".config"));
+    downloads_in(&std::fs::read_to_string(config.join("user-dirs.dirs")).ok()?, &home)
+}
+
+/// What xdg-user-dirs has in its file: `XDG_DOWNLOAD_DIR="$HOME/Téléchargements"`.
+#[cfg(not(windows))]
+fn downloads_in(user_dirs: &str, home: &std::path::Path) -> Option<PathBuf> {
+    let value = user_dirs.lines().rev().find_map(|l| l.trim().strip_prefix("XDG_DOWNLOAD_DIR="))?;
+    let value = value.trim().trim_matches('"').replace('\\', "");
+    let dir = match value.strip_prefix("$HOME") {
+        Some(rest) => home.join(rest.trim_start_matches('/')),
+        None => PathBuf::from(value),
+    };
+    // The home folder itself stands for none.
+    (dir.is_absolute() && dir != home).then_some(dir)
+}
+
 pub fn downloads_dir() -> PathBuf {
-    let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_else(|_| ".".into());
-    let d = PathBuf::from(home).join("Downloads").join("TailClip");
+    let home = || PathBuf::from(std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_else(|_| ".".into()));
+    // The drive it is on may not be there.
+    if let Some(d) = users_downloads().map(|d| d.join("TailClip")).filter(|d| std::fs::create_dir_all(d).is_ok()) {
+        return d;
+    }
+    let d = home().join("Downloads").join("TailClip");
     let _ = std::fs::create_dir_all(&d);
     d
+}
+
+/// That folder as it is called on this computer, like "Downloads/TailClip".
+pub fn downloads_name() -> String {
+    let dir = downloads_dir();
+    let name = dir.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("Downloads");
+    format!("{name}/TailClip")
 }
 
 /// How many bytes are left for TailClip's files, if the system says.
@@ -135,6 +185,22 @@ impl Settings {
         if let Ok(b) = serde_json::to_vec_pretty(self) {
             // Can hold the hub's token, so not for other users to read.
             let _ = tailclip_core::private_write(&Self::file(), &b);
+        }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downloads_are_where_the_desktop_says() {
+        let home = std::path::Path::new("/home/me");
+        let dir = |s: &str| downloads_in(s, home);
+        assert_eq!(dir("# made by xdg-user-dirs-update\nXDG_DESKTOP_DIR=\"$HOME/Bureau\"\nXDG_DOWNLOAD_DIR=\"$HOME/Téléchargements\"\n"), Some("/home/me/Téléchargements".into()));
+        assert_eq!(dir("XDG_DOWNLOAD_DIR=\"/data/in\""), Some("/data/in".into()));
+        for none in ["", "XDG_DOWNLOAD_DIR=\"$HOME/\"", "XDG_DOWNLOAD_DIR=\"$HOME\"", "XDG_DOWNLOAD_DIR=\"in\"", "#XDG_DOWNLOAD_DIR=\"$HOME/x\""] {
+            assert_eq!(dir(none), None, "{none}");
         }
     }
 }

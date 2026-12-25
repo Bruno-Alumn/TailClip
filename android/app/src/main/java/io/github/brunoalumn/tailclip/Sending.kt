@@ -1,18 +1,26 @@
 package io.github.brunoalumn.tailclip
 
 import android.app.Activity
+import android.app.Service
+import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
 import android.provider.OpenableColumns
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.app.PendingIntent
+import android.util.Log
 import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.core.content.pm.ShortcutInfoCompat
@@ -20,7 +28,10 @@ import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 import java.io.FilterInputStream
 import java.io.InputStream
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
+
+private const val TAG = "TailClip"
 
 /** What to send of a copy or a share that carries more than one thing. */
 enum class Pick {
@@ -196,8 +207,25 @@ object Outgoing {
         e is FileBundle.Unreadable -> ctx.getString(R.string.err_unreadable)
         e is PeerNode.TooOld -> ctx.getString(R.string.err_too_old, e.device)
         e is PeerNode.TooLarge -> ctx.getString(R.string.err_too_large_peers)
+        Incoming.isFull(e) -> ctx.getString(R.string.err_no_room)
         else -> ctx.getString(R.string.err_offline)
     }
+
+    /**
+     * Sends what another app shared: to everyone, or to the device with the ID `only`. Returns what
+     * to say about it, and whether something went wrong. `begins` is called with that device's name.
+     */
+    fun share(ctx: Context, uris: List<Uri>, text: String?, html: String?, only: String?, begins: (String) -> Unit): Said {
+        val to = only?.let { device(ctx, it) }
+        if (to != null) begins(to.name)
+        // Never to everyone what was meant for one.
+        val r = if (only != null && to == null) Result(0, ctx.getString(R.string.err_device_gone))
+            else send(ctx, uris, text, html, R.string.nothing_to_send, shared = true, to)
+        if (to != null) runCatching { ShortcutManagerCompat.reportShortcutUsed(ctx, to.id) }
+        return Said(r.error ?: sentTo(ctx, to) ?: ctx.resources.getQuantityString(R.plurals.sent_items, r.sent, r.sent), r.error != null)
+    }
+
+    class Said(val text: String, val failed: Boolean)
 
     /** Password managers mark what they copy as sensitive; those never leave the phone. */
     fun isSensitive(desc: ClipDescription?): Boolean =
@@ -301,19 +329,81 @@ class ShareActivity : Activity() {
         val html = intent.getStringExtra(Intent.EXTRA_HTML_TEXT)
         val only = intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID)
         if (only == null) Toast.makeText(this, R.string.sending, Toast.LENGTH_SHORT).show()
+        // Files take a while. This window lies over the app they come from, which would seem to be
+        // stuck, and once it is closed Android takes back the right to read them.
+        if (uris.isNotEmpty() && SendingService.start(this, uris, text, html, only)) return finish()
         val app = applicationContext
         thread {
-            val to = only?.let { Outgoing.device(app, it) }
-            if (to != null) runOnUiThread { toast(app, getString(R.string.sending_to, to.name)) }
-            // Never to everyone what was meant for one.
-            val r = if (only != null && to == null) Outgoing.Result(0, getString(R.string.err_device_gone))
-                else Outgoing.send(app, uris, text, html, R.string.nothing_to_send, shared = true, to)
-            if (to != null) runCatching { ShortcutManagerCompat.reportShortcutUsed(app, to.id) }
-            runOnUiThread {
-                toast(app, r.error ?: sentTo(app, to) ?: resources.getQuantityString(R.plurals.sent_items, r.sent, r.sent))
-                // Stay open until here: the app that shared the files can revoke access once we close.
-                finish()
+            val said = Outgoing.share(app, uris, text, html, only) { name -> runOnUiThread { toast(app, app.getString(R.string.sending_to, name)) } }
+            runOnUiThread { toast(app, said.text); finish() }
+        }
+    }
+}
+
+/**
+ * Sends the files another app shared while the phone goes on to something else. The right to read
+ * them, which that app gave, lasts until this says that it is done with them. If Android ends the
+ * app in the middle, it starts this again with the same files.
+ */
+class SendingService : Service() {
+    private val main = Handler(Looper.getMainLooper())
+    /** One after another: being done with one means being done with those before it. */
+    private val queue = Executors.newSingleThreadExecutor()
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val clip = intent?.clipData
+        val uris = clip?.let { c -> (0 until c.itemCount).mapNotNull { c.getItemAt(it).uri } }.orEmpty()
+        try {
+            val what = resources.getQuantityString(R.plurals.files, uris.size, uris.size)
+            startForeground(Notifications.SENDING_ID, Notifications.sending(this, what), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } catch (e: IllegalStateException) {
+            // Started again after Android ended the app, and not allowed to in the background.
+            Log.w(TAG, "can't send in the background: ${e.message}")
+            Notifications.notSent(this, getString(R.string.err_cut_off))
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        if (intent == null || uris.isEmpty()) { stopSelf(startId); return START_NOT_STICKY }
+        queue.execute {
+            val lock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TailClip:share")
+            lock.acquire(AWAKE_MS)
+            try {
+                val said = Outgoing.share(this, uris, intent.getStringExtra(Intent.EXTRA_TEXT), intent.getStringExtra(Intent.EXTRA_HTML_TEXT), intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID)) { name ->
+                    main.post { toast(this, getString(R.string.sending_to, name)) }
+                }
+                main.post { toast(this, said.text) }
+                if (said.failed) Notifications.notSent(this, said.text)
+            } finally {
+                if (lock.isHeld) lock.release()
+                main.post { stopSelf(startId) }
             }
+        }
+        return START_REDELIVER_INTENT
+    }
+
+    override fun onDestroy() {
+        queue.shutdown()
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val AWAKE_MS = 30 * 60_000L
+
+        /**
+         * False if Android doesn't let this app hand on the right to read these, or wouldn't show
+         * how it went: without notifications, an app may only say something while it is in front.
+         */
+        fun start(ctx: Context, uris: List<Uri>, text: String?, html: String?, only: String?): Boolean = Notifications.canPost(ctx) && try {
+            val clip = ClipData("shared", arrayOf("*/*"), ClipData.Item(uris[0])).apply { uris.drop(1).forEach { addItem(ClipData.Item(it)) } }
+            val intent = Intent(ctx, SendingService::class.java).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                .putExtra(Intent.EXTRA_TEXT, text).putExtra(Intent.EXTRA_HTML_TEXT, html).putExtra(Intent.EXTRA_SHORTCUT_ID, only)
+            intent.clipData = clip
+            ctx.startForegroundService(intent) != null
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "sending from the window: ${e.message}")
+            false
         }
     }
 }

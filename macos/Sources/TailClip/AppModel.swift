@@ -32,6 +32,8 @@ final class AppModel {
     }
 
     private(set) var phase: Phase = .welcome
+    /// This Mac is in a group, but macOS didn't let TailClip read its key.
+    private(set) var keyIsLocked = false
     private(set) var peers: [Node.PeerState] = []
     private(set) var newest: Clip?
     /// The newest clip's image or file, once it is on this Mac.
@@ -152,6 +154,7 @@ final class AppModel {
         access = watcher.access
         shortcutTaken = !shortcut.register()
         if let key = Storage.loadKey() { startNode(key) }
+        keyIsLocked = node == nil && Storage.keyIsLocked
         // `open TailClip.app --args --join <invite>`: joins without the welcome window
         // (scripts and testing; the invite never touches the clipboard).
         let args = CommandLine.arguments
@@ -160,13 +163,17 @@ final class AppModel {
         if let link = ProcessInfo.processInfo.environment["TAILCLIP_PAIR_HUB"], node != nil, hub == nil { _ = pairHub(link) }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.node?.askEveryone() }
+            MainActor.assumeIsolated {
+                if self?.keyIsLocked == true { self?.unlockKey() }
+                self?.node?.askEveryone()
+            }
         }
         // The panel or a window opened: show who is there now, not at the last look.
         NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.opened() }
         }
-        if phase == .welcome { WelcomeWindow.show() }
+        if keyIsLocked { notify("TailClip can’t read its key", "Nothing is synced. Open TailClip to try again.") }
+        else if phase == .welcome { WelcomeWindow.show() }
         checkForUpdate(force: false)
         // TailClip runs for weeks; look again when the last look was 6 hours ago.
         updateTimer = Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in
@@ -239,6 +246,12 @@ final class AppModel {
 
     var onlinePeers: [Node.PeerState] { peers.filter(\.online) }
 
+    /// Asks for the group's key again. macOS may show its password dialog.
+    func unlockKey() {
+        if let key = Storage.loadKey() { startNode(key) }
+        keyIsLocked = node == nil && Storage.keyIsLocked
+    }
+
     func createGroup() {
         let key = GroupKey.generate()
         Storage.saveKey(key)
@@ -270,6 +283,8 @@ final class AppModel {
         (newestFiles, newestFileSha, askedFor) = ([], "", nil)
         (lastSha, awaited) = ("", nil)
         phase = .welcome
+        // One that was left open stays on its last step.
+        WelcomeWindow.close()
     }
 
     var inviteLink: String? {
@@ -289,18 +304,23 @@ final class AppModel {
     private func startNode(_ key: GroupKey) {
         // A menu bar app that syncs in the background should start with the Mac; the
         // user can turn it off in Settings. Only asked once, on first setup.
-        if !UserDefaults.standard.bool(forKey: "loginItemOffered") {
+        // Not for a copy on the disk image, which is gone after a restart.
+        if !UserDefaults.standard.bool(forKey: "loginItemOffered"), !Self.isPassing(Bundle.main.bundlePath) {
             UserDefaults.standard.set(true, forKey: "loginItemOffered")
             launchAtLogin = true
         }
         let n = Node(key: key, name: deviceName)
         connect(n)
         n.start()
-        phase = .running
+        (phase, keyIsLocked) = (.running, false)
         findNewestFile(n)
         if let base = n.hubURL, let token = Storage.loadSecret("hub-token") { startHub(base: base, token: token) }
         refresh()
     }
+
+    /// Whether an app in this place is only there for now: on a disk image, or where macOS runs
+    /// a download from.
+    static func isPassing(_ path: String) -> Bool { path.hasPrefix("/Volumes/") || path.contains("/AppTranslocation/") }
 
     func connect(_ n: Node) {
         n.onChange = { [weak self] in self?.refresh() }
@@ -487,6 +507,14 @@ final class AppModel {
 
     private static func isFolder(_ url: URL) -> Bool { (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
 
+    /// Whether a picture was copied as a file. One that wasn't, like a screenshot, is named after
+    /// the time by the apps, and TailClip's own copy is named by its hash. Pasted as a file it
+    /// would become an attachment or a path in some apps, where the picture is wanted.
+    static func wasAFile(_ picture: URL) -> Bool {
+        !picture.path.hasPrefix(Storage.blobDir.path)
+            && picture.lastPathComponent.range(of: #"^Screenshot \d{4}-\d\d-\d\d at \d\d\.\d\d\.\d\d( \(\d+\))?\.png$"#, options: .regularExpression) == nil
+    }
+
     static func screenshotName() -> String {
         let f = DateFormatter()
         f.dateFormat = "'Screenshot' yyyy-MM-dd 'at' HH.mm.ss'.png'"
@@ -503,7 +531,7 @@ final class AppModel {
         // Pass it on to hub-only devices too (the hub drops it if it already has it), unless it
         // was given to this Mac alone.
         if c.isText, let t = c.text {
-            write(text: t, html: c.html, sha: c.sha256)
+            write(text: t, html: c.html, sha: c.sha256, hereOnly: isFromAMac(c))
             if let hub, c.to == nil { work { await hub.sendText(t) } }
             return
         }
@@ -550,10 +578,15 @@ final class AppModel {
         return free.map { $0 < Int64(c.size) + 200_000_000 } ?? false
     }
 
+    private func isFromAMac(_ c: Clip) -> Bool { node?.peers.contains { $0.info.id == c.origin && $0.info.platform == "macos" } == true }
+
     private func receive(_ blob: URL, as c: Clip, _ mine: Awaited, askedFor: Bool = false) async {
-        let files = await download(blob, as: c)
-        let outcome = await put(files, mine, asPicture: c.isPNG)
-        if outcome == .done {
+        // One that was saved before is found where it is.
+        let files = await download(blob, as: c), saved = files != [blob] || node?.isOwnCopy(blob) == false
+        let outcome = await put(files, mine, asPicture: c.isPNG, hereOnly: isFromAMac(c))
+        if !saved, outcome == .done || askedFor {
+            notifyUnsaved(c.title ?? "a file", from: c.originName)
+        } else if outcome == .done {
             if c.isPNG {
                 notify("Image from \(c.originName)", "It’s on your clipboard. Press ⌘V to paste.", files: files)
             } else {
@@ -569,15 +602,26 @@ final class AppModel {
         }
     }
 
+    private func notifyUnsaved(_ name: String, from device: String) {
+        notify("Couldn’t save \(name) from \(device)", "Check the free space, and that TailClip may use Downloads: System Settings, Privacy & Security, Files & Folders.")
+    }
+
     /// Copies what another device sent to Downloads, under the name it has there. A bundle that
-    /// can't be unpacked is saved as the ZIP it is.
+    /// can't be unpacked is saved as the ZIP it is. Returns the blob itself if macOS doesn't let
+    /// TailClip into that folder, or the disk is full.
     private func download(_ blob: URL, as c: Clip) async -> [URL] {
         guard let node else { return [blob] }
         return await aside {
             if c.items != nil, let files = FileBundle.unpack(blob, into: Storage.downloadsDir) { return files }
             let (dest, exists) = Storage.uniqueDownload(name: c.name ?? "clip", sha: c.sha256)
             guard c.isLarge, node.isOwnCopy(blob) else {
-                if !exists { try? FileManager.default.copyItem(at: blob, to: dest) }
+                if exists { return [dest] }
+                do { try FileManager.default.copyItem(at: blob, to: dest) } catch {
+                    Log.info("couldn't save \(dest.lastPathComponent): \(error.localizedDescription)")
+                    // Half of it is no use to anyone.
+                    try? FileManager.default.removeItem(at: dest)
+                    return [blob]
+                }
                 return [dest]
             }
             // A large one isn't kept twice, or it would go on taking up space once it's deleted there.
@@ -588,9 +632,9 @@ final class AppModel {
         }
     }
 
-    private func write(text: String, html: String? = nil, sha: String) {
+    private func write(text: String, html: String? = nil, sha: String, hereOnly: Bool = false) {
         (lastSha, awaited) = (sha, nil)
-        watcher.write(text: text, html: html)
+        watcher.write(text: text, html: html, hereOnly: hereOnly)
         lastChanges = watcher.changes
     }
 
@@ -617,7 +661,7 @@ final class AppModel {
 
     /// Puts files from another device on the clipboard, unless something newer was copied
     /// while it was on its way.
-    private func put(_ files: [URL], _ mine: Awaited, asPicture: Bool) async -> Outcome {
+    private func put(_ files: [URL], _ mine: Awaited, asPicture: Bool, hereOnly: Bool = false) async -> Outcome {
         let png = asPicture ? await aside { try? Data(contentsOf: files[0]) } : nil
         // The panel can offer it either way.
         if node?.newest?.sha256 == mine.sha { (newestFiles, newestFileSha) = (files, mine.sha) }
@@ -625,7 +669,7 @@ final class AppModel {
         awaited = nil
         guard watcher.isUnchanged(since: mine.changes) else { return .clipboardInUse }
         lastSha = mine.sha
-        if let png { watcher.write(png: png) } else { watcher.write(files: files) }
+        if let png { watcher.write(png: png, file: Self.wasAFile(files[0]) ? files[0] : nil, hereOnly: hereOnly) } else { watcher.write(files: files, hereOnly: hereOnly) }
         lastChanges = watcher.changes
         return .done
     }
@@ -649,7 +693,7 @@ final class AppModel {
         work { [self] in
             guard let hub, let tmp = await hub.download(item) else { return giveUp(mine) }
             let name = item.filename ?? "clip"
-            let (dest, files, items): (URL, [URL], UInt32?) = await aside {
+            let saved: (URL, [URL], UInt32?)? = await aside {
                 // A hub doesn't say so when a file is several, packed by another of the apps.
                 if FileBundle.isOurs(tmp), let sha = Node.Contents(tmp)?.sha, let files = FileBundle.unpack(tmp, into: Storage.downloadsDir) {
                     let blob = Storage.blobDir.appendingPathComponent(sha)
@@ -657,8 +701,18 @@ final class AppModel {
                     return (blob, files, UInt32(files.count))
                 }
                 let (dest, exists) = Storage.uniqueDownload(name: name, sha: item.sha256)
-                if !exists { try? FileManager.default.moveItem(at: tmp, to: dest) }
+                if !exists {
+                    do { try FileManager.default.moveItem(at: tmp, to: dest) } catch {
+                        Log.info("couldn't save \(dest.lastPathComponent): \(error.localizedDescription)")
+                        try? FileManager.default.removeItem(at: tmp)
+                        return nil
+                    }
+                }
                 return (dest, [dest], nil)
+            }
+            guard let (dest, files, items) = saved else {
+                notifyUnsaved(name, from: item.device)
+                return giveUp(mine)
             }
             let outcome = await put(files, mine, asPicture: item.kind == "image" && item.mime == "image/png")
             if outcome == .done {
@@ -815,17 +869,22 @@ final class AppModel {
         let unused = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: any)
         let tried = UserDefaults.standard.string(forKey: "autoTried")
         guard Updater.mayStartAlone(release.version, tried: tried, offline: updateOffline.map { Date().timeIntervalSince($0) }, unused: unused) else { return }
-        // Before it starts, so that one that doesn't work isn't tried again after a restart.
-        UserDefaults.standard.set(release.version, forKey: "autoTried")
         // Someone may be waiting for a file at another device.
         installUpdate { [self] in
             while underWay + copiesUnderWay > 0 || node?.isFetching == true { try? await Task.sleep(for: .seconds(1)) }
+            // Someone came back during the download. The next quiet moment will do.
+            let unused = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: any)
+            guard Updater.mayStartAlone(release.version, tried: nil, offline: nil, unused: unused) else { return false }
+            // Written down before it starts, so that one that doesn't work isn't tried again after a
+            // restart, and not earlier: a download that was cut off says nothing about the update.
+            UserDefaults.standard.set(release.version, forKey: "autoTried")
+            return true
         }
     }
 
     /// Installs the update and starts it. Where that doesn't work, the next click downloads it.
-    /// `ready` waits for the moment to do it.
-    func installUpdate(when ready: @escaping @MainActor @Sendable () async -> Void = {}) {
+    /// `ready` waits for the moment to do it, or says that this isn't one.
+    func installUpdate(when ready: @escaping @MainActor @Sendable () async -> Bool = { true }) {
         guard let release = update, !updating else { return }
         guard !updateByHand, let updater = Updater.own() else {
             NSWorkspace.shared.open(release.dmg)
@@ -838,12 +897,13 @@ final class AppModel {
                 try await updater.install(release, ready: ready)
                 updater.restart()
                 updateNote = "The update is installed. Quit TailClip and open it again."
+            } catch Updater.Problem.putOff {
+                updating = false
             } catch {
                 NSLog("TailClip: update to %@ failed: %@", release.version, String(describing: error))
                 // Trying again may help, and without a connection a browser wouldn't.
                 if case Updater.Problem.download = error {
                     updateOffline = Date()
-                    UserDefaults.standard.removeObject(forKey: "autoTried")
                 } else { updateByHand = true }
                 updateNote = "Couldn’t install the update."
                 updating = false

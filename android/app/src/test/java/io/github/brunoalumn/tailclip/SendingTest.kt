@@ -7,6 +7,17 @@ import org.junit.Test
 
 class SendingTest {
     @Test
+    fun `a file whose name is taken too often gets the time in it`() {
+        assertTrue(Incoming.withTime("a.tar.gz", 0).matches(Regex("""a\.tar 19(69|70)\d{4}-\d{9}\.gz""")))
+        assertTrue(Incoming.withTime(".profile", 0).startsWith(".profile 19"))
+        assertTrue(Incoming.withTime("notes", 0).startsWith("notes 19"))
+        // The time has to survive being cut to the longest name there may be.
+        val long = Incoming.withTime(PeerNode.safeFileName("é".repeat(150) + ".pdf"), 0)
+        assertTrue(long.matches(Regex("é+ [0-9]{8}-[0-9]{9}[.]pdf")))
+        assertEquals(long, PeerNode.safeFileName(long))
+    }
+
+    @Test
     fun `text wins over a picture of it, and files win over both`() {
         assertEquals(Pick.Text, Pick.of(files = false, picture = true, "Q1\t1,200\nQ2\t1,350"))
         assertEquals(Pick.Picture, Pick.of(files = false, picture = true, "https://example.com/cat.png"))

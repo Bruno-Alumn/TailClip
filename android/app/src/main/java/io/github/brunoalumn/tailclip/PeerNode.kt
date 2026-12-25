@@ -835,6 +835,8 @@ class PeerNode(
 
         /** The longest text a device sends, in UTF-8 bytes. */
         const val MAX_TEXT = 8_000_000
+        /** The longest file name to save under, in bytes: some file systems stop at 255. */
+        const val MAX_NAME = 200
         /** The longest text that takes its formatting along, and the most HTML that may say. */
         const val MAX_RICH_TEXT = 200_000
         const val MAX_HTML = 500_000
@@ -900,10 +902,10 @@ class PeerNode(
         /** A file name from another device, made safe to save under: its last path component, at most 200 bytes. */
         fun safeFileName(name: String): String {
             var s = name.substringAfterLast('/').map { if (it.isISOControl()) '_' else it }.joinToString("")
-            if (s.toByteArray().size > 200) {
+            if (s.toByteArray().size > MAX_NAME) {
                 val ext = s.substringAfterLast('.', "").let { if (it.isEmpty() || it.toByteArray().size > 20) "" else ".$it" }
                 s = s.removeSuffix(ext)
-                while (s.toByteArray().size > 200 - ext.toByteArray().size) s = s.dropLast(if (s.last().isLowSurrogate()) 2 else 1)
+                while (s.toByteArray().size > MAX_NAME - ext.toByteArray().size) s = s.dropLast(if (s.last().isLowSurrogate()) 2 else 1)
                 s += ext
             }
             return if (s in listOf("", ".", "..")) "clip" else s

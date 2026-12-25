@@ -255,6 +255,16 @@ fn main() {
     app.wire(&app.welcome.global::<AppState>());
     app.flyout.global::<AppState>().set_recent(ModelRc::from(Rc::clone(&app.recent)));
     app.watch_flyout_focus();
+    // A name that was typed counts without Enter too.
+    app.settings_win.window().on_close_requested(|| {
+        with_app(|a| {
+            let typed = a.settings_win.global::<AppState>().get_typed_name();
+            if !typed.is_empty() {
+                a.rename(typed.to_string());
+            }
+        });
+        slint::CloseRequestResponse::HideWindow
+    });
     app.make_tray();
     clip::watch(|| {
         CHANGES.fetch_add(1, Ordering::SeqCst);
@@ -288,10 +298,16 @@ fn main() {
             a.refresh();
             a.check_updates(false);
             a.update_alone();
+            #[cfg(windows)]
+            a.keep_tray();
         })
     });
 
-    let _ = slint::run_event_loop_until_quit();
+    if let Err(e) = slint::run_event_loop_until_quit() {
+        // The compositor is gone. systemd starts TailClip again for the next one, if it's told.
+        core::log(format!("the windows stopped working: {e}"));
+        std::process::exit(1);
+    }
 }
 
 impl App {
@@ -347,6 +363,9 @@ impl App {
     /// Linux: shows the panel under the pointer (where the tray icon was clicked), or hides it.
     #[cfg(not(windows))]
     fn toggle_flyout_here(&self) {
+        if self.node.borrow().is_none() {
+            return self.show_up();
+        }
         if self.flyout.window().is_visible() {
             let _ = self.flyout.hide();
             return;
@@ -372,6 +391,9 @@ impl App {
     /// Shows the flyout above (or below) the tray icon at `cx`, or hides it.
     #[cfg(windows)]
     fn toggle_flyout(&self, cx: f64, icon_top: f64, icon_bottom: f64) {
+        if self.node.borrow().is_none() {
+            return self.show_up();
+        }
         if self.flyout.window().is_visible() {
             let _ = self.flyout.hide();
             return;
@@ -428,8 +450,15 @@ impl App {
     }
 
     fn open_settings(&self, tab: i32) {
+        // Nothing there works before this computer is in a group.
+        if self.node.borrow().is_none() {
+            return self.show_up();
+        }
         let _ = self.flyout.hide();
-        self.each(|g| g.set_settings_tab(tab));
+        self.each(|g| {
+            g.set_settings_tab(tab);
+            g.set_settings_opened(g.get_settings_opened().wrapping_add(1));
+        });
         self.before_showing();
         show_centred(self.settings_win.window());
     }
@@ -501,10 +530,13 @@ impl App {
         let waiting = newest.as_ref().is_some_and(|c| self.can_download(c));
         let online = peers.iter().filter(|p| p.online).count();
         let listening = me.as_ref().is_some_and(|m| !m.addr.is_empty());
+        let port_taken = listening && node.as_ref().is_some_and(|n| n.port_taken());
         let status = if node.is_none() {
             "Not set up".to_string()
         } else if !listening {
             "Tailscale is off".to_string()
+        } else if port_taken {
+            "Can’t receive".to_string()
         } else {
             match online {
                 0 => "No other devices".into(),
@@ -514,6 +546,8 @@ impl App {
         };
         let (notice_title, notice_text, notice_action) = if node.is_some() && !listening {
             ("Tailscale is off", "Turn it on and TailClip reconnects by itself.", if cfg!(windows) { "Open Tailscale" } else { "" })
+        } else if port_taken {
+            ("This computer can’t receive clips", "Another app uses port 8788, or TailClip is open for another user of this computer.", "")
         } else if self.firewall_blocked.get() {
             ("Your other devices can’t reach this computer", "The firewall blocks TailClip, so this computer can send but not receive. Allow it once and TailClip works both ways.", "Allow…")
         } else if self.updating.get() {
@@ -605,11 +639,12 @@ impl App {
         let name = me.as_ref().map(|m| m.name.clone()).or(settings.name.clone()).unwrap_or_default();
         let clip_text: SharedString = newest.as_ref().and_then(|c| c.text.as_deref()).unwrap_or_default().chars().take(600).collect::<String>().into();
         let at_login = login_item_enabled();
+        let login_hint = if at_login { login_hint() } else { "" }.to_string();
 
         self.each(|g| {
             g.set_status_text(status.clone().into());
-            g.set_status_ok(listening && online > 0);
-            g.set_status_bad(node.is_some() && !listening);
+            g.set_status_ok(listening && !port_taken && online > 0);
+            g.set_status_bad(node.is_some() && (!listening || port_taken));
             g.set_paused(settings.paused);
             g.set_search(search.clone().into());
             g.set_has_clip(newest.is_some());
@@ -640,6 +675,7 @@ impl App {
             g.set_peers(ModelRc::new(VecModel::from(rows.clone())));
             g.set_device_name(name.clone().into());
             g.set_open_at_login(at_login);
+            g.set_login_hint(login_hint.clone().into());
             g.set_sync_files(settings.sync_files);
             g.set_auto_update(settings.auto_update);
             g.set_can_auto_update(update::ALONE);
@@ -772,7 +808,8 @@ impl App {
             let invite = core::invite_link(&n.key, &n.me().addr);
             let mut last = self.last_sha.lock().unwrap();
             *last = core::sha256_hex(invite.as_bytes());
-            clip::write_text(&invite, None);
+            // It holds the group's key.
+            put(&last, &self.last_sha, move || clip::write_text(&invite, None, true));
             self.each(|g| g.set_invite_copied(true));
         }
     }
@@ -812,7 +849,8 @@ impl App {
             }
             last.clone_from(&c.sha256);
             if c.kind == "text" {
-                clip::write_text(c.text.as_deref().unwrap_or_default(), c.html.as_deref());
+                let (text, html) = (c.text.clone().unwrap_or_default(), c.html.clone());
+                put(&last, &self.last_sha, move || clip::write_text(&text, html.as_deref(), false));
             }
         }
         if c.kind == "text" {
@@ -886,7 +924,10 @@ impl App {
             let busy = Busy::new();
             tokio::task::spawn_blocking(move || {
                 let (_busy, _on_its_way) = (busy, on_its_way);
-                let Some(dest) = save_download(&c, &blob, &node) else { return failed() };
+                let Some(dest) = save_download(&c, &blob, &node) else {
+                    notify_unsaved(c.title(), &c.origin_name);
+                    return failed();
+                };
                 // Not for the hub either once something newer was copied.
                 if !put_files(&dest, is_png(&c), &c.sha256, &last_sha) {
                     if asked_for {
@@ -926,8 +967,8 @@ impl App {
                 return;
             }
             last.clone_from(&item.sha256);
-            if let Some(t) = &text {
-                clip::write_text(t, None);
+            if let Some(t) = text.clone() {
+                put(&last, &self.last_sha, move || clip::write_text(&t, None, false));
             }
         }
         // Carry it into the peer group too, so new apps get what hub-only devices copy.
@@ -956,8 +997,15 @@ impl App {
             let _busy = busy;
             let name = item.filename.clone().unwrap_or_else(|| "clip".into());
             let (dest, exists) = settings::unique_download(&name, &item.sha256);
-            if !exists && !h.download(&item, &dest) {
-                return;
+            if !exists {
+                match h.download(&item, &dest) {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(e) => {
+                        core::log(format!("couldn't save a file from the hub: {e}"));
+                        return notify_unsaved(&name, &item.device);
+                    }
+                }
             }
             let mime = item.mime.clone().unwrap_or_else(|| "application/octet-stream".into());
             let kind = if item.kind == "image" { "image" } else { "file" };
@@ -1046,9 +1094,11 @@ impl App {
         let Some(node) = self.node.borrow().clone() else { return };
         let Some(c) = node.newest() else { return };
         let _ = self.flyout.hide();
-        self.last_sha.lock().unwrap().clone_from(&c.sha256);
+        let mut last = self.last_sha.lock().unwrap();
+        last.clone_from(&c.sha256);
         if c.kind == "text" {
-            clip::write_text(&c.text.unwrap_or_default(), c.html.as_deref().filter(|_| !plain));
+            let (text, html) = (c.text.unwrap_or_default(), c.html.filter(|_| !plain));
+            put(&last, &self.last_sha, move || clip::write_text(&text, html.as_deref(), false));
         } else if let Some(f) = self.files_of(&c) {
             let last_sha = Arc::clone(&self.last_sha);
             self.rt.spawn_blocking(move || put_files(&f, is_png(&c), &c.sha256, &last_sha));
@@ -1088,7 +1138,8 @@ impl App {
             // On the UI thread like every text, but the sending isn't.
             let mut last = last.lock().unwrap();
             last.clone_from(&c.sha256);
-            clip::write_text(c.text.as_deref().unwrap_or_default(), c.html.as_deref());
+            let (text, html) = (c.text.clone().unwrap_or_default(), c.html.clone());
+            put(&last, &self.last_sha, move || clip::write_text(&text, html.as_deref(), false));
             if !paused {
                 send_everywhere(to.node.new_clip_again(c), None, to);
             }
@@ -1125,10 +1176,7 @@ impl App {
             let current = to.node.newest().map(|n| n.id) == newest && *last == last_then && CHANGES.load(Ordering::SeqCst) == changes;
             if current {
                 last.clone_from(&c.sha256);
-                match picture {
-                    Some(p) => clip::write_picture(p),
-                    None => write_files(&files, &c.sha256),
-                }
+                put_picture_or_files(picture, &files, &last, &last_sha);
             }
             let sha = c.sha256.clone();
             if current && !paused {
@@ -1223,9 +1271,6 @@ impl App {
 
     /// Opens the panel, or closes it, without a click on the tray icon.
     fn toggle_panel(&self) {
-        if self.node.borrow().is_none() {
-            return self.show_up();
-        }
         #[cfg(windows)]
         {
             // One that is open without the keyboard gets it, and stays.
@@ -1234,7 +1279,9 @@ impl App {
                 self.toggle_flyout(f64::NAN, f64::INFINITY, f64::INFINITY);
             }
             use slint::winit_030::WinitWindowAccessor;
-            self.flyout.window().with_winit_window(|w| w.focus_window());
+            if self.flyout.window().is_visible() {
+                self.flyout.window().with_winit_window(|w| w.focus_window());
+            }
         }
         #[cfg(not(windows))]
         self.toggle_flyout_here();
@@ -1309,14 +1356,11 @@ impl App {
             return;
         }
         {
-            let mut settings = self.settings.borrow_mut();
+            let settings = self.settings.borrow();
             let offline = self.update_offline.get().map(|t| t.elapsed());
             if !settings.auto_update || !update::may_start_alone(&found.url, settings.auto_tried.as_deref(), offline, update::unused_for()) {
                 return;
             }
-            // Before it starts: the installer ends this process.
-            settings.auto_tried = Some(found.url);
-            settings.save();
         }
         // Someone may be waiting for a file at another device.
         let node = self.node.borrow().clone();
@@ -1324,16 +1368,30 @@ impl App {
             while BUSY.load(Ordering::SeqCst) > 0 || node.as_ref().is_some_and(|n| n.is_fetching()) {
                 std::thread::sleep(Duration::from_secs(1));
             }
+            // Someone came back during the download. The next quiet moment will do.
+            if !update::is_unused() {
+                return false;
+            }
+            // Written down before it starts, as the installer ends this process, and not earlier: a
+            // download that was cut off by switching off says nothing about the update.
+            let (url, (done, saved)) = (found.url.clone(), mpsc::channel());
+            on_ui(move |a| {
+                a.settings.borrow_mut().auto_tried = Some(url);
+                a.settings.borrow().save();
+                let _ = done.send(());
+            });
+            saved.recv().is_ok()
         });
     }
 
     fn install_update(&self) {
-        self.install_update_when(|| {});
+        self.install_update_when(|| true);
     }
 
     /// Installs the update that was found and starts it. If that doesn't work, the next click
-    /// opens the download in the browser. `ready` waits for the moment to do it.
-    fn install_update_when(&self, ready: impl Fn() + Send + 'static) {
+    /// opens the download in the browser. `ready` waits for the moment to do it, or says that
+    /// this isn't one.
+    fn install_update_when(&self, ready: impl Fn() -> bool + Send + 'static) {
         let Some(found) = self.update.borrow().clone() else { return };
         if self.updating.get() {
             return;
@@ -1357,9 +1415,6 @@ impl App {
                     Err(update::Failed::Offline(e)) => {
                         core::log(format!("update: {e}"));
                         a.update_offline.set(Some(Instant::now()));
-                        if a.settings.borrow_mut().auto_tried.take().is_some() {
-                            a.settings.borrow().save();
-                        }
                         a.each(|g| g.set_update_note("Couldn’t download the update.".into()));
                     }
                     Err(update::Failed::Other(e)) => {
@@ -1505,9 +1560,9 @@ struct Put {
 
 static PUT: Mutex<Put> = Mutex::new(Put { sha: String::new(), files: Vec::new(), state: None });
 
-fn write_files(paths: &[PathBuf], sha: &str) {
+fn write_files(paths: &[PathBuf], sha: &str) -> bool {
     *PUT.lock().unwrap() = Put { sha: sha.to_string(), files: paths.to_vec(), state: bundle::state_of(paths) };
-    clip::write_files(paths);
+    clip::write_files(paths)
 }
 
 /// Whether these are the files of the last clip, as TailClip put them there and unchanged since.
@@ -1533,7 +1588,12 @@ fn save_download(c: &Clip, blob: &Path, node: &Node) -> Option<Vec<PathBuf>> {
     // A large one isn't kept twice.
     let moves = c.is_large() && blob.starts_with(settings::blob_dir());
     if !exists && !(moves && std::fs::rename(blob, &dest).is_ok()) {
-        std::fs::copy(blob, &dest).ok()?;
+        if let Err(e) = std::fs::copy(blob, &dest) {
+            core::log(format!("couldn't save a file: {e}"));
+            // Half of it is no use to anyone.
+            let _ = std::fs::remove_file(&dest);
+            return None;
+        }
     }
     if moves {
         node.moved(&c.sha256, &dest);
@@ -1579,17 +1639,50 @@ fn show_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) 
 /// while it was on its way. Returns whether it is still the newest clip for the others: a
 /// password copied here since keeps it off this clipboard (`last_sha` is empty then), but
 /// the other devices never hear of that one and still want the file.
-fn put_files(paths: &[PathBuf], as_picture: bool, sha: &str, last_sha: &Mutex<String>) -> bool {
+fn put_files(paths: &[PathBuf], as_picture: bool, sha: &str, last_sha: &Arc<Mutex<String>>) -> bool {
     let picture = as_picture.then(|| clip::picture(&paths[0])).flatten();
     let last = last_sha.lock().unwrap();
     if *last != sha {
         return last.is_empty();
     }
-    match picture {
-        Some(p) => clip::write_picture(p),
-        None => write_files(paths, sha),
-    }
+    put_picture_or_files(picture, paths, &last, last_sha);
     true
+}
+
+fn put_picture_or_files(picture: Option<clip::Picture>, files: &[PathBuf], sha: &str, last_sha: &Arc<Mutex<String>>) {
+    match picture {
+        Some(p) => put(sha, last_sha, move || clip::write_picture(&p)),
+        None => {
+            let (files, of) = (files.to_vec(), sha.to_string());
+            put(sha, last_sha, move || write_files(&files, &of));
+        }
+    }
+}
+
+/// Puts something on the clipboard with `write`, which returns false while another app doesn't
+/// let go of it: then it goes on trying for a while. `sha` is what `last_sha` says, which the
+/// caller holds. Once it says something else, or another app has copied something, this is no
+/// longer what belongs there.
+fn put(sha: &str, last_sha: &Arc<Mutex<String>>, write: impl Fn() -> bool + Send + 'static) {
+    if write() {
+        return;
+    }
+    let (sha, last_sha, changes) = (sha.to_string(), Arc::clone(last_sha), CHANGES.load(Ordering::SeqCst));
+    std::thread::spawn(move || {
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(250));
+            let last = last_sha.lock().unwrap();
+            if *last != sha || CHANGES.load(Ordering::SeqCst) != changes || write() {
+                return;
+            }
+        }
+        core::log("another app keeps the clipboard to itself; the last clip isn't on it");
+        // Sent again, it counts as news.
+        let mut last = last_sha.lock().unwrap();
+        if *last == sha {
+            last.clear();
+        }
+    });
 }
 
 // ---------------------------------------------------------------------- helpers
@@ -1858,6 +1951,27 @@ fn systemd_session() -> bool {
     std::process::Command::new("systemctl").args(["--user", "is-active", "--quiet", "graphical-session.target"]).status().map(|s| s.success()).unwrap_or(false)
 }
 
+/// What is left to do for "Open at login": sway and Hyprland start nothing by themselves unless
+/// something like uwsm runs them.
+#[cfg(not(windows))]
+fn login_hint() -> &'static str {
+    static HINT: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    HINT.get_or_init(|| {
+        let on = |v: &str| std::env::var_os(v).is_some();
+        match (on("SWAYSOCK"), on("HYPRLAND_INSTANCE_SIGNATURE")) {
+            (false, false) => "",
+            _ if systemd_session() => "",
+            (true, _) => "Sway starts no apps by itself. Add this line to its config: exec tailclip-app --background",
+            _ => "Hyprland starts no apps by itself. Add this line to its config: exec-once = tailclip-app --background",
+        }
+    })
+}
+
+#[cfg(windows)]
+fn login_hint() -> &'static str {
+    ""
+}
+
 #[cfg(not(windows))]
 fn login_item_enabled() -> bool {
     config_home().join("systemd/user/graphical-session.target.wants/tailclip.service").exists()
@@ -1903,6 +2017,12 @@ fn notify_gone(c: &Clip) {
     notify(format!("Couldn’t copy {name}"), "None of your devices that are on has it any more.", None);
 }
 
+/// Says that a file arrived and got no further.
+fn notify_unsaved(name: &str, from: &str) {
+    let name = core::safe_file_name(name);
+    notify(format!("Couldn’t save {name} from {from}"), format!("Check the free space, and that TailClip may write to {}.", settings::downloads_name()), None);
+}
+
 /// Says that a file is there to be asked for.
 fn notify_waiting(c: &Clip) {
     let name = core::safe_file_name(c.title());
@@ -1912,7 +2032,7 @@ fn notify_waiting(c: &Clip) {
 /// Says that a file has arrived, but not on the clipboard: something else is there by now.
 fn notify_saved(c: &Clip, file: &Path) {
     let name = core::safe_file_name(c.title());
-    notify(format!("{name} from {}", c.origin_name), "Saved to Downloads/TailClip.", Some(file.to_path_buf()));
+    notify(format!("{name} from {}", c.origin_name), format!("Saved to {}.", settings::downloads_name()), Some(file.to_path_buf()));
 }
 
 /// "1.2 GB"
@@ -1930,17 +2050,18 @@ fn notify_left_out(n: usize) {
 fn notify_received(c: &Clip, file: &Path) {
     let name = core::safe_file_name(c.title());
     let (title, body) = if is_png(c) {
-        (format!("Image from {}", c.origin_name), "It’s on your clipboard, ready to paste.")
+        (format!("Image from {}", c.origin_name), "It’s on your clipboard, ready to paste.".into())
     } else {
-        (format!("{name} from {}", c.origin_name), "Saved to Downloads/TailClip and ready to paste.")
+        (format!("{name} from {}", c.origin_name), format!("Saved to {} and ready to paste.", settings::downloads_name()))
     };
     notify(title, body, Some(file.to_path_buf()));
 }
 
 #[cfg(not(windows))]
-fn notify(title: String, body: &'static str, file: Option<PathBuf>) {
+fn notify(title: String, body: impl Into<String>, file: Option<PathBuf>) {
+    let body = body.into();
     std::thread::spawn(move || {
-        if let Err(e) = notifications::show(&title, body, file) {
+        if let Err(e) = notifications::show(&title, &body, file) {
             tailclip_core::log(format!("no notification: {e}"));
         }
     });
@@ -2013,10 +2134,11 @@ mod notifications {
 /// On the tray icon, which Windows shows like any notification, and keeps back while someone
 /// presents or plays a game.
 #[cfg(windows)]
-fn notify(title: String, body: &'static str, file: Option<PathBuf>) {
+fn notify(title: String, body: impl Into<String>, file: Option<PathBuf>) {
+    let body = body.into();
     on_ui(move |a| {
         if let Some(tray) = a.tray.borrow().as_ref() {
-            tray::notify(tray, &title, body, file);
+            tray::notify(tray, &title, &body, file);
         }
     });
 }

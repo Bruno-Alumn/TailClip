@@ -3,6 +3,31 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.24.0] - 2026-12-25
+
+### Added
+- Android: files you share are sent in the background. You can go on using the app you shared them from; before, it seemed to be stuck until all files were sent, and leaving it cut them off.
+- A PNG file you copied on another device can be pasted into a folder, on Mac, Windows and Linux. Before, only other apps could paste it, as a picture.
+- Mac: opening TailClip again while it runs shows your recent clips, for when its icon is hidden behind the notch.
+- TailClip tells you when a file couldn't be saved, or a text is too long for Android's clipboard.
+
+### Fixed
+- Mac: a Mac that starts TailClip at login or from Finder looks for your other devices through Tailscale again. Tailscale's app could take the question for a request to open.
+- Mac: with two Macs that share a clipboard through iCloud, a copy no longer comes back from the other Mac without the formatting of the app it was copied in.
+- Mac: if macOS doesn't hand over the key of your group, TailClip says so and tries again. Before, it looked as if it had never been set up.
+- A spreadsheet cell with only a link or a file path in it is sent as text and not as a picture.
+- Windows: a clip that arrives while another app holds on to the clipboard is put there as soon as that app lets go. It used to be lost.
+- Windows and Linux: files are saved in your own downloads folder if you moved it or if it has a name in your language.
+- Windows and Linux: the tray icon opens the setup again if you closed it before joining a group.
+- Windows and Linux: a new device name counts without pressing Enter, and TailClip says so when something else uses its port.
+- Windows: the tray icon comes back if Windows was too busy to show it at login.
+- Linux: TailClip starts again after the desktop has crashed, opens in the right place on a rotated Hyprland screen, and says what to add to the configuration of sway or Hyprland to open it at login.
+- Android: Tailscale going off twice in one night no longer counts as your choice, which left the phone offline.
+- Android: a file whose name was already taken more than 30 times is saved. It used to disappear.
+- Android: a new device name is kept when you leave Settings with the back gesture, what you are typing stays when you open Settings, and **Send** stays visible with large letters.
+- An automatic update that was cut off while downloading is tried again, and waits if you come back in the meantime.
+- Better names and announcements for screen readers on Mac, Windows and Linux.
+
 ## [0.23.0] - 2026-12-25
 
 ### Added

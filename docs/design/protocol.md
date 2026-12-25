@@ -214,6 +214,10 @@ and unpacks bundles; phones send files, but no folders.
     restart. A file that was edited since it was copied is a 404: nobody could use the bytes.
   - `name` comes from another device: save under its last path component only,
     without characters the system refuses.
+  - A PNG goes on a computer's clipboard as a picture and as the file it was saved as, since
+    file managers only paste files. Not one called `Screenshot 2026-12-25 at 08.09.10.png`,
+    which is what the apps call a picture that was copied without being a file: some apps would
+    paste the file as an attachment or a path.
 - **Large files:** one file can have up to 2,000,000,000 bytes. One of more than
   150,000,000 is announced like any other, but fetched only when someone asks for it: the app
   says that it is there and has a button. Asked for, it is fetched to the end, also after a

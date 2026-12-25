@@ -62,10 +62,12 @@ fn usr_is_read_only(mounts: &str) -> bool {
 
 /// Downloads, checks and installs `found`. When it returns Ok, this process should end: the
 /// new version is about to start. `ready` is called before the installer runs, and can wait for
-/// a good moment.
-pub fn install(found: &Found, ready: impl Fn()) -> Result<(), Failed> {
+/// a good moment, or put it off.
+pub fn install(found: &Found, ready: impl Fn() -> bool) -> Result<(), Failed> {
     let file = download(found, &download_dir())?;
-    ready();
+    if !ready() {
+        return Err(Failed::Cancelled);
+    }
     run_installer(&file)
 }
 
@@ -172,6 +174,11 @@ const AGAIN: Duration = Duration::from_secs(3600);
 /// of one last broke off.
 pub fn may_start_alone(url: &str, tried: Option<&str>, offline: Option<Duration>, unused: Duration) -> bool {
     unused >= UNUSED && tried != Some(url) && offline.is_none_or(|t| t >= AGAIN)
+}
+
+/// Whether nobody is there to mind a restart.
+pub fn is_unused() -> bool {
+    unused_for() >= UNUSED
 }
 
 /// Whether updates can install themselves here. Linux asks for the password each time.

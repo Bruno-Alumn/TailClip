@@ -41,6 +41,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Opened again while it runs, by someone who looks for it: the icon in the menu bar may be
+    /// hidden behind the notch.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        MainActor.assumeIsolated { if QuickPanel.panel == nil { QuickPanel.toggle() } }
+        return false
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated { AppModel.shared.node?.stop() }
     }
@@ -51,6 +58,7 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {
         let paths = response.notification.request.content.userInfo["files"] as? [String] ?? []
         DispatchQueue.main.async {
+            QuickPanel.close() // The click can count as opening the app again.
             let files = paths.filter(FileManager.default.fileExists(atPath:)).map(URL.init(fileURLWithPath:))
             if !files.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(files) }
             done()

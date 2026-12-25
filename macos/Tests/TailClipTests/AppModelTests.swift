@@ -132,6 +132,31 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(phone.newest?.text, "my own copy")
     }
 
+    func testAPictureThatWasAFileCanBePastedAsOne() async throws {
+        let file = dir.appendingPathComponent("logo.png")
+        try Self.picture.write(to: file)
+        phone.share(kind: "image", file: file, name: "logo.png", mime: "image/png")
+        await until { self.pb.data(forType: .png) != nil }
+        XCTAssertEqual(pb.data(forType: .png), Self.picture)
+        XCTAssertEqual(filesOnClipboard.first?.path, Storage.downloadsDir.appendingPathComponent("logo.png").standardizedFileURL.path)
+
+        // A screenshot was none, and some apps would take it for an attachment or a path.
+        XCTAssertFalse(AppModel.wasAFile(URL(fileURLWithPath: "/tmp/\(AppModel.screenshotName())")))
+        XCTAssertFalse(AppModel.wasAFile(URL(fileURLWithPath: "/tmp/Screenshot 2026-12-25 at 08.09.10 (2).png")))
+        XCTAssertFalse(AppModel.wasAFile(Storage.blobDir.appendingPathComponent("abc")))
+        XCTAssertTrue(AppModel.wasAFile(URL(fileURLWithPath: "/tmp/Screenshot_20261225-080910.png")))
+    }
+
+    func testAFileThatCannotBeSavedIsStillPasted() async throws {
+        // As when macOS keeps TailClip out of Downloads.
+        try Data().write(to: Storage.downloads)
+        let file = dir.appendingPathComponent("notes.txt")
+        try Data("notes".utf8).write(to: file)
+        phone.share(kind: "file", file: file, name: "notes.txt", mime: "text/plain")
+        await until { !self.filesOnClipboard.isEmpty }
+        XCTAssertEqual(try filesOnClipboard.first.map { try Data(contentsOf: $0) }, Data("notes".utf8))
+    }
+
     func testAHubsPictureThatComesAfterANewerCopyIsNotAnnounced() async throws {
         let served = expectation(description: "the picture was sent")
         await startHub(times: 1) {

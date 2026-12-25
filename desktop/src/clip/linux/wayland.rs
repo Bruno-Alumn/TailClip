@@ -1,7 +1,7 @@
 //! Wayland, through data-control (`ext` or the older `wlr` one): a listener tells when the
 //! clipboard changes, with no polling and no wl-paste processes. wl-clipboard-rs reads and
 //! serves contents; it knows both protocols too.
-use super::{is_secret, pick, Content, Copied, PATIENCE};
+use super::{as_files, is_secret, pick, Content, Copied, PATIENCE, SECRET_HINT};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use std::io::Read;
 use std::os::fd::AsFd;
@@ -155,7 +155,9 @@ fn read_all(mut pipe: impl Read + AsFd, patience: Duration) -> Option<Vec<u8>> {
 /// Puts `content` on the clipboard.
 pub fn write(content: Content) {
     let one = |mime: &str, bytes: Vec<u8>| MimeSource { source: Source::Bytes(bytes.into()), mime_type: MimeType::Specific(mime.into()) };
+    let files = |uris: &[String]| as_files(uris).map(|(mime, bytes)| one(mime, bytes)).into_iter().chain([mark()]);
     let sources = match content {
+        Content::Secret(text) => vec![MimeSource { source: Source::Bytes(text.into_bytes().into()), mime_type: MimeType::Text }, one(SECRET_HINT, b"secret".into()), mark()],
         Content::Text(text, html) => {
             let text = MimeSource { source: Source::Bytes(text.into_bytes().into()), mime_type: MimeType::Text };
             [text, mark()].into_iter().chain(html.map(|h| one("text/html", h.into()))).collect()
@@ -163,9 +165,9 @@ pub fn write(content: Content) {
         // Not marked: the types are offered in no particular order, and tools that take the
         // first one when none is text (a plain `wl-paste` does) would get the empty mark instead
         // of the picture every other time. A picture of ours is recognised by its hash.
-        Content::Png(png) => vec![one("image/png", png)],
-        // File managers paste the file itself: uri-list for most, the GNOME format for Nautilus.
-        Content::Files(uris) => vec![one("text/uri-list", (uris.join("\r\n") + "\r\n").into()), one("x-special/gnome-copied-files", format!("copy\n{}", uris.join("\n")).into()), mark()],
+        Content::Png(png, None) => vec![one("image/png", png)],
+        Content::Png(png, Some(uri)) => files(&[uri]).chain([one("image/png", png)]).collect(),
+        Content::Files(uris) => files(&uris).collect(),
     };
     // Served from a background thread until another app takes the clipboard.
     if let Err(e) = copy::Options::new().copy_multi(sources) {

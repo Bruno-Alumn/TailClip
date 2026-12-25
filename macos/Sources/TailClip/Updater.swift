@@ -42,7 +42,7 @@ struct Updater: Sendable {
     var requirement: String
     var current: String
 
-    enum Problem: Error { case download, checksum, image, signature, version, install }
+    enum Problem: Error { case download, checksum, image, signature, version, install, putOff }
 
     /// For the app that is running. Nil where it can't replace itself, so the user downloads
     /// the update: a build without a developer's signature, an app opened from its disk image
@@ -71,15 +71,16 @@ struct Updater: Sendable {
     }
 
     /// Downloads and checks `release` and puts it in the app's place. The running app goes on
-    /// from memory until it is restarted. `ready` is called before that, and can wait for a good moment.
-    func install(_ release: Release, session: URLSession = .shared, ready: @Sendable () async -> Void = {}) async throws {
+    /// from memory until it is restarted. `ready` is called before that, and can wait for a good moment, or say
+    /// that this isn't one.
+    func install(_ release: Release, session: URLSession = .shared, ready: @Sendable () async -> Bool = { true }) async throws {
         guard let list = try? await fetch(release.sums, session) else { throw Problem.download }
         // Files are added to a release one after another, the list last.
         guard let want = Self.checksum(of: release.dmg.lastPathComponent, in: list) else { throw Problem.download }
         guard let (file, answer) = try? await session.download(from: release.dmg), Self.isFine(answer) else { throw Problem.download }
         defer { try? FileManager.default.removeItem(at: file) }
         guard try Self.sha256(of: file) == want else { throw Problem.checksum }
-        await ready()
+        guard await ready() else { throw Problem.putOff }
         try await Task.detached(priority: .userInitiated) { try put(file) }.value
     }
 

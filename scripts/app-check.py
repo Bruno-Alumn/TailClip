@@ -400,6 +400,19 @@ class Check:
             f.write(png(64, 48, (200, 30, 90)))
         self.send(path=path)
         until("the picture is on the clipboard", lambda: self.clip.picture_size() == (64, 48))
+        # File managers paste files only.
+        there = lambda: [f for f in self.clip.files() if os.path.basename(f) == "from daemon.png" and f != path]
+        with open(until("the picture can be pasted as a file", there)[0], "rb") as a, open(path, "rb") as b:
+            if a.read() != b.read():
+                raise Failed("the picture's file arrived damaged")
+        # A screenshot never was a file, and some apps would paste it as an attachment or a path.
+        shot = self.path("Screenshot 2026-12-25 at 08.09.10.png")
+        with open(shot, "wb") as f:
+            f.write(png(70, 50, (30, 90, 200)))
+        self.send(path=shot)
+        until("the screenshot is on the clipboard", lambda: self.clip.picture_size() == (70, 50))
+        if self.clip.files():
+            raise Failed("the screenshot is a file on the clipboard")
 
     def picture_leaves(self):
         path = self.path("from app.png")

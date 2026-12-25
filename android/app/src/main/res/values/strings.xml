@@ -26,6 +26,8 @@
     <string name="notif_image_text">It’s on your clipboard and in Download/TailClip.</string>
     <string name="notif_file">%1$s from %2$s</string>
     <string name="notif_file_text">Saved to Download/TailClip. Tap to open.</string>
+    <string name="notif_text">Text from %s</string>
+    <string name="notif_text_too_long">It’s too long for Android’s clipboard. Tap to read it in TailClip.</string>
     <string name="notif_file_waiting">%1$s from %2$s</string>
     <string name="notif_file_waiting_text">Too large to download automatically. Open TailClip to save it.</string>
 
@@ -114,6 +116,10 @@
         <item quantity="other">Sent %d items to your devices</item>
     </plurals>
     <!-- %s is a device's name, here and in the next three. -->
+    <plurals name="files">
+        <item quantity="one">%d file</item>
+        <item quantity="other">%d files</item>
+    </plurals>
     <string name="sending_to">Sending to %s…</string>
     <string name="sent_to">Sent to %s only</string>
     <string name="err_away">%s didn’t answer, so it wasn’t sent. Try again once it’s on.</string>
@@ -136,6 +142,8 @@
     </plurals>
     <string name="err_no_room">There isn’t enough space on this phone for that file</string>
     <string name="on_its_way">Already on its way</string>
+    <string name="notif_shared">What you shared</string>
+    <string name="err_cut_off">Android ended TailClip before all of it was sent. Share it again.</string>
     <string name="err_file_gone">None of the devices online has that file any more</string>
     <string name="err_too_large_peers">Files over 2 GB can’t be sent</string>
     <string name="err_text_too_long">That text is too long to send. Share it as a file instead.</string>

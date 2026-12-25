@@ -3,7 +3,7 @@
 //! app that copied hands them to every app that asks, so TailClip answers for what it put
 //! there for as long as it runs. What is too big for one request goes in pieces ("INCR"),
 //! one after another as the other side takes them.
-use super::{is_secret, pick, plain_text, Content, Copied, PATIENCE};
+use super::{as_files, is_secret, pick, plain_text, Content, Copied, PATIENCE};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,7 @@ x11rb::atom_manager! {
         PNG: b"image/png",
         URI_LIST: b"text/uri-list",
         GNOME_FILES: b"x-special/gnome-copied-files",
+        SECRET: b"x-kde-passwordManagerHint",
         // Properties on TailClip's own windows.
         TAILCLIP_NOW,
         TAILCLIP_DATA,
@@ -133,9 +134,16 @@ impl Clipboard {
                 all.extend(html.map(|h| same(a.HTML, h.into())));
                 all
             }
-            Content::Png(png) => vec![same(a.PNG, png)],
-            // File managers paste the file itself: uri-list for most, the GNOME format for Nautilus.
-            Content::Files(uris) => vec![same(a.URI_LIST, (uris.join("\r\n") + "\r\n").into()), same(a.GNOME_FILES, format!("copy\n{}", uris.join("\n")).into())],
+            Content::Secret(text) => {
+                let mut all = self.formats(Content::Text(text, None));
+                all.push(same(a.SECRET, b"secret".into()));
+                all
+            }
+            Content::Png(png, uri) => [same(a.PNG, png)].into_iter().chain(uri.into_iter().flat_map(|uri| self.formats(Content::Files(vec![uri])))).collect(),
+            Content::Files(uris) => {
+                let [(_, list), (_, gnome)] = as_files(&uris);
+                vec![same(a.URI_LIST, list), same(a.GNOME_FILES, gnome)]
+            }
         }
     }
 
@@ -501,10 +509,14 @@ mod tests {
         a.clipboard.write(Content::Files(vec!["file:///tmp/a%20b.pdf".into(), "file:///tmp/c".into()]));
         assert!(b.hears_of_a_copy());
         assert!(matches!(b.clipboard.read(), Some(Copied::Files(f)) if f == [std::path::Path::new("/tmp/a b.pdf"), std::path::Path::new("/tmp/c")]));
+        // A picture that was a file is both.
+        a.clipboard.write(Content::Png(b"png".into(), Some("file:///tmp/a.png".into())));
+        assert!(b.hears_of_a_copy());
+        assert!(matches!(b.clipboard.read(), Some(Copied::Files(f)) if f == [std::path::Path::new("/tmp/a.png")]));
         // Around the size where one piece ends, and well over it.
         for size in [PIECE - 1, PIECE, PIECE + 1, 2 * PIECE, 7_000_001] {
             let png: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();
-            a.clipboard.write(Content::Png(png.clone()));
+            a.clipboard.write(Content::Png(png.clone(), None));
             assert!(b.hears_of_a_copy());
             std::thread::scope(|s| {
                 for _ in 0..4 {
@@ -517,6 +529,12 @@ mod tests {
     #[test]
     fn passwords_and_cells_are_told_apart() {
         let Some((_one, a, b)) = two_apps() else { return };
+        a.copy(&[("UTF8_STRING", b"hunter2"), (SECRET_HINT, b"secret")]);
+        assert!(b.hears_of_a_copy());
+        assert!(b.clipboard.read().is_none());
+        a.clipboard.write(Content::Secret("invite".into()));
+        assert!(b.hears_of_a_copy());
+        assert!(b.clipboard.read().is_none());
         a.copy(&[("UTF8_STRING", b"hunter2"), (SECRET_HINT, b"secret")]);
         assert!(b.hears_of_a_copy());
         assert!(b.clipboard.read().is_none());
@@ -569,7 +587,7 @@ mod tests {
     fn an_app_that_leaves_in_the_middle_holds_up_nobody() {
         let Some((_one, a, b)) = two_apps() else { return };
         let png = vec![7; 3_000_000];
-        a.clipboard.write(Content::Png(png.clone()));
+        a.clipboard.write(Content::Png(png.clone(), None));
         assert!(b.hears_of_a_copy());
         {
             let (conn, window, atoms) = connect().unwrap();

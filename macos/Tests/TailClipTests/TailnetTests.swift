@@ -12,6 +12,10 @@ final class TailnetTests: XCTestCase {
         XCTAssertNil(Tailnet.run("/nowhere/tailscale", ["status"]))
     }
 
+    func testTheToolIsToldThatItIsOne() {
+        XCTAssertEqual(Tailnet.run("/bin/sh", ["-c", "echo $TAILSCALE_BE_CLI$HOME"], Tailnet.asCLI), Data("1\(NSHomeDirectory())\n".utf8))
+    }
+
     func testOnlyOnlineDevicesOfTheSameUserCount() {
         let json = """
         {"Self":{"UserID":1,"HostName":"here","TailscaleIPs":["fd7a::1","100.64.0.1"]},"Peer":{

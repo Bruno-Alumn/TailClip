@@ -27,6 +27,8 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.system.ErrnoException
+import android.system.OsConstants
 import android.provider.MediaStore
 import android.util.Log
 import android.webkit.MimeTypeMap
@@ -63,6 +65,8 @@ object Notifications {
     const val RECEIVED = "received"
     const val STATUS_ID = 1
     private const val UPDATE_ID = 2
+    private const val SHARED_ID = 4
+    const val SENDING_ID = 3
 
     fun createChannels(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -99,9 +103,23 @@ object Notifications {
         ctx.getSystemService(NotificationManager::class.java).notify(STATUS_ID, n)
     }
 
+    /** While something that was shared is on its way out. Android shows it only if that takes a while. */
+    fun sending(ctx: Context, what: String): android.app.Notification = NotificationCompat.Builder(ctx, STATUS)
+        .setSmallIcon(R.drawable.ic_notification)
+        .setContentTitle(ctx.getString(R.string.sending))
+        .setContentText(what)
+        .setContentIntent(openApp(ctx))
+        .setProgress(0, 0, true)
+        .setOngoing(true)
+        .setSilent(true)
+        .build()
+
     /** Android wants to ask before it installs an update, and may only do so with the app in front. */
     fun updateReady(ctx: Context, version: String) =
         received(ctx, UPDATE_ID, ctx.getString(R.string.notif_update, version), ctx.getString(R.string.notif_update_text), openApp(ctx))
+
+    /** Why something that was shared didn't go out as it should. By now the person does something else. */
+    fun notSent(ctx: Context, why: String) = received(ctx, SHARED_ID, ctx.getString(R.string.notif_shared), why, openApp(ctx))
 
     fun received(ctx: Context, id: Int, title: String, text: String, open: PendingIntent) {
         if (!canPost(ctx)) return
@@ -109,6 +127,7 @@ object Notifications {
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
             .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(open)
             .setAutoCancel(true)
             .build()
@@ -196,7 +215,11 @@ object Incoming {
         if (!(again && clip.sha256 == prefs.lastSha) && !prefs.latest.take(clip.sha256, prefs.hubPaired)) return true
         if (clip.isText) {
             val text = clip.text ?: return true
-            if (prefs.autoCopy) main.post { setText(ctx, text, clip.html) }
+            if (prefs.autoCopy) main.post {
+                if (!setText(ctx, text, clip.html)) Notifications.received(
+                    ctx, clip.id.hashCode(), ctx.getString(R.string.notif_text, clip.device), ctx.getString(R.string.notif_text_too_long), Notifications.openApp(ctx),
+                )
+            }
             return true
         }
         val name = clip.title
@@ -211,6 +234,9 @@ object Incoming {
             saveToDownloads(ctx, clip, source)
         } catch (e: Exception) {
             Log.w(TAG, "download failed: ${e.message}")
+            if (isFull(e)) Notifications.received(
+                ctx, clip.id.hashCode(), ctx.getString(R.string.notif_file, name, clip.device), ctx.getString(R.string.err_no_room), Notifications.openApp(ctx),
+            )
             return false
         }
         // An image that took a while must not replace something newer on the clipboard.
@@ -317,16 +343,35 @@ object Incoming {
         )?.use { it.count == 0 } ?: true
     }
 
+    /** "a.pdf" as "a 20261225-081500123.pdf". */
+    fun withTime(name: String, at: Long): String {
+        val time = java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmssSSS").withZone(java.time.ZoneId.systemDefault()).format(java.time.Instant.ofEpochMilli(at))
+        val dot = name.lastIndexOf('.').takeIf { it > 0 } ?: name.length
+        val end = " $time${name.drop(dot)}"
+        var stem = name.take(dot)
+        // Cut off here: from a name that is too long, the time would go first.
+        while (stem.isNotEmpty() && (stem + end).toByteArray().size > PeerNode.MAX_NAME) stem = stem.dropLast(if (stem.last().isLowSurrogate()) 2 else 1)
+        return stem + end
+    }
+
+    /** Whether something couldn't be written because the phone's storage is full. */
+    fun isFull(e: Throwable) = generateSequence(e) { it.cause }.take(9).any { it is ErrnoException && it.errno == OsConstants.ENOSPC }
+
     /** `folder` is "" or a path that starts with "/", inside Download/TailClip. */
     private fun save(ctx: Context, name: String, mime: String, folder: String, data: InputStream): Uri {
         val cr = ctx.contentResolver
-        val values = ContentValues().apply {
+        fun values(name: String) = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, PeerNode.safeFileName(name))
             put(MediaStore.Downloads.MIME_TYPE, mime)
             put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/TailClip" + folder)
             put(MediaStore.Downloads.IS_PENDING, 1)
         }
-        val uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: error("couldn't create the file")
+        fun create(name: String) = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values(name)) ?: error("couldn't create the file")
+        // Android finds another name for a file 31 times, and then gives up.
+        val uri = try { create(name) } catch (e: RuntimeException) {
+            Log.w(TAG, "no name left for a file: ${e.message}")
+            create(withTime(name, System.currentTimeMillis()))
+        }
         try {
             cr.openOutputStream(uri)!!.use { data.copyTo(it) }
         } catch (e: Exception) {
@@ -378,6 +423,7 @@ class SyncService : Service() {
         if (!running) {
             running = true
             alive = true
+            look = ::againIfDue
             Keeper.schedule(this)
             worker = thread(name = "tailclip-events") { loop() }
             watchNetwork()
@@ -409,9 +455,10 @@ class SyncService : Service() {
         },
         closedSince = { Tailscale.wasClosed(this, it) },
         switchedOff = { prefs.tailscaleSwitchedOff = it },
-        nobodyThere = {
+        nobodyThere = { nobodyThere },
+        mayRevive = {
             val now = SystemClock.elapsedRealtime()
-            ((lostInTheDark || isDark(now)) && revivedAt?.let { now - it < Settler.AGAIN_MS } != true).also { if (it) revivedAt = now }
+            (revivedAt?.let { now - it < Settler.AGAIN_MS } != true).also { if (it) revivedAt = now }
         },
     )
 
@@ -422,14 +469,24 @@ class SyncService : Service() {
      * only looks into it later, and that may be when someone turns the screen on.
      */
     @Volatile private var lostInTheDark = false
+    /** The same for the change that is being looked into, also once someone is back. */
+    @Volatile private var nobodyThere = false
     private fun isDark(now: Long) = darkSince?.let { now - it >= Settler.DARK_MS } == true
     /** When Tailscale was last turned on again because it went off with nobody there. */
     @Volatile private var revivedAt: Long? = null
+    /** When to turn it on once more. Android's timers stand still while a phone sleeps. */
+    @Volatile private var againAt: Long? = null
+
+    private fun againIfDue() {
+        val due = againAt?.let { SystemClock.elapsedRealtime() >= it } == true
+        if (due) main.post(tryAgain)
+    }
 
     private val screen = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_SCREEN_OFF) { darkSince = SystemClock.elapsedRealtime(); return }
             darkSince = null
+            againIfDue()
             // Android may have held back pushes while the phone dozed; ask peers for news.
             thread { P2P.catchUp("screen on") }
         }
@@ -441,8 +498,10 @@ class SyncService : Service() {
         P2P.onChange = null
         running = false
         alive = false
+        look = null
         main.removeCallbacks(networkChanged)
         main.removeCallbacks(stillOff)
+        main.removeCallbacks(tryAgain)
         settling?.interrupt()
         conn?.disconnect()
         worker?.interrupt()
@@ -491,9 +550,9 @@ class SyncService : Service() {
 
     private val networkChanged = Runnable {
         thread {
-            val loss = settler?.networkChanged()
+            nobodyThere = lostInTheDark
             lostInTheDark = false
-            when (loss) {
+            when (settler?.networkChanged()) {
                 Settler.Loss.Closed -> startOver()
                 Settler.Loss.MaybeSwitchedOff -> main.post {
                     main.removeCallbacks(stillOff)
@@ -506,7 +565,33 @@ class SyncService : Service() {
         }
     }
 
-    private val stillOff = Runnable { thread { if (settler?.stillOff() == Settler.Loss.Closed) startOver() } }
+    private val stillOff = Runnable {
+        thread {
+            when (settler?.stillOff()) {
+                Settler.Loss.Closed -> startOver()
+                Settler.Loss.SwitchedOffByNobody -> {
+                    val now = SystemClock.elapsedRealtime()
+                    val at = (revivedAt ?: 0) + Settler.AGAIN_MS
+                    againAt = at
+                    main.post { if (running) main.postDelayed(tryAgain, (at - now).coerceAtLeast(0)) }
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    /** Tailscale went off twice within an hour, with nobody there. */
+    private val tryAgain = Runnable { onceMore() }
+
+    private fun onceMore() {
+        main.removeCallbacks(tryAgain)
+        if (againAt == null) return
+        againAt = null
+        // Someone may have turned it on in the meantime.
+        if (P2P.tailscaleIp() != null) return
+        revivedAt = SystemClock.elapsedRealtime()
+        startOver()
+    }
 
     private fun startOver() {
         Log.i(TAG, "Tailscale was closed")
@@ -677,6 +762,10 @@ class SyncService : Service() {
 
         /** Whether the service runs in this process. */
         @Volatile var alive = false
+            private set
+
+        /** For the regular check, which also runs while the phone sleeps: does what is due by now. */
+        @Volatile var look: (() -> Unit)? = null
             private set
 
         /** The same with nobody looking: Android may refuse it, and then the regular check tries again. */

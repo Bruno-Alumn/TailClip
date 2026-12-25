@@ -63,6 +63,20 @@ impl App {
             let _ = t.set_tooltip(Some(format!("TailClip · {}", now.status)));
         }
     }
+
+    /// Puts the icon back if Windows doesn't know it. At a slow login Explorer can be too busy to
+    /// take it, and tray-icon then waits for the message that Explorer has started, which came
+    /// and went already. So it gets that message again.
+    pub fn keep_tray(&self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, RegisterWindowMessageW};
+        let (tray, now) = (self.tray.borrow(), self.in_tray.borrow());
+        let (Some(t), Some(now)) = (tray.as_ref(), now.as_ref()) else { return };
+        if t.set_tooltip(Some(format!("TailClip · {}", now.status))).is_err() {
+            let name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+            // SAFETY: the name ends with a zero, and the window is there as long as the icon.
+            unsafe { PostMessageW(t.window_handle(), RegisterWindowMessageW(name.as_ptr()), 0, 0) };
+        }
+    }
 }
 
 /// What a click on the notification shows. Windows has one at a time for an icon.

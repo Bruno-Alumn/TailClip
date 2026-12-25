@@ -642,6 +642,8 @@ pub struct Node {
     /// Held while writing state.json, so two threads never write it at once.
     saving: Mutex<()>,
     look: tokio::sync::Notify,
+    /// Something else listens on TailClip's port at this device's address.
+    port_taken: std::sync::atomic::AtomicBool,
     /// Goes up when a device comes back or a newer clip takes over, for whoever waits for a file.
     stirs: tokio::sync::watch::Sender<u64>,
     /// How many images and files are being fetched right now.
@@ -726,6 +728,7 @@ impl Node {
             dir,
             saving: Mutex::new(()),
             look: tokio::sync::Notify::new(),
+            port_taken: Default::default(),
             stirs: tokio::sync::watch::channel(0).0,
             fetching: Default::default(),
         });
@@ -1527,6 +1530,12 @@ impl Node {
         st.peers.is_empty() || st.peers.values().any(|p| !p.online && p.lost.is_some_and(|t| t.elapsed() < Duration::from_secs(3600)))
     }
 
+    /// Whether nothing can reach this device because something else listens in its place: another
+    /// program, or TailClip for another user of the computer.
+    pub fn port_taken(&self) -> bool {
+        self.port_taken.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Asks everyone for news now, for someone who opens the app to see who is there.
     pub fn look_now(&self) {
         self.look.notify_one();
@@ -2117,10 +2126,12 @@ pub mod server {
         loop {
             match tokio::net::TcpListener::bind(addr).await {
                 Ok(l) => {
+                    node.port_taken.store(false, std::sync::atomic::Ordering::Relaxed);
                     log(format!("listening on {addr}"));
                     return answer(node, l).await;
                 }
                 Err(e) => {
+                    node.port_taken.store(e.kind() == std::io::ErrorKind::AddrInUse, std::sync::atomic::Ordering::Relaxed);
                     // Said once, however long it goes on.
                     if !std::mem::replace(&mut said, true) {
                         log(format!("can't listen on {addr} yet: {e}"));
@@ -2671,13 +2682,14 @@ mod tests {
         let addr = taken.local_addr().unwrap();
         let dir = std::env::temp_dir().join(format!("tailclip-test-{}", uuid::Uuid::new_v4()));
         let node = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
-        let listening = tokio::spawn(server::listen_at(node, addr));
+        let listening = tokio::spawn(server::listen_at(Arc::clone(&node), addr));
         tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert!(node.port_taken());
         assert!(!listening.is_finished(), "gave up");
         assert!(tokio::net::TcpStream::connect(addr).await.is_ok_and(|s| s.peer_addr().is_ok()), "the other one still has it");
         drop(taken);
         tokio::time::sleep(Duration::from_secs(60)).await;
-        assert!(!listening.is_finished());
+        assert!(!listening.is_finished() && !node.port_taken());
         assert!(tokio::net::TcpStream::connect(addr).await.is_ok(), "nobody listens an hour later");
         let _ = fs::remove_dir_all(dir);
     }

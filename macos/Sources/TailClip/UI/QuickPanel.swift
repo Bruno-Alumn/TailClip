@@ -11,6 +11,7 @@ enum QuickPanel {
 
     static func toggle(_ model: AppModel = .shared) {
         if panel != nil { return close() }
+        if model.keyIsLocked { return model.unlockKey() }
         guard model.phase == .running else { return WelcomeWindow.show() }
         let list = QuickList(model)
         list.done = { close() }
@@ -159,6 +160,12 @@ struct QuickView: View {
     @Environment(AppModel.self) private var model
     @Bindable var list: QuickList
     @FocusState private var searching: Bool
+
+    /// The keyboard stays in the search field, so VoiceOver has to be told what Return would copy.
+    private func say(_ clip: AppModel.Recent?) {
+        AccessibilityNotification.Announcement(clip.map { "\($0.line), from \($0.from)" } ?? "Nothing found").post()
+    }
+
     /// How many rows are in view. Half a row more shows that there are others below.
     private static let most = 9.5
 
@@ -186,7 +193,12 @@ struct QuickView: View {
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 .frame(height: RecentRow.height * min(CGFloat(list.atFirst), Self.most))
-                .onChange(of: selected) { _, i in if clips.indices.contains(i) { view.scrollTo(clips[i].id) } }
+                .onChange(of: selected) { _, i in
+                    guard clips.indices.contains(i) else { return }
+                    view.scrollTo(clips[i].id)
+                    say(clips[i])
+                }
+                .onChange(of: list.search) { say(clips.isEmpty ? nil : clips[0]) }
             }
             if let note = model.recentNote {
                 Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 8)
@@ -199,7 +211,10 @@ struct QuickView: View {
         .padding(8)
         .frame(width: 400)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .onAppear { searching = true }
+        .onAppear {
+            searching = true
+            if let first = list.clips.first { say(first) }
+        }
         .onChange(of: model.fetching) { before, now in
             if before != nil, now == nil, model.recentNote == nil { list.done() }
         }

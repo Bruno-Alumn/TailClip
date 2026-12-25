@@ -153,6 +153,9 @@ final class PasteboardTests: XCTestCase {
         let cases: [(String, [(NSPasteboard.PasteboardType, String?)], String)] = [
             ("Excel and Numbers cells", [(.string, "1\t2\n3\t4"), (.tabularText, "1\t2\n3\t4"), (html, "<table></table>"), (rtf, "{\\rtf1 1}"), (.pdf, "%PDF"), (.tiff, nil), (.png, nil)], "1\t2\n3\t4"),
             ("one cell", [(.string, "42"), (.tiff, nil)], "42"),
+            ("a cell with a link", [(.string, "https://example.com"), (html, "<table><td><a href=\"https://example.com\">https://example.com</a></td></table>"), (.png, nil)], "https://example.com"),
+            ("Firefox's Copy Image", [(.string, "https://example.com/b.png"), (html, "<IMG src=x>"), (.png, nil)], "png"),
+            ("empty cells with their HTML", [(.string, "\t\n"), (html, "<table></table>"), (.png, nil)], "png"),
             ("a slide's text", [(.png, nil), (.string, "Agenda"), (rtf, "{\\rtf1 Agenda}")], "Agenda"),
             ("a slide", [(.pdf, "%PDF"), (.tiff, nil), (.png, nil)], "png"),
             ("empty cells", [(.string, "\t\t\n\t\t"), (.png, nil)], "png"),

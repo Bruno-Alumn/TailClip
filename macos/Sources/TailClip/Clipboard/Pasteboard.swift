@@ -168,7 +168,7 @@ final class PasteboardWatcher {
         let picture = pb.availableType(from: Self.pictures)
         let text = pb.string(forType: .string).flatMap { $0.isEmpty ? nil : $0 }
         // Only asked for if it's the one to send: a spreadsheet draws its picture at that moment.
-        if let picture, !Self.prefersText(text), let data = pb.data(forType: picture) { return .image(data, isPNG: picture == .png) }
+        if let picture, !Self.prefersText(text, html: pb.string(forType: .html)), let data = pb.data(forType: picture) { return .image(data, isPNG: picture == .png) }
         return text.map { .text($0, rich: rich($0)) }
     }
 
@@ -181,8 +181,9 @@ final class PasteboardWatcher {
 
     /// Whether a copy that carries both a picture and this text is about the text. Spreadsheet
     /// cells and text on slides come with a picture of themselves. A copied picture can come
-    /// with its address, or with the blank that stands for it in a document.
-    static func prefersText(_ text: String?) -> Bool {
+    /// with its address, or with the blank that stands for it in a document. An address in a cell has HTML with no
+    /// picture in it.
+    static func prefersText(_ text: String?, html: @autoclosure () -> String? = nil) -> Bool {
         guard let text else { return false }
         let blank = CharacterSet.whitespacesAndNewlines.union(.controlCharacters).union(CharacterSet(charactersIn: "\u{FFFC}\u{FEFF}"))
         guard let first = text.unicodeScalars.firstIndex(where: { !blank.contains($0) }) else { return false }
@@ -193,14 +194,22 @@ final class PasteboardWatcher {
         let isWebAddress = s.range(of: #"^([a-z][a-z0-9+.-]*://|www\.|data:|blob:)\S+$"#, options: [.regularExpression, .caseInsensitive]) != nil
         // Folder and file names can have spaces. Then only an extension tells a path from words.
         let isPath = s.range(of: #"^(/|~/|[a-z]:\\|\\\\)[^\s/](\S*|.*\.[a-z0-9]{1,8})$"#, options: [.regularExpression, .caseInsensitive]) != nil
-        return !isWebAddress && !isPath
+        if !isWebAddress && !isPath { return true }
+        return html().map { !$0.isEmpty && $0.range(of: "<img", options: .caseInsensitive) == nil } ?? false
     }
 
     // MARK: writing clips from other devices
 
+    /// With `hereOnly`, Universal Clipboard doesn't take it to the user's other Apple devices. It
+    /// would go back to the Mac it was copied on, too, and replace the copy there, which has more
+    /// to it: the app's own format.
+    private func clear(hereOnly: Bool) {
+        if hereOnly { pb.prepareForNewContents(with: .currentHostOnly) } else { pb.clearContents() }
+    }
+
     /// `secret` marks it as password managers do, so clipboard managers don't keep it either.
-    func write(text: String, html: String? = nil, secret: Bool = false) {
-        pb.clearContents()
+    func write(text: String, html: String? = nil, secret: Bool = false, hereOnly: Bool = false) {
+        clear(hereOnly: hereOnly)
         pb.setString(text, forType: .string)
         if let html {
             // Without its charset, some apps take UTF-8 for Latin-1.
@@ -216,14 +225,18 @@ final class PasteboardWatcher {
         reading = nil
     }
 
-    func write(png: Data) {
-        pb.clearContents()
-        pb.setData(png, forType: .png)
+    /// A picture, and the `file` it was copied as if it was one: Finder only pastes files.
+    func write(png: Data, file: URL? = nil, hereOnly: Bool = false) {
+        clear(hereOnly: hereOnly)
+        let item = NSPasteboardItem()
+        item.setData(png, forType: .png)
+        if let file { item.setString(file.absoluteString, forType: .fileURL) }
+        pb.writeObjects([item])
         written()
     }
 
-    func write(files urls: [URL]) {
-        pb.clearContents()
+    func write(files urls: [URL], hereOnly: Bool = false) {
+        clear(hereOnly: hereOnly)
         pb.writeObjects(urls.map { $0 as NSURL })
         written()
     }

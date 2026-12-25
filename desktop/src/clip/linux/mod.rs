@@ -21,7 +21,10 @@ const SECRET_HINT: &str = "x-kde-passwordManagerHint";
 enum Content {
     /// Text, and the same as HTML if it is formatted.
     Text(String, Option<String>),
-    Png(Vec<u8>),
+    /// A text for this computer alone, marked as a password is.
+    Secret(String),
+    /// A picture, and its `file://` link if it was copied as a file: file managers only paste files.
+    Png(Vec<u8>, Option<String>),
     /// Files and folders, as `file://` links.
     Files(Vec<String>),
 }
@@ -105,23 +108,38 @@ pub fn read() -> Option<Copied> {
     }
 }
 
-pub fn write_text(text: &str, html: Option<&str>) {
-    write(Content::Text(text.to_string(), html.map(with_charset)));
+/// A `secret` text is kept out of the clipboard history. These return false if the clipboard
+/// can't be written to right now, which only happens on Windows.
+pub fn write_text(text: &str, html: Option<&str>, secret: bool) -> bool {
+    write(if secret { Content::Secret(text.into()) } else { Content::Text(text.into(), html.map(with_charset)) });
+    true
 }
 
-/// The bytes of an image, ready for the clipboard.
-pub struct Picture(Vec<u8>);
+/// An image, ready for the clipboard.
+pub struct Picture(Content);
 
 pub fn picture(png: &Path) -> Option<Picture> {
-    std::fs::read(png).ok().map(Picture)
+    let file = super::was_a_file(png).then(|| link_to(png));
+    Some(Picture(Content::Png(std::fs::read(png).ok()?, file)))
 }
 
-pub fn write_picture(p: Picture) {
-    write(Content::Png(p.0));
+pub fn write_picture(p: &Picture) -> bool {
+    write(p.0.clone());
+    true
 }
 
-pub fn write_files(paths: &[PathBuf]) {
-    write(Content::Files(paths.iter().map(|p| format!("file://{}", encode_path(p))).collect()));
+pub fn write_files(paths: &[PathBuf]) -> bool {
+    write(Content::Files(paths.iter().map(|p| link_to(p)).collect()));
+    true
+}
+
+fn link_to(p: &Path) -> String {
+    format!("file://{}", encode_path(p))
+}
+
+/// Files the way file managers paste them: uri-list for most, the GNOME format for Nautilus.
+fn as_files(uris: &[String]) -> [(&'static str, Vec<u8>); 2] {
+    [("text/uri-list", (uris.join("\r\n") + "\r\n").into()), ("x-special/gnome-copied-files", format!("copy\n{}", uris.join("\n")).into())]
 }
 
 /// Whether an app marks what it offers (`types`) as a password. `get` reads one of the types.
@@ -147,7 +165,8 @@ fn pick(types: &[String], mut get: impl FnMut(&str) -> Option<Vec<u8>>) -> Optio
     }
     let mut text = plain_text(types, &mut get);
     if has("image/png") {
-        if text.as_deref().is_some_and(super::text_wins) {
+        let mut html = || String::from_utf8(get("text/html").filter(|_| has("text/html"))?).ok();
+        if text.as_deref().is_some_and(|t| super::text_wins(t, &mut html)) {
             return text.map(|t| (with_html(t, types, get), None));
         }
         if let Some(png) = get("image/png").filter(|png| !png.is_empty()) {
@@ -248,6 +267,9 @@ mod tests {
         // A browser's picture, with its address or its HTML.
         assert!(is_picture(&[("image/png", b"png"), ("text/html", b"<img src=x>")]));
         assert!(is_picture(&[("text/plain", b"https://example.com/cat.png"), ("image/png", b"png")]));
+        // A cell with a link in it.
+        assert_eq!(text(&[("image/png", b"png"), ("text/html", b"<td>https://example.com"), ("text/plain", b"https://example.com")]).as_deref(), Some("https://example.com"));
+        assert!(is_picture(&[("text/plain", b"https://example.com/cat.png"), ("image/png", b"png"), ("text/html", b"<img src=x>")]));
         // Nothing came of the picture.
         assert_eq!(text(&[("text/plain", b"https://example.com/cat.png"), ("image/png", b"")]).as_deref(), Some("https://example.com/cat.png"));
         // Files before everything else.

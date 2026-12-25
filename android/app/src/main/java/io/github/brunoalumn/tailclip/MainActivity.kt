@@ -31,6 +31,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -97,8 +98,10 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -170,14 +173,14 @@ private enum class Screen { Home, Settings }
 private fun App() {
     val ctx = LocalContext.current
     var paired by remember { mutableStateOf(Prefs(ctx).paired) }
-    var screen by remember { mutableStateOf(Screen.Home) }
+    var screen by rememberSaveable { mutableStateOf(Screen.Home) }
+    // What is being typed stays while Settings is open, or when dark mode starts the screen over.
+    // Android ends an app that has too much to remember.
+    val typed = rememberSaveable(saver = Saver<MutableState<String>, String>({ it.value.take(20_000) }, { mutableStateOf(it) })) { mutableStateOf("") }
     when {
         !paired -> PairScreen(onPaired = { paired = true; screen = Screen.Home })
-        screen == Screen.Settings -> {
-            BackHandler { screen = Screen.Home }
-            SettingsScreen(onBack = { screen = Screen.Home }, onUnpaired = { paired = false })
-        }
-        else -> HomeScreen(onSettings = { screen = Screen.Settings }, onPairAgain = {
+        screen == Screen.Settings -> SettingsScreen(onBack = { screen = Screen.Home }, onUnpaired = { paired = false; screen = Screen.Home })
+        else -> HomeScreen(typed, onSettings = { screen = Screen.Settings }, onPairAgain = {
             SyncService.stop(ctx)
             Prefs(ctx).unpairHub()
             // Still in a peer group: Settings has the hub's Scan button.
@@ -308,7 +311,7 @@ private fun updateAction(installing: Int?, byHand: Boolean): String = when {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HomeScreen(onSettings: () -> Unit, onPairAgain: () -> Unit) {
+private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPairAgain: () -> Unit) {
     val ctx = LocalContext.current
     val status by SyncState.status.collectAsStateWithLifecycle()
     val update by Updates.available.collectAsStateWithLifecycle()
@@ -350,7 +353,7 @@ private fun HomeScreen(onSettings: () -> Unit, onPairAgain: () -> Unit) {
                 }
             }
             item { SetupHints(onSettings) }
-            item { Composer(onSent = { say(it) }) }
+            item { Composer(typed, onSent = { say(it) }) }
             val items = status.items
             if (items.isEmpty() && (status.conn == Conn.Connecting || status.conn == Conn.Idle)) {
                 item {
@@ -549,11 +552,11 @@ private fun LifecycleResumed(onResume: () -> Unit) {
 }
 
 @Composable
-private fun Composer(onSent: (String) -> Unit) {
+private fun Composer(typed: MutableState<String>, onSent: (String) -> Unit) {
     val ctx = LocalContext.current
     val res = LocalResources.current
     val scope = rememberCoroutineScope()
-    var text by remember { mutableStateOf("") }
+    var text by typed
     var sending by remember { mutableStateOf(false) }
 
     fun finish(r: Outgoing.Result, clearText: Boolean) {
@@ -586,7 +589,8 @@ private fun Composer(onSent: (String) -> Unit) {
                 keyboardActions = KeyboardActions(),
             )
             Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            // With large letters, not all of it fits in one line.
+            FlowRow(itemVerticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = {
                     sending = true
                     Outgoing.sendClipboard(ctx) { msg -> scope.launch { sending = false; onSent(msg) } }
@@ -600,9 +604,10 @@ private fun Composer(onSent: (String) -> Unit) {
                     Spacer(Modifier.width(6.dp))
                     Text(stringResource(R.string.add_files))
                 }
-                Spacer(Modifier.weight(1f))
-                if (sending) CircularProgressIndicator(Modifier.size(20.dp).padding(end = 4.dp), strokeWidth = 2.dp)
-                else Button(onClick = ::sendText, enabled = text.isNotBlank()) { Text(stringResource(R.string.send)) }
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                    if (sending) CircularProgressIndicator(Modifier.size(20.dp).padding(end = 4.dp), strokeWidth = 2.dp)
+                    else Button(onClick = ::sendText, enabled = text.isNotBlank()) { Text(stringResource(R.string.send), maxLines = 1, softWrap = false) }
+                }
             }
         }
     }
@@ -671,9 +676,10 @@ private suspend fun save(ctx: Context, clip: Clip, say: (String) -> Unit): List<
     val room = !clip.isLarge || withContext(Dispatchers.IO) { Incoming.saved(ctx, clip) != null || ctx.cacheDir.usableSpace > 2 * clip.size }
     if (!room) { say(ctx.getString(R.string.err_no_room)); return null }
     if (!saving.add(clip.sha256)) { say(ctx.getString(R.string.on_its_way)); return null }
+    var why: Throwable? = null
     val uris = withContext(Dispatchers.IO) {
         try {
-            (Prefs(ctx).hub() ?: P2P.source(clip))?.let { runCatching { Incoming.saveToDownloads(ctx, clip, it) }.getOrNull() }.also {
+            (Prefs(ctx).hub() ?: P2P.source(clip))?.let { runCatching { Incoming.saveToDownloads(ctx, clip, it) }.onFailure { e -> why = e }.getOrNull() }.also {
                 if (it != null) P2P.saved(Prefs(ctx), clip)
                 // Nobody waits in front of the screen for minutes.
                 if (it != null && clip.isLarge && !inFront()) Incoming.notifySaved(ctx, clip, it)
@@ -682,7 +688,7 @@ private suspend fun save(ctx: Context, clip: Clip, say: (String) -> Unit): List<
             saving.remove(clip.sha256)
         }
     }
-    if (uris == null) say(whyMissing(ctx))
+    if (uris == null) say(if (why?.let(Incoming::isFull) == true) ctx.getString(R.string.err_no_room) else whyMissing(ctx))
     return uris
 }
 
@@ -747,10 +753,17 @@ private fun MetaLine(clip: Clip) {
     val ctx = LocalContext.current
     val arriving by (P2P.node?.arriving ?: NOTHING).collectAsStateWithLifecycle()
     val me = remember { Prefs(ctx) }
+    // The time goes on while the clip stays the same.
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val time by produceState(relativeTime(ctx, clip.createdAt), clip.createdAt) {
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) { value = relativeTime(ctx, clip.createdAt); delay(20_000) }
+        }
+    }
     val parts = buildList {
         add(if (Incoming.isMine(me, clip)) stringResource(R.string.this_phone) else clip.device)
         if (!clip.isText) add(arriving?.takeIf { it.first == clip.sha256 }?.let { stringResource(R.string.arriving, it.second, fmtSize(clip.size)) } ?: fmtSize(clip.size))
-        add(relativeTime(ctx, clip.createdAt))
+        add(time)
     }
     Text(
         parts.joinToString(" · "), style = MaterialTheme.typography.bodySmall,
@@ -897,6 +910,7 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
         if (v.isEmpty()) { name = prefs.deviceName; return }
         if (v != prefs.deviceName) { prefs.deviceName = v; SyncService.start(ctx, reconnect = true) }
     }
+    BackHandler { saveName(); onBack() }
 
     Scaffold(
         topBar = {

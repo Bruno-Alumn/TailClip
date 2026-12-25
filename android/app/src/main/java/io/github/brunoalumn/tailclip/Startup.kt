@@ -49,7 +49,7 @@ class Keeper : JobService() {
         else if (!SyncService.alive) {
             Log.i(TAG, "syncing had stopped; starting it again")
             SyncService.tryStart(this)
-        }
+        } else SyncService.look?.invoke()
         Updates.alone(this)
         return false
     }
@@ -129,11 +129,13 @@ class Settler(
     private val closedSince: (Long) -> Boolean = { false },
     /** Remembers whether a person switched Tailscale off, for when TailClip itself starts again. */
     private val switchedOff: (Boolean) -> Unit = {},
-    /** Whether nobody can have switched Tailscale off just now: the screen has been off for a while. */
+    /** Whether nobody can have switched Tailscale off when it went: the screen had been off for a while. */
     private val nobodyThere: () -> Boolean = { false },
+    /** Whether to turn it on again for that reason at once: not within [AGAIN_MS] of the last time. */
+    private val mayRevive: () -> Boolean = { true },
 ) {
     /** What became of Tailscale since the last look. */
-    enum class Loss { None, Closed, MaybeSwitchedOff }
+    enum class Loss { None, Closed, MaybeSwitchedOff, SwitchedOffByNobody }
 
     // Once it has been on, whoever turns it off means it.
     private var hasBeenUp = false
@@ -142,6 +144,7 @@ class Settler(
     private var seenUp = 0L
     /** The same moment, from when Tailscale went off until it's clear why. */
     private var lost = 0L
+    private var lostToNobody = false
 
     /**
      * To call when a network came or went. After Closed, everything starts over with a new
@@ -154,7 +157,8 @@ class Settler(
         val since = seenUp
         seenUp = 0
         if (since == 0L) return Loss.None
-        if (closedSince(since) || nobodyThere()) return Loss.Closed
+        lostToNobody = nobodyThere()
+        if (closedSince(since) || lostToNobody && mayRevive()) return Loss.Closed
         lost = since
         return Loss.MaybeSwitchedOff
     }
@@ -162,7 +166,9 @@ class Settler(
     /**
      * Tailscale has been off for a while, and TailClip still runs: a person switched it off.
      * Phones that save battery close both within a moment, in either order, and then nobody did:
-     * the answer is Closed, as from [networkChanged].
+     * the answer is Closed, as from [networkChanged]. If nobody was there when it went off, it is
+     * SwitchedOffByNobody, to try again once [AGAIN_MS] are over. What counts is that moment: someone
+     * may put the phone away right after switching it off, or pick it up before this is called.
      */
     @Synchronized
     fun stillOff(): Loss {
@@ -171,6 +177,7 @@ class Settler(
         lost = 0
         if (since == 0L) return Loss.None
         if (closedSince(since)) return Loss.Closed
+        if (lostToNobody) return Loss.SwitchedOffByNobody
         switchedOff(true)
         return Loss.MaybeSwitchedOff
     }

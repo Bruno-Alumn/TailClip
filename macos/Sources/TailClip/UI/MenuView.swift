@@ -11,7 +11,9 @@ struct MenuView: View {
             header
             Divider().padding(.horizontal, 12)
             VStack(alignment: .leading, spacing: 10) {
-                if model.phase == .welcome {
+                if model.keyIsLocked {
+                    locked
+                } else if model.phase == .welcome {
                     welcome
                 } else {
                     notices
@@ -65,6 +67,19 @@ struct MenuView: View {
     }
 
     // MARK: content
+
+    private var locked: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("TailClip can’t read its key").font(.system(size: 13, weight: .semibold))
+            Text("macOS didn’t hand over the key of your group from the Keychain, so nothing is synced. Try again and allow it, or set TailClip up anew.")
+                .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Try Again") { model.unlockKey() }.buttonStyle(.borderedProminent)
+                Button("Set Up Anew…") { WelcomeWindow.show() }
+            }
+            .controlSize(.regular).padding(.top, 2)
+        }
+    }
 
     private var welcome: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -282,6 +297,8 @@ struct RecentRow: View {
         .buttonStyle(.plain)
         .accessibilityLabel("\(clip.pinned ? "Pinned: " : "")\(clip.line), from \(clip.from), \(relativeTime(clip.created))")
         .accessibilityHint("Copies it again, here and on your other devices")
+        .accessibilityAddTraits(selected == true ? .isSelected : [])
+        .accessibilityActions { if clip.canPin { Button(clip.pinned ? "Unpin" : "Pin", action: pin) } }
         .overlay(alignment: .trailing) {
             if clip.canPin, clip.pinned || hover {
                 Button(action: pin) {

@@ -12,9 +12,10 @@ class StartupTest {
     private var closed = false
     private var off = false
     private var alone = false
+    private var fresh = true
     private var asks = 0
     private var looks = 0
-    private val settler = Settler({ up }, { may }, { connected }, { asks++ }, { looks++ }, { closed }, { off = it }, { alone })
+    private val settler = Settler({ up }, { may }, { connected }, { asks++ }, { looks++ }, { closed }, { off = it }, { alone }, { fresh })
 
     @Test
     fun `after a reboot Tailscale is asked to connect, then devices are looked for until one answers`() {
@@ -86,6 +87,19 @@ class StartupTest {
         assertEquals(Settler.Loss.None, settler.networkChanged())
         settler.stillOff()
         assertTrue(off)
+    }
+
+    @Test
+    fun `what went off twice in one night was not switched off either`() {
+        up = true; settler.networkChanged()
+        up = false
+        alone = true; fresh = false
+        // It was turned on again less than an hour ago, so not at once.
+        assertEquals(Settler.Loss.MaybeSwitchedOff, settler.networkChanged())
+        // The phone slept, and this only runs once someone is there.
+        alone = false
+        assertEquals(Settler.Loss.SwitchedOffByNobody, settler.stillOff())
+        assertFalse(off)
     }
 
     /** Tailscale was on, went off, and is off still when it's time to be sure. */

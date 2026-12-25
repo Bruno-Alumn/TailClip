@@ -262,24 +262,34 @@ impl Hub {
     }
 
     /// Fetches an image or file. Returns whether all of it is there.
-    pub fn download(&self, item: &Item, to: &Path) -> bool {
+    pub fn download(&self, item: &Item, to: &Path) -> std::io::Result<bool> {
         // Under another name until it is complete and what the hub said it would be.
         let part = to.with_file_name(format!("{}.part", tailclip_core::safe_file_name(&item.id)));
-        let ok = self.download_to(item, &part).is_some() && std::fs::rename(&part, to).is_ok();
-        if !ok {
+        let done = self.download_to(item, &part).and_then(|ok| if ok { std::fs::rename(&part, to).map(|()| true) } else { Ok(false) });
+        if !matches!(done, Ok(true)) {
             let _ = std::fs::remove_file(part);
         }
-        ok
+        done
     }
 
-    fn download_to(&self, item: &Item, part: &Path) -> Option<()> {
-        let mut r = self.get(&format!("/api/files/{}", item.id)).call().ok()?;
+    /// False if the hub didn't send it, an error if it can't be written here.
+    fn download_to(&self, item: &Item, part: &Path) -> std::io::Result<bool> {
+        use std::io::{Read, Write};
+        let Ok(mut r) = self.get(&format!("/api/files/{}", item.id)).call() else { return Ok(false) };
         if !r.status().is_success() {
-            return None;
+            return Ok(false);
         }
         let mut body = r.body_mut().with_config().limit(200 * 1024 * 1024).reader();
-        std::io::copy(&mut body, &mut std::fs::File::create(part).ok()?).ok()?;
-        (tailclip_core::sha256_file(part).ok()?.0 == item.sha256).then_some(())
+        let mut file = std::fs::File::create(part)?;
+        let mut buf = vec![0; 1 << 16];
+        loop {
+            match body.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => file.write_all(&buf[..n])?,
+                Err(_) => return Ok(false),
+            }
+        }
+        Ok(tailclip_core::sha256_file(part)?.0 == item.sha256)
     }
 }
 

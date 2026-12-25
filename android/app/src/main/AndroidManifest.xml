@@ -90,6 +90,15 @@
         </service>
 
         <service
+            android:name=".SendingService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Sends the files the user has just shared to their own other devices, which can take minutes." />
+        </service>
+
+        <service
             android:name=".SendTileService"
             android:exported="true"
             android:icon="@drawable/ic_notification"

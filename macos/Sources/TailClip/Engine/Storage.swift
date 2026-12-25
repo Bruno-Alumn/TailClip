@@ -33,13 +33,18 @@ enum Storage {
 
     // MARK: group key (Keychain)
 
+    /// There is a key, but macOS doesn't hand it over: the keychain is locked, or the user said no.
+    private(set) static var keyIsLocked = false
+
     static func loadKey() -> GroupKey? {
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
             kSecAttrAccount as String: "group-key", kSecReturnData as String: true,
         ]
         var out: AnyObject?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        keyIsLocked = status != errSecSuccess && status != errSecItemNotFound
+        guard status == errSecSuccess, let d = out as? Data else { return nil }
         return GroupKey(bytes: d)
     }
 
@@ -173,14 +178,19 @@ enum Tailnet {
     }
 
     static func status() -> Status? {
-        guard let cli, let data = run(cli, ["status", "--json"]) else { return nil }
+        guard let cli, let data = run(cli, ["status", "--json"], asCLI) else { return nil }
         return parse(data)
     }
 
+    /// Tailscale's Mac app is its command line tool too, and goes by variables that only a shell
+    /// sets to tell which of them is wanted. An app opened from Finder or at login has none of them.
+    static let asCLI = ProcessInfo.processInfo.environment.merging(["TAILSCALE_BE_CLI": "1"]) { $1 }
+
     /// Runs a tool and returns what it printed, or nil if it failed or didn't finish in time.
     /// One that hangs would hold on to one of the few threads all syncing shares, every round.
-    static func run(_ tool: String, _ arguments: [String], timeout: TimeInterval = 10) -> Data? {
+    static func run(_ tool: String, _ arguments: [String], _ environment: [String: String]? = nil, timeout: TimeInterval = 10) -> Data? {
         let p = Process()
+        p.environment = environment
         p.executableURL = URL(fileURLWithPath: tool)
         p.arguments = arguments
         let pipe = Pipe()

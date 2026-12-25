@@ -57,7 +57,12 @@ export global AppState {
     in-out property <[PeerRow]> peers;
     in-out property <bool> any-offline;
     in-out property <string> device-name;
+    /// The name as it is being typed, and "" once it counts.
+    in-out property <string> typed-name;
+    /// Counts how often the settings were opened.
+    in-out property <int> settings-opened;
     in-out property <bool> open-at-login;
+    in-out property <string> login-hint;
     in-out property <bool> sync-files: true;
     in-out property <bool> auto-update;
     in-out property <bool> can-auto-update;
@@ -512,7 +517,18 @@ export component SettingsWindow inherits Window {
                             name := LineEdit {
                                 width: 200px;
                                 text: AppState.device-name;
-                                accepted(t) => { AppState.rename(t); }
+                                accessible-label: "Name of this computer";
+                                edited(t) => { AppState.typed-name = t; }
+                                accepted(t) => { self.done(); }
+                                // Emptied, it waits: the menu to paste a new name takes the focus too.
+                                changed has-focus => { if !self.has-focus && AppState.typed-name != "" { self.done(); } }
+                                property <int> opened: AppState.settings-opened;
+                                changed opened => { if AppState.typed-name == "" { self.text = AppState.device-name; } }
+                                function done() {
+                                    if AppState.typed-name != "" { AppState.rename(AppState.typed-name); }
+                                    AppState.typed-name = "";
+                                    self.text = AppState.device-name;
+                                }
                             }
                         }
                         // The switches are bound both ways. A click sets a switch's own value, which
@@ -520,29 +536,30 @@ export component SettingsWindow inherits Window {
                         // (pausing from the panel or the tray menu, a login item that couldn't be set).
                         Row {
                             label: "Open at login";
-                            Switch { checked <=> AppState.open-at-login; toggled => { AppState.set-login(self.checked); } }
+                            hint: AppState.login-hint;
+                            Switch { accessible-label: "Open at login"; checked <=> AppState.open-at-login; toggled => { AppState.set-login(self.checked); } }
                         }
                         if AppState.shortcuts.length > 0: Row {
                             label: "Open TailClip with";
                             hint: AppState.shortcut-taken ? "Another app uses these keys. Choose others." : "From any app: choose a clip with the arrow keys or type to find it, press Enter, and paste. Shift+Enter leaves out its formatting.";
-                            ComboBox { model: AppState.shortcuts; current-index <=> AppState.shortcut; width: 170px; selected => { AppState.set-shortcut(self.current-index); } }
+                            ComboBox { accessible-label: "Open TailClip with"; model: AppState.shortcuts; current-index <=> AppState.shortcut; width: 170px; selected => { AppState.set-shortcut(self.current-index); } }
                         }
                         if AppState.can-auto-update: Row {
                             label: "Install updates automatically";
                             hint: "While you aren’t using this computer. TailClip restarts by itself.";
-                            Switch { checked <=> AppState.auto-update; toggled => { AppState.set-auto-update(self.checked); } }
+                            Switch { accessible-label: "Install updates automatically"; checked <=> AppState.auto-update; toggled => { AppState.set-auto-update(self.checked); } }
                         }
                     }
                     Section {
                         title: "Syncing";
                         Row {
                             label: "Pause syncing";
-                            Switch { checked <=> AppState.paused; toggled => { AppState.toggle-pause(); } }
+                            Switch { accessible-label: "Pause syncing"; checked <=> AppState.paused; toggled => { AppState.toggle-pause(); } }
                         }
                         Row {
                             label: "Sync images and files";
                             hint: "Files up to 150 MB arrive on the clipboard and in the TailClip folder in Downloads. Larger ones, up to 2 GB, wait until you download them. Text always syncs.";
-                            Switch { checked <=> AppState.sync-files; toggled => { AppState.set-sync-files(self.checked); } }
+                            Switch { accessible-label: "Sync images and files"; checked <=> AppState.sync-files; toggled => { AppState.set-sync-files(self.checked); } }
                         }
                     }
                 }
@@ -606,7 +623,7 @@ export component SettingsWindow inherits Window {
                         }
                         if AppState.hub-status == "": HorizontalLayout {
                             spacing: 8px;
-                            hub := LineEdit { placeholder-text: "http://100.x.y.z:8787/?token=…"; horizontal-stretch: 1; accepted(t) => { AppState.pair-hub(t); } }
+                            hub := LineEdit { accessible-label: "Hub pairing link"; placeholder-text: "http://100.x.y.z:8787/?token=…"; horizontal-stretch: 1; accepted(t) => { AppState.pair-hub(t); } }
                             Button { text: "Pair"; clicked => { AppState.pair-hub(hub.text); } }
                         }
                         if AppState.hub-error != "": Text { text: AppState.hub-error; color: #d13438; wrap: word-wrap; }
@@ -685,7 +702,7 @@ export component WelcomeWindow inherits Window {
                 text: "On a device that already has TailClip, open Add a Device and copy the invite. Then paste it here.";
                 wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
             }
-            invite := LineEdit { placeholder-text: "tailclip://join?…"; accepted(t) => { AppState.join-group(t); } }
+            invite := LineEdit { accessible-label: "Invite"; placeholder-text: "tailclip://join?…"; accepted(t) => { AppState.join-group(t); } }
             if AppState.welcome-error != "": Text { text: AppState.welcome-error; wrap: word-wrap; color: #d13438; }
             HorizontalLayout {
                 spacing: 8px;

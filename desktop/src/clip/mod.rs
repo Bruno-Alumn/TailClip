@@ -17,11 +17,30 @@ pub enum Copied {
 
 /// Whether a copy that carries both text and a picture is sent as text. Spreadsheet cells
 /// and text from slides come with a picture of themselves; the text is what was meant. A
-/// copied picture may come with where it's from: one web address or one file path.
-pub fn text_wins(text: &str) -> bool {
+/// copied picture may come with where it's from: one web address or one file path. In a cell
+/// those are the text that was meant, and its `html` then has no picture in it.
+pub fn text_wins(text: &str, html: impl FnOnce() -> Option<String>) -> bool {
     // A picture in a document is a character of its own in the document's text.
     let text = text.trim_matches(|c: char| c.is_whitespace() || c.is_control() || "\u{fffc}\u{feff}".contains(c));
-    !text.is_empty() && !is_address(text) && !is_path(text)
+    if text.is_empty() {
+        return false;
+    }
+    !is_address(text) && !is_path(text) || html().is_some_and(|h| !h.is_empty() && !h.to_ascii_lowercase().contains("<img"))
+}
+
+/// Whether a picture was copied as a file, and so is worth offering as one too: file managers
+/// only paste files. One that wasn't, like a screenshot, is named after the time by the apps, and
+/// TailClip's own copy is named by its hash. Pasted as a file it would become an attachment or a
+/// path in some apps, where the picture is wanted.
+pub fn was_a_file(picture: &std::path::Path) -> bool {
+    let name = picture.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    // "Screenshot 2026-12-25 at 08.09.10.png", or "… (2).png" if there was one already.
+    let like = |s: &str, shape: &str| s.len() == shape.len() && s.bytes().zip(shape.bytes()).all(|(c, p)| if p == b'0' { c.is_ascii_digit() } else { c == p });
+    let shape = "Screenshot 0000-00-00 at 00.00.00";
+    let (time, rest) = name.split_at_checked(shape.len()).unwrap_or_default();
+    let number = rest.strip_suffix(").png").and_then(|r| r.strip_prefix(" ("));
+    let shot = like(time, shape) && (rest == ".png" || number.is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())));
+    !shot && !picture.starts_with(crate::settings::blob_dir())
 }
 
 /// Whether to ask an app for the HTML of a text, which it may have to make first.
@@ -165,7 +184,7 @@ mod tests {
             "naïve 日本語",
             "日本",
         ] {
-            assert!(text_wins(text), "{text:?}");
+            assert!(text_wins(text, || None), "{text:?}");
         }
         for text in [
             "",
@@ -184,8 +203,21 @@ mod tests {
             "~/cat.png",
             "/cat.png",
         ] {
-            assert!(!text_wins(text), "{text:?}");
+            assert!(!text_wins(text, || None), "{text:?}");
         }
+        // A cell with a link in it, the same picture from a browser, and an empty cell.
+        let html = |h: &str| Some(h.to_string());
+        assert!(text_wins("https://example.com", || html("<td><a href=x>https://example.com</a></td>")));
+        assert!(!text_wins("https://example.com/cat.png", || html("<IMG src=x>")));
+        assert!(!text_wins("\t", || html("<table></table>")));
+    }
+
+    #[test]
+    fn a_picture_that_was_a_file_is_told_from_a_screenshot() {
+        let was = |name: &str| was_a_file(&std::path::Path::new("/tmp").join(name));
+        assert!(was("logo.png") && was("Screenshot_20261225-080910.png") && was("Screenshot 2026-12-25 at 08.09.10 edited.png"));
+        assert!(!was("Screenshot 2026-12-25 at 08.09.10.png") && !was("Screenshot 2026-12-25 at 08.09.10 (12).png"));
+        assert!(!was_a_file(&crate::settings::blob_dir().join("abc")));
     }
 
     #[test]

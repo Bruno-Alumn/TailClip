@@ -108,18 +108,19 @@ object Updates {
         check(ctx)
         val u = available.value ?: return
         if (byHand.value || installing.value != null || prefs.autoTried == u.version) return
-        if (inFront || ctx.getSystemService(PowerManager::class.java).isInteractive) return
+        if (inUse(ctx)) return
         if (brokeOffAt?.let { SystemClock.elapsedRealtime() - it < AGAIN_MS } == true) return
         // As for files from other devices: someone pays for this connection by the megabyte.
         if (ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered && !prefs.downloadOnMobile) return
-        // Before it starts: the update ends this app.
-        prefs.autoTried = u.version
         install(ctx, alone = true)
     }
 
+    private fun inUse(ctx: Context) = inFront || ctx.getSystemService(PowerManager::class.java).isInteractive
+
     /**
      * Downloads the update and hands it to Android, which asks the user where it has to. One that
-     * starts by itself (`alone`) waits until no clip is on its way.
+     * starts by itself (`alone`) waits until no clip is on its way, and for another time if someone is
+     * back by then.
      */
     fun install(ctx: Context, alone: Boolean = false) {
         val app = ctx.applicationContext
@@ -165,16 +166,22 @@ object Updates {
                     }
                     if (sha.digest().joinToString("") { "%02x".format(it) } != want) throw SecurityException("the update arrived damaged")
                     while (alone && Busy.now) Thread.sleep(1_000)
+                    if (alone && inUse(app)) {
+                        session.abandon()
+                        brokeOffAt = SystemClock.elapsedRealtime()
+                        installing.value = null
+                        return@thread
+                    }
+                    // Written down before it starts, as the update ends this app, and not earlier: a
+                    // download that was cut off says nothing about the update.
+                    if (alone) Prefs(app).autoTried = u.version
                     val answer = Intent(app, UpdateReceiver::class.java)
                     val flags = PendingIntent.FLAG_UPDATE_CURRENT or if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
                     session.commit(PendingIntent.getBroadcast(app, id, answer, flags).intentSender)
                 }
             } catch (e: Exception) {
                 if (id >= 0) runCatching { installer.abandonSession(id) }
-                if (e is java.io.IOException) {
-                    Prefs(app).autoTried = ""
-                    brokeOffAt = SystemClock.elapsedRealtime()
-                }
+                if (e is java.io.IOException) brokeOffAt = SystemClock.elapsedRealtime()
                 // Without a connection the browser couldn't download it either.
                 failed(app, e.toString(), again = e is java.io.IOException)
             }
@@ -183,7 +190,7 @@ object Updates {
 
     /** Android's question whether to install, for when the user is back: from the background nothing may open. */
     private var question: Intent? = null
-    private var inFront = false
+    @Volatile private var inFront = false
 
     /** The app came to the front, or left it. Both, and [ask], on the main thread. */
     fun shown(ctx: Context, inFront: Boolean) {

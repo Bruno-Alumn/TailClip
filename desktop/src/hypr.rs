@@ -53,21 +53,25 @@ pub fn place_under_pointer(title: &str) {
         })
         .unwrap_or((0, 0));
     let monitors: serde_json::Value = ask("j/monitors").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    // The size as it is seen: `width` and `height` are those of the panel before it is turned.
+    let seen = |m: &serde_json::Value| {
+        let s = m["scale"].as_f64().unwrap_or(1.0);
+        let size = ((m["width"].as_f64().unwrap_or(1920.0) / s) as i64, (m["height"].as_f64().unwrap_or(1080.0) / s) as i64);
+        if m["transform"].as_i64().unwrap_or(0) % 2 == 1 { (size.1, size.0) } else { size }
+    };
     let m = monitors
         .as_array()
         .and_then(|a| {
             a.iter().find(|m| {
                 let (x, y) = (m["x"].as_i64().unwrap_or(0), m["y"].as_i64().unwrap_or(0));
-                let s = m["scale"].as_f64().unwrap_or(1.0);
-                let (mw, mh) = ((m["width"].as_f64().unwrap_or(0.0) / s) as i64, (m["height"].as_f64().unwrap_or(0.0) / s) as i64);
+                let (mw, mh) = seen(m);
                 cx >= x && cx < x + mw && cy >= y && cy < y + mh
             })
         })
         .cloned()
         .unwrap_or_default();
-    let s = m["scale"].as_f64().unwrap_or(1.0);
     let (mx, my) = (m["x"].as_i64().unwrap_or(0), m["y"].as_i64().unwrap_or(0));
-    let (mw, mh) = ((m["width"].as_f64().unwrap_or(1920.0) / s) as i64, (m["height"].as_f64().unwrap_or(1080.0) / s) as i64);
+    let (mw, mh) = seen(&m);
     let reserved = |i: usize| m["reserved"][i].as_i64().unwrap_or(0);
     let gap = 6;
     let x = (cx - w / 2).clamp(mx + gap, (mx + mw - w - gap).max(mx + gap));
