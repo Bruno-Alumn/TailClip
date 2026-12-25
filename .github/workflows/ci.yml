@@ -130,6 +130,8 @@ jobs:
         run: |
           swift build -c release
           swift test
+      - name: Moves from its disk image to Applications
+        run: scripts/mac-move-check.sh "$(cd macos && swift build -c release --show-bin-path)/TailClip"
       # The Android job checks the Kotlin engine.
       - name: Syncs with the Rust engine
         env:

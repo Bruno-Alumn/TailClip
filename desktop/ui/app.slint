@@ -117,6 +117,10 @@ export global AppState {
     in-out property <int> shortcut;
     in-out property <bool> shortcut-taken;
     callback set-shortcut(int);
+    // Linux: the desktop keeps the keys.
+    in-out property <bool> keys-available;
+    in-out property <bool> keys-on;
+    in-out property <string> keys-hint;
     // Whether the chosen clip is pasted into the app those keys were pressed in.
     in-out property <bool> paste;
     callback set-paste(bool);
@@ -565,6 +569,11 @@ export component SettingsWindow inherits Window {
                             label: "Open TailClip with";
                             hint: AppState.shortcut-taken ? "Another app uses these keys. Choose others." : "From any app: choose a clip with the arrow keys or type to find it, press Enter, and paste. Shift+Enter leaves out its formatting.";
                             ComboBox { accessible-label: "Open TailClip with"; model: AppState.shortcuts; current-index <=> AppState.shortcut; width: 170px; selected => { AppState.set-shortcut(self.current-index); } }
+                        }
+                        if AppState.keys-available: Row {
+                            label: "Open TailClip with a shortcut";
+                            hint: AppState.keys-hint;
+                            Switch { accessible-label: "Open TailClip with a shortcut"; checked <=> AppState.keys-on; toggled => { AppState.set-shortcut(self.checked ? 1 : 0); } }
                         }
                         if AppState.shortcuts.length > 0 && AppState.shortcut > 0: Row {
                             label: "Paste the clip you choose";

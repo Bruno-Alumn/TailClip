@@ -156,11 +156,15 @@ struct Updater: Sendable {
     }
 
     /// Opens the app again once this process has ended, and ends it. Returns only if that failed.
-    @MainActor func restart() {
+    @MainActor func restart() { _ = Self.restart(as: app) }
+
+    /// Ends this process and opens `app` in its place. False if that failed.
+    @MainActor static func restart(as app: URL) -> Bool {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open \"$2\"", "sh", String(getpid()), app.path]
-        guard (try? p.run()) != nil else { return }
+        guard (try? p.run()) != nil else { return false }
         NSApp.terminate(nil)
+        return true
     }
 }

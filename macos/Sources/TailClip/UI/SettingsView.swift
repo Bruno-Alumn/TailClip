@@ -229,7 +229,7 @@ private struct AboutTab: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 72, height: 72)
+            Image(nsImage: appIcon).resizable().frame(width: 72, height: 72)
             Text("TailClip").font(.title2.weight(.semibold))
             Text("Version \(appVersion)").foregroundStyle(.secondary)
             if let u = model.update {

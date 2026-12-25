@@ -42,7 +42,7 @@ clone with `git config core.hooksPath .githooks`.
 - `macos/` is the Mac menu bar app (Swift, SwiftUI, SwiftPM + Makefile; bundle ID
   `io.github.brunoalumn.tailclip`). `Engine/` speaks the peer protocol
   (`docs/design/protocol.md`) and bridges to a 0.x hub; `Clipboard/` watches the
-  pasteboard; `UI/` holds the menu panel, Settings and the welcome window.
+  pasteboard; `Mover.swift` offers to move an app opened from its disk image to Applications; `UI/` holds the menu panel, Settings and the welcome window.
   `make` builds and signs a universal `dist/TailClip.app` (version from `VERSION`);
   `scripts/release-macos.sh` notarizes and attaches the DMG to a release.
   `TailClip --snapshot <dir>` renders the screens to PNGs, light and dark.
@@ -51,7 +51,8 @@ clone with `git config core.hooksPath .githooks`.
   code per platform (`win.rs`: Win32 clipboard listener; `linux/`: Wayland
   data-control, or X11 where there is none, which on GNOME means XWayland), `src/tray.rs` the tray (`tray-icon` with a flyout on Windows;
   a StatusNotifierItem through `ksni` on Linux, whose menu is the main UI because
-  Wayland can't place a pop-up by the icon). Build on the target OS with
+  Wayland can't place a pop-up by the icon), `src/keys.rs` the shortcut on Linux, which the desktop
+  keeps (XDG portal). Build on the target OS with
   `cargo build --release`. On Linux, "Open at login" installs the systemd user
   service `tailclip.service` (graphical-session.target) when the session has one.
 - `core/` is the Rust engine for Windows and Linux plus `tailclipd`, a headless
@@ -104,6 +105,8 @@ clone with `git config core.hooksPath .githooks`.
   `scripts/update-check.ps1` clicks "Update and restart" and waits for the new version.
   A rehearsal also runs `scripts/linux-update-check.sh` in Debian, Ubuntu, Fedora, openSUSE
   and Arch containers, where the app's update helper installs the latest release.
+- `scripts/mac-move-check.sh` opens the Mac app from a disk image and lets it move to
+  Applications. Only on CI: it replaces the TailClip that is installed.
 - `cd hub-rust && cargo test`. On a Mac with a shimmed `cc`, add
   `CC=/usr/bin/cc CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/usr/bin/cc`.
 - After changing how the apps sync: `cargo test` in `core/`, `swift test` in

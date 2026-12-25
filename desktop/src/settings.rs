@@ -20,8 +20,8 @@ pub struct Settings {
     /// Install updates without being asked, while nobody uses the computer.
     #[serde(default)]
     pub auto_update: bool,
-    /// Which of `clip::SHORTCUTS` opens the panel from any app; 0 is none. Windows only: on
-    /// Linux the desktop runs `tailclip-app --panel` for the keys it is told.
+    /// Which of `clip::SHORTCUTS` opens the panel from any app; 0 is none. On Linux 1 is the
+    /// keys that the desktop keeps for TailClip.
     #[serde(default)]
     pub shortcut: usize,
     /// Apps whose copies stay on this computer. Windows only: Linux doesn't tell who copied.

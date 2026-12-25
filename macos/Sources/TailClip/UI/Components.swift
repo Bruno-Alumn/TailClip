@@ -13,6 +13,10 @@ let menuBarIcon: NSImage = {
     return img
 }()
 
+/// The app's icon, from its own file. macOS would ask its icon service, and TailClip would hang
+/// at its first start on a Mac where that doesn't answer.
+let appIcon: NSImage = Bundle.main.image(forResource: "AppIcon") ?? NSApp.applicationIconImage
+
 func qrImage(_ text: String, size: CGFloat) -> NSImage? {
     let f = CIFilter.qrCodeGenerator()
     f.message = Data(text.utf8)

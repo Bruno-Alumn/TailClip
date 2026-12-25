@@ -371,7 +371,7 @@ final class AppModel {
 
     /// Whether an app in this place is only there for now: on a disk image, or where macOS runs
     /// a download from.
-    static func isPassing(_ path: String) -> Bool { path.hasPrefix("/Volumes/") || path.contains("/AppTranslocation/") }
+    nonisolated static func isPassing(_ path: String) -> Bool { path.hasPrefix("/Volumes/") || path.contains("/AppTranslocation/") }
 
     func connect(_ n: Node) {
         n.onChange = { [weak self] in self?.refresh() }

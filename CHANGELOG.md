@@ -3,6 +3,16 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.27.0] - 2026-12-25
+
+### Added
+- Linux: a keyboard shortcut opens your recent clips from any app. Turn on **Open TailClip with a shortcut** in Settings, and your desktop asks which keys to use. For KDE Plasma, GNOME 48 or later, and Hyprland, where the keys go in its configuration.
+- Mac: opened from its disk image, TailClip offers to move itself to Applications. From the image it couldn't open at login or update itself.
+
+### Fixed
+- Linux: on Wayland, the panel you open with a shortcut of your desktop (`tailclip-app --panel`) gets the keyboard on desktops that otherwise keep it from a window that opens by itself.
+- Mac: TailClip starts even if macOS's icon service doesn't answer. It used to hang before its first window.
+
 ## [0.26.0] - 2026-12-25
 
 ### Added

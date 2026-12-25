@@ -6,6 +6,8 @@
 mod clip;
 #[cfg(not(windows))]
 mod hypr;
+#[cfg(not(windows))]
+mod keys;
 mod hub;
 mod settings;
 mod tray;
@@ -106,6 +108,12 @@ struct App {
     /// SHA-256, the note).
     asked_for: RefCell<Option<(String, &'static str)>>,
     hub: RefCell<Option<hub::Hub>>,
+    /// Hears the keys that open the panel, while that is on.
+    #[cfg(not(windows))]
+    keys: RefCell<Option<keys::Keys>>,
+    /// Which one that is: what an earlier one still had to say doesn't count.
+    #[cfg(not(windows))]
+    keys_turn: Cell<u32>,
     hub_ok: Cell<bool>,
     update: RefCell<Option<update::Found>>,
     /// The update is being downloaded or installed.
@@ -250,6 +258,10 @@ fn main() {
         openings: Cell::new(0),
         asked_for: RefCell::new(None),
         hub: RefCell::new(None),
+        #[cfg(not(windows))]
+        keys: RefCell::default(),
+        #[cfg(not(windows))]
+        keys_turn: Cell::new(0),
         hub_ok: Cell::new(false),
         update: RefCell::new(None),
         updating: Cell::new(false),
@@ -305,6 +317,12 @@ fn main() {
     });
 
     app.hear_shortcut();
+    #[cfg(not(windows))]
+    std::thread::spawn(|| {
+        if keys::available() {
+            on_ui(|a| a.each(|g| g.set_keys_available(true)));
+        }
+    });
 
     // `TailClip --join <invite>`: joins without the welcome window (scripts and testing).
     let args: Vec<String> = std::env::args().collect();
@@ -1352,7 +1370,7 @@ impl App {
         self.settings.borrow().save();
     }
 
-    /// Windows: the panel opens when these keys are pressed in any app.
+    /// The panel opens when these keys are pressed in any app.
     fn set_shortcut(&self, which: usize) {
         self.settings.borrow_mut().shortcut = which;
         self.settings.borrow().save();
@@ -1369,6 +1387,58 @@ impl App {
                 g.set_shortcut(which as i32);
                 g.set_shortcut_taken(taken);
             });
+        }
+        #[cfg(not(windows))]
+        {
+            // The one before it ends first: the desktop knows both by the same name.
+            self.keys.take();
+            let turn = self.keys_turn.get() + 1;
+            self.keys_turn.set(turn);
+            let on = self.settings.borrow().shortcut > 0;
+            self.each(|g| {
+                g.set_keys_on(on);
+                g.set_keys_hint(if hypr::available() { KEYS_HINT_HYPRLAND } else if on { "Your desktop asks which keys to use." } else { KEYS_HINT }.into());
+            });
+            if on {
+                self.keys.replace(Some(keys::listen(move |heard| on_ui(move |a| a.keys_said(turn, heard)))));
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn keys_said(&self, turn: u32, heard: keys::Heard) {
+        if turn != self.keys_turn.get() {
+            return;
+        }
+        let hint = match heard {
+            keys::Heard::Pressed(token) => return self.toggle_panel_with(token),
+            keys::Heard::Keys(_) if hypr::available() => KEYS_HINT_HYPRLAND.into(),
+            keys::Heard::Keys(keys) if keys.is_empty() => "Choose the keys in your desktop’s settings.".into(),
+            keys::Heard::Keys(keys) => format!("{keys}. You can change the keys in your desktop’s settings."),
+            keys::Heard::Refused => return self.set_shortcut(0),
+            keys::Heard::Failed(why) => {
+                tailclip_core::log(format!("no keys from the desktop: {why}"));
+                "Your desktop didn’t set up the keys. TailClip tries again when it next starts.".into()
+            }
+        };
+        self.each(|g| {
+            g.set_keys_available(true);
+            g.set_keys_hint(hint.as_str().into());
+        });
+    }
+
+    /// Opens or closes the panel. The token, from the desktop that heard the keys, lets the
+    /// panel have the keyboard on Wayland. Slint takes it from here for its next window, which it
+    /// makes later, and then clears it.
+    #[cfg(not(windows))]
+    fn toggle_panel_with(&self, token: Option<String>) {
+        const TOKEN: &str = "XDG_ACTIVATION_TOKEN";
+        if let Some(token) = token.filter(|t| !t.contains('\0') && std::env::var_os("WAYLAND_DISPLAY").is_some()) {
+            std::env::set_var(TOKEN, token);
+        }
+        self.toggle_panel();
+        if !self.flyout.window().is_visible() {
+            std::env::remove_var(TOKEN);
         }
     }
 
@@ -1962,7 +2032,7 @@ fn in_background() -> bool {
 }
 
 /// `tailclip-app --panel` opens the panel of the TailClip that runs already, for a shortcut set up
-/// in the desktop's settings. Windows has them in TailClip's own.
+/// in the settings of a desktop that `keys` can't ask for one.
 #[cfg(not(windows))]
 fn asks_for_panel() -> bool {
     std::env::args().any(|a| a == "--panel")
@@ -2007,7 +2077,8 @@ fn single_instance() -> bool {
         Err(_) => {
             if let Ok(mut running) = UnixStream::connect(&path) {
                 if !in_background() {
-                    let _ = running.write_all(if asks_for_panel() { b"open" } else { b"show" });
+                    let token = std::env::var("XDG_ACTIVATION_TOKEN").unwrap_or_default();
+                    let _ = running.write_all(if asks_for_panel() { format!("open{token}") } else { "show".into() }.as_bytes());
                 }
                 return false;
             }
@@ -2022,18 +2093,25 @@ fn single_instance() -> bool {
     std::thread::spawn(move || {
         for asks in listener.incoming().flatten() {
             let _ = asks.set_read_timeout(Some(Duration::from_secs(1)));
-            let mut what = Vec::new();
-            if asks.take(4).read_to_end(&mut what).is_ok() {
-                match &what[..] {
-                    b"show" => on_ui(|a| a.show_up()),
-                    b"open" => on_ui(|a| a.toggle_panel()),
-                    _ => {}
+            let mut what = String::new();
+            if asks.take(4096).read_to_string(&mut what).is_ok() {
+                if what == "show" {
+                    on_ui(|a| a.show_up());
+                } else if let Some(token) = what.strip_prefix("open").map(str::to_string) {
+                    on_ui(|a| a.toggle_panel_with(Some(token).filter(|t| !t.is_empty())));
                 }
             }
         }
     });
     true
 }
+
+#[cfg(not(windows))]
+const KEYS_HINT: &str = "From any app: choose a clip with the arrow keys or type to find it, press Enter, and paste. Your desktop asks which keys to use.";
+
+/// Hyprland doesn't ask, and has no settings but its configuration.
+#[cfg(not(windows))]
+const KEYS_HINT_HYPRLAND: &str = "From any app, with the keys you give it in Hyprland’s configuration:\nbind = CTRL ALT, V, global, tailclip:panel";
 
 #[cfg(not(windows))]
 const FIREWALL_RULE: &str = r#"rule family="ipv4" source address="100.64.0.0/10" port port="8788" protocol="tcp" accept"#;

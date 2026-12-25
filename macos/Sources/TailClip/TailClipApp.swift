@@ -35,6 +35,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
                 Snapshot.run(to: args[i + 1])
             }
+            // `--move`: goes to Applications without asking (scripts and testing).
+            if let mover = Mover.own() {
+                if args.contains("--move") { exit(mover.go(mover.offer) == nil ? 0 : 1) }
+                if args.count == 1 { mover.ask() }
+            }
             // Before the launch is over, or the click that started the app would be missed.
             if Bundle.main.bundleURL.pathExtension == "app" { UNUserNotificationCenter.current().delegate = self }
             AppModel.shared.launch()
