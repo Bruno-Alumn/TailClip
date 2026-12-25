@@ -156,7 +156,10 @@ fn read_all(mut pipe: impl Read + AsFd, patience: Duration) -> Option<Vec<u8>> {
 pub fn write(content: Content) {
     let one = |mime: &str, bytes: Vec<u8>| MimeSource { source: Source::Bytes(bytes.into()), mime_type: MimeType::Specific(mime.into()) };
     let sources = match content {
-        Content::Text(text) => vec![MimeSource { source: Source::Bytes(text.into_bytes().into()), mime_type: MimeType::Text }, mark()],
+        Content::Text(text, html) => {
+            let text = MimeSource { source: Source::Bytes(text.into_bytes().into()), mime_type: MimeType::Text };
+            [text, mark()].into_iter().chain(html.map(|h| one("text/html", h.into()))).collect()
+        }
         // Not marked: the types are offered in no particular order, and tools that take the
         // first one when none is text (a plain `wl-paste` does) would get the empty mark instead
         // of the picture every other time. A picture of ours is recognised by its hash.

@@ -5,6 +5,9 @@ import Foundation
 let peerPort: UInt16 = 8788
 /// The longest text a device sends, in UTF-8 bytes. Longer text stays where it was copied.
 let maxText = 8_000_000
+/// The longest text that takes its formatting along, and the most HTML that may say. Apps make
+/// the HTML when it is asked for, which holds up a spreadsheet with a hundred thousand cells.
+let maxRichText = 200_000, maxHTML = 500_000
 let platformName = "macos"
 let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
 
@@ -22,9 +25,11 @@ struct Clip: Codable, Equatable, Identifiable {
     var createdAt: String
     /// Set if the file is a bundle: how many files and folders were copied together.
     var items: UInt32? = nil
+    /// The text with its formatting, if it has any.
+    var html: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, origin, stamp, kind, text, name, mime, size, sha256, items
+        case id, origin, stamp, kind, text, name, mime, size, sha256, items, html
         case originName = "origin_name"
         case createdAt = "created_at"
     }

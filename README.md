@@ -35,7 +35,7 @@ server to keep running.
 
 **Copy on one device, paste on another**
 
-- Text, screenshots and copied images reach your other devices' clipboards in a second or two.
+- Text, screenshots and copied images reach your other devices' clipboards in a second or two. Text keeps its bold, links and tables.
 - Copy a file in Finder, Explorer or your Linux file manager and paste the real file on another computer. Files up to 150 MB arrive by themselves; larger ones, up to 2 GB, wait for a click on **Download**. Copy several files or a whole folder, and all of it arrives. Share several photos from your phone and paste them all at once.
 - Every file you receive is also saved in `Downloads/TailClip`.
 - A notification tells you when an image or file has arrived.

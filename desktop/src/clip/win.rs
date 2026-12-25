@@ -1,4 +1,4 @@
-use super::{text_wins, Copied};
+use super::{from_html_format, may_be_rich, text_wins, to_html_format, Copied};
 use clipboard_win::{formats, get, raw, register_format, Clipboard, Setter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -132,7 +132,7 @@ pub fn read() -> Option<Copied> {
     // Excel puts a picture of the cells next to their text; browsers and the Snipping Tool
     // put a picture alone or with its address.
     if text.as_deref().is_some_and(text_wins) {
-        return text.map(Copied::Text);
+        return text.map(with_html);
     }
     if let Some(png) = register_format("PNG") {
         if clipboard_win::is_format_avail(png.get()) {
@@ -153,14 +153,26 @@ pub fn read() -> Option<Copied> {
             }
         }
     }
-    text.map(Copied::Text)
+    text.map(with_html)
 }
 
-pub fn write_text(text: &str) {
+/// A text, and its HTML if the app has it. While the clipboard is still open.
+fn with_html(text: String) -> Copied {
+    let html = register_format("HTML Format")
+        .filter(|f| may_be_rich(&text) && clipboard_win::is_format_avail(f.get()))
+        .and_then(|f| get::<Vec<u8>, _>(formats::RawData(f.get())).ok())
+        .and_then(|data| from_html_format(&data));
+    Copied::Text(text, html)
+}
+
+pub fn write_text(text: &str, html: Option<&str>) {
     // As patient as for pictures and files: a clip that can't be written is lost.
     if let Ok(_clip) = Clipboard::new_attempts(TRIES) {
         // Empties the clipboard first.
         let _ = formats::Unicode.write_clipboard(&text);
+        if let (Some(html), Some(f)) = (html, register_format("HTML Format")) {
+            let _ = raw::set_without_clear(f.get(), &to_html_format(html));
+        }
         mark_own_write();
     }
 }

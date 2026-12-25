@@ -95,6 +95,22 @@ final class AppModelTests: XCTestCase {
         app.startHub(base: "http://127.0.0.1:\(h.port!)", token: "aaaaaaaaaaaaaaaa")
     }
 
+    func testFormattingGoesAlongBothWays() async {
+        pb.clearContents()
+        pb.setString("fett", forType: .string)
+        pb.setString("<b>fett</b>", forType: .html)
+        await until { self.phone.newest?.text == "fett" }
+        XCTAssertEqual(phone.newest?.html, "<b>fett</b>")
+        phone.share(kind: "text", text: "kursiv", html: "<i>kursiv</i>")
+        await until { self.onClipboard == "kursiv" }
+        XCTAssertEqual(pb.string(forType: .html), "<meta charset=\"utf-8\"><i>kursiv</i>")
+        // From the list of recent clips, too.
+        app.copyAgain(mac.recent[1].id)
+        XCTAssertEqual(pb.string(forType: .html), "<meta charset=\"utf-8\"><b>fett</b>")
+        await until { self.phone.newest?.text == "fett" }
+        XCTAssertEqual(phone.newest?.html, "<b>fett</b>")
+    }
+
     func testAPictureThatComesAfterANewerCopyStaysOffTheClipboard() async throws {
         let file = dir.appendingPathComponent("photo.png")
         try Self.picture.write(to: file)

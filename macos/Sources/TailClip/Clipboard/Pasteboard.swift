@@ -11,9 +11,31 @@ import UniformTypeIdentifiers
 @MainActor
 final class PasteboardWatcher {
     enum Copied {
-        case text(String)
+        /// Text, and the same with its formatting if it has any.
+        case text(String, rich: Rich? = nil)
         case image(Data, isPNG: Bool)
         case files([URL])
+    }
+
+    /// Many Mac apps only have RTF, which other systems' apps can't always read.
+    enum Rich: Sendable {
+        case html(String)
+        case rtf(Data)
+
+        /// As HTML, if that isn't too much. Turning a long RTF into it takes a second or two, so
+        /// not for the main thread.
+        var html: String? {
+            var html = ""
+            switch self {
+            case .html(let h): html = h
+            case .rtf(let rtf):
+                // Pictures can make it large.
+                guard rtf.count <= 4 * maxHTML, let s = NSAttributedString(rtf: rtf, documentAttributes: nil) else { return nil }
+                let page = try? s.data(from: NSRange(location: 0, length: s.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.html, .characterEncoding: String.Encoding.utf8.rawValue])
+                html = page.map { String(decoding: $0, as: UTF8.self) } ?? ""
+            }
+            return html.isEmpty || html.utf8.count > maxHTML ? nil : html
+        }
     }
 
     /// Password managers mark what they copy (nspasteboard.org); TailClip leaves it alone.
@@ -147,7 +169,14 @@ final class PasteboardWatcher {
         let text = pb.string(forType: .string).flatMap { $0.isEmpty ? nil : $0 }
         // Only asked for if it's the one to send: a spreadsheet draws its picture at that moment.
         if let picture, !Self.prefersText(text), let data = pb.data(forType: picture) { return .image(data, isPNG: picture == .png) }
-        return text.map { .text($0) }
+        return text.map { .text($0, rich: rich($0)) }
+    }
+
+    /// The formatting of the text on the pasteboard.
+    private func rich(_ text: String) -> Rich? {
+        // Asked for only then: an app may have to make it first.
+        guard text.utf8.count <= maxRichText else { return nil }
+        return pb.string(forType: .html).map(Rich.html) ?? pb.data(forType: .rtf).map(Rich.rtf)
     }
 
     /// Whether a copy that carries both a picture and this text is about the text. Spreadsheet
@@ -170,9 +199,14 @@ final class PasteboardWatcher {
     // MARK: writing clips from other devices
 
     /// `secret` marks it as password managers do, so clipboard managers don't keep it either.
-    func write(text: String, secret: Bool = false) {
+    func write(text: String, html: String? = nil, secret: Bool = false) {
         pb.clearContents()
         pb.setString(text, forType: .string)
+        if let html {
+            // Without its charset, some apps take UTF-8 for Latin-1.
+            let says = html.drop(while: \.isWhitespace).prefix(13).lowercased() == "<meta charset"
+            pb.setString(says ? html : "<meta charset=\"utf-8\">" + html, forType: .html)
+        }
         if secret { pb.setString("", forType: .init("org.nspasteboard.ConcealedType")) }
         written()
     }

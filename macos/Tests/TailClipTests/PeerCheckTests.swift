@@ -51,6 +51,12 @@ final class PeerCheckTests: XCTestCase {
         // Rust → Mac.
         _ = try await ask("/local/send", ["text": "from Rust, ünïcode ✓"])
         try await until("the Mac has the text") { node.newest?.text == "from Rust, ünïcode ✓" }
+        _ = try await ask("/local/send", ["text": "bold", "html": "<b>bold</b>"])
+        try await until("the Mac has the formatting") { node.newest?.html == "<b>bold</b>" }
+        node.share(kind: "text", text: "italic ü", html: "<i>italic</i> ü")
+        try await until("the daemon has the formatting") {
+            try JSONDecoder().decode(Clip?.self, from: await ask("/v1/newest").1)?.html == "<i>italic</i> ü"
+        }
         let theirs = dir.appendingPathComponent("from rust.png")
         try data.dropFirst().write(to: theirs)
         _ = try await ask("/local/send", ["path": theirs.path])

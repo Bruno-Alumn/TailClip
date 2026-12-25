@@ -30,7 +30,7 @@ final class PasteboardTests: XCTestCase {
         while !done(), Date() < end { try? await Task.sleep(for: .milliseconds(5)) }
     }
 
-    private var texts: [String] { copied.compactMap { if case .text(let s) = $0 { s } else { nil } } }
+    private var texts: [String] { copied.compactMap { if case .text(let s, _) = $0 { s } else { nil } } }
 
     func testACopyIsNoticedOnceAndQuickly() async {
         watch()
@@ -130,7 +130,7 @@ final class PasteboardTests: XCTestCase {
         await until { copied.count > had }
         guard copied.count > had else { return "nothing" }
         switch copied[had] {
-        case .text(let s): return s
+        case .text(let s, _): return s
         case .image(let d, let isPNG): return NSBitmapImageRep(data: d) == nil ? "broken" : isPNG ? "png" : "picture"
         case .files(let f): return f[0].lastPathComponent
         }
@@ -168,6 +168,36 @@ final class PasteboardTests: XCTestCase {
             let got = await copy(types)
             XCTAssertEqual(got, expected, name)
         }
+    }
+
+    func testFormattingIsReadAsHTMLAndWrittenWithItsCharset() async throws {
+        watch()
+        func html(_ types: [(NSPasteboard.PasteboardType, String?)]) async -> String? {
+            _ = await copy(types)
+            if case .text(_, let rich)? = copied.last { return rich?.html }
+            return nil
+        }
+        let browser = await html([(.string, "fett ü"), (.html, "<b>fett</b> ü"), (.rtf, "{\\rtf1 no}")])
+        XCTAssertEqual(browser, "<b>fett</b> ü")
+        // TextEdit, Xcode and others have no HTML.
+        let edit = await html([(.string, "fett ü"), (.rtf, "{\\rtf1\\ansi {\\b fett} \\u252?}")])
+        XCTAssertTrue(edit?.contains("<b>fett</b> ü") == true, edit ?? "none")
+        let plain = await html([(.string, "plain")])
+        XCTAssertNil(plain)
+        let long = await html([(.string, String(repeating: "x", count: maxRichText + 1)), (.html, "<b>x</b>")])
+        XCTAssertNil(long)
+
+        watcher.write(text: "fett ü", html: "<b>fett</b> ü")
+        XCTAssertEqual(pb.string(forType: .string), "fett ü")
+        XCTAssertEqual(pb.string(forType: .html), "<meta charset=\"utf-8\"><b>fett</b> ü")
+        // What Mac apps make of it when it is pasted.
+        let pasted = try XCTUnwrap(pb.data(forType: .html).flatMap { NSAttributedString(html: $0, documentAttributes: nil) })
+        XCTAssertEqual(pasted.string.trimmingCharacters(in: .newlines), "fett ü")
+        XCTAssertTrue((pasted.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.fontDescriptor.symbolicTraits.contains(.bold) == true)
+        watcher.write(text: "x", html: "<meta charset='utf-8'>x")
+        XCTAssertEqual(pb.string(forType: .html), "<meta charset='utf-8'>x")
+        watcher.write(text: "plain")
+        XCTAssertNil(pb.string(forType: .html))
     }
 
     func testTextThatIsMoreThanAnAddressWinsOverAPicture() {

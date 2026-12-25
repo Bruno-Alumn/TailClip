@@ -9,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
@@ -186,7 +187,7 @@ object Incoming {
         if (!(again && clip.sha256 == prefs.lastSha) && !prefs.latest.take(clip.sha256, prefs.hubPaired)) return true
         if (clip.isText) {
             val text = clip.text ?: return true
-            if (prefs.autoCopy) main.post { setClipboard(ctx, ClipData.newPlainText("TailClip", text)) }
+            if (prefs.autoCopy) main.post { setText(ctx, text, clip.html) }
             return true
         }
         val name = clip.title
@@ -224,6 +225,16 @@ object Incoming {
     fun largest(ctx: Context, prefs: Prefs): Long {
         val metered = ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
         return if (metered && !prefs.downloadOnMobile) AUTO_DOWNLOAD_MOBILE else PeerNode.MAX_UNASKED
+    }
+
+    /**
+     * Puts text on the clipboard, with its formatting if Android takes that much. It says that it
+     * is plain text too: some apps don't look at anything else.
+     */
+    fun setText(ctx: Context, text: String, html: String?): Boolean {
+        val kinds = arrayOf(ClipDescription.MIMETYPE_TEXT_PLAIN, ClipDescription.MIMETYPE_TEXT_HTML)
+        return !html.isNullOrEmpty() && setClipboard(ctx, ClipData("TailClip", kinds, ClipData.Item(text, html))) ||
+            setClipboard(ctx, ClipData.newPlainText("TailClip", text))
     }
 
     /** Android refuses clipboard text of about half a million characters and up, by throwing. */

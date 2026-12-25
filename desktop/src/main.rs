@@ -704,7 +704,7 @@ impl App {
             let invite = core::invite_link(&n.key, &n.me().addr);
             let mut last = self.last_sha.lock().unwrap();
             *last = core::sha256_hex(invite.as_bytes());
-            clip::write_text(&invite);
+            clip::write_text(&invite, None);
             self.each(|g| g.set_invite_copied(true));
         }
     }
@@ -743,7 +743,7 @@ impl App {
             }
             last.clone_from(&c.sha256);
             if c.kind == "text" {
-                clip::write_text(c.text.as_deref().unwrap_or_default());
+                clip::write_text(c.text.as_deref().unwrap_or_default(), c.html.as_deref());
             }
         }
         if c.kind == "text" {
@@ -847,7 +847,7 @@ impl App {
             }
             last.clone_from(&item.sha256);
             if let Some(t) = &text {
-                clip::write_text(t);
+                clip::write_text(t, None);
             }
         }
         // Carry it into the peer group too, so new apps get what hub-only devices copy.
@@ -967,7 +967,7 @@ impl App {
         let _ = self.flyout.hide();
         self.last_sha.lock().unwrap().clone_from(&c.sha256);
         if c.kind == "text" {
-            clip::write_text(&c.text.unwrap_or_default());
+            clip::write_text(&c.text.unwrap_or_default(), c.html.as_deref());
         } else if let Some(f) = self.files_of(&c) {
             let last_sha = Arc::clone(&self.last_sha);
             self.rt.spawn_blocking(move || put_files(&f, is_png(&c), &c.sha256, &last_sha));
@@ -1006,7 +1006,7 @@ impl App {
             // On the UI thread like every text, but the sending isn't.
             let mut last = last.lock().unwrap();
             last.clone_from(&c.sha256);
-            clip::write_text(c.text.as_deref().unwrap_or_default());
+            clip::write_text(c.text.as_deref().unwrap_or_default(), c.html.as_deref());
             if !paused {
                 send_everywhere(to.node.new_clip_again(c), None, to);
             }
@@ -1326,11 +1326,11 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
         _ => None,
     };
     let (clip, path) = match copied {
-        Some(clip::Copied::Text(t)) => {
+        Some(clip::Copied::Text(t, html)) => {
             if t.len() > core::MAX_TEXT {
                 return not_ours_to_send();
             }
-            (share(Clip::text(t), None), None)
+            (share(Clip::rich(t, html), None), None)
         }
         Some(clip::Copied::Image(png)) if to.sync_files => {
             let sha = core::sha256_hex(&png);
@@ -1950,6 +1950,7 @@ mod tests {
             stamp: 1,
             kind: kind.into(),
             text: None,
+            html: None,
             name: Some(name.into()),
             mime: Some(mime.into()),
             size: 1,

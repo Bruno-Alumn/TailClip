@@ -33,6 +33,10 @@ pub const PORT: u16 = 8788;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The longest text a device sends, in UTF-8 bytes. Longer text stays where it was copied.
 pub const MAX_TEXT: usize = 8_000_000;
+/// The longest text that takes its formatting along, and the most HTML that may say. Apps make
+/// the HTML when it is asked for, which holds up a spreadsheet with a hundred thousand cells.
+pub const MAX_RICH_TEXT: usize = 200_000;
+pub const MAX_HTML: usize = 500_000;
 /// The largest file a device sends.
 pub const MAX_FILE: u64 = 2_000_000_000;
 /// The largest file that is fetched without being asked for.
@@ -85,6 +89,9 @@ pub struct Clip {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// The text with its formatting, if it has any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
     /// File name, for "image" and "file".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -107,6 +114,7 @@ impl Clip {
             stamp: 0,
             kind: String::new(),
             text: None,
+            html: None,
             name: None,
             mime: None,
             size: 0,
@@ -119,6 +127,12 @@ impl Clip {
     /// Text to send, see `Node::new_clip_since`.
     pub fn text(text: String) -> Self {
         Self { kind: "text".into(), size: text.len() as u64, sha256: sha256_hex(text.as_bytes()), text: Some(text), ..Self::blank() }
+    }
+
+    /// Text with its formatting. Without it if that is too long: the text is what matters.
+    pub fn rich(text: String, html: Option<String>) -> Self {
+        let html = html.filter(|h| !h.is_empty() && h.len() <= MAX_HTML && text.len() <= MAX_RICH_TEXT);
+        Self { html, ..Self::text(text) }
     }
 
     /// An image or file to send.
@@ -482,7 +496,7 @@ impl State {
     /// Makes `clip` the newest. The one before joins the recent clips, where each content is
     /// listed once.
     fn put(&mut self, clip: Clip) {
-        let length = |c: &Clip| c.text.as_ref().map_or(0, String::len);
+        let length = |c: &Clip| [&c.text, &c.html].into_iter().flatten().map(String::len).sum();
         let mut room = KEEP_RECENT_TEXT.saturating_sub(length(&clip));
         self.older.retain(|c| c.sha256 != clip.sha256);
         if let Some(before) = self.newest.take().filter(|c| c.sha256 != clip.sha256) {
@@ -1677,6 +1691,8 @@ pub mod server {
     #[derive(Deserialize)]
     struct SendReq {
         text: Option<String>,
+        /// The text with its formatting.
+        html: Option<String>,
         /// An image or file on this computer, instead of text.
         path: Option<PathBuf>,
         /// Several of them, or folders, to go together.
@@ -1695,7 +1711,7 @@ pub mod server {
         }
         let copied = node.stamp_now();
         let clip = match (r.text, r.path) {
-            (Some(text), _) => node.new_text_clip(text),
+            (Some(text), _) => node.copied_here(Clip::rich(text, r.html)),
             _ if !r.paths.is_empty() => match bundle::pack(&r.paths, &config_dir().join("blobs")) {
                 Ok(Some(b)) => match node.new_clip_since(copied, Clip::bundle(&b), Some(&b.path)) {
                     Some(c) => c,
@@ -1886,6 +1902,7 @@ mod tests {
             stamp,
             kind: "text".into(),
             text: Some("x".into()),
+            html: None,
             name: None,
             mime: None,
             size: 1,
@@ -2018,6 +2035,24 @@ mod tests {
         node.clear_recent();
         assert_eq!(lines(), ["copy 7"]);
         assert_eq!(node.recent_clip(&sha256_hex(b"copy 11")), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn text_takes_its_formatting_along() {
+        let (node, dir) = alone();
+        let copy = |text: &str, html: &str| node.copied_here(Clip::rich(text.into(), Some(html.into())));
+        let c = copy("bold", "<b>bold</b>");
+        assert_eq!(c.html.as_deref(), Some("<b>bold</b>"));
+        // The same text is the same clip, formatted or not.
+        assert_eq!(c.sha256, Clip::text("bold".into()).sha256);
+        assert_eq!(copy("plain", "").html, None);
+        assert_eq!(node.new_clip_again(node.recent_clip(&c.sha256).unwrap()).html, c.html);
+        // Too much of it: the text alone, which is what matters.
+        assert_eq!(copy("short", &"x".repeat(MAX_HTML + 1)).html, None);
+        assert_eq!(copy(&"x".repeat(MAX_RICH_TEXT + 1), "<b>x</b>").html, None);
+        // A device that doesn't know about it, or has none, leaves it out.
+        assert!(!String::from_utf8(clip_json(&Clip::text("x".into()))).unwrap().contains("html"));
         let _ = fs::remove_dir_all(dir);
     }
 

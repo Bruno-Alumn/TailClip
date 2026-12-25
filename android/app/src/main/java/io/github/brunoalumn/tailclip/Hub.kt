@@ -25,6 +25,8 @@ data class Clip(
     val createdAt: String,
     /** Above 0 if the file is a bundle: how many files and folders were copied together. */
     val items: Int = 0,
+    /** The text with its formatting, if it has any. */
+    val html: String? = null,
 ) {
     val isText get() = kind == "text"
     /** A file that is only fetched when someone asks for it. */

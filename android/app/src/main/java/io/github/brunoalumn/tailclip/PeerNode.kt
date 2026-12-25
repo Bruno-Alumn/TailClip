@@ -73,7 +73,7 @@ class Recent {
     /** Adds the newest clip. The same content again moves to the top. */
     @Synchronized
     fun add(clip: JSONObject) {
-        val text = if (clip.optString("kind", "text") == "text") clip.optString("text").toByteArray().size else 0
+        val text = if (clip.optString("kind", "text") == "text") (clip.optString("text") + clip.optString("html")).toByteArray().size else 0
         val all = listOf(Entry(clip, text)) + entries.filter { it.clip.optString("sha256") != clip.optString("sha256") }
         var total = 0
         entries = all.take(MAX_CLIPS).filterIndexed { i, e -> total += e.textBytes; i == 0 || e.textBytes == 0 || total <= MAX_TEXT_BYTES }
@@ -501,11 +501,17 @@ class PeerNode(
         return sent.any { runCatching { pushes.take().get() }.getOrDefault(false) }
     }
 
-    /** Sends text to every peer. Blocking; returns whether a device has it. */
-    fun sendText(text: String): Boolean {
+    /**
+     * Sends text to every peer, with its formatting unless that is too long. Blocking; returns
+     * whether a device has it.
+     */
+    fun sendText(text: String, html: String? = null): Boolean {
         val bytes = text.toByteArray()
         if (bytes.size > MAX_TEXT) throw TooLarge()
-        return share(sha256Hex(bytes), bytes.size.toLong()) { put("kind", "text").put("text", text) }
+        return share(sha256Hex(bytes), bytes.size.toLong()) {
+            put("kind", "text").put("text", text)
+            if (!html.isNullOrEmpty() && bytes.size <= MAX_RICH_TEXT && html.toByteArray().size <= MAX_HTML) put("html", html)
+        }
     }
 
     /**
@@ -544,7 +550,7 @@ class PeerNode(
      */
     fun sendAgain(clip: JSONObject): Boolean? {
         val kind = clip.optString("kind")
-        if (kind == "text") return sendText(clip.optString("text"))
+        if (kind == "text") return sendText(clip.optString("text"), clip.optStringOrNull("html"))
         val file = fetchBlob(clip) ?: return null
         // As good as new: the clean-up goes by age.
         file.setLastModified(System.currentTimeMillis())
@@ -714,6 +720,9 @@ class PeerNode(
 
         /** The longest text a device sends, in UTF-8 bytes. */
         const val MAX_TEXT = 8_000_000
+        /** The longest text that takes its formatting along, and the most HTML that may say. */
+        const val MAX_RICH_TEXT = 200_000
+        const val MAX_HTML = 500_000
         private const val MAX_BODY = 16L * 1024 * 1024
         const val MAX_FILE = 2_000_000_000L
         /** The largest file that is fetched without being asked for. */

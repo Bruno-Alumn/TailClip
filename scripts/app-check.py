@@ -81,6 +81,22 @@ class WindowsClipboard:
     def set_text(self, text):
         self.run("$D.SetText($env:V_text);" + self.PUT, text=text)
 
+    def html(self):
+        html = self.run("[Console]::Write($C::GetText('Html'))")
+        try:  # Windows PowerShell can take the UTF-8 for the system's old charset.
+            return html.encode("cp1252").decode()
+        except UnicodeError:
+            return html
+
+    def set_html(self, text, html):
+        """As browsers do: what was copied, marked in a small page, behind where that is."""
+        page = ("<html><body><!--StartFragment-->", html, "<!--EndFragment--></body></html>")
+        at = [105]
+        for part in page:
+            at.append(at[-1] + len(part.encode()))
+        head = "Version:0.9\r\nStartHTML:%010d\r\nEndHTML:%010d\r\nStartFragment:%010d\r\nEndFragment:%010d\r\n" % (at[0], at[3], at[1], at[2])
+        self.run("$D.SetText($env:V_text);$D.SetData('HTML Format',[IO.MemoryStream][Text.Encoding]::UTF8.GetBytes($env:V_html));" + self.PUT, text=text, html=head + "".join(page))
+
     def set_secret(self, text):
         self.run("$D.SetText($env:V_text);$D.SetData('ExcludeClipboardContentFromMonitorProcessing',$true);" + self.PUT, text=text)
 
@@ -174,7 +190,10 @@ class X11Clipboard:
     def set_text(self, text):
         self.put("UTF8_STRING", text.encode())
 
-    set_secret = set_cells = None  # xclip offers one format at a time.
+    def html(self):
+        return self.get("text/html").decode("utf-8", "replace")
+
+    set_secret = set_cells = set_html = None  # xclip offers one format at a time.
 
     def set_picture(self, path):
         with open(path, "rb") as f:
@@ -346,6 +365,21 @@ class Check:
         time.sleep(1)
         if self.newest().get("id") != clip["id"]:
             raise Failed("the app sent back what it had just received")
+
+    def formatted_text_arrives(self):
+        self.send(text="a bold €", html="a <b>bold</b> €")
+        until("the text is on the clipboard", lambda: self.clip.text() == "a bold €")
+        try:
+            until("its formatting is too", lambda: "a <b>bold</b> €" in self.clip.html())
+        except Failed as e:
+            raise Failed(f"{e}, but {self.clip.html()!r}")
+
+    def formatted_text_leaves(self):
+        self.clip.set_html("a red €", "a <i>red</i> €")
+        self.copied_here("the text", kind="text", text="a red €")
+        html = self.newest().get("html")
+        if html != "<html><body>a <i>red</i> €</body></html>":
+            raise Failed(f"its formatting arrived as {html!r}")
 
     def picture_arrives(self):
         path = self.path("from daemon.png")
@@ -679,14 +713,14 @@ class Check:
         return self.process("WorkingSet64", linux) / 1e6
 
     def run(self):
-        checks = [self.text_arrives, self.text_leaves, self.copy_right_after_a_clip, self.received_text_is_not_sent_back,
+        checks = [self.text_arrives, self.text_leaves, self.copy_right_after_a_clip, self.received_text_is_not_sent_back, self.formatted_text_arrives,
                   self.picture_arrives, self.picture_leaves, self.file_arrives, self.file_leaves, self.several_files_leave,
                   self.several_files_arrive, self.edited_files_leave, self.cut_off_file_arrives_after_a_restart,
                   self.late_file_arrives_with_its_device, self.large_file_waits, self.long_text]
         if WINDOWS or shutil.which("xdotool"):
             checks += [self.older_clip_is_chosen_with_the_keyboard]
         if self.clip.set_secret:
-            checks += [self.password_stays, self.cells_are_text]
+            checks += [self.password_stays, self.cells_are_text, self.formatted_text_leaves]
         if not WINDOWS and shutil.which("dunstctl"):  # A notification service that takes orders.
             checks += [self.click_on_a_notification_shows_the_file]
         checks += [self.second_start_shows_the_window]

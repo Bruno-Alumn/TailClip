@@ -8,7 +8,8 @@ use std::path::PathBuf;
 const MOST_FILES: usize = tailclip_core::bundle::MAX_ENTRIES + 1;
 
 pub enum Copied {
-    Text(String),
+    /// Text, and the same as HTML if it is formatted.
+    Text(String, Option<String>),
     /// PNG bytes.
     Image(Vec<u8>),
     Files(Vec<PathBuf>),
@@ -21,6 +22,64 @@ pub fn text_wins(text: &str) -> bool {
     // A picture in a document is a character of its own in the document's text.
     let text = text.trim_matches(|c: char| c.is_whitespace() || c.is_control() || "\u{fffc}\u{feff}".contains(c));
     !text.is_empty() && !is_address(text) && !is_path(text)
+}
+
+/// Whether to ask an app for the HTML of a text, which it may have to make first.
+fn may_be_rich(text: &str) -> bool {
+    text.len() <= tailclip_core::MAX_RICH_TEXT
+}
+
+/// HTML that says which charset it is in, for the clipboards that don't. Without it, some
+/// apps take UTF-8 for Latin-1.
+#[cfg(any(not(windows), test))]
+fn with_charset(html: &str) -> String {
+    let start = html.trim_start().get(..13).unwrap_or_default();
+    if start.eq_ignore_ascii_case("<meta charset") {
+        return html.into();
+    }
+    format!("<meta charset=\"utf-8\">{html}")
+}
+
+#[cfg(any(windows, test))]
+const FRAGMENT: [&str; 2] = ["<!--StartFragment-->", "<!--EndFragment-->"];
+
+/// The HTML in what Windows calls "HTML Format": UTF-8 behind a few lines that say where it
+/// starts and ends. With what is around the copied part, as that is where Excel says that its
+/// cells are a table, and Word what its styles look like.
+#[cfg(any(windows, test))]
+fn from_html_format(data: &[u8]) -> Option<String> {
+    let head = data.split(|b| *b == b'<').next().unwrap_or_default();
+    let place = |name: &str| {
+        let line = head.split(|b| *b == b'\r' || *b == b'\n').find_map(|l| l.strip_prefix(name.as_bytes()))?;
+        std::str::from_utf8(line).ok()?.trim().parse::<usize>().ok()
+    };
+    // Those around the copied part may be left out, or -1.
+    let part = |start: &str, end: &str| data.get(place(start)?..place(end)?).filter(|p| !p.is_empty());
+    let html = part("StartHTML:", "EndHTML:").or_else(|| part("StartFragment:", "EndFragment:"))?;
+    let html = std::str::from_utf8(html).ok()?.trim_end_matches('\0');
+    Some(FRAGMENT.iter().fold(html.to_string(), |h, mark| h.replace(mark, "")))
+}
+
+/// The other way around.
+#[cfg(any(windows, test))]
+fn to_html_format(html: &str) -> Vec<u8> {
+    let html = FRAGMENT.iter().fold(html.to_string(), |h, mark| h.replace(mark, ""));
+    // Of a whole page, what is in its body was copied.
+    let small = html.to_ascii_lowercase();
+    let start = small.find("<body").and_then(|b| Some(b + small[b..].find('>')? + 1));
+    let (before, copied, after) = match start {
+        Some(start) => {
+            let end = small[start..].rfind("</body").map_or(html.len(), |e| start + e);
+            (&html[..start], &html[start..end], &html[end..])
+        }
+        None => ("<html><body>", &html[..], "</body></html>"),
+    };
+    let head = |at: [usize; 4]| format!("Version:0.9\r\nStartHTML:{:010}\r\nEndHTML:{:010}\r\nStartFragment:{:010}\r\nEndFragment:{:010}\r\n", at[0], at[1], at[2], at[3]);
+    let page = head([0; 4]).len();
+    let from = page + before.len() + FRAGMENT[0].len();
+    let to = from + copied.len();
+    let end = to + FRAGMENT[1].len() + after.len();
+    format!("{}{before}{}{copied}{}{after}\0", head([page, end, from, to]), FRAGMENT[0], FRAGMENT[1]).into_bytes()
 }
 
 /// One web address and nothing else.
@@ -127,6 +186,48 @@ mod tests {
         ] {
             assert!(!text_wins(text), "{text:?}");
         }
+    }
+
+    #[test]
+    fn html_goes_through_the_windows_format_and_back() {
+        // Excel says outside of what was copied that it is a table.
+        let page = "<html><head><style>td{color:red}</style></head>\r\n<BODY link=blue><table>\r\n<!--StartFragment--><tr><td>1 €</td></tr><!--EndFragment--></table></BODY></html>";
+        let head = "Version:1.0\r\nStartHTML:0000000105\r\nEndHTML:XXXXXXXXXX\r\nStartFragment:0000000229\r\nEndFragment:0000000250\r\n";
+        assert_eq!(head.len(), 105);
+        let excel = head.replace("XXXXXXXXXX", &format!("{:010}", 105 + page.len())) + page + "\0\0";
+        let html = from_html_format(excel.as_bytes()).unwrap();
+        assert_eq!(html, page.replace("<!--StartFragment-->", "").replace("<!--EndFragment-->", ""));
+        let ours = to_html_format(&html);
+        assert_eq!(from_html_format(&ours).as_deref(), Some(&html[..]));
+
+        // Windows apps paste what is between the marks: the table and nothing around it.
+        let fragment = |data: &[u8]| {
+            let text = String::from_utf8(data.to_vec()).unwrap();
+            let at = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)).unwrap().parse::<usize>().unwrap();
+            assert_eq!(&text[at("StartHTML:")..][..5], "<html");
+            assert_eq!(&text[at("EndHTML:")..], "\0");
+            assert!(text[..at("StartFragment:")].ends_with(FRAGMENT[0]) && text[at("EndFragment:")..].starts_with(FRAGMENT[1]));
+            text[at("StartFragment:")..at("EndFragment:")].to_string()
+        };
+        assert_eq!(fragment(&ours), "<table>\r\n<tr><td>1 €</td></tr></table>");
+        assert_eq!(fragment(&to_html_format("<b>ü</b>")), "<b>ü</b>");
+        assert_eq!(from_html_format(&to_html_format("<b>ü</b>")).as_deref(), Some("<html><body><b>ü</b></body></html>"));
+
+        // Without what is around it.
+        let bare = "Version:0.9\r\nStartHTML:-1\r\nEndHTML:-1\r\nStartFragment:0000000089\r\nEndFragment:0000000097\r\n<b>x</b>";
+        assert_eq!(from_html_format(bare.as_bytes()).as_deref(), Some("<b>x</b>"));
+        for odd in ["", "<b>x</b>", "StartHTML:5\r\nEndHTML:4\r\n", "StartHTML:5\r\nEndHTML:4000\r\n<b>"] {
+            assert_eq!(from_html_format(odd.as_bytes()), None, "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn html_says_its_charset_once() {
+        let once = "<meta charset=\"utf-8\"><b>ü</b>";
+        assert_eq!(with_charset("<b>ü</b>"), once);
+        assert_eq!(with_charset(once), once);
+        assert_eq!(with_charset("<META CHARSET='utf-8'>x"), "<META CHARSET='utf-8'>x");
+        assert_eq!(with_charset("ü"), "<meta charset=\"utf-8\">ü");
     }
 
     #[test]

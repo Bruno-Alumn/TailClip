@@ -52,6 +52,7 @@ Clip {
   size: u64,             bytes of the text (UTF-8) or of the file
   sha256: string,        lowercase hex of the text (UTF-8) or of the file
   created_at: string,    RFC 3339, for display only, never for ordering
+  html?: string,         the text with its formatting, see "Formatted text"
   items?: u32            how many files and folders were copied together, if the
                          file is a bundle, see "Several files and folders"
 }
@@ -75,6 +76,20 @@ Clips are ordered by `(stamp, origin)`; the greater pair is newer.
 A device keeps exactly one clip, the newest. The apps also list the last few clips
 they sent or received, in memory only; that list never travels. Copying one of them
 again makes a new clip of it.
+
+## Formatted text
+
+A text can come with the same as HTML, in `html`, which a device puts on its clipboard next
+to the text. Everything else goes by the text: `size`, `sha256`, and what counts as the same
+clip. A version that doesn't know `html`, and a 0.x hub, leave it out.
+
+- **Limits:** a text of at most 200,000 bytes, and 500,000 bytes of HTML. Beyond that,
+  only the text is sent. Many apps make the HTML when it is asked for, so a device doesn't
+  ask for that of a longer text.
+- **What it is:** a whole page or a piece of one, as the app gave it. It is always UTF-8,
+  whatever it says itself, so a computer puts `<meta charset="utf-8">` in front when its
+  clipboard doesn't know that. Windows' "HTML Format" is unwrapped and wrapped again. What a
+  Mac app only has as RTF is turned into HTML.
 
 ## Several files and folders
 

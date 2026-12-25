@@ -490,7 +490,7 @@ final class Node {
     /// `contents` is known already. Nil if another device's clip has come after `copied`: then
     /// it is only listed among the recent ones.
     @discardableResult
-    func share(kind: String, text: String? = nil, file: URL? = nil, name: String? = nil, mime: String? = nil, contents: Contents? = nil, items: UInt32? = nil, copied: UInt64? = nil) -> Clip? {
+    func share(kind: String, text: String? = nil, html: String? = nil, file: URL? = nil, name: String? = nil, mime: String? = nil, contents: Contents? = nil, items: UInt32? = nil, copied: UInt64? = nil) -> Clip? {
         guard let contents = contents ?? text.map(Contents.init) ?? file.flatMap(Contents.init) else { return nil }
         let (sha, size) = (contents.sha, contents.size)
         if let file { keepBlob(sha, file) }
@@ -498,7 +498,7 @@ final class Node {
             guard !left else { return nil }
             if copied == nil { clock = tick(clock) }
             let c = Clip(id: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), origin: myself.id, originName: myself.name,
-                         stamp: copied ?? clock, kind: kind, text: text, name: name, mime: mime, size: size, sha256: sha, createdAt: ISO8601DateFormatter.now(), items: items)
+                         stamp: copied ?? clock, kind: kind, text: text, name: name, mime: mime, size: size, sha256: sha, createdAt: ISO8601DateFormatter.now(), items: items, html: html)
             recents.add(c)
             if let newer = newestClip, !c.isNewer(than: newer) {
                 recents.add(newer)

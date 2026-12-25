@@ -2,7 +2,7 @@
 //! (KDE, Hyprland, sway and others) hand it to programs in the background. GNOME doesn't
 //! have one, but keeps the clipboard of its X11 side (XWayland) in step with its own, so
 //! there, and on plain X11 desktops, TailClip goes through X11.
-use super::Copied;
+use super::{may_be_rich, with_charset, Copied};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,7 +19,8 @@ const SECRET_HINT: &str = "x-kde-passwordManagerHint";
 /// Something for the clipboard.
 #[derive(Clone)]
 enum Content {
-    Text(String),
+    /// Text, and the same as HTML if it is formatted.
+    Text(String, Option<String>),
     Png(Vec<u8>),
     /// Files and folders, as `file://` links.
     Files(Vec<String>),
@@ -104,8 +105,8 @@ pub fn read() -> Option<Copied> {
     }
 }
 
-pub fn write_text(text: &str) {
-    write(Content::Text(text.to_string()));
+pub fn write_text(text: &str, html: Option<&str>) {
+    write(Content::Text(text.to_string(), html.map(with_charset)));
 }
 
 /// The bytes of an image, ready for the clipboard.
@@ -147,7 +148,7 @@ fn pick(types: &[String], mut get: impl FnMut(&str) -> Option<Vec<u8>>) -> Optio
     let mut text = plain_text(types, &mut get);
     if has("image/png") {
         if text.as_deref().is_some_and(super::text_wins) {
-            return text.map(|t| (Copied::Text(t), None));
+            return text.map(|t| (with_html(t, types, get), None));
         }
         if let Some(png) = get("image/png").filter(|png| !png.is_empty()) {
             return Some((Copied::Image(png), text));
@@ -155,8 +156,17 @@ fn pick(types: &[String], mut get: impl FnMut(&str) -> Option<Vec<u8>>) -> Optio
     } else if text.is_none() {
         // Only some other kind of text, like HTML.
         text = types.iter().find(|t| t.starts_with("text/")).and_then(|t| decode_text(t, get(t)?));
+        return text.filter(|t| !t.is_empty()).map(|t| (Copied::Text(t, None), None));
     }
-    text.filter(|t| !t.is_empty()).map(|t| (Copied::Text(t), None))
+    text.filter(|t| !t.is_empty()).map(|t| (with_html(t, types, get), None))
+}
+
+/// A text, and its HTML if the app has it.
+fn with_html(text: String, types: &[String], mut get: impl FnMut(&str) -> Option<Vec<u8>>) -> Copied {
+    let html = types.iter().any(|t| t == "text/html") && may_be_rich(&text);
+    let html = html.then(|| get("text/html")).flatten().and_then(|h| String::from_utf8(h).ok());
+    // UTF-16, which some old programs send, can pass for UTF-8 with a zero in every other place.
+    Copied::Text(text, html.map(|h| h.trim_end_matches('\0').to_string()).filter(|h| !h.contains('\0')))
 }
 
 fn decode_text(kind: &str, bytes: Vec<u8>) -> Option<String> {
@@ -222,7 +232,7 @@ mod tests {
 
     fn text(offered: &[(&str, &[u8])]) -> Option<String> {
         match picked(offered) {
-            Some(Copied::Text(t)) => Some(t),
+            Some(Copied::Text(t, _)) => Some(t),
             _ => None,
         }
     }
@@ -242,6 +252,21 @@ mod tests {
         assert_eq!(text(&[("text/plain", b"https://example.com/cat.png"), ("image/png", b"")]).as_deref(), Some("https://example.com/cat.png"));
         // Files before everything else.
         assert!(matches!(picked(&[("text/plain", b"a.png"), ("image/png", b"png"), ("text/uri-list", b"file:///a.png\r\n")]), Some(Copied::Files(f)) if f == [Path::new("/a.png")]));
+    }
+
+    #[test]
+    fn formatted_text_comes_with_its_html() {
+        let html = |offered: &[(&str, &[u8])]| match picked(offered) {
+            Some(Copied::Text(_, html)) => html,
+            _ => None,
+        };
+        assert_eq!(html(&[("text/plain", b"hi"), ("text/html", b"<b>hi</b>\0")]).as_deref(), Some("<b>hi</b>"));
+        assert_eq!(html(&[("image/png", b"png"), ("text/html", b"<td>1"), ("text/plain", b"1\t2")]).as_deref(), Some("<td>1"));
+        assert_eq!(html(&[("text/plain", b"hi")]), None);
+        assert_eq!(html(&[("text/plain", b"hi"), ("text/html", b"<\0b\0>\0h\0i\0")]), None);
+        // The app would have to make a lot of it.
+        let long = vec![b'x'; tailclip_core::MAX_RICH_TEXT + 1];
+        assert_eq!(html(&[("text/plain", &long), ("text/html", b"<b>x</b>")]), None);
     }
 
     #[test]

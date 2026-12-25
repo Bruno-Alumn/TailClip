@@ -61,7 +61,7 @@ object Outgoing {
         return P2P.start(ctx)
     }
 
-    fun sendText(ctx: Context, text: String): Result = Busy.during {
+    fun sendText(ctx: Context, text: String, html: String? = null): Result = Busy.during {
         val latest = Prefs(ctx).latest
         val hub = Prefs(ctx).hub()
         val node = node(ctx)
@@ -70,11 +70,11 @@ object Outgoing {
         val sha = sha256(text)
         latest.sending(sha)
         val error = if (hub == null) try {
-            if (node!!.sendText(text)) null else ctx.getString(R.string.err_no_peers)
+            if (node!!.sendText(text, html)) null else ctx.getString(R.string.err_no_peers)
         } catch (_: PeerNode.TooLarge) {
             ctx.getString(R.string.err_text_too_long)
         } else {
-            node?.let { n -> thread { runCatching { n.sendText(text) } } }
+            node?.let { n -> thread { runCatching { n.sendText(text, html) } } }
             try { hub.sendText(text); null } catch (e: Exception) { errorText(ctx, e) }
         }
         if (error != null) latest.notSent(sha)
@@ -152,12 +152,12 @@ object Outgoing {
         return Result(packed.items, leftOut(ctx, packed.items, packed.unreadable))
     }
 
-    /** Sends the part of a copy or a share that says the most. */
-    fun send(ctx: Context, uris: List<Uri>, text: String?, nothing: Int, shared: Boolean = false): Result {
+    /** Sends the part of a copy or a share that says the most. `html` is the text with its formatting. */
+    fun send(ctx: Context, uris: List<Uri>, text: String?, html: String?, nothing: Int, shared: Boolean = false): Result {
         val picture = uris.size == 1 && runCatching { ctx.contentResolver.getType(uris[0]) }.getOrNull()?.startsWith("image/") == true
         return when (Pick.of(files = uris.isNotEmpty() && !picture, picture, text, shared)) {
             Pick.Files, Pick.Picture -> sendUris(ctx, uris)
-            Pick.Text -> sendText(ctx, text!!)
+            Pick.Text -> sendText(ctx, text!!, html)
             Pick.Nothing -> Result(0, ctx.getString(nothing))
         }
     }
@@ -209,7 +209,7 @@ object Outgoing {
             val synced = if (uris.isNotEmpty()) uris.joinToString("\n") == prefs.lastReceivedUri
                 else !text.isNullOrEmpty() && sha256(text) == prefs.lastSha
             if (synced) done(ctx.getString(R.string.clipboard_already_synced))
-            else done(send(ctx, uris, text, R.string.clipboard_empty).error ?: ctx.getString(R.string.sent_clipboard))
+            else done(send(ctx, uris, text, item.htmlText, R.string.clipboard_empty).error ?: ctx.getString(R.string.sent_clipboard))
         }
     }
 }
@@ -237,10 +237,11 @@ class ShareActivity : Activity() {
         }
         val selected = intent.action == Intent.ACTION_PROCESS_TEXT
         val text = intent.getCharSequenceExtra(if (selected) Intent.EXTRA_PROCESS_TEXT else Intent.EXTRA_TEXT)?.toString()
+        val html = intent.getStringExtra(Intent.EXTRA_HTML_TEXT)
         Toast.makeText(this, R.string.sending, Toast.LENGTH_SHORT).show()
         val app = applicationContext
         thread {
-            val r = Outgoing.send(app, uris, text, R.string.nothing_to_send, shared = true)
+            val r = Outgoing.send(app, uris, text, html, R.string.nothing_to_send, shared = true)
             runOnUiThread {
                 toast(app, r.error ?: resources.getQuantityString(R.plurals.sent_items, r.sent, r.sent))
                 // Stay open until here: the app that shared the files can revoke access once we close.

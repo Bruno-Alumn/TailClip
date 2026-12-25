@@ -34,6 +34,7 @@ x11rb::atom_manager! {
         TEXT,
         TEXT_PLAIN: b"text/plain",
         TEXT_PLAIN_UTF8: b"text/plain;charset=utf-8",
+        HTML: b"text/html",
         PNG: b"image/png",
         URI_LIST: b"text/uri-list",
         GNOME_FILES: b"x-special/gnome-copied-files",
@@ -116,19 +117,21 @@ impl Clipboard {
         let a = &self.atoms;
         let same = |target: Atom, data: Vec<u8>| Format { target, kind: target, data: data.into() };
         match content {
-            Content::Text(text) => {
+            Content::Text(text, html) => {
                 // STRING is Latin-1, for the oldest programs.
                 let latin: Vec<u8> = text.chars().map(|c| u8::try_from(c).unwrap_or(b'?')).collect();
                 let string = AtomEnum::STRING.into();
                 let data: Arc<[u8]> = text.into_bytes().into();
                 let utf8 = |target: Atom, kind: Atom| Format { target, kind, data: Arc::clone(&data) };
-                vec![
+                let mut all = vec![
                     utf8(a.UTF8_STRING, a.UTF8_STRING),
                     utf8(a.TEXT_PLAIN_UTF8, a.TEXT_PLAIN_UTF8),
                     utf8(a.TEXT_PLAIN, a.TEXT_PLAIN),
                     utf8(a.TEXT, a.UTF8_STRING),
                     same(string, latin),
-                ]
+                ];
+                all.extend(html.map(|h| same(a.HTML, h.into())));
+                all
             }
             Content::Png(png) => vec![same(a.PNG, png)],
             // File managers paste the file itself: uri-list for most, the GNOME format for Nautilus.
@@ -297,7 +300,7 @@ impl Clipboard {
             return None;
         }
         let found = pick(&types, get);
-        if let Some((Copied::Text(text), _)) = &found {
+        if let Some((Copied::Text(text, _), _)) = &found {
             let sha = Some(hash(text));
             if *secret == sha || (brought_back(&types) && *self.beside.lock().unwrap() == sha) {
                 return None;
@@ -440,7 +443,7 @@ mod tests {
 
         fn text(&self) -> Option<String> {
             match self.clipboard.read() {
-                Some(Copied::Text(t)) => Some(t),
+                Some(Copied::Text(t, _)) => Some(t),
                 _ => None,
             }
         }
@@ -468,16 +471,28 @@ mod tests {
     fn a_copy_is_heard_of_and_read_by_others_only() {
         let Some((_one, a, b)) = two_apps() else { return };
         for text in ["hello", "Müller 請求書 🎉", "again"] {
-            a.clipboard.write(Content::Text(text.into()));
+            a.clipboard.write(Content::Text(text.into(), None));
             assert!(b.hears_of_a_copy());
             assert_eq!(b.text().as_deref(), Some(text));
         }
         assert!(a.changes.try_recv().is_err(), "its own writes are no news");
         assert!(a.clipboard.read().is_none());
         // The other way, and the first app gives up what it had.
-        b.clipboard.write(Content::Text("from b".into()));
+        b.clipboard.write(Content::Text("from b".into(), None));
         assert!(a.hears_of_a_copy());
         assert_eq!(a.text().as_deref(), Some("from b"));
+    }
+
+    #[test]
+    fn formatted_text_is_read_as_it_was_written() {
+        let Some((_one, a, b)) = two_apps() else { return };
+        let html = "<b>Müller</b>".repeat(30_000);
+        a.clipboard.write(Content::Text("Müller".into(), Some(html.clone())));
+        assert!(b.hears_of_a_copy());
+        assert!(matches!(b.clipboard.read(), Some(Copied::Text(t, Some(h))) if t == "Müller" && h == html));
+        a.clipboard.write(Content::Text("plain".into(), None));
+        assert!(b.hears_of_a_copy());
+        assert!(matches!(b.clipboard.read(), Some(Copied::Text(t, None)) if t == "plain"));
     }
 
     #[test]
@@ -522,7 +537,7 @@ mod tests {
             assert!(b.hears_of_a_copy());
             b.clipboard.read()
         };
-        let is = |copied: Option<Copied>, text: &str| matches!(copied, Some(Copied::Text(t)) if t == text);
+        let is = |copied: Option<Copied>, text: &str| matches!(copied, Some(Copied::Text(t, _)) if t == text);
         let file: &[(&str, &[u8])] = &[("text/uri-list", b"file:///a%20b.pdf\r\n"), ("text/plain;charset=utf-8", b"/a b.pdf")];
         let picture: &[(&str, &[u8])] = &[("image/png", b"png"), ("UTF8_STRING", b"https://example.com/cat.png")];
         // What GNOME leaves of them.
@@ -545,7 +560,7 @@ mod tests {
             assert!(is(read(path), "/a b.pdf"));
         }
         assert!(matches!(read(file), Some(Copied::Files(_))));
-        b.clipboard.write(Content::Text("from the phone".into()));
+        b.clipboard.write(Content::Text("from the phone".into(), None));
         assert!(a.hears_of_a_copy());
         assert!(is(read(path), "/a b.pdf"));
     }
@@ -570,7 +585,7 @@ mod tests {
     #[test]
     fn several_kinds_in_one_request() {
         let Some((_one, a, b)) = two_apps() else { return };
-        a.clipboard.write(Content::Text("Müller →".into()));
+        a.clipboard.write(Content::Text("Müller →".into(), None));
         assert!(b.hears_of_a_copy());
         let (conn, window, atoms) = connect().unwrap();
         let (one, two, none) = (atoms.TAILCLIP_NOW, atoms.TEXT, atoms.PNG);

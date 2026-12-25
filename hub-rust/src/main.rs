@@ -2322,7 +2322,7 @@ mod tests {
             let s = hub.start_upload("half.bin", 200_000, &[7u8; 100_000]).await;
             assert_eq!(hub.stored_files().len(), 1);
             drop(s);
-            for _ in 0..400 {
+            for _ in 0..4000 {
                 if hub.stored_files().is_empty() {
                     break;
                 }

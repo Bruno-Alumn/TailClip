@@ -17,7 +17,7 @@ struct RecentClips {
         var textBytes = 0
         for c in clips.prefix(Self.most) {
             // Counted here: the size a clip states comes from another device.
-            textBytes += c.text?.utf8.count ?? 0
+            textBytes += (c.text?.utf8.count ?? 0) + (c.html?.utf8.count ?? 0)
             if kept.isEmpty || c.text == nil || textBytes <= Self.mostText { kept.append(c) }
         }
         clips = kept

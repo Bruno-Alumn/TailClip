@@ -380,6 +380,22 @@ class PeerNodeTest {
         assertEquals("6f", kept())
     }
 
+    @Test fun `formatting goes along, also when an earlier clip is copied again`() {
+        val (a, b) = pair()
+        a.node.sendText("bold", "<b>bold</b>")
+        assertEquals("<b>bold</b>", b.applied.last().toClip(b.id).html)
+        a.node.sendText("plain", "")
+        assertNull(b.applied.last().toClip(b.id).html)
+        b.node.sendAgain(b.node.recent.clips[1])
+        assertEquals("<b>bold</b>", a.applied.last().toClip(a.id).html)
+        // Too much of it: the text alone, which is what matters.
+        a.node.sendText("short", "x".repeat(PeerNode.MAX_HTML + 1))
+        assertEquals("short", b.text)
+        assertNull(b.node.newest!!.toClip(b.id).html)
+        a.node.sendText("x".repeat(PeerNode.MAX_RICH_TEXT + 1), "<b>x</b>")
+        assertNull(b.node.newest!!.toClip(b.id).html)
+    }
+
     @Test fun `an earlier clip copied again is the newest everywhere`() {
         val (a, b) = pair()
         b.node.sendFile("hello".byteInputStream(), "photo.png", "image/png")

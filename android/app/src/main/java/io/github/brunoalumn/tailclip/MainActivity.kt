@@ -6,7 +6,6 @@ import android.app.Activity
 import android.app.ActivityManager
 import android.app.StatusBarManager
 import android.content.ActivityNotFoundException
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
@@ -606,8 +605,8 @@ private fun EmptyState(conn: Conn) {
 // ---------------------------------------------------------------------------- clips
 
 /** Copies a clip's text and says so. */
-private fun copyText(ctx: Context, text: String, say: (String) -> Unit) {
-    val ok = Incoming.setClipboard(ctx, ClipData.newPlainText("TailClip", text))
+private fun copyText(ctx: Context, clip: Clip, say: (String) -> Unit) {
+    val ok = Incoming.setText(ctx, clip.text.orEmpty(), clip.html)
     say(ctx.getString(if (ok) R.string.copied else R.string.copy_too_long))
 }
 
@@ -618,7 +617,7 @@ private fun copyText(ctx: Context, text: String, say: (String) -> Unit) {
 private suspend fun copyAgain(ctx: Context, clip: Clip, say: (String) -> Unit) {
     val prefs = Prefs(ctx)
     if (clip.isText) {
-        val ok = Incoming.setClipboard(ctx, ClipData.newPlainText("TailClip", clip.text.orEmpty()))
+        val ok = Incoming.setText(ctx, clip.text.orEmpty(), clip.html)
         say(ctx.getString(if (ok) R.string.copied else R.string.copy_too_long))
         if (ok) withContext(Dispatchers.IO) { P2P.sendAgain(prefs, clip) }
         return
@@ -756,7 +755,7 @@ private fun LatestCard(clip: Clip, say: (String) -> Unit) {
                         }
                         Spacer(Modifier.width(8.dp))
                     }
-                    Button(onClick = { copyText(ctx, clip.text.orEmpty(), say) }) {
+                    Button(onClick = { copyText(ctx, clip, say) }) {
                         Icon(Icons.Outlined.ContentCopy, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(stringResource(R.string.copy))
                     }
                 } else {
@@ -776,7 +775,7 @@ private fun ClipRow(clip: Clip, again: Boolean, say: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     val act: () -> Unit = {
         if (clip.isText && again) scope.launch { copyAgain(ctx, clip, say) }
-        else if (clip.isText) copyText(ctx, clip.text.orEmpty(), say)
+        else if (clip.isText) copyText(ctx, clip, say)
         else scope.launch { saveAndOpen(ctx, clip, say) }
     }
     Row(

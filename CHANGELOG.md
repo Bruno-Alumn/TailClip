@@ -3,6 +3,14 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.20.0] - 2026-12-25
+
+### Added
+- Text keeps its formatting: bold, colours, links, lists and tables arrive as they were copied, between Macs, Windows, Linux and Android. Before, only the plain text went along. Both devices need this version. To paste without it, use your app's **Paste and Match Style** or **Paste as plain text**.
+- What you share from an Android app to TailClip keeps its formatting too, if that app passes it on.
+
+Text longer than 200 KB still goes as plain text, and so does everything through a 0.x hub.
+
 ## [0.19.0] - 2026-12-25
 
 ### Added

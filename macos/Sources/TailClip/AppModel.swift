@@ -419,10 +419,10 @@ final class AppModel {
     /// `copied` is when, as the clip's stamp.
     private func share(_ c: PasteboardWatcher.Copied, _ copied: UInt64) async {
         switch c {
-        case .text(let s):
+        case .text(let s, let rich):
             guard s.utf8.count <= maxText else { return }
-            let contents = await aside { Node.Contents(s) }
-            guard let node, contents.sha != lastSha, node.share(kind: "text", text: s, contents: contents, copied: copied) != nil else { return }
+            let (contents, html) = await aside { (Node.Contents(s), rich?.html) }
+            guard let node, contents.sha != lastSha, node.share(kind: "text", text: s, html: html, contents: contents, copied: copied) != nil else { return }
             (lastSha, awaited) = (contents.sha, nil)
             if let hub { work { await hub.sendText(s) } }
         case .image(let data, let isPNG):
@@ -490,7 +490,7 @@ final class AppModel {
         guard let node, c.origin != node.me.id, c.sha256 != lastSha, !paused, node.newest?.id == c.id else { return }
         // Pass it on to hub-only devices too (the hub drops it if it already has it).
         if c.isText, let t = c.text {
-            write(text: t, sha: c.sha256)
+            write(text: t, html: c.html, sha: c.sha256)
             if let hub { work { await hub.sendText(t) } }
             return
         }
@@ -571,9 +571,9 @@ final class AppModel {
         }
     }
 
-    private func write(text: String, sha: String) {
+    private func write(text: String, html: String? = nil, sha: String) {
         (lastSha, awaited) = (sha, nil)
-        watcher.write(text: text)
+        watcher.write(text: text, html: html)
     }
 
     /// An image or file is on its way to the clipboard. Until it is there, a copy of anything
@@ -653,7 +653,7 @@ final class AppModel {
 
     func copyNewest() {
         guard let c = newest else { return }
-        if c.isText, let t = c.text { write(text: t, sha: c.sha256) }
+        if c.isText, let t = c.text { write(text: t, html: c.html, sha: c.sha256) }
         else if !newestFiles.isEmpty {
             let mine = expect(c.sha256), files = newestFiles
             Task { _ = await put(files, mine, asPicture: c.isPNG) }
@@ -666,9 +666,9 @@ final class AppModel {
         guard let node, let c = node.recent.first(where: { $0.id == id }), askedFor != AskedFor(sha: c.sha256) else { return }
         recentNote = nil
         if c.isText, let t = c.text {
-            write(text: t, sha: c.sha256)
+            write(text: t, html: c.html, sha: c.sha256)
             guard !paused else { lastSha = ""; return }
-            node.share(kind: "text", text: t, contents: Node.Contents(c))
+            node.share(kind: "text", text: t, html: c.html, contents: Node.Contents(c))
             if let hub { Task { await hub.sendText(t) } }
             return
         }

@@ -49,6 +49,10 @@ class PeerCheckTest {
             ask("/local/send", JSONObject().put("text", "from Rust, ünïcode ✓"))
             until("the phone has the text") { phone.text == "from Rust, ünïcode ✓" }
             assertEquals("from Rust, ünïcode ✓", phone.applied.last().getString("text"))
+            ask("/local/send", JSONObject().put("text", "bold").put("html", "<b>bold</b>"))
+            until("the phone has the formatting") { phone.node.newest?.optString("html") == "<b>bold</b>" }
+            assertTrue(phone.node.sendText("italic ü", "<i>italic</i> ü"))
+            assertEquals("<i>italic</i> ü", JSONObject(String(ask("/v1/newest")!!)).getString("html"))
             val theirs = File(phone.dir, "from rust.png").apply { writeBytes(data.copyOfRange(1, data.size)) }
             ask("/local/send", JSONObject().put("path", theirs.path))
             until("the phone has the image clip") { phone.node.newest?.optString("name") == "from rust.png" }
