@@ -55,6 +55,14 @@ android {
         buildConfig = true
     }
 
+    packaging {
+        // Updates and first installs come from GitHub, which sends the file as it is: compressed,
+        // the code is half the download. Android unpacks it once, when it installs the app.
+        dex.useLegacyPackaging = true
+        // Only read by kotlin-reflect, a debugger and Android Studio.
+        resources.excludes += listOf("kotlin/**", "DebugProbesKt.bin", "META-INF/*.version", "META-INF/**/*.version")
+    }
+
     // Tests run on the computer; Android's own classes (Log) just return defaults there.
     testOptions.unitTests.isReturnDefaultValues = true
 
