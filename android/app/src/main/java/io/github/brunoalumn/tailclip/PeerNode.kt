@@ -18,12 +18,14 @@ import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.lang.ref.WeakReference
 import java.net.DatagramSocket
+import java.net.HttpRetryException
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Base64
@@ -70,6 +72,9 @@ interface PeerStore {
     /** The address of the device this phone joined through, from its invite. */
     val seed: String? get() = null
 
+    /** The largest image or file, in bytes, that may come along with its clip: 0 if they aren't wanted right now. */
+    val along: Long get() = 0
+
     /** Runs a transfer that the phone mustn't fall asleep in. */
     fun <T> awake(work: () -> T): T = work()
 }
@@ -99,6 +104,10 @@ class Recent {
     /** Whether this very clip was here before, not only its content. */
     @Synchronized
     fun had(id: String) = entries.any { it.clip.optString("id") == id }
+
+    /** Whether something with this content is or was here. */
+    @Synchronized
+    fun has(sha: String) = isPinned(sha) || entries.any { it.clip.optString("sha256") == sha }
 
     @Synchronized
     fun isPinned(sha: String) = pinned.any { it.optString("sha256") == sha }
@@ -215,8 +224,11 @@ class PeerNode(
     private val stirred = waiting.newCondition()
     private var stirs = 0
 
-    /** IDs of the devices that can unpack, by what they said last. */
-    private val unpackers: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** What a device can take: packed bodies, and files of up to so many bytes along with their clip. */
+    private class Accepts(val packed: Boolean, val file: Long)
+
+    /** By the device's ID, as it said last. */
+    private val abilities = ConcurrentHashMap<String, Accepts>()
 
     val peers = MutableStateFlow<Map<String, Peer>>(emptyMap())
     private var clock: Long = store.clock
@@ -325,23 +337,28 @@ class PeerNode(
             if (i > 0) headers[line.substring(0, i).trim().lowercase()] = line.substring(i + 1).trim()
         }
         val length = headers["content-length"]?.toLongOrNull() ?: 0
-        val unpacks = unpacks(headers["x-tailclip-accept"])
+        val accepts = accepts(headers["x-tailclip-accept"])
+        // So much of the body is a file, after the JSON.
+        val file = headers["x-tailclip-file"]?.let { n -> n.takeIf { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }?.toLongOrNull() ?: -1 }
         val reply = when {
             // Before reading the body, so only the group can make the phone hold one.
             !constantTimeEquals(headers["x-tailclip-key"] ?: "", token) -> Reply(401)
             length !in 0..MAX_BODY -> Reply(413)
+            file != null && (file !in 0..length || "x-tailclip-encoding" in headers) -> Reply(400).also { Along(input, length).skip() }
             else -> {
-                val body = try { body(input, length.toInt(), headers["x-tailclip-encoding"]) } catch (_: ZipException) { "" }
-                val news = headers["x-tailclip-peer"]?.let { learnCaller(it, s.inetAddress, unpacks) } == true
+                val body = try { body(input, (length - (file ?: 0)).toInt(), headers["x-tailclip-encoding"]) } catch (_: ZipException) { "" }
+                val news = headers["x-tailclip-peer"]?.let { learnCaller(it, s.inetAddress, accepts) } == true
+                val along = file?.let { Along(input, it) }
                 try {
                     if (body == null) Reply(413)
-                    else answer(request.getOrElse(0) { "" }, request.getOrElse(1) { "" }.substringBefore('?'), body, headers)
+                    else answer(request.getOrElse(0) { "" }, request.getOrElse(1) { "" }.substringBefore('?'), body, headers, along)
+                        .also { along?.skip() }
                 } finally {
                     if (news) onChange()
                 }
             }
         }
-        send(s, reply, unpacks)
+        send(s, reply, accepts.packed)
     }
 
     /** Reads what came with a request. Null if it unpacks to more than a device takes. Throws a ZipException if it can't be unpacked. */
@@ -355,17 +372,81 @@ class PeerNode(
         }
     }
 
-    private fun learnCaller(header: String, from: InetAddress, unpacks: Boolean): Boolean {
+    /** A file that comes after its clip's JSON. */
+    private class Along(private val input: InputStream, val size: Long) {
+        private var left = size
+
+        /** Like an InputStream's, but throws if the connection breaks off. */
+        fun read(buf: ByteArray): Int {
+            if (left == 0L) return -1
+            val n = input.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+            if (n < 0) throw EOFException()
+            left -= n
+            return n
+        }
+
+        /** Reads what nobody wanted. Hanging up on it could take the answer down as well. */
+        fun skip() { val buf = ByteArray(16 * 1024); while (read(buf) >= 0) Unit }
+    }
+
+    /**
+     * Writes the file that came along to the disk, next to where it will be. Null if it isn't the
+     * clip's, or isn't wanted: then it's fetched like any other. Throws if the connection breaks off.
+     */
+    private fun stage(clip: JSONObject, along: Along): File? {
+        val sha = clip.optString("sha256")
+        if (clip.optString("kind", "text") == "text" || along.size != clip.optLong("size") || along.size > store.along || !SHA256.matches(sha) || blob(sha) != null) return null
+        store.blobDir.mkdirs()
+        val part = File(store.blobDir, "$sha.${UUID.randomUUID()}.part")
+        var right = false
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            // No space left, for one: the clip is taken without it.
+            val out = try { part.outputStream() } catch (_: IOException) { return null }
+            out.use {
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = along.read(buf)
+                    if (n < 0) break
+                    digest.update(buf, 0, n)
+                    try { out.write(buf, 0, n) } catch (_: IOException) { return null }
+                }
+            }
+            right = hex(digest.digest()) == sha
+        } finally {
+            if (!right) part.delete()
+        }
+        return part.takeIf { right }
+    }
+
+    /** Has `take` take a clip, and the file that came along, if one did. */
+    private fun <T> withFile(clip: JSONObject, along: Along?, take: (File?) -> T): T {
+        val file = along?.let { stage(clip, it) }
+        // It is still there if the clip was turned down.
+        try { return take(file) } finally { if (file != null && !file.delete()) blob(clip.optString("sha256"))?.let(::clearOut) }
+    }
+
+    /** Puts a file that came along where it will be looked for, once its clip is taken. */
+    private fun settle(clip: JSONObject, file: File?) {
+        if (file == null) return
+        file.setLastModified(System.currentTimeMillis())
+        if (!file.renameTo(File(store.blobDir, clip.optString("sha256")))) Log.i(TAG, "couldn't keep a file that came along")
+    }
+
+    private fun learnCaller(header: String, from: InetAddress, accepts: Accepts): Boolean {
         val info = runCatching { PeerInfo.from(JSONObject(String(Base64.getUrlDecoder().decode(header)))) }.getOrNull() ?: return false
-        heard(info.id, unpacks)
+        abilities[info.id] = accepts
         // Trust the address the request came from over the one it claims.
         return learn(if (from.isLoopbackAddress) info else info.copy(addr = "${from.hostAddress}:$PORT"), seen = true)
     }
 
-    /** Notes whether a device can unpack. */
-    private fun heard(id: String, unpacks: Boolean) { if (unpacks) unpackers += id else unpackers -= id }
+    /** Notes what a device can take, from its answer. */
+    private fun heard(id: String, c: HttpURLConnection) { abilities[id] = accepts(c.getHeaderField(ACCEPT)) }
 
-    private fun answer(method: String, path: String, body: String, headers: Map<String, String>): Reply = when {
+    /** What this phone can take. */
+    private fun accepting() = store.along.let { if (it > 0) "$DEFLATE, $FILE_WORD$it" else DEFLATE }
+
+    private fun answer(method: String, path: String, body: String, headers: Map<String, String>, along: Along?): Reply = when {
         method == "GET" && path == "/v1/hello" -> Reply(200, hello(headers["x-tailclip-have"]?.let(::parseHave)).toString())
         method == "GET" && path == "/v1/newest" -> Reply(200, newestFor(null).toString())
         method == "GET" && path.startsWith("/v1/blob/") -> {
@@ -381,14 +462,15 @@ class PeerNode(
         method == "POST" && path == "/v1/clip" -> {
             val clip = clip(body)
             if (clip == null) Reply(400) else {
-                val accepted = accept(clip, "received", body.takeUnless { clip.has("to") })
+                val json = body.takeUnless { clip.has("to") }
+                val accepted = withFile(clip, along) { accept(clip, "received", json, it) }
                 Reply(200, JSONObject().put("accepted", accepted).put("newest", if (accepted) JSONObject.NULL else newestFor(clip)).toString())
             }
         }
         method == "POST" && path == "/v1/give" -> {
             val clip = clip(body)
             if (clip == null) Reply(400) else {
-                acceptGiven(clip)
+                withFile(clip, along) { acceptGiven(clip, it) }
                 Reply(200, JSONObject().put("accepted", true).put("newest", JSONObject.NULL).toString())
             }
         }
@@ -411,7 +493,7 @@ class PeerNode(
             // How long a file gets isn't known before all of it is packed.
             append(if (packing) "Transfer-Encoding: chunked\r\n" else "Content-Length: ${size - r.from}\r\n")
             if (r.from > 0) append("Content-Range: bytes ${r.from}-${size - 1}/$size\r\n")
-            append("$ACCEPT: $DEFLATE\r\nConnection: close\r\n\r\n")
+            append("$ACCEPT: ${accepting()}\r\nConnection: close\r\n\r\n")
         }
         // Small answers go out in one piece, and long ones aren't copied for it.
         val out = BufferedOutputStream(s.getOutputStream(), if (r.file != null) 64 * 1024 else 8 * 1024)
@@ -465,9 +547,9 @@ class PeerNode(
 
     /**
      * Takes a clip if it's newer than the group's newest here, and tells the app about it.
-     * `json` is the clip as it came, if it came by itself.
+     * `json` is the clip as it came, if it came by itself, and `file` one that came along.
      */
-    fun accept(clip: JSONObject, how: String, json: String? = null): Boolean {
+    fun accept(clip: JSONObject, how: String, json: String? = null, file: File? = null): Boolean {
         clip.remove("to")
         val firstEver: Boolean
         var given: JSONObject?
@@ -476,6 +558,7 @@ class PeerNode(
             seen(clip.optLong("stamp"))
             if (isHollow(clip) || !isNewer(clip, shared)) return false
             firstEver = shared == null
+            settle(clip, file)
             recent.add(clip)
             // Something was given to this phone since: that stays on the clipboard.
             given = newestClip?.takeIf { it.has("to") && !isNewer(clip, it) }
@@ -501,10 +584,11 @@ class PeerNode(
     }
 
     /** Takes a clip that another device gave to this phone only. */
-    private fun acceptGiven(clip: JSONObject) {
+    private fun acceptGiven(clip: JSONObject, file: File?) {
         synchronized(lock) {
             // The sender didn't hear that it had arrived, and tried again.
             if (!running || recent.had(clip.optString("id"))) return
+            settle(clip, file)
             clock = maxOf(clip.optLong("stamp"), clock + 1)
             store.clock = clock
             behind = shared
@@ -603,7 +687,7 @@ class PeerNode(
         // A kept connection can lead to a device that has gone since; 0.4.1 computers keep them.
         c.setRequestProperty("Connection", "close")
         c.setRequestProperty("X-TailClip-Key", token)
-        c.setRequestProperty(ACCEPT, DEFLATE)
+        c.setRequestProperty(ACCEPT, accepting())
         c.setRequestProperty("X-TailClip-Peer", Base64.getUrlEncoder().withoutPadding().encodeToString(me().json().toString().toByteArray()))
         return c
     }
@@ -633,7 +717,7 @@ class PeerNode(
         mine?.let(::have)?.let { c.setRequestProperty("X-TailClip-Have", it) }
         if (c.responseCode != 200) { c.disconnect(); false }
         // An older version answers like that every time: there is nothing to wait for.
-        else if (!patient || c.contentLengthLong <= LONG_ANSWER || !unpacks(c.getHeaderField(ACCEPT))) { met(addr, c)?.let(::handOver); true }
+        else if (!patient || c.contentLengthLong <= LONG_ANSWER || !accepts(c.getHeaderField(ACCEPT)).packed) { met(addr, c)?.let(::handOver); true }
         else if (synchronized(lock) { shared } === mine && longAnswers.tryLock()) {
             try { met(addr, c) } finally { longAnswers.unlock() }?.let(::handOver)
             true
@@ -653,7 +737,7 @@ class PeerNode(
     private fun met(addr: String, c: HttpURLConnection): PeerInfo? {
         val h = json(c)
         val info = PeerInfo.from(h.getJSONObject("me")).let { if (it.addr.isEmpty()) it.copy(addr = addr) else it }
-        heard(info.id, unpacks(c.getHeaderField(ACCEPT)))
+        heard(info.id, c)
         var news = learn(info, seen = true)
         h.optJSONArray("peers")?.let { a -> for (i in 0 until a.length()) a.optJSONObject(i)?.let { news = learn(PeerInfo.from(it), seen = false) || news } }
         val theirs = h.optJSONObject("newest")
@@ -683,18 +767,20 @@ class PeerNode(
         store.seed?.takeIf { seed -> all.none { it.addr == seed } }?.let { seed -> pool.execute { greet(seed) } }
     }
 
-    /** Sends a clip to one peer. True if it's there now. */
-    private fun push(p: PeerInfo, body: Body) = post(p, "/v1/clip", body) == 200
+    /** Sends a clip to one peer, with its file if that goes `along`. True if it's there now. */
+    private fun push(p: PeerInfo, body: Body, along: File? = null) = post(p, "/v1/clip", body, along) == 200
 
     /** Returns what the peer answered, or 0 if it didn't. */
-    private fun post(p: PeerInfo, path: String, body: Body): Int = try {
+    private fun post(p: PeerInfo, path: String, body: Body, along: File? = null): Int = try {
         val started = System.currentTimeMillis()
-        val packed = if (p.id in unpackers) body.packed else null
-        var c = post(p, path, packed ?: body.plain, packed != null)
+        val can = abilities[p.id]
+        val file = along?.takeIf { can != null && it.length() <= can.file }
+        val packed = if (file == null && can?.packed == true) body.packed else null
+        var c = post(p, path, packed ?: body.plain, packed != null, file)
         // An older version may be there since, or it can't read this after all.
-        if (packed != null && c.responseCode in 400..499 && c.responseCode != 401 && c.responseCode != 413) {
-            c.disconnect()
-            c = post(p, path, body.plain, false)
+        if (c == null || (packed != null || file != null) && c.responseCode in 400..499 && c.responseCode != 401 && c.responseCode != 413) {
+            c?.disconnect()
+            c = post(p, path, body.plain, false, null)!!
         }
         c.responseCode.also { code ->
             if (code == 200) {
@@ -715,27 +801,38 @@ class PeerNode(
         0
     }
 
-    /** Hands a body over and waits for the answer. */
-    private fun post(p: PeerInfo, path: String, body: ByteArray, packed: Boolean): HttpURLConnection {
+    /** Hands a body over, and a file after it, and waits for the answer. Null if the connection broke off with a file on it. */
+    private fun post(p: PeerInfo, path: String, body: ByteArray, packed: Boolean, file: File?): HttpURLConnection? {
         val c = open(p.addr, path, "POST")
+        val size = body.size + (file?.length() ?: 0)
         c.doOutput = true
-        c.setFixedLengthStreamingMode(body.size)
+        c.setFixedLengthStreamingMode(size)
         c.setRequestProperty("Content-Type", "application/json")
         if (packed) c.setRequestProperty(ENCODING, DEFLATE)
+        if (file != null) c.setRequestProperty(FILE, "${file.length()}")
         // A long text on a slow connection is still on its way after it has been handed over.
-        c.readTimeout += body.size / 100
-        c.outputStream.use { it.write(body) }
-        c.responseCode
-        heard(p.id, unpacks(c.getHeaderField(ACCEPT)))
+        c.readTimeout += (size / 100).toInt()
+        c.connect()
+        try {
+            c.outputStream.use { out -> out.write(body); file?.inputStream()?.use { it.copyTo(out, 64 * 1024) } }
+            c.responseCode
+        } catch (e: IOException) {
+            // Silence isn't that, nor is a 401, which Java makes an exception of here.
+            if (file == null || e is SocketTimeoutException || e is HttpRetryException) throw e
+            c.disconnect()
+            return null
+        }
+        heard(p.id, c)
         return c
     }
 
     /**
      * Makes a clip of something from this phone and sends it to every peer. Returns true as
      * soon as one has it, while the others still get theirs, or false once nobody took it.
-     * Given `to` one device only, it leaves alone what this phone and the others go by.
+     * Given `to` one device only, it leaves alone what this phone and the others go by. `new` is
+     * its file, if no other device can have that yet: a small one goes along.
      */
-    private fun share(sha: String, size: Long, to: PeerInfo?, fill: JSONObject.() -> Unit): Boolean {
+    private fun share(sha: String, size: Long, to: PeerInfo?, new: File? = null, fill: JSONObject.() -> Unit): Boolean {
         val clip = synchronized(lock) {
             clock = maxOf(System.currentTimeMillis(), clock + 1)
             store.clock = clock
@@ -745,13 +842,14 @@ class PeerNode(
                 .also { if (to != null) it.put("to", to.id) else { newestClip = it; behind = null; recent.add(it) } }
         }
         val body = body(clip)
-        if (to != null) return when (post(to, "/v1/give", body)) {
+        val along = new?.takeIf { size in 1..MAX_ALONG }
+        if (to != null) return when (post(to, "/v1/give", body, along)) {
             200 -> true
             404 -> throw TooOld(to.name)
             else -> false
         }
         val pushes = ExecutorCompletionService<Boolean>(pool)
-        val sent = peers.value.values.map { it.info }.filter { it.addr.isNotEmpty() }.onEach { p -> pushes.submit { push(p, body) } }
+        val sent = peers.value.values.map { it.info }.filter { it.addr.isNotEmpty() }.onEach { p -> pushes.submit { push(p, body, along) } }
         // While it is on its way.
         save(clip, body.json)
         stir()
@@ -777,10 +875,11 @@ class PeerNode(
      * SHA-256 and whether a device knows. `announcing` gets the SHA-256 before anyone else does.
      */
     fun sendFile(input: InputStream, name: String, mime: String, to: PeerInfo? = null, announcing: (String) -> Unit = {}): Pair<String, Boolean> {
-        val (file, sha) = store(input, MAX_FILE) ?: throw TooLarge()
+        val kept = store(input, MAX_FILE) ?: throw TooLarge()
+        val sha = kept.file.name
         announcing(sha)
         val kind = if (mime.startsWith("image/")) "image" else "file"
-        return sha to share(sha, file.length(), to) { put("kind", kind).put("name", name).put("mime", mime) }
+        return sha to share(sha, kept.file.length(), to, kept.new) { put("kind", kind).put("name", name).put("mime", mime) }
     }
 
     /** What became of files sent together. */
@@ -792,9 +891,10 @@ class PeerNode(
         val part = File.createTempFile("blob", ".part", store.blobDir)
         try {
             val packed = FileBundle.pack(files, part) ?: return null
-            val file = keep(part, hash(part))
+            val kept = keep(part, hash(part))
+            val file = kept.file
             announcing(file.name)
-            return Together(file, packed, share(file.name, file.length(), to) {
+            return Together(file, packed, share(file.name, file.length(), to, kept.new) {
                 put("kind", "file").put("name", packed.name).put("mime", "application/zip").put("items", packed.items)
             })
         } finally {
@@ -821,7 +921,7 @@ class PeerNode(
     fun blob(sha: String): File? = if (SHA256.matches(sha)) File(store.blobDir, sha).takeIf { it.isFile } else null
 
     /** Copies a stream into the blob folder. Null if it's longer than `limit`. */
-    private fun store(input: InputStream, limit: Long): Pair<File, String>? {
+    private fun store(input: InputStream, limit: Long): Kept? {
         store.blobDir.mkdirs()
         val part = File.createTempFile("blob", ".part", store.blobDir)
         try {
@@ -838,8 +938,7 @@ class PeerNode(
                     out.write(buf, 0, n)
                 }
             }
-            val sha = hex(digest.digest())
-            return keep(part, sha) to sha
+            return keep(part, hex(digest.digest()))
         } finally {
             part.delete()
         }
@@ -854,18 +953,27 @@ class PeerNode(
         return hex(digest.digest())
     }
 
+    /** A file in its place, named by its SHA-256. `new` is the same, unless it was sent or received before. */
+    private class Kept(val file: File, val new: File?)
+
     /** Gives a finished file its place among those for other devices. */
-    private fun keep(part: File, sha: String): File {
+    private fun keep(part: File, sha: String): Kept {
         val file = File(store.blobDir, sha)
+        val known = file.exists() || recent.has(sha)
         if (!part.renameTo(file)) throw IOException("couldn't keep the file")
         file.setLastModified(System.currentTimeMillis())
+        clearOut(file)
+        return Kept(file, file.takeUnless { known })
+    }
+
+    /** Makes room after `file` came. */
+    private fun clearOut(file: File) {
         // The newest few stay for devices that haven't fetched them yet, and so does all of
         // an album being shared right now.
-        val recent = System.currentTimeMillis() - KEEP_ALL_MS
+        val album = System.currentTimeMillis() - KEEP_ALL_MS
         store.blobDir.listFiles { f -> f.name.endsWith(".part") && f.lastModified() < System.currentTimeMillis() - KEEP_PART_MS }?.forEach { it.delete() }
         store.blobDir.listFiles { f -> f != file && !f.name.endsWith(".part") }.orEmpty()
-            .sortedByDescending { it.lastModified() }.filterIndexed { i, f -> (i >= KEEP_BLOBS - 1 || f.length() > MAX_UNASKED) && f.lastModified() < recent }.forEach { it.delete() }
-        return file
+            .sortedByDescending { it.lastModified() }.filterIndexed { i, f -> (i >= KEEP_BLOBS - 1 || f.length() > MAX_UNASKED) && f.lastModified() < album }.forEach { it.delete() }
     }
 
     /** Fetches an announced image or file: from its origin first, then from anyone who has it. */
@@ -884,7 +992,7 @@ class PeerNode(
         val part = File(store.blobDir, "$sha.${UUID.randomUUID()}.part")
         leftover(sha)?.renameTo(part)
         try {
-            if (sources.any { fetch(clip, sha, it.info, part) }) return keep(part, sha)
+            if (sources.any { fetch(clip, sha, it.info, part) }) return keep(part, sha).file
         } finally {
             arriving.value = null
             if (part.length() <= left.length() || !part.renameTo(left)) part.delete()
@@ -915,7 +1023,7 @@ class PeerNode(
             c.readTimeout = 30_000
             if (here > 0) c.setRequestProperty("Range", "bytes=$here-")
             val code = c.responseCode
-            heard(p.id, unpacks(c.getHeaderField(ACCEPT)))
+            heard(p.id, c)
             when (code) {
                 206 -> if (here == 0L || c.getHeaderField("Content-Range")?.startsWith("bytes $here-") != true) { c.disconnect(); return false }
                 // The whole file: nothing was here, or that device is older than 0.16.
@@ -1003,6 +1111,8 @@ class PeerNode(
         const val MAX_HTML = 500_000
         private const val MAX_BODY = 16L * 1024 * 1024
         const val MAX_FILE = 2_000_000_000L
+        /** The largest file that goes along with its clip. */
+        const val MAX_ALONG = 1_000_000L
         /** The largest file that is fetched without being asked for. */
         const val MAX_UNASKED = 150_000_000L
 
@@ -1061,13 +1171,19 @@ class PeerNode(
         private const val ACCEPT = "X-TailClip-Accept"
         private const val ENCODING = "X-TailClip-Encoding"
         private const val DEFLATE = "deflate"
+        private const val FILE = "X-TailClip-File"
+        private const val FILE_WORD = "file="
         /** Anything shorter fits into a packet or two as it is. */
         private const val WORTH_PACKING = 2_000
         /** How much of a file is packed to see if it's worth it: three pieces of this many bytes. */
         private const val SAMPLE = 16 * 1024
         private const val PIECE = 16 * 1024
 
-        private fun unpacks(accept: String?) = accept != null && accept.split(',').any { it.trim() == DEFLATE }
+        /** A list with commas; what isn't known is skipped. */
+        private fun accepts(said: String?): Accepts {
+            val words = said.orEmpty().split(',').map(String::trim)
+            return Accepts(DEFLATE in words, words.firstNotNullOfOrNull { w -> w.takeIf { it.startsWith(FILE_WORD) }?.drop(FILE_WORD.length)?.toLongOrNull() } ?: 0)
+        }
 
         /** Packs what `write` writes, the fastest way: the others take a phone three times as long to save a tenth more. */
         private fun <T : OutputStream> packed(out: T, write: (OutputStream) -> Unit): T {

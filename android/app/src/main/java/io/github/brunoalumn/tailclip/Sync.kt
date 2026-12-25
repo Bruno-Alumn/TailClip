@@ -184,6 +184,7 @@ class Latest(private val saved: KMutableProperty0<String>, private val given: KM
 /** Applies clips that arrive from other devices to this phone. */
 object Incoming {
     private const val AUTO_DOWNLOAD_MOBILE = 25L * 1024 * 1024
+    private const val ALONG_MOBILE = 300_000L
     private val main = Handler(Looper.getMainLooper())
 
     /** Files saved this session, so opening one again doesn't download a copy. */
@@ -264,6 +265,10 @@ object Incoming {
         val metered = ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
         return if (metered && !prefs.downloadOnMobile) AUTO_DOWNLOAD_MOBILE else PeerNode.MAX_UNASKED
     }
+
+    /** The same for one that comes along with its clip, before the phone could say no. No setting keeps files that small from being fetched. */
+    fun along(ctx: Context): Long =
+        if (ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered) ALONG_MOBILE else PeerNode.MAX_ALONG
 
     /**
      * Puts text on the clipboard, with its formatting if Android takes that much. It says that it

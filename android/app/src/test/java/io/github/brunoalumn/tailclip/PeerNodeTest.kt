@@ -37,9 +37,12 @@ class TestDevice(override val key: String, override val name: String) : PeerStor
     override val blobDir = File(dir, "blobs")
     override fun address(): InetAddress? = InetAddress.getByName("127.0.0.1")
     override var seed: String? = null
+    override var along = 0L
 
     /** What the app was told to put on the clipboard or save. */
     val applied = CopyOnWriteArrayList<JSONObject>()
+    /** The names of the images and files that were here by then. */
+    val complete = CopyOnWriteArrayList<String>()
     private var port = 0
     lateinit var node: PeerNode
 
@@ -50,7 +53,7 @@ class TestDevice(override val key: String, override val name: String) : PeerStor
 
     /** Starts the node, or starts it again from what was saved, at the same address. */
     fun wake(): TestDevice {
-        node = PeerNode(this, port, requestTimeoutMs = 500, onClip = { applied += it })
+        node = PeerNode(this, port, requestTimeoutMs = 500, onClip = { if (node.blob(it.optString("sha256")) != null) complete += it.getString("name"); applied += it })
         node.listen()
         port = addr.substringAfterLast(':').toInt()
         return this
@@ -111,7 +114,9 @@ class Message(raw: ByteArray) {
     val status get() = head.split(' ')[1].toInt()
     fun header(name: String) = head.lines().find { it.startsWith("$name:", ignoreCase = true) }?.substringAfter(':')?.trim()
     val packed get() = header("X-TailClip-Encoding") == "deflate"
-    val json get() = JSONObject(String(if (packed) inflated(body) else body))
+    /** The file after the JSON. */
+    val along get() = header("X-TailClip-File")?.let { body.copyOfRange(body.size - it.toInt(), body.size) }
+    val json get() = JSONObject(String(if (packed) inflated(body) else body.copyOf(body.size - (along?.size ?: 0))))
 }
 
 /** Stands in front of a device, passes everything on, and keeps what was said. */
@@ -1192,6 +1197,198 @@ class PeerNodeTest {
         assertEquals(200, ask(a, "POST /v1/clip", body = clip.toString().toByteArray()).status)
         assertEquals("for all", JSONObject(a.newest!!).getString("text"))
         assertFalse(JSONObject(a.newest!!).has("to"))
+    }
+
+    private fun TestDevice.send(data: ByteArray, name: String, to: TestDevice? = null) = node.sendFile(data.inputStream(), name, "image/png", to?.node?.me())
+    private fun some(bytes: Int, seed: Long) = ByteArray(bytes).also { java.util.Random(seed).nextBytes(it) }
+    private val TestDevice.files get() = blobDir.list()!!.toSet()
+
+    @Test fun `a small file comes with its clip`() {
+        val a = device("A"); val b = device("B").apply { along = 1_000_000 }
+        Relay(b.addr).use { wire ->
+            assertTrue(a.node.greet(wire.addr))
+            assertEquals("deflate, file=1000000", wire.last.second.header("X-TailClip-Accept"))
+            for ((name, to) in listOf("all.png" to null, "given.png" to b)) {
+                via(a, "b", wire.addr)
+                // The largest one, and through the peer that the wire leads to.
+                val data = some(1_000_000, name.length.toLong())
+                val (sha, reached) = a.node.sendFile(data.inputStream(), name, "image/png", to?.let { a.node.peers.value["b"]!!.info })
+                assertTrue(reached)
+                assertEquals(if (to == null) "POST /v1/clip HTTP/1.1" else "POST /v1/give HTTP/1.1", wire.last.first.head.lines()[0])
+                assertArrayEquals(data, wire.last.first.along)
+                assertEquals(name, b.applied.last().getString("name"))
+                assertEquals("before the app hears of it", name, b.complete.last())
+                assertArrayEquals(data, b.node.blob(sha)!!.readBytes())
+                assertArrayEquals(data, b.node.fetchBlob(b.applied.last())?.readBytes())
+            }
+            // Several files as one.
+            via(a, "b", wire.addr)
+            val sent = a.node.sendFiles(listOf("one", "two").map { n -> FileBundle.Source(n) { n.byteInputStream() } })!!
+            assertArrayEquals(sent.file.readBytes(), wire.last.first.along)
+            assertEquals(sent.packed.name, b.complete.last())
+            assertEquals("nothing was fetched", 0, wire.calls.count { "/v1/blob/" in it.first.head })
+        }
+        // They are cleared out like others.
+        b.blobDir.listFiles()!!.forEach { it.setLastModified(System.currentTimeMillis() - 3_600_000) }
+        a.node.greet(b.addr)
+        repeat(4) { a.send(some(100, 100L + it), "$it.png") }
+        assertEquals(5, b.files.size)
+        assertEquals("3.png", b.complete.last())
+    }
+
+    @Test fun `only a small file that is new goes along to who takes it`() {
+        val a = device("A"); val b = device("B").apply { along = 1_000 }
+        Relay(b.addr).use { wire ->
+            /** How many bytes went along. */
+            fun sent(data: ByteArray): Int? { via(a, "b", wire.addr); a.send(data, "x.png"); assertEquals("x.png", wire.last.first.json.getString("name")); return wire.last.first.along?.size }
+            assertNull("B hasn't said yet that it takes any", sent(some(1_000, 1)))
+            assertEquals(1_000, sent(some(1_000, 2)))
+            assertNull("sent before", sent(some(1_000, 2)))
+            a.node.drop(PeerNode.sha256Hex(some(1_000, 2)))
+            assertNull("sent before, and gone since", sent(some(1_000, 2)))
+            assertNull(sent(some(1_001, 3)))
+            assertNull(sent(ByteArray(0)))
+            b.node.greet(a.addr)
+            b.send(some(500, 4), "from B.png")
+            assertEquals("from B.png", a.applied.last().getString("name"))
+            assertNull("received before", sent(some(500, 4)))
+            assertEquals(1, sent(some(1, 5)))
+            // B doesn't want any now, as on a mobile network, and says so with its next answer.
+            b.along = 0
+            sent(some(10, 6))
+            assertNull(sent(some(10, 7)))
+        }
+        // Never more than a million, whatever the other takes.
+        b.along = 5_000_000
+        a.node.greet(b.addr)
+        a.send(some(1_000_001, 8), "large.png")
+        assertEquals("large.png", b.applied.last().getString("name"))
+        assertFalse("large.png" in b.complete)
+    }
+
+    @Test fun `a clip whose file isn't wanted after all goes without`() {
+        val takes = "X-TailClip-Accept: deflate, file=1000000"
+        val a = device("A")
+        var seed = 0L
+        /** The sizes of what went along with each try. */
+        fun tries(vararg answers: ByteArray): List<Int?> {
+            val (addr, asked) = scripted(answer("200 OK", took, takes), *answers)
+            via(a, "b", addr)
+            a.node.sendText("short ${seed++}")
+            a.send(some(5_000, seed), "x.png")
+            assertTrue(asked.drop(1).none { it.packed })
+            assertEquals(1, asked.drop(1).map { it.json.toString() }.toSet().size)
+            return asked.drop(1).map { it.along?.size }
+        }
+        val nothing = "{}".toByteArray()
+        for (first in listOf(answer("400 Bad Request", nothing, takes), answer("422 Unprocessable Content", nothing, takes), ByteArray(0))) {
+            assertEquals(listOf(5_000, null), tries(first, answer("200 OK", took)))
+            assertTrue("it is still there", a.node.peers.value["b"]!!.online)
+        }
+        // Only once, and not when that wouldn't help.
+        assertEquals(listOf(5_000, null), tries(answer("400 Bad Request", nothing, takes), answer("400 Bad Request", nothing), answer("200 OK", took)))
+        for (status in listOf("413 Content Too Large", "401 Unauthorized", "500 Internal Server Error")) assertEquals(status, listOf(5_000), tries(answer(status, nothing, takes), answer("200 OK", took)))
+
+        // The connection breaks off in the middle of the file.
+        ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { server ->
+            val addr = "127.0.0.1:${server.localPort}"
+            val asked = CopyOnWriteArrayList<String>()
+            fun one(work: (Socket) -> Unit) = server.accept().use { s ->
+                val input = s.getInputStream()
+                val head = StringBuilder()
+                while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
+                asked += head.toString()
+                work(s)
+            }
+            val b = thread {
+                one { it.getInputStream().readNBytes(10_000); it.setSoLinger(true, 0) }
+                one { s -> s.getInputStream().readNBytes(100); s.getOutputStream().write(answer("200 OK", took)) }
+            }
+            // It said before what it takes.
+            via(a, "b", scripted(answer("200 OK", took, takes)).first)
+            a.node.sendText("short")
+            via(a, "b", addr)
+            assertTrue(a.send(some(1_000_000, 99), "cut.png").second)
+            b.join(10_000)
+            assertEquals(listOf(true, false), asked.map { "X-TailClip-File: 1000000" in it })
+            assertTrue(a.node.peers.value["b"]!!.online)
+        }
+
+        // Silence isn't an answer that the file is too much: the device is away.
+        ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { silent ->
+            via(a, "b", scripted(answer("200 OK", took, takes)).first)
+            a.node.sendText("short again")
+            via(a, "b", "127.0.0.1:${silent.localPort}")
+            assertFalse(a.send(some(1_000, 100), "silent.png").second)
+            assertFalse(a.node.peers.value["b"]!!.online)
+            silent.accept().close()
+            silent.soTimeout = 100
+            assertTrue("asked once", runCatching { silent.accept() }.isFailure)
+        }
+    }
+
+    @Test fun `a file that comes along is kept only if all is right`() {
+        val (a, b) = pair()
+        b.along = 1_000
+        val data = some(500, 1)
+        val sha = PeerNode.sha256Hex(data)
+        var stamp = b.node.newest!!.getLong("stamp")
+        fun clip(change: JSONObject.() -> Unit = {}) = JSONObject().put("id", "id${++stamp}").put("origin", "a").put("origin_name", "A").put("stamp", stamp)
+            .put("kind", "image").put("name", "x.png").put("mime", "image/png").put("size", data.size).put("sha256", sha).apply(change)
+        fun post(clip: JSONObject, count: String = "${data.size}", vararg more: String, path: String = "clip", file: ByteArray = data) =
+            ask(b, "POST /v1/$path", "X-TailClip-File: $count", *more, body = clip.toString().toByteArray() + file)
+        for (path in listOf("clip", "give")) {
+            val before = b.node.newest.toString()
+            for (count in listOf("", "x", "-1", "+6", "6.0", "100000", "99999999999999999999999")) assertEquals(count, 400, post(clip(), count, path = path).status)
+            assertEquals(400, post(clip(), "${data.size}", isPacked, path = path).status)
+            assertEquals("nor is the JSON cut in the wrong place", 400, post(clip(), "${data.size + 1}", path = path).status)
+            assertEquals(before, b.node.newest.toString())
+            assertEquals(emptySet<String>(), b.files)
+
+            /** The clip is taken, and its file isn't. */
+            fun without(what: String, clip: JSONObject, file: ByteArray = data) {
+                assertEquals(what, 200, post(clip, "${file.size}", path = path, file = file).status)
+                assertEquals(what, clip.getString("id"), b.node.newest!!.getString("id"))
+                assertEquals(what, emptySet<String>(), b.files)
+            }
+            without("another file", clip(), data.reversedArray())
+            without("too short", clip(), data.copyOf(499))
+            without("none", clip(), ByteArray(0))
+            without("not a hash", clip { put("sha256", "../../../escaped") })
+            without("a text", clip { put("kind", "text").put("text", "x") })
+            for (most in listOf(499L, 0L)) { b.along = most; without("more than wanted", clip()) }
+            b.along = 1_000
+        }
+        assertEquals(emptyList<String>(), b.complete)
+        assertFalse(File(b.dir, "../escaped").exists())
+
+        // A clip that is late, or from a stranger, leaves nothing behind.
+        assertFalse(post(clip { put("stamp", 1) }).json.getBoolean("accepted"))
+        runCatching { post(clip(), "${data.size}", "X-TailClip-Key: wrong") }
+        assertEquals(emptySet<String>(), b.files)
+        // Nor does one that breaks off in the file: it isn't taken either.
+        val cut = clip()
+        Socket("127.0.0.1", b.addr.substringAfter(':').toInt()).use { s ->
+            val body = cut.toString().toByteArray() + data
+            s.getOutputStream().write("POST /v1/clip HTTP/1.1\r\nX-TailClip-Key: ${PeerNode.requestToken(Base64.getUrlDecoder().decode(key))}\r\nX-TailClip-File: 500\r\nContent-Length: ${body.size}\r\n\r\n".toByteArray() + body.copyOf(body.size - 100))
+            until("B has begun with it") { b.files.isNotEmpty() }
+            s.shutdownOutput()
+            assertEquals(-1, s.getInputStream().read())
+        }
+        until("nothing is left") { b.files.isEmpty() }
+        assertFalse(b.node.newest!!.getString("id") == cut.getString("id"))
+
+        // With everything right it is there, and one that is here already is left alone.
+        assertTrue(post(clip()).json.getBoolean("accepted"))
+        assertEquals(setOf(sha), b.files)
+        assertEquals(200, post(clip()).status)
+        assertEquals(setOf(sha), b.files)
+        assertArrayEquals(data, b.node.blob(sha)!!.readBytes())
+        // Given twice, since the first answer got lost: taken once.
+        val twice = clip()
+        val heard = b.applied.size
+        repeat(2) { assertEquals(200, post(twice, path = "give").status) }
+        assertEquals(heard + 1, b.applied.size)
     }
 
     @Test fun `the bytes of a text are counted without making them`() {

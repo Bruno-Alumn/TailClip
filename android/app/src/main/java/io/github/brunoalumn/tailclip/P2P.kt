@@ -51,6 +51,7 @@ object P2P {
         override val blobDir = File(ctx.cacheDir, "blobs")
         override fun address() = tailscaleIp()
         override val seed get() = prefs.p2pSeed
+        override val along get() = Incoming.along(ctx)
 
         /** With the screen off, the phone falls asleep in the middle of a large file otherwise. */
         override fun <T> awake(work: () -> T): T {

@@ -96,16 +96,49 @@ class PeerCheckTest {
             until("the missed clip") { phone.text == "while the phone slept" }
 
             packed(phone)
+            along(phone)
         } finally {
             phone.sleep()
             phone.dir.deleteRecursively()
         }
     }
 
+    /** What the daemon says it takes, in its last answer. */
+    private fun takes(wire: Relay) = wire.last.second.header("X-TailClip-Accept").orEmpty().split(',').map(String::trim)
+
+    /** Small files that come with their clip. A daemon from before 0.28 sends and gets none that way, and they are fetched. */
+    private fun along(phone: TestDevice) = Relay(daemon).use { wire ->
+        // From here on the phone wants them, and says so.
+        phone.along = 1_000_000
+        assertTrue(phone.node.greet(wire.addr))
+        val new = "file=1000000" in takes(wire)
+        val rust = phone.node.peers.value.values.single { it.info.name == "Rust" }.info
+        for (to in listOf(null, rust)) {
+            val what = if (to == null) "all" else "one"
+            val data = ByteArray(1_000_000).also { java.util.Random(what.hashCode().toLong()).nextBytes(it) }
+
+            // Android → Rust.
+            val (sha, reached) = phone.node.sendFile(data.inputStream(), "kotlin $what.png", "image/png", to)
+            assertTrue(reached)
+            val (asked, answered) = wire.calls.last { it.first.head.startsWith("POST /v1/") }
+            assertEquals(200, answered.status)
+            assertEquals(if (new) data.size else null, asked.along?.size)
+            until("the daemon has the file") { ask("/v1/blob/$sha")?.contentEquals(data) == true }
+
+            // Rust → Android.
+            val name = "rust $what.png"
+            val theirs = File(phone.dir, name).apply { writeBytes(data.reversedArray()) }
+            ask("/local/send", JSONObject().put("path", theirs.path).apply { if (to != null) put("to", "Kotlin") })
+            until("the phone has the clip") { phone.applied.lastOrNull()?.optString("name") == name }
+            assertEquals(new, name in phone.complete)
+            assertArrayEquals(theirs.readBytes(), phone.node.fetchBlob(phone.applied.last())?.readBytes())
+        }
+    }
+
     /** What travels packed, and what a hello leaves out. A daemon from before 0.28 does neither, and gets everything plain. */
     private fun packed(phone: TestDevice) = Relay(daemon).use { wire ->
         assertTrue(phone.node.greet(wire.addr))
-        val new = wire.last.second.header("X-TailClip-Accept") == "deflate"
+        val new = "deflate" in takes(wire)
         val long = (1..2_000).joinToString("\n") { "line $it, ünïcode ✓" }
         fun calls(start: String) = wire.calls.filter { it.first.head.startsWith(start) }
 
