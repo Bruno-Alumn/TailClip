@@ -10,7 +10,6 @@ from pathlib import Path
 from urllib.parse import quote
 from datetime import datetime
 import base64
-import ctypes
 import hashlib
 import json
 import mimetypes
@@ -168,6 +167,8 @@ def osascript_jxa(script: str, *args) -> str:
 def pasteboard_counter(name: str = ""):
     """Returns a function that reads the clipboard's change counter inside this process.
     Starting osascript for it twice a second kept a core several percent busy all day."""
+    # Here, where a failure is caught: not every Python has a ctypes that works.
+    import ctypes
     ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
     objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
     objc.objc_getClass.restype = objc.sel_registerName.restype = ctypes.c_void_p
