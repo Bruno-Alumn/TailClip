@@ -957,7 +957,7 @@ impl App {
         {
             let mut last = self.last_sha.lock().unwrap();
             // Known already, or overtaken by something copied here since.
-            if *last == c.sha256 || node.newest().is_some_and(|n| n.id != c.id) {
+            if *last == c.sha256 || node.state.lock().unwrap().newest.as_ref().is_some_and(|n| n.id != c.id) {
                 return;
             }
             last.clone_from(&c.sha256);
