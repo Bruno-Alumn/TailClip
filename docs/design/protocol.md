@@ -33,13 +33,15 @@ all three.
   request and every answer. To such a device, a body may be sent packed, with
   `X-TailClip-Encoding: deflate`: raw DEFLATE (RFC 1951, no zlib or gzip wrapper). The
   header is TailClip's own because HTTP libraries unpack `Content-Encoding` by themselves,
-  and not all the same way.
+  and not all the same way. `X-TailClip-Accept` is a list with commas: skip words you don't know.
   - Whether the other device can is known from the last request or answer that came from it, and
     isn't saved. Without `X-TailClip-Accept` on that, or before there was one, send it plain. If a
     device turns a packed request body down with a 4xx other than 401 and 413, send it once more, plain.
   - Pack JSON of 2,000 bytes or more, if that makes it smaller. Pack an image or file only if a
-    sample of it shrinks to under 80%: photos, films and ZIP files of them don't.
+    sample of it shrinks to under 80%: photos, films and ZIP files of them don't. Use a fast
+    level: the others take several times as long to save a little more.
   - The limits count unpacked bytes: stop unpacking JSON at 16 MiB (413), and a blob at its clip's `size`.
+    A request body that can't be unpacked is a 400.
   - The declared length of a packed answer isn't known when it starts, so a packed blob is sent
     chunked. `Range` and `Content-Range` count the bytes of the file, not the packed ones: the
     answer to `bytes=<n>-` is what comes after the first `n` bytes, packed by itself.
@@ -248,7 +250,8 @@ and unpacks bundles; phones send files, but no folders.
 A `Hello` names the newest clip, and most of the time the caller has that already. So:
 
 - The caller of `/v1/hello` adds `X-TailClip-Have: <stamp>-<origin>`, for the clip it would name
-  as `newest` in a `Hello` of its own. Without a clip, it leaves the header out.
+  as `newest` in a `Hello` of its own. Without a clip, it leaves the header out, and also if
+  the origin isn't printable ASCII. The stamp ends at the first `-`; an origin may have more.
 - If the answering device's newest clip isn't newer than that, it leaves `text` and `html` out of
   `newest`, and nothing else. By the ordering, the caller doesn't take such a clip.
 - A `PushReply` leaves them out the same way if its `newest` isn't newer than the clip that was sent.
