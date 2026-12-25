@@ -48,6 +48,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.ZeroCornerSize
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -130,6 +131,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -158,7 +160,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (Prefs(this).paired) {
-            SyncService.start(this)
+            // Starting it again would only post its notification again.
+            if (!SyncService.alive) SyncService.start(this)
             // Someone who opens the app wants to see what's there now, not as of the last time the screen came on.
             thread { P2P.catchUp("opened") }
         }
@@ -309,6 +312,9 @@ private fun updateAction(installing: Int?, byHand: Boolean): String = when {
 
 // ---------------------------------------------------------------------------- home
 
+/** Between the parts of the home screen. */
+private val GAP = 12.dp
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPairAgain: () -> Unit) {
@@ -340,23 +346,25 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
         var search by rememberSaveable { mutableStateOf("") }
         LazyColumn(
             Modifier.fillMaxSize().padding(pad).imePadding(),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp - GAP),
         ) {
-            if (status.conn == Conn.Unauthorized) item {
+            // The earlier clips are items of their own, so that only those on screen are built. They
+            // lie against each other, which is why the space between the others is not the list's.
+            fun part(content: @Composable () -> Unit) = item { Box(Modifier.padding(bottom = GAP)) { content() } }
+            if (status.conn == Conn.Unauthorized) part {
                 Notice(stringResource(R.string.unauth_title), stringResource(R.string.unauth_body), stringResource(R.string.pair_again), onPairAgain)
             }
             update?.let { u ->
-                item {
+                part {
                     val body = updateResult ?: stringResource(if (byHand) R.string.update_body_by_hand else R.string.update_body)
                     Notice(stringResource(R.string.update_title, u.version), body, updateAction(installing, byHand)) { Updates.install(ctx) }
                 }
             }
-            item { SetupHints(onSettings) }
-            item { Composer(typed, onSent = { say(it) }) }
+            part { SetupHints(onSettings) }
+            part { Composer(typed, onSent = { say(it) }) }
             val items = status.items
             if (items.isEmpty() && (status.conn == Conn.Connecting || status.conn == Conn.Idle)) {
-                item {
+                part {
                     Row(Modifier.fillMaxWidth().padding(vertical = 48.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.width(10.dp))
@@ -364,12 +372,12 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
                     }
                 }
             } else if (items.isEmpty()) {
-                item { EmptyState(status.conn) }
+                part { EmptyState(status.conn) }
             } else {
-                item { SectionTitle(stringResource(R.string.latest)) }
-                item { LatestCard(items.first(), canPin = !prefs.hubPaired, ::say) }
+                part { SectionTitle(stringResource(R.string.latest)) }
+                part { LatestCard(items.first(), canPin = !prefs.hubPaired, ::say) }
                 if (items.size > 1) {
-                    item {
+                    part {
                         Row(verticalAlignment = Alignment.Bottom) {
                             Box(Modifier.weight(1f)) { SectionTitle(stringResource(R.string.earlier)) }
                             // A hub keeps its own history. Not a TextButton: its height would push the list down.
@@ -380,7 +388,7 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
                         }
                     }
                     // A few can be seen at a glance.
-                    if (items.size > 6) item {
+                    if (items.size > 6) part {
                         OutlinedTextField(
                             value = search, onValueChange = { search = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, shape = CircleShape,
                             placeholder = { Text(stringResource(R.string.search_clips)) },
@@ -389,16 +397,23 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
                         )
                     }
                     val found = items.drop(1).filter { items.size <= 6 || it.has(search.trim()) }
-                    if (found.isEmpty()) item {
+                    if (found.isEmpty()) part {
                         Text(
                             stringResource(R.string.nothing_found), Modifier.fillMaxWidth().padding(vertical = 24.dp),
                             color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                         )
-                    } else item {
-                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest)) {
-                            found.forEachIndexed { i, clip ->
+                    } else items(found.size, contentType = { "clip" }) { i ->
+                        // Together they look like one card.
+                        val card = MaterialTheme.shapes.medium
+                        val top = if (i == 0) card.topStart else ZeroCornerSize
+                        val bottom = if (i == found.lastIndex) card.bottomStart else ZeroCornerSize
+                        Surface(
+                            Modifier.fillMaxWidth().padding(bottom = if (i == found.lastIndex) GAP else 0.dp),
+                            shape = card.copy(top, top, bottom, bottom), color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                        ) {
+                            Column {
                                 if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                ClipRow(clip, again = !prefs.hubPaired, ::say)
+                                ClipRow(found[i], again = !prefs.hubPaired, scope, ::say)
                             }
                         }
                     }
@@ -815,11 +830,13 @@ private fun LatestCard(clip: Clip, canPin: Boolean, say: (String) -> Unit) {
     }
 }
 
-/** An earlier clip. With `again`, copying it also makes it the newest on every device; a hub's history is only for this phone. */
+/**
+ * An earlier clip. With `again`, copying it also makes it the newest on every device; a hub's history is only for this phone.
+ * `scope` is the screen's: a file that is being saved must still open after its row was scrolled away.
+ */
 @Composable
-private fun ClipRow(clip: Clip, again: Boolean, say: (String) -> Unit) {
+private fun ClipRow(clip: Clip, again: Boolean, scope: CoroutineScope, say: (String) -> Unit) {
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
     val act: () -> Unit = {
         if (clip.isText && again) scope.launch { copyAgain(ctx, clip, say) }
         else if (clip.isText) copyText(ctx, clip, say)
