@@ -113,15 +113,15 @@ final class Node {
         cfg.waitsForConnectivity = false
         // Straight to the device: a proxy set for the web can't reach the tailnet.
         cfg.connectionProxyDictionary = [:]
-        session = URLSession(configuration: cfg)
+        session = URLSession(configuration: cfg, delegate: StayingThere(), delegateQueue: nil)
         // A large file on a slow link may take its time, as long as it keeps coming.
         cfg.timeoutIntervalForResource = 86_400
-        files = URLSession(configuration: cfg)
+        files = URLSession(configuration: cfg, delegate: StayingThere(), delegateQueue: nil)
         server.allows = { [weak self] headers in self?.holdsKey(headers) ?? false }
         server.accepts = { [weak self] in self?.accepts ?? Accepts() }
         server.handler = { [weak self] r in self?.handle(r) ?? .notFound }
         server.onFailure = { [weak self] in self?.changed() }
-        Storage.pruneBlobs(in: blobDir, newest: newestClip?.sha256)
+        Storage.pruneBlobs(in: blobDir, keeping: [newestClip?.sha256])
         save()
     }
 
@@ -492,12 +492,19 @@ final class Node {
         return r
     }
 
+    /// Follows no redirect: the group's key would go along to wherever it leads.
+    private final class StayingThere: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
     /// The answer to a request, unpacked if it came packed. Nothing if it can't be.
     private func ask(_ r: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let (data, resp) = try await session.data(for: r)
         guard let resp = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         guard let packed = resp.value(forHTTPHeaderField: Packing.encoding) else { return (data, resp) }
-        return (packed.lowercased() == Packing.name ? (try? Packing.unpack(data, atMost: HTTPServer.maxBody)) ?? Data() : Data(), resp)
+        return (packed.lowercased() == Packing.name ? (try? Packing.unpack(data, atMost: HTTPServer.maxAnswer)) ?? Data() : Data(), resp)
     }
 
     /// Says hello: learns the peer and those it knows, and whichever of the two has the
@@ -577,12 +584,15 @@ final class Node {
     struct Contents {
         let sha: String
         let size: UInt64
+        /// The file they were read from, as it was before.
+        let from: Storage.Blob?
 
         /// What a clip we have already says about itself.
-        init(_ c: Clip) { sha = c.sha256; size = c.size }
-        init(_ d: Data) { sha = d.sha256Hex; size = UInt64(d.count) }
+        init(_ c: Clip) { (sha, size, from) = (c.sha256, c.size, nil) }
+        init(_ d: Data) { (sha, size, from) = (d.sha256Hex, UInt64(d.count), nil) }
         init(_ text: String) { self.init(Data(text.utf8)) }
         init?(_ file: URL) {
+            var found = Storage.Blob(sha: "", path: file.path)
             // Piece by piece: a file can be 2 GB, on a disk that is pulled out meanwhile.
             guard let from = try? FileHandle(forReadingFrom: file) else { return nil }
             defer { try? from.close() }
@@ -601,7 +611,8 @@ final class Node {
             // Changed meanwhile: these would be the contents of something that never was.
             fstat(from.fileDescriptor, &after)
             guard after.st_size == before.st_size, after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec, after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec else { return nil }
-            (sha, self.size) = (Data(hash.finalize()).hex, UInt64(size))
+            found.sha = Data(hash.finalize()).hex
+            (sha, self.size, self.from) = (found.sha, UInt64(size), found)
         }
     }
 
@@ -622,7 +633,7 @@ final class Node {
     func share(kind: String, text: String? = nil, html: String? = nil, file: URL? = nil, name: String? = nil, mime: String? = nil, contents: Contents? = nil, items: UInt32? = nil, copied: UInt64? = nil) -> Clip? {
         guard let contents = contents ?? text.map(Contents.init) ?? file.flatMap(Contents.init) else { return nil }
         let (sha, size) = (contents.sha, contents.size)
-        if let file { keepBlob(sha, file, copied: true) }
+        if let file { keepBlob(sha, file, contents.from, copied: true) }
         var unseen: Clip?
         let made: Clip? = q.sync {
             guard !left else { return nil }
@@ -735,10 +746,12 @@ final class Node {
 
     /// The image or file with this SHA-256, if this Mac has it: what was copied here, unless it
     /// changed since, or what another device sent.
-    func heldFile(_ sha: String) -> URL? {
+    func heldFile(_ sha: String) -> URL? { held(sha).map { URL(fileURLWithPath: $0.path) } }
+
+    private func held(_ sha: String) -> Storage.Blob? {
         guard isSha256(sha) else { return nil }
         let copied = q.sync { blobs.last { $0.sha == sha } }.map { URL(fileURLWithPath: $0.path) }
-        return [copied, blobDir.appendingPathComponent(sha)].compactMap { $0 }.first { Contents($0)?.sha == sha }
+        return [copied, blobDir.appendingPathComponent(sha)].compactMap { $0 }.lazy.compactMap { Contents($0) }.first { $0.sha == sha }?.from
     }
 
     /// Where the bytes with this SHA-256 are, unless the file was edited since: the other device
@@ -772,9 +785,10 @@ final class Node {
         q.sync { fetches += 1 }
         defer { q.sync { fetches -= 1 } }
         guard isSha256(clip.sha256) else { return nil }
-        if let here = heldFile(clip.sha256) {
-            keepBlob(clip.sha256, here)
-            return here
+        if let here = held(clip.sha256) {
+            let file = URL(fileURLWithPath: here.path)
+            keepBlob(clip.sha256, file, here)
+            return file
         }
         let dest = blobDir.appendingPathComponent(clip.sha256)
         let sources = q.sync { () -> [PeerInfo] in
@@ -876,6 +890,9 @@ final class Node {
         private var out: FileHandle?
         /// If it comes packed.
         private var unpacker: Unpacker?
+        /// How much may come of that. What packs worse than this isn't sent packed, and packed
+        /// nothing could go on for ever.
+        private var packedLeft: UInt64 = 0
         /// To read once it has ended.
         private(set) var answer: HTTPURLResponse?
         private var end: End?
@@ -910,6 +927,7 @@ final class Node {
             if out == nil, end == nil { end = .refused }
             if end == nil, let packed = r?.value(forHTTPHeaderField: Packing.encoding) {
                 unpacker = packed.lowercased() == Packing.name ? try? Unpacker() : nil
+                packedLeft = size + size / 8 + 64 * 1024
                 if unpacker == nil { end = .refused }
             }
             completionHandler(end == nil ? .allow : .cancel)
@@ -918,7 +936,13 @@ final class Node {
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
             guard end == nil else { return }
             do {
-                if let unpacker { try unpacker.feed(data) { try write(Data($0)) } } else { try write(data) }
+                if let unpacker {
+                    guard data.count <= packedLeft else { throw Packing.TooMuch() }
+                    packedLeft -= UInt64(data.count)
+                    try unpacker.feed(data) { try write(Data($0)) }
+                } else {
+                    try write(data)
+                }
             } catch {
                 end = .useless
                 return dataTask.cancel()
@@ -974,18 +998,19 @@ final class Node {
     }
 
     /// Makes an image or file available to other devices, in place of the oldest one.
-    private func keepBlob(_ sha: String, _ file: URL, copied: Bool = false) {
-        q.sync { hold(sha, file, copied: copied) }
+    /// `read` is how it was when its contents were read: it may have been edited since.
+    private func keepBlob(_ sha: String, _ file: URL, _ read: Storage.Blob? = nil, copied: Bool = false) {
+        q.sync { hold(sha, file, read, copied: copied) }
     }
 
     /// The same, to call on `q`.
-    private func hold(_ sha: String, _ file: URL, copied: Bool = false) {
+    private func hold(_ sha: String, _ file: URL, _ read: Storage.Blob? = nil, copied: Bool = false) {
         if copied, !blobs.contains(where: { $0.sha == sha }) { unsent.insert(sha) }
         blobs.removeAll { $0.sha == sha }
-        blobs.append(Storage.Blob(sha: sha, path: file.path))
+        blobs.append(read.flatMap { $0.sha == sha && $0.path == file.path ? $0 : nil } ?? Storage.Blob(sha: sha, path: file.path))
         blobs = blobs.suffix(Storage.keepBlobs)
         unsent.formIntersection(blobs.map(\.sha))
-        disk.async { Storage.pruneBlobs(in: self.blobDir, newest: sha) }
+        disk.async { Storage.pruneBlobs(in: self.blobDir, keeping: [sha, self.newest?.sha256]) }
     }
 }
 

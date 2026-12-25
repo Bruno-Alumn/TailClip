@@ -30,6 +30,8 @@ final class HTTPServer {
     }
 
     static let maxBody = 16 * 1024 * 1024
+    /// An answer can have the longest clip in it, and more.
+    static let maxAnswer = maxBody + 64 * 1024
     /// A request's first line and headers together. Ours take a few hundred bytes.
     private let maxHead = 64 * 1024
     /// A connection that makes no progress for this long is closed.
