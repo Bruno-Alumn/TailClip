@@ -1502,11 +1502,11 @@ class PeerNodeTest {
             phone.node.catchUp("opened")
             until("the other phone was asked") { wire.calls.size == 1 }
 
-            // No computer answers within a second, or one is gone, or has just woken as well and is behind.
+            // No computer answers within a second, or one is gone, or has just woken as well and is behind, or has just joined.
             phone.node.sendText("old")
             val old = JSONObject(phone.newest!!)
             phone.node.sendText("newer")
-            for (away in listOf(slow, computer("behind", 0, old).first, PeerNode.PeerInfo("gone", "Gone", "linux", "127.0.0.1:1"))) {
+            for (away in listOf(slow, computer("behind", 0, old).first, computer("empty", 0).first, PeerNode.PeerInfo("gone", "Gone", "linux", "127.0.0.1:1"))) {
                 val before = wire.calls.size
                 knows(away, tablet)
                 screenOn()
@@ -1538,7 +1538,7 @@ class PeerNodeTest {
             waits.join(10_000)
             assertFalse(waits.isAlive)
             before = hellos()
-            knows(quick, tablet)
+            knows(computer("in step", 0, JSONObject(phone.newest!!)).first, tablet)
             screenOn()
             Thread.sleep(1_300)
             assertEquals(before, hellos())

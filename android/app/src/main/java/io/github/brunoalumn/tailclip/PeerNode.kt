@@ -738,7 +738,7 @@ class PeerNode(
      */
     fun greet(addr: String): Boolean = greet(addr, patient = true) {}
 
-    /** `patient` waits for a long text that another device is sending already. `answered` is called as soon as that device turns out not to be behind this one. */
+    /** `patient` waits for a long text that another device is sending already. `answered` is called as soon as that device turns out to have what this one has, or something newer. */
     private fun greet(addr: String, patient: Boolean, answered: () -> Unit): Boolean = try {
         val c = open(addr, "/v1/hello")
         val mine = synchronized(lock) { shared }
@@ -746,8 +746,7 @@ class PeerNode(
         if (c.responseCode != 200) { c.disconnect(); false }
         // An older version answers like that every time: there is nothing to wait for.
         else if (!patient || c.contentLengthLong <= LONG_ANSWER || !accepts(c.getHeaderField(ACCEPT)).packed) {
-            // One that has missed something, too, doesn't know what else is new.
-            met(addr, c).also { if (it == null) answered() }?.let(::handOver)
+            met(addr, c, answered = answered)?.let(::handOver)
             true
         }
         else if (synchronized(lock) { shared } === mine && longAnswers.tryLock()) {
@@ -770,8 +769,8 @@ class PeerNode(
         false
     }
 
-    /** Takes what a device answered to a hello. Returns that device if its newest clip is older than ours. */
-    private fun met(addr: String, c: HttpURLConnection, progress: Arriving? = null): PeerInfo? {
+    /** Takes what a device answered to a hello. `answered` is as for `greet`. Returns that device if its newest clip is older than ours. */
+    private fun met(addr: String, c: HttpURLConnection, progress: Arriving? = null, answered: () -> Unit = {}): PeerInfo? {
         val h = json(c, progress)
         val info = PeerInfo.from(h.getJSONObject("me")).let { if (it.addr.isEmpty()) it.copy(addr = addr) else it }
         heard(info.id, c)
@@ -784,7 +783,10 @@ class PeerNode(
         // Without any clip, it has only just joined: it takes its first one as a starting point,
         // from its own hello.
         val mine = synchronized(lock) { shared }
-        return info.takeIf { theirs != null && mine != null && isNewer(mine, theirs) }
+        if (theirs != null && mine != null && isNewer(mine, theirs)) return info
+        // One that is behind, or has nothing at all, can't know what else is new.
+        if (theirs != null || mine == null) answered()
+        return null
     }
 
     /** Sends our newest clip to a device that was away when it came. */
