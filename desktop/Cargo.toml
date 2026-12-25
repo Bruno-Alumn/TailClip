@@ -43,6 +43,9 @@ rustix = { version = "1", features = ["event", "fs"] }
 ksni = "0.3"
 # Already used by ksni; reads the desktop's dark or light mode from the XDG portal.
 zbus = "5"
+# Only to keep zbus from the next version: in 1.7.0 a thread that has nothing to do wakes up twice
+# a second for as long as the app runs, instead of ending.
+blocking = ">=1.6.2, <1.7"
 
 [build-dependencies]
 slint-build = "1.19"
