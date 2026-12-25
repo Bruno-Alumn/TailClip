@@ -68,6 +68,7 @@ object P2P {
         val ctx = context.applicationContext
         val prefs = Prefs(ctx)
         if (prefs.p2pKey == null) return null
+        if (node == null) recent.restore(prefs.p2pPinned)
         val shown = targets ?: ShareTargets(ctx).also { targets = it }
         val n = node ?: try {
             PeerNode(
@@ -159,7 +160,16 @@ object P2P {
         if (!prefs.hubPaired) SyncState.status.value = SyncStatus()
     }
 
-    /** Empties the list of recent clips down to the newest. */
+    /** Pins a text in the list, or takes it off. Blocking. False if it can't be pinned. */
+    @Synchronized
+    fun pin(prefs: Prefs, clip: Clip, on: Boolean): Boolean {
+        val done = recent.pin(clip.sha256, on)
+        prefs.p2pPinned = recent.pinned
+        publish(prefs)
+        return done
+    }
+
+    /** Empties the list of recent clips down to the newest and what is pinned. */
     fun clearRecent(prefs: Prefs) {
         recent.clear()
         publish(prefs)
@@ -204,7 +214,7 @@ object P2P {
                 conn = if (online.isNotEmpty()) Conn.Connected else if (tailscaleIp() == null) Conn.Offline else Conn.Connecting,
                 peers = online.map { Peer(it.info.name, it.info.platform, it.info.version) } +
                     Peer(prefs.deviceName, PLATFORM, BuildConfig.VERSION_NAME),
-                items = prefs.p2pId.let { me -> recent.clips.map { it.toClip(me) } },
+                items = prefs.p2pId.let { me -> recent.clips.map { it.toClip(me).copy(pinned = recent.isPinned(it.optString("sha256"))) } },
                 hubVersion = null,
             )
         }

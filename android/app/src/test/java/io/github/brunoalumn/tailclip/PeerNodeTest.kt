@@ -17,6 +17,7 @@ import java.net.Socket
 import java.nio.file.Files
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.thread
 
@@ -363,6 +364,33 @@ class PeerNodeTest {
         val c = device("C")
         c.node.greet(a.addr)
         assertEquals(listOf("text 51"), c.recent)
+    }
+
+    @Test fun `a pinned text stays above the others until it is taken off`() {
+        fun clip(text: String) = JSONObject().put("id", UUID.randomUUID().toString()).put("kind", "text").put("text", text).put("sha256", text)
+        val r = Recent()
+        fun texts() = r.clips.map { it.getString("text") }
+        for (t in listOf("address", "one", "reply", "two")) r.add(clip(t))
+        assertTrue(r.pin("address", true) && r.pin("reply", true))
+        assertEquals(listOf("two", "address", "reply", "one"), texts())
+        // Copied again it is the newest, and back in its place after the next copy.
+        r.add(clip("reply"))
+        assertEquals(listOf("reply", "address", "two", "one"), texts())
+        r.add(clip("three"))
+        assertEquals(listOf("three", "address", "reply", "two", "one"), texts())
+        r.clear()
+        repeat(60) { r.add(clip("later $it")) }
+        assertEquals(listOf("later 59", "address", "reply"), texts().take(3))
+        // After a restart, and off the list again.
+        val again = Recent().apply { restore(r.pinned); add(clip("newest")) }
+        assertTrue(again.pin("address", false))
+        assertEquals(listOf("newest", "reply", "address"), again.clips.map { it.getString("text") })
+        // Only texts, not too long, and not too many.
+        r.add(clip("x".repeat(Recent.MAX_PINNED_BYTES + 1)))
+        assertFalse(r.pin(r.clips[0].getString("sha256"), true))
+        r.add(clip("photo").put("kind", "image"))
+        assertFalse(r.pin("photo", true))
+        repeat(Recent.MAX_PINNED) { r.add(clip("p$it")); assertEquals(it < Recent.MAX_PINNED - 2, r.pin("p$it", true)) }
     }
 
     @Test fun `recent texts share four megabytes and the newest always stays`() {

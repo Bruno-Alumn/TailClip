@@ -7,24 +7,59 @@ struct RecentClips {
     /// What the text clips may take together, in UTF-8 bytes. The newest clip may be longer.
     static let mostText = 4_000_000
 
-    private(set) var clips: [Clip] = []
+    /// How many texts can be pinned, and how long each can be with its formatting.
+    static let mostPinned = 50
+    static let mostPinnedText = 100_000
+
+    private var latest: [Clip] = []
+    /// Texts that stay in the list until they are taken off. These are on disk.
+    private(set) var pinned: [Clip] = []
+
+    /// What a list shows: the newest clip, the pinned ones, then the others.
+    var clips: [Clip] {
+        let newest = latest.prefix(1)
+        let kept = Set(pinned.map(\.sha256))
+        return newest + pinned.filter { $0.sha256 != newest.first?.sha256 } + latest.dropFirst().filter { !kept.contains($0.sha256) }
+    }
+
+    /// Whether this very clip was here before, not only its contents.
+    func had(_ id: String) -> Bool { latest.contains { $0.id == id } }
+
+    init(pinned: [Clip] = []) { self.pinned = pinned }
+
+    func isPinned(_ sha: String) -> Bool { pinned.contains { $0.sha256 == sha } }
+
+    /// Whether it is a text that isn't too long to be kept on disk and read each time the app starts.
+    static func canPin(_ c: Clip) -> Bool { c.isText && (c.text?.utf8.count ?? 0) + (c.html?.utf8.count ?? 0) <= mostPinnedText }
+
+    /// Keeps a text above the others and after a restart, on this Mac only. Or lets it go: then it
+    /// is a recent clip like any other.
+    mutating func pin(_ sha: String, _ on: Bool) {
+        guard isPinned(sha) != on, let c = clips.first(where: { $0.sha256 == sha }) else { return }
+        if on {
+            if Self.canPin(c), pinned.count < Self.mostPinned { pinned.append(c) }
+        } else {
+            pinned.removeAll { $0.sha256 == sha }
+            if !latest.contains(where: { $0.sha256 == sha }) { latest.insert(c, at: min(1, latest.count)) }
+        }
+    }
 
     /// Puts a clip on top. The same contents again only move up.
     mutating func add(_ clip: Clip) {
-        clips.removeAll { $0.sha256 == clip.sha256 }
-        clips.insert(clip, at: 0)
+        latest.removeAll { $0.sha256 == clip.sha256 }
+        latest.insert(clip, at: 0)
         var kept: [Clip] = []
         var textBytes = 0
-        for c in clips.prefix(Self.most) {
+        for c in latest.prefix(Self.most) {
             // Counted here: the size a clip states comes from another device.
             textBytes += (c.text?.utf8.count ?? 0) + (c.html?.utf8.count ?? 0)
             if kept.isEmpty || c.text == nil || textBytes <= Self.mostText { kept.append(c) }
         }
-        clips = kept
+        latest = kept
     }
 
-    /// Forgets all but the newest clip.
-    mutating func clear() { clips = Array(clips.prefix(1)) }
+    /// Forgets all but the newest clip and what is pinned.
+    mutating func clear() { latest = Array(latest.prefix(1)) }
 }
 
 extension Clip {

@@ -70,4 +70,31 @@ final class RecentTests: XCTestCase {
         }
         XCTAssertNil(file("https://example.com").link)
     }
+
+    func testAPinnedTextStaysAboveTheOthers() {
+        func sha(_ s: String) -> String { Data(s.utf8).sha256Hex }
+        func clip(_ s: String) -> Clip { Clip(id: UUID().uuidString, origin: "a", originName: "Mac", stamp: 1, kind: "text", text: s, size: UInt64(s.utf8.count), sha256: sha(s), createdAt: "") }
+        var r = RecentClips()
+        for t in ["address", "one", "reply", "two"] { r.add(clip(t)) }
+        r.pin(sha("address"), true)
+        r.pin(sha("reply"), true)
+        XCTAssertEqual(r.clips.compactMap(\.text), ["two", "address", "reply", "one"])
+        // Copied again it is the newest, and back in its place after the next copy.
+        r.add(clip("reply"))
+        XCTAssertEqual(r.clips.compactMap(\.text), ["reply", "address", "two", "one"])
+        r.add(clip("three"))
+        XCTAssertEqual(r.clips.compactMap(\.text), ["three", "address", "reply", "two", "one"])
+        r.clear()
+        for i in 0..<60 { r.add(clip("later \(i)")) }
+        XCTAssertEqual(r.clips.prefix(3).compactMap(\.text), ["later 59", "address", "reply"])
+        // It goes back among the others.
+        r.pin(sha("address"), false)
+        XCTAssertEqual(r.clips.prefix(3).compactMap(\.text), ["later 59", "reply", "address"])
+        // Not too long, and not too many.
+        r.add(clip(String(repeating: "x", count: RecentClips.mostPinnedText + 1)))
+        r.pin(r.clips[0].sha256, true)
+        XCTAssertFalse(r.isPinned(r.clips[0].sha256))
+        for i in 0..<RecentClips.mostPinned { r.add(clip("p\(i)")); r.pin(sha("p\(i)"), true) }
+        XCTAssertEqual(r.pinned.count, RecentClips.mostPinned)
+    }
 }

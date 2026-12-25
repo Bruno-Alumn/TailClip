@@ -3,6 +3,13 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.23.0] - 2026-12-25
+
+### Added
+- Pin a text that you paste often, such as an address or a standard reply. It stays above your other clips and is still there after a restart. On a computer, click **Pin** below the latest clip or the pin on an older one, or press Ctrl+P (⌘P on a Mac) in the panel. On Android, tap the pin next to the latest clip, or hold an older one. **Clear** leaves pinned texts alone.
+
+Pinned texts are saved on the device where you pinned them. Everything else in the list is still only kept in memory.
+
 ## [0.22.0] - 2026-12-25
 
 ### Added

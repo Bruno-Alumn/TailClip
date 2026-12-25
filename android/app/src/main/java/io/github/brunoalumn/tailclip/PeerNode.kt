@@ -63,35 +63,76 @@ interface PeerStore {
 
 /**
  * The clips this phone last sent or received, newest first, so that an older one can be copied
- * again. In memory only: what was on the clipboard should not pile up on disk.
+ * again. In memory only: what was on the clipboard should not pile up on disk. Except the
+ * pinned texts, which stay in the list until someone takes them off.
  */
 class Recent {
     private class Entry(val clip: JSONObject, val textBytes: Int)
 
     private var entries = emptyList<Entry>()
+    /** What to keep on disk, see [restore]. */
+    var pinned = emptyList<JSONObject>()
+        @Synchronized get
+        private set
 
-    val clips: List<JSONObject> @Synchronized get() = entries.map { it.clip }
+    /** The newest clip, the pinned ones, then the others. */
+    val clips: List<JSONObject> @Synchronized get() {
+        val newest = entries.take(1).map { it.clip }
+        val kept = pinned.map { it.optString("sha256") }.toSet()
+        return newest + pinned.filter { it.optString("sha256") != newest.firstOrNull()?.optString("sha256") } +
+            entries.drop(1).map { it.clip }.filter { it.optString("sha256") !in kept }
+    }
+
+    /** Whether this very clip was here before, not only its content. */
+    @Synchronized
+    fun had(id: String) = entries.any { it.clip.optString("id") == id }
+
+    @Synchronized
+    fun isPinned(sha: String) = pinned.any { it.optString("sha256") == sha }
+
+    @Synchronized
+    fun restore(clips: List<JSONObject>) { pinned = clips }
+
+    /** Keeps a text above the others, or lets it go: then it is a recent clip like any other. False if it can't be pinned. */
+    @Synchronized
+    fun pin(sha: String, on: Boolean): Boolean {
+        if (isPinned(sha) == on) return true
+        val clip = clips.find { it.optString("sha256") == sha } ?: return false
+        if (on) {
+            if (textBytes(clip) !in 1..MAX_PINNED_BYTES || pinned.size >= MAX_PINNED) return false
+            pinned = pinned + clip
+        } else {
+            pinned = pinned.filter { it.optString("sha256") != sha }
+            if (entries.none { it.clip.optString("sha256") == sha }) entries = entries.take(1) + Entry(clip, textBytes(clip)) + entries.drop(1)
+        }
+        return true
+    }
+
+    private fun textBytes(clip: JSONObject) =
+        if (clip.optString("kind", "text") == "text") (clip.optString("text") + clip.optString("html")).toByteArray().size else 0
 
     /** Adds the newest clip. The same content again moves to the top. */
     @Synchronized
     fun add(clip: JSONObject) {
-        val text = if (clip.optString("kind", "text") == "text") (clip.optString("text") + clip.optString("html")).toByteArray().size else 0
-        val all = listOf(Entry(clip, text)) + entries.filter { it.clip.optString("sha256") != clip.optString("sha256") }
+        val all = listOf(Entry(clip, textBytes(clip))) + entries.filter { it.clip.optString("sha256") != clip.optString("sha256") }
         var total = 0
         entries = all.take(MAX_CLIPS).filterIndexed { i, e -> total += e.textBytes; i == 0 || e.textBytes == 0 || total <= MAX_TEXT_BYTES }
     }
 
-    /** Leaves only the newest. */
+    /** Leaves only the newest, and what is pinned. */
     @Synchronized
     fun clear() { entries = entries.take(1) }
 
     @Synchronized
-    fun forget() { entries = emptyList() }
+    fun forget() { entries = emptyList(); pinned = emptyList() }
 
     companion object {
         const val MAX_CLIPS = 50
         /** All texts together. The newest stays, however long it is. */
         const val MAX_TEXT_BYTES = 4_000_000
+        const val MAX_PINNED = 50
+        /** One pinned text, with its formatting. */
+        const val MAX_PINNED_BYTES = 100_000
     }
 }
 
@@ -387,7 +428,7 @@ class PeerNode(
     private fun acceptGiven(clip: JSONObject) {
         synchronized(lock) {
             // The sender didn't hear that it had arrived, and tried again.
-            if (!running || recent.clips.any { it.optString("id") == clip.optString("id") }) return
+            if (!running || recent.had(clip.optString("id"))) return
             clock = maxOf(clip.optLong("stamp"), clock + 1)
             store.clock = clock
             behind = shared

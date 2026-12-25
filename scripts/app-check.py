@@ -651,6 +651,19 @@ class Check:
         if "<b>" in self.clip.html() or "html" in self.copied_here("the daemon has it too", kind="text", text="the budget"):
             raise Failed("the formatting is still there")
 
+    def pinned_text_stays_at_the_top(self):
+        for text in ("my address", "what came after"):
+            self.send(text=text)
+            until(f"“{text}” is on the clipboard", lambda: self.clip.text() == text)
+        if WINDOWS and not self.taskbar:
+            return
+        self.panel_takes("panel before pinning", "Down", "ctrl+p", "Escape", before_the_last="panel with a pinned text")
+        for text in ("newer", "newest"):
+            self.send(text=text)
+            until(f"“{text}” is on the clipboard", lambda: self.clip.text() == text)
+        self.panel_takes("panel with a pinned text and newer ones", "Down", "Return")
+        until("the pinned text is on the clipboard", lambda: self.clip.text() == "my address")
+
     def panel_takes(self, name, *keys, before_the_last=None, meanwhile=None):
         """Opens the panel without a click and presses keys in it. `meanwhile` happens before the last one."""
         if WINDOWS:
@@ -750,7 +763,7 @@ class Check:
                   self.several_files_arrive, self.edited_files_leave, self.cut_off_file_arrives_after_a_restart,
                   self.late_file_arrives_with_its_device, self.large_file_waits, self.long_text]
         if WINDOWS or shutil.which("xdotool"):
-            checks += [self.older_clip_is_chosen_with_the_keyboard]
+            checks += [self.older_clip_is_chosen_with_the_keyboard, self.pinned_text_stays_at_the_top]
         if self.clip.set_secret:
             checks += [self.password_stays, self.cells_are_text, self.formatted_text_leaves]
         if not WINDOWS and shutil.which("dunstctl"):  # A notification service that takes orders.

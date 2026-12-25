@@ -75,7 +75,8 @@ Clips are ordered by `(stamp, origin)`; the greater pair is newer.
 - **Receiving a clip:** `clock = max(clock, clip.stamp)`.
 
 A device keeps exactly one clip, the newest. The apps also list the last few clips
-they sent or received, in memory only; that list never travels. Copying one of them
+they sent or received, in memory only; that list never travels. A text that someone pins stays in it and is
+saved, on that device alone. Copying one of them
 again makes a new clip of it.
 
 ## Formatted text

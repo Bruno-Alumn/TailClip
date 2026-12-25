@@ -43,7 +43,7 @@ final class Node {
     private var behind: Clip?
     /// The newest clip that every device has: the one to compare and hand over.
     private var sharedClip: Clip? { newestClip?.to == nil ? newestClip : behind }
-    /// The newest clip and those before it. Never written to disk.
+    /// The newest clip and those before it. Never written to disk, except what is pinned.
     private var recents = RecentClips()
     /// This Mac left the group. An answer still on its way must not bring any of it back.
     private var left = false
@@ -88,6 +88,7 @@ final class Node {
                           name: name, platform: platformName, version: appVersion)
         clock = saved?.clock ?? 0
         newestClip = saved?.newest
+        recents = RecentClips(pinned: saved?.pinned ?? [])
         if let newestClip { recents.add(newestClip) }
         hub = saved?.hubURL
         removed = saved?.removed ?? []
@@ -111,7 +112,7 @@ final class Node {
     }
 
     var newest: Clip? { q.sync { newestClip } }
-    /// The last clips sent or received, newest first.
+    /// The newest clip, the pinned ones, and the others sent or received lately.
     var recent: [Clip] { q.sync { recents.clips } }
     var peers: [PeerState] { q.sync { Array(peerMap.values) }.sorted { $0.info.name.localizedStandardCompare($1.info.name) == .orderedAscending } }
     var listening: Bool { server.boundIP != nil }
@@ -121,7 +122,17 @@ final class Node {
         save()
     }
 
-    /// Forgets the recent clips but the newest.
+    /// The SHA-256 of the pinned texts.
+    var pinned: Set<String> { q.sync { Set(recents.pinned.map(\.sha256)) } }
+
+    /// See `RecentClips.pin`.
+    func pin(_ sha: String, _ on: Bool) {
+        q.sync { recents.pin(sha, on) }
+        changed()
+        disk.async { self.save() }
+    }
+
+    /// Forgets the recent clips but the newest and what is pinned.
     func clearRecent() {
         q.sync { recents.clear() }
         changed()
@@ -228,7 +239,7 @@ final class Node {
 
     private func save() {
         saving.withLock {
-            let s = q.sync { Storage.Saved(id: myself.id, clock: clock, newest: sharedClip, peers: peerMap.values.map(\.info), hubURL: hub, blobs: blobs, removed: removed) }
+            let s = q.sync { Storage.Saved(id: myself.id, clock: clock, newest: sharedClip, peers: peerMap.values.map(\.info), hubURL: hub, blobs: blobs, removed: removed, pinned: recents.pinned) }
             Storage.saveState(s, to: dir)
         }
     }
@@ -334,7 +345,7 @@ final class Node {
     func acceptGiven(_ clip: Clip) {
         let given: Clip? = q.sync {
             // The sender didn't hear that it had arrived, and tried again.
-            guard !left, !recents.clips.contains(where: { $0.id == clip.id }) else { return nil }
+            guard !left, !recents.had(clip.id) else { return nil }
             clock = max(clip.stamp, clock + 1)
             var c = clip
             (c.stamp, c.to) = (clock, myself.id)

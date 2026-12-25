@@ -27,6 +27,8 @@ data class Clip(
     val items: Int = 0,
     /** The text with its formatting, if it has any. */
     val html: String? = null,
+    /** It stays in the list, above the others. */
+    val pinned: Boolean = false,
 ) {
     val isText get() = kind == "text"
     /** A file that is only fetched when someone asks for it. */

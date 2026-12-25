@@ -58,6 +58,7 @@ enum QuickPanel {
         }
 
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, event.charactersIgnoringModifiers == "p" { return list?.pin() ?? false }
             if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, let n = event.charactersIgnoringModifiers.flatMap({ Int($0) }) {
                 return list?.choose(n - 1) ?? false
             }
@@ -70,10 +71,10 @@ enum QuickPanel {
 @MainActor @Observable
 final class QuickList {
     private let model: AppModel
-    /// By its ID, so that it stays chosen when another one arrives above it. Nil is the first, whichever that is.
-    private var chosen: AppModel.Recent.ID?
+    /// By its contents, so that it stays chosen when another one arrives above it, or it is unpinned. Nil is the first, whichever that is.
+    private var chosen: String?
     /// Its row, or -1 if it is no longer in the list.
-    var selected: Int { chosen.map { id in clips.firstIndex { $0.id == id } ?? -1 } ?? 0 }
+    var selected: Int { chosen.map { sha in clips.firstIndex { $0.sha == sha } ?? -1 } ?? 0 }
     /// What was typed to find a clip.
     var search = "" {
         didSet {
@@ -97,13 +98,13 @@ final class QuickList {
 
     /// The latest clip and those before it, or the ones that were searched for.
     var clips: [AppModel.Recent] {
-        let all = (model.newest.map { [AppModel.Recent($0)] } ?? []) + model.recent
+        let all = (model.newest.map { [AppModel.Recent($0, pinned: model.newestPinned)] } ?? []) + model.recent
         return search.allSatisfy(\.isWhitespace) ? all : model.find(search)
     }
 
     func select(_ i: Int) {
         let clips = clips
-        chosen = clips.isEmpty ? nil : clips[min(max(i, 0), clips.count - 1)].id
+        chosen = clips.isEmpty ? nil : clips[min(max(i, 0), clips.count - 1)].sha
     }
 
     /// The mouse is over this one now.
@@ -122,6 +123,15 @@ final class QuickList {
         case kVK_Escape: if search.isEmpty { done() } else { search = "" }
         default: return false
         }
+        return true
+    }
+
+    /// Pins the chosen text, or unpins it. It stays chosen where it goes.
+    func pin() -> Bool {
+        let clips = clips, i = selected
+        guard clips.indices.contains(i), clips[i].canPin else { return false }
+        select(i)
+        model.togglePin(clips[i].id)
         return true
     }
 
@@ -168,7 +178,7 @@ struct QuickView: View {
                     }
                     VStack(spacing: 0) {
                         ForEach(Array(clips.enumerated()), id: \.element.id) { i, clip in
-                            RecentRow(clip: clip, fetching: model.fetching == clip.id, arriving: clip.id == model.newest?.id ? model.arriving : model.arrivingOlder[clip.id], selected: selected == i) { list.choose(i) }
+                            RecentRow(clip: clip, fetching: model.fetching == clip.id, arriving: clip.id == model.newest?.id ? model.arriving : model.arrivingOlder[clip.id], selected: selected == i, pin: { model.togglePin(clip.id) }) { list.choose(i) }
                                 .onHover { if $0 { list.point(at: i) } }
                                 .help(i < 9 ? "Copy (⌘\(i + 1))" : "Copy")
                         }
@@ -182,7 +192,7 @@ struct QuickView: View {
                 Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 8)
             }
             HStack(spacing: 12) {
-                Text("↑↓ choose"); Text("↩ copy"); Text("⇧↩ copy without formatting"); Text("esc close")
+                Text("↑↓ choose"); Text("↩ copy"); Text("⇧↩ copy as plain text"); Text("⌘P pin"); Text("esc close")
             }
             .font(.system(size: 10.5)).foregroundStyle(.secondary).padding(.horizontal, 8).padding(.bottom, 1).accessibilityHidden(true)
         }

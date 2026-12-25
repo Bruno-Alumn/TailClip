@@ -310,6 +310,7 @@ impl App {
             with_app(|a| typed = a.type_key(&key));
             typed
         });
+        g.on_pin(|sha| with_app(|a| a.pin(&sha)));
         g.on_clear_recent(|| with_app(|a| a.clear_recent()));
         g.on_close_panel(|| with_app(|a| {
             let _ = a.flyout.hide();
@@ -536,8 +537,10 @@ impl App {
             fix: (!notice_action.is_empty()).then(|| (notice_title.to_string(), notice_action.to_string())),
         };
         let mut recent = node.as_ref().map(|n| n.recent()).unwrap_or_default();
-        recent.drain(..recent.len().min(1)); // The newest one is shown on its own.
-        let in_menu: Vec<(String, String)> = recent.iter().take(IN_MENU_AT_MOST).map(|c| (c.line.clone(), c.sha256.clone())).collect();
+        let first: Vec<_> = recent.drain(..usize::from(newest.is_some())).collect(); // The newest one is shown on its own.
+        // Pinned ones come first, but leave room for the others.
+        let pinned = recent.iter().filter(|c| c.pinned).take(IN_MENU_AT_MOST / 2);
+        let in_menu: Vec<(String, String)> = pinned.chain(recent.iter().filter(|c| !c.pinned)).take(IN_MENU_AT_MOST).map(|c| (c.line.clone(), c.sha256.clone())).collect();
         let menu_changed = {
             let mut shown = IN_MENU.lock().unwrap();
             *shown != in_menu && { *shown = in_menu; true }
@@ -568,6 +571,8 @@ impl App {
             },
             line: c.line.into(),
             sha: c.sha256.into(),
+            pinned: c.pinned,
+            can_pin: c.can_pin,
         }).collect());
         if let Some(sha) = at {
             let now = slint::Model::iter(&*self.recent).position(|r| r.sha == sha);
@@ -610,6 +615,8 @@ impl App {
             g.set_has_clip(newest.is_some());
             if let Some(c) = &newest {
                 g.set_clip_is_text(c.kind == "text");
+                g.set_clip_pinned(first.iter().any(|r| r.pinned));
+                g.set_clip_can_pin(first.iter().any(|r| r.can_pin));
                 g.set_clip_is_link(core::link(c).is_some());
                 g.set_clip_text(clip_text.clone());
                 g.set_clip_name(c.title().into());
@@ -1141,7 +1148,17 @@ impl App {
         });
     }
 
-    /// Forgets the recent clips except the newest one.
+    /// Pins a clip in the list, or unpins it. "" is the newest one.
+    fn pin(&self, sha: &str) {
+        if let Some(n) = self.node.borrow().as_ref() {
+            if let Some(c) = n.recent().into_iter().find(|c| sha.is_empty() || c.sha256 == sha) {
+                n.pin(&c.sha256, !c.pinned);
+            }
+        }
+        self.refresh();
+    }
+
+    /// Forgets the recent clips except the newest one and what is pinned.
     pub fn clear_recent(&self) {
         if let Some(n) = self.node.borrow().as_ref() {
             n.clear_recent();

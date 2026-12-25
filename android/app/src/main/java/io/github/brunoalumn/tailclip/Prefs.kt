@@ -5,6 +5,8 @@ import android.os.Build
 import android.provider.Settings
 import java.io.File
 import java.io.IOException
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Pairing and settings, in app-private storage. The token never leaves this file except
@@ -136,6 +138,18 @@ class Prefs(context: Context) {
             }
             if (sp.contains("p2p_newest")) sp.edit().remove("p2p_newest").apply()
         }
+    /** The pinned texts, a JSON array. In a file of its own for the same reasons. */
+    private val pinnedFile by lazy { File(app.noBackupFilesDir, "p2p-pinned.json") }
+    var p2pPinned: List<JSONObject>
+        get() = runCatching { JSONArray(pinnedFile.readText()) }.getOrNull()?.let { a -> (0 until a.length()).mapNotNull(a::optJSONObject) }.orEmpty()
+        set(v) {
+            try {
+                if (v.isEmpty()) pinnedFile.delete() else File(pinnedFile.path + ".tmp").let { it.writeText(JSONArray(v).toString()); it.renameTo(pinnedFile) }
+            } catch (_: IOException) {
+                // Storage is full: it is pinned until the next restart.
+            }
+        }
+
     var p2pPeers: String?
         get() = sp.getString("p2p_peers", null)
         set(v) = sp.edit().putString("p2p_peers", v).apply()
@@ -146,6 +160,7 @@ class Prefs(context: Context) {
     fun leaveP2P() {
         sp.edit().remove("p2p_key").remove("p2p_seed").remove("p2p_clock").remove("p2p_newest").remove("p2p_peers").remove("p2p_removed").apply()
         p2pNewest = null
+        p2pPinned = emptyList()
     }
 
     fun hub(): Hub? {

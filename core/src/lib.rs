@@ -50,6 +50,9 @@ pub const KEEP_BLOBS: usize = 20;
 pub const KEEP_RECENT: usize = 50;
 /// The most text those clips hold together. The newest clip stays, whatever its size.
 pub const KEEP_RECENT_TEXT: usize = 4_000_000;
+/// How many texts can be pinned, and how long each can be with its formatting.
+pub const MAX_PINNED: usize = 50;
+pub const MAX_PINNED_TEXT: usize = 100_000;
 /// The time between looks around unless a device went missing within the last hour. One that
 /// comes or returns says hello itself; the round only finds what that missed.
 const CALM: Duration = Duration::from_secs(300);
@@ -286,6 +289,8 @@ struct Saved {
     /// IDs of the devices taken off the list, see `Node::remove`.
     #[serde(default)]
     removed: HashSet<String>,
+    #[serde(default)]
+    pinned: Vec<Clip>,
 }
 
 /// Replaces a file in one step, readable only by this user from the moment it exists.
@@ -506,6 +511,8 @@ pub struct State {
     behind: Option<Clip>,
     /// The clips before the newest one, latest first. In memory only, never on disk.
     older: Vec<Clip>,
+    /// Texts that stay in the list until they are taken off, see `Node::pin`. These are on disk.
+    pinned: Vec<Clip>,
     pub peers: HashMap<String, Peer>,
     /// IDs of the devices taken off the list, see `Node::remove`.
     removed: HashSet<String>,
@@ -517,6 +524,29 @@ impl State {
     /// The newest clip that every device has: the one to compare and hand over.
     fn shared(&self) -> Option<&Clip> {
         self.newest.as_ref().filter(|c| c.to.is_none()).or(self.behind.as_ref())
+    }
+
+    /// What a list shows: the newest clip, the pinned ones, then the others.
+    fn listed(&self) -> impl Iterator<Item = &Clip> {
+        let newest = self.newest.as_ref().map(|c| &c.sha256);
+        let pinned = self.pinned.iter().filter(move |c| Some(&c.sha256) != newest);
+        self.newest.iter().chain(pinned).chain(self.older.iter().filter(|c| !self.is_pinned(&c.sha256)))
+    }
+
+    fn is_pinned(&self, sha: &str) -> bool {
+        self.pinned.iter().any(|c| c.sha256 == sha)
+    }
+
+    fn recent(&self, c: &Clip) -> Recent {
+        Recent {
+            sha256: c.sha256.clone(),
+            kind: c.kind.clone(),
+            line: one_line(c),
+            origin_name: c.origin_name.clone(),
+            created_at: c.created_at.clone(),
+            pinned: self.is_pinned(&c.sha256),
+            can_pin: can_pin(c),
+        }
     }
 
     /// Makes `clip` the newest. The one before joins the recent clips, where each content is
@@ -556,18 +586,14 @@ pub struct Recent {
     pub line: String,
     pub origin_name: String,
     pub created_at: String,
+    /// See `Node::pin`.
+    pub pinned: bool,
+    pub can_pin: bool,
 }
 
-impl From<&Clip> for Recent {
-    fn from(c: &Clip) -> Self {
-        Self {
-            sha256: c.sha256.clone(),
-            kind: c.kind.clone(),
-            line: one_line(c),
-            origin_name: c.origin_name.clone(),
-            created_at: c.created_at.clone(),
-        }
-    }
+/// A text that isn't too long to be kept on disk and read each time the app starts.
+pub fn can_pin(c: &Clip) -> bool {
+    c.kind == "text" && [&c.text, &c.html].into_iter().flatten().map(String::len).sum::<usize>() <= MAX_PINNED_TEXT
 }
 
 /// What happened, for the app to show or act on (put the text on the clipboard).
@@ -686,6 +712,7 @@ impl Node {
             state: Mutex::new(State {
                 clock: saved.as_ref().map(|s| s.clock).unwrap_or(0),
                 removed: saved.as_ref().map(|s| s.removed.clone()).unwrap_or_default(),
+                pinned: saved.as_ref().map(|s| s.pinned.clone()).unwrap_or_default(),
                 newest: saved.and_then(|s| s.newest),
                 behind: None,
                 older: Vec::new(),
@@ -715,25 +742,51 @@ impl Node {
         self.state.lock().unwrap().newest.clone()
     }
 
-    /// The clips copied or received lately, the newest one first.
+    /// The newest clip, the pinned ones, and what else was copied or received lately.
     pub fn recent(&self) -> Vec<Recent> {
         let st = self.state.lock().unwrap();
-        st.newest.iter().chain(&st.older).map(Recent::from).collect()
+        st.listed().map(|c| st.recent(c)).collect()
     }
 
     /// The recent clips with these words in them, see `Clip::has`.
     pub fn find(&self, words: &str) -> Vec<Recent> {
         let st = self.state.lock().unwrap();
-        st.newest.iter().chain(&st.older).filter(|c| c.has(words)).map(Recent::from).collect()
+        st.listed().filter(|c| c.has(words)).map(|c| st.recent(c)).collect()
     }
 
     /// One of the recent clips, by its SHA-256.
     pub fn recent_clip(&self, sha: &str) -> Option<Clip> {
         let st = self.state.lock().unwrap();
-        st.newest.iter().chain(&st.older).find(|c| c.sha256 == sha).cloned()
+        let clip = st.listed().find(|c| c.sha256 == sha).cloned();
+        clip
     }
 
-    /// Forgets the recent clips, except the newest one.
+    /// Keeps one of the recent texts in the list, above the others and after a restart, on this
+    /// device only. Or lets it go: then it is a recent clip like any other. Returns false if it can't be pinned.
+    pub fn pin(&self, sha: &str, on: bool) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if st.is_pinned(sha) == on {
+            return true;
+        }
+        if on {
+            let Some(clip) = st.listed().find(|c| c.sha256 == sha && can_pin(c)).cloned() else { return false };
+            if st.pinned.len() >= MAX_PINNED {
+                return false;
+            }
+            st.pinned.push(clip);
+        } else {
+            let at = st.pinned.iter().position(|c| c.sha256 == sha);
+            let clip = at.map(|i| st.pinned.remove(i)).into_iter();
+            let listed = st.newest.iter().chain(&st.older).any(|c| c.sha256 == sha);
+            st.older.splice(0..0, clip.filter(|_| !listed));
+            st.older.truncate(KEEP_RECENT - 1);
+        }
+        drop(st);
+        self.save();
+        true
+    }
+
+    /// Forgets the recent clips, except the newest one and what is pinned.
     pub fn clear_recent(&self) {
         self.state.lock().unwrap().older = Vec::new();
     }
@@ -765,6 +818,7 @@ impl Node {
             blobs,
             read,
             removed: st.removed.clone(),
+            pinned: st.pinned.clone(),
         };
         drop(st);
         if let Ok(b) = serde_json::to_vec(&saved) {
@@ -2330,6 +2384,44 @@ mod tests {
         let copied = node.stamp_now();
         let c = node.new_clip_since(copied, Clip::text("new".into()), None).unwrap();
         assert_eq!((c.stamp, node.newest()), (copied, Some(c)));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pinned_text_stays_in_the_list_and_after_a_restart() {
+        let (node, dir) = alone();
+        let lines = |n: &Node| n.recent().iter().map(|c| format!("{}{}", if c.pinned { "*" } else { "" }, c.line)).collect::<Vec<_>>();
+        let sha = |s: &str| sha256_hex(s.as_bytes());
+        for text in ["address", "one", "reply", "two"] {
+            node.new_clip_again(Clip::text(text.into()));
+        }
+        assert!(node.pin(&sha("address"), true) && node.pin(&sha("reply"), true) && node.pin(&sha("reply"), true));
+        assert_eq!(lines(&node), ["two", "*address", "*reply", "one"]);
+        // Copied again it is the newest, and back in its place after the next copy.
+        node.new_clip_again(node.recent_clip(&sha("reply")).unwrap());
+        assert_eq!(lines(&node), ["*reply", "*address", "two", "one"]);
+        node.new_clip_again(Clip::text("three".into()));
+        assert_eq!(lines(&node), ["three", "*address", "*reply", "two", "one"]);
+        assert_eq!(node.find("re").len(), 3);
+        node.clear_recent();
+        for i in 0..60 {
+            node.new_clip_again(Clip::text(format!("later {i}")));
+        }
+        assert_eq!(lines(&node)[..3], ["later 59", "*address", "*reply"]);
+
+        let again = Node::open_in(dir.clone(), node.key.clone(), "a".into());
+        assert_eq!(lines(&again), ["later 59", "*address", "*reply"]);
+        assert!(again.pin(&sha("address"), false));
+        assert_eq!(lines(&again), ["later 59", "*reply", "address"], "it goes back among the others");
+
+        // Only texts, not too long, and not too many.
+        assert!(!again.pin("no such clip", true));
+        again.new_clip_again(Clip::text("x".repeat(MAX_PINNED_TEXT + 1)));
+        assert!(!again.recent()[0].can_pin && !again.pin(&again.recent()[0].sha256, true));
+        for i in 0..MAX_PINNED {
+            again.new_clip_again(Clip::text(format!("p{i}")));
+            assert_eq!(again.pin(&sha(&format!("p{i}")), true), i < MAX_PINNED - 1);
+        }
         let _ = fs::remove_dir_all(dir);
     }
 

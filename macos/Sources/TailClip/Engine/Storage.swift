@@ -71,6 +71,7 @@ enum Storage {
         var blobs: [Blob]?
         /// IDs of the devices taken off the list.
         var removed: Set<String>?
+        var pinned: [Clip]?
     }
 
     struct Blob: Codable, Equatable {

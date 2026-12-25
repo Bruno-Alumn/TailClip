@@ -16,12 +16,19 @@ final class AppModel {
     /// An older clip as the list shows it: one line, never the whole text.
     struct Recent: Identifiable, Equatable {
         var id: String
+        var sha: String
         var kind: String
         var line: String
         var from: String
         var created: Date
+        /// It stays in the list, above the others.
+        var pinned: Bool
+        var canPin: Bool
 
-        init(_ c: Clip) { (id, kind, line, from, created) = (c.id, c.kind, c.line, c.originName, c.created) }
+        init(_ c: Clip, pinned: Bool = false) {
+            (id, sha, kind, line, from, created) = (c.id, c.sha256, c.kind, c.line, c.originName, c.created)
+            (self.pinned, canPin) = (pinned, RecentClips.canPin(c))
+        }
     }
 
     private(set) var phase: Phase = .welcome
@@ -32,6 +39,7 @@ final class AppModel {
     var newestFile: URL? { newestFiles.first }
     /// The clips before the newest one, for the panel's list.
     private(set) var recent: [Recent] = []
+    private(set) var newestPinned = false
     /// The older image or file that is on its way back to the clipboard.
     private(set) var fetching: Recent.ID?
     /// How much of the latest clip's file is here, in percent, while a large one is on its way.
@@ -195,10 +203,10 @@ final class AppModel {
             ("text", "+44 20 7946 0958", "Galaxy S24 Ultra", 300),
             ("text", "sudo systemctl restart tailscaled", "ThinkPad", 1500),
         ]
-        recent = older.enumerated().map { i, c in
+        recent = ([("text", "TailClip Ltd, 1 Example Street, London", "MacBook Pro", 9000)] + older).enumerated().map { i, c in
             let when = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-60 * c.minutes))
             return Recent(Clip(id: "r\(i)", origin: "", originName: c.from, stamp: 0, kind: c.kind, text: c.kind == "text" ? c.contents : nil,
-                               name: c.kind == "text" ? nil : c.contents, size: 0, sha256: "", createdAt: when))
+                               name: c.kind == "text" ? nil : c.contents, size: 0, sha256: "", createdAt: when), pinned: i == 0)
         }
     }
 
@@ -331,9 +339,12 @@ final class AppModel {
             if clip?.sha256 != newestFileSha { newestFiles = [] }
         }
         set(\.arriving, clip.flatMap(node.arriving))
-        let older = node.recent.dropFirst()
+        let older = node.recent.filter { $0.id != clip?.id }, pinned = node.pinned
+        set(\.newestPinned, clip.map { pinned.contains($0.sha256) } ?? false)
         set(\.arrivingOlder, Dictionary(uniqueKeysWithValues: older.compactMap { c in node.arriving(c).map { (c.id, $0) } }))
-        if !older.map(\.id).elementsEqual(recent.map(\.id)) { recent = older.map(Recent.init) }
+        if !older.map(\.id).elementsEqual(recent.map(\.id)) || !older.map({ pinned.contains($0.sha256) }).elementsEqual(recent.map(\.pinned)) {
+            recent = older.map { Recent($0, pinned: pinned.contains($0.sha256)) }
+        }
         set(\.listening, node.listening)
         set(\.portTaken, !listening && Tailnet.localIP() != nil)
         set(\.access, watcher.access)
@@ -707,7 +718,17 @@ final class AppModel {
     }
 
     /// The latest clip and those before it with these words in them.
-    func find(_ words: String) -> [Recent] { node?.recent.filter { $0.has(words) }.map(Recent.init) ?? [] }
+    func find(_ words: String) -> [Recent] {
+        guard let node else { return [] }
+        let pinned = node.pinned
+        return node.recent.filter { $0.has(words) }.map { Recent($0, pinned: pinned.contains($0.sha256)) }
+    }
+
+    /// Pins a text, so that it stays in the list and is there after a restart, or takes it off again.
+    func togglePin(_ id: Recent.ID) {
+        guard let node, let c = node.recent.first(where: { $0.id == id }) else { return }
+        node.pin(c.sha256, !node.pinned.contains(c.sha256))
+    }
 
     func clearRecent() {
         recentNote = nil

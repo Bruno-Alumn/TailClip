@@ -135,6 +135,10 @@ struct MenuView: View {
                     if !c.isText, model.newestFile != nil {
                         Button("Show in Finder") { model.revealNewest() }.controlSize(.small)
                     }
+                    if RecentClips.canPin(c) {
+                        Button(model.newestPinned ? "Unpin" : "Pin") { model.togglePin(c.id) }.controlSize(.small)
+                            .help(model.newestPinned ? "Take it off the top of the list" : "Keep it at the top of the list, also after a restart")
+                    }
                     if c.link != nil {
                         Button("Open Link") { model.openLink() }.controlSize(.small)
                     }
@@ -174,7 +178,7 @@ struct MenuView: View {
                 Text("Recent").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary).accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button("Clear") { model.clearRecent() }.buttonStyle(.link).font(.system(size: 11))
-                    .help("Forgets all but the latest clip on this Mac")
+                    .help("Forgets all but the latest clip and what is pinned on this Mac")
                     .accessibilityLabel("Clear recent clips")
             }
             .padding(.horizontal, 2)
@@ -182,7 +186,7 @@ struct MenuView: View {
             ScrollView {
                 VStack(spacing: 0) {
                     ForEach(Array(model.recent.enumerated()), id: \.element.id) { i, clip in
-                        RecentRow(clip: clip, fetching: model.fetching == clip.id, arriving: model.arrivingOlder[clip.id]) { model.copyAgain(clip.id) }
+                        RecentRow(clip: clip, fetching: model.fetching == clip.id, arriving: model.arrivingOlder[clip.id], pin: { model.togglePin(clip.id) }) { model.copyAgain(clip.id) }
                             .keyboardShortcut(i < 9 ? KeyboardShortcut(KeyEquivalent(Character("\(i + 1)"))) : nil)
                             .help(i < 9 ? "Copy again (⌘\(i + 1))" : "Copy again")
                     }
@@ -239,6 +243,7 @@ struct RecentRow: View {
     var arriving: Int?
     /// Chosen with the keyboard, where that is possible. The mouse then moves the choice.
     var selected: Bool?
+    var pin: () -> Void
     var perform: () -> Void
     @State private var pointed = false
     private var hover: Bool { selected ?? pointed }
@@ -268,15 +273,28 @@ struct RecentRow: View {
                 }
             }
             .foregroundStyle(hover ? .white : .primary)
-            .padding(.horizontal, 8)
+            .padding(.leading, 8)
+            .padding(.trailing, clip.canPin ? 30 : 8)
             .frame(height: Self.height)
             .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(hover ? Color.accentColor : .clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover { pointed = $0 }
-        .accessibilityLabel("\(clip.line), from \(clip.from), \(relativeTime(clip.created))")
+        .accessibilityLabel("\(clip.pinned ? "Pinned: " : "")\(clip.line), from \(clip.from), \(relativeTime(clip.created))")
         .accessibilityHint("Copies it again, here and on your other devices")
+        .overlay(alignment: .trailing) {
+            if clip.canPin, clip.pinned || hover {
+                Button(action: pin) {
+                    Image(systemName: clip.pinned ? "pin.fill" : "pin").font(.system(size: 11)).foregroundStyle(hover ? .white : .secondary)
+                        .frame(width: 26, height: Self.height).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 2)
+                .help(clip.pinned ? "Unpin" : "Pin: keep it in the list, also after a restart")
+                .accessibilityLabel(clip.pinned ? "Unpin" : "Pin")
+            }
+        }
+        .onHover { pointed = $0 }
     }
 }
 

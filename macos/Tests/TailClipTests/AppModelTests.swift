@@ -525,4 +525,34 @@ final class AppModelTests: XCTestCase {
         }
         XCTAssertNotNil(after)
     }
+
+    func testAPinnedTextIsThereAfterARestart() async throws {
+        copy("my address")
+        await until { self.app.newest?.text == "my address" }
+        let list = QuickList(app)
+        XCTAssertTrue(list.pin())
+        await until { self.app.newestPinned }
+        copy("something else")
+        await until { self.app.newest?.text == "something else" && self.app.recent.first?.pinned == true }
+        XCTAssertEqual(app.recent.map(\.line), ["my address", "start"])
+        XCTAssertEqual(list.clips[list.selected].line, "my address", "it is still the chosen one")
+        app.clearRecent()
+        await until { self.app.recent.count == 1 }
+        XCTAssertEqual(app.recent.map(\.line), ["my address"])
+
+        let state = dir.appendingPathComponent("mac/state.json")
+        await until { (try? String(contentsOf: state, encoding: .utf8))?.contains("something else") == true }
+        let again = Node(key: mac.key, name: "Mac", dir: dir.appendingPathComponent("mac"))
+        XCTAssertEqual(again.recent.map(\.line), ["something else", "my address"])
+        // For the others it is a clip like any other.
+        XCTAssertNil(phone.recent.first { phone.pinned.contains($0.sha256) })
+        // Sent once more since: that is the clip that is left when the pinned one goes.
+        phone.share(kind: "text", text: "my address")
+        phone.share(kind: "text", text: "something else")
+        await until { self.app.newest?.text == "something else" && self.app.recent.count == 1 }
+        _ = list.pin()
+        await until { self.app.recent.first?.pinned == false }
+        XCTAssertEqual(list.selected, 1, "still the chosen one")
+        XCTAssertEqual(app.recent.map(\.line), ["my address"])
+    }
 }

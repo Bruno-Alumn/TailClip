@@ -26,6 +26,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,6 +54,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.automirrored.outlined.Notes
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -61,6 +63,7 @@ import androidx.compose.material.icons.outlined.FileCopy
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
@@ -361,7 +364,7 @@ private fun HomeScreen(onSettings: () -> Unit, onPairAgain: () -> Unit) {
                 item { EmptyState(status.conn) }
             } else {
                 item { SectionTitle(stringResource(R.string.latest)) }
-                item { LatestCard(items.first(), ::say) }
+                item { LatestCard(items.first(), canPin = !prefs.hubPaired, ::say) }
                 if (items.size > 1) {
                     item {
                         Row(verticalAlignment = Alignment.Bottom) {
@@ -653,6 +656,12 @@ private suspend fun copyAgain(ctx: Context, clip: Clip, say: (String) -> Unit) {
     }
 }
 
+/** Pins a text in the list, or takes it off, and says so. */
+private suspend fun pin(ctx: Context, clip: Clip, say: (String) -> Unit) {
+    val done = withContext(Dispatchers.IO) { P2P.pin(Prefs(ctx), clip, !clip.pinned) }
+    say(ctx.getString(if (!done) R.string.cant_pin else if (clip.pinned) R.string.unpinned else R.string.pinned))
+}
+
 /** The files that are being saved, by SHA-256. A second tap must not fetch one twice. */
 private val saving = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
@@ -750,7 +759,7 @@ private fun MetaLine(clip: Clip) {
 }
 
 @Composable
-private fun LatestCard(clip: Clip, say: (String) -> Unit) {
+private fun LatestCard(clip: Clip, canPin: Boolean, say: (String) -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest)) {
@@ -768,6 +777,12 @@ private fun LatestCard(clip: Clip, say: (String) -> Unit) {
                 Box(Modifier.weight(1f)) { MetaLine(clip) }
                 Spacer(Modifier.width(12.dp))
                 if (clip.isText) {
+                    if (canPin) {
+                        FilledTonalIconButton(onClick = { scope.launch { pin(ctx, clip, say) } }) {
+                            Icon(if (clip.pinned) Icons.Filled.PushPin else Icons.Outlined.PushPin, stringResource(if (clip.pinned) R.string.unpin else R.string.pin), Modifier.size(20.dp))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                    }
                     clip.link?.let { link ->
                         FilledTonalIconButton(onClick = { openLink(ctx, link, say) }) {
                             Icon(Icons.Outlined.OpenInNew, stringResource(R.string.open_link), Modifier.size(20.dp))
@@ -798,7 +813,11 @@ private fun ClipRow(clip: Clip, again: Boolean, say: (String) -> Unit) {
         else scope.launch { saveAndOpen(ctx, clip, say) }
     }
     Row(
-        Modifier.fillMaxWidth().clickable(onClick = act).padding(horizontal = 14.dp, vertical = 10.dp).heightIn(min = 52.dp),
+        Modifier.fillMaxWidth().combinedClickable(
+            onClick = act,
+            onLongClickLabel = if (again && clip.isText) stringResource(if (clip.pinned) R.string.unpin else R.string.pin) else null,
+            onLongClick = if (again && clip.isText) { { scope.launch { pin(ctx, clip, say) } } } else null,
+        ).padding(horizontal = 14.dp, vertical = 10.dp).heightIn(min = 52.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Thumb(clip, 44)
@@ -814,6 +833,9 @@ private fun ClipRow(clip: Clip, again: Boolean, say: (String) -> Unit) {
             IconButton(onClick = { openLink(ctx, link, say) }) {
                 Icon(Icons.Outlined.OpenInNew, stringResource(R.string.open_link), tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
             }
+        }
+        if (clip.pinned) IconButton(onClick = { scope.launch { pin(ctx, clip, say) } }) {
+            Icon(Icons.Filled.PushPin, stringResource(R.string.unpin), tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
         }
         if (again && !clip.isText) IconButton(onClick = { scope.launch { copyAgain(ctx, clip, say) } }) {
             Icon(Icons.Outlined.ContentCopy, stringResource(R.string.copy), tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))

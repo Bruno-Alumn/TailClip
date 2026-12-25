@@ -43,6 +43,7 @@ server to keep running.
 - On Android, the TailClip app puts text from your computers on the phone's clipboard while it sits in the background, saves images and files to `Download/TailClip`, and adds **TailClip** to the share menu and a **Send clipboard** tile to Quick Settings.
 - Share from Android to one device only: each of your devices has its own icon in the share menu.
 - Each app lists your last 50 clips, so you can copy an older one again, and finds one when you type a few letters of it. On a computer, a keyboard shortcut of your choice opens them from any app.
+- Pin a text you paste often, and it stays at the top of that list, also after a restart.
 - Cells from a spreadsheet arrive as text you can edit, not as a picture.
 - Copy a web address on one device and open it on another with one click.
 
@@ -146,6 +147,7 @@ replaced.
 | Select text on Android, then **TailClip** in the menu over it | Sends the text without copying it first (the entry may be under **⋮**) |
 | **Send clipboard** on Android | Sends the phone's clipboard to your other devices: a Quick Settings tile, a button in TailClip's notification, and in the menu when you hold the app's icon |
 | **Settings › General › Open recent clips with** (Mac) or **Open TailClip with** (Windows) | Sets a keyboard shortcut: choose an older clip with the arrow keys or type to find it, press Return, and paste. Shift+Return leaves out its formatting. On Linux, have your desktop's shortcut settings run `tailclip-app --panel` |
+| **Pin** under the latest clip, or the pin on an older one (hold it on Android) | Keeps a text at the top of the list on this device, until you unpin it |
 | **Pause Syncing** | Stops sending and receiving until you turn it back on |
 | **Settings › Devices** | Shows your devices, who's online, and the code for adding another. **Remove** takes an old device off the list |
 
@@ -248,7 +250,7 @@ Nothing downloads until you choose to update, or switch on automatic updates.
 Each device stores only the newest clip, plus recent images and files so other
 devices can fetch them, in the app's own data folder; files you receive are
 also saved in `Downloads/TailClip`. The list of recent clips is kept in memory
-and never stored. Passwords you copy from a password manager that marks them as private
+and never stored, except the texts you pin. Passwords you copy from a password manager that marks them as private
 (1Password, KeePassXC and most others) are skipped and never leave the device.
 See [SECURITY.md](SECURITY.md) for more on the group key.
 

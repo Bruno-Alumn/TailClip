@@ -66,6 +66,11 @@
     <string name="send_clipboard">Clipboard</string>
     <string name="add_files">Files</string>
     <string name="copy">Copy</string>
+    <string name="pin">Pin</string>
+    <string name="unpin">Unpin</string>
+    <string name="pinned">Pinned. It stays at the top of the list.</string>
+    <string name="unpinned">Unpinned</string>
+    <string name="cant_pin">That text is too long to pin, or too many are pinned already</string>
     <string name="save">Save</string>
     <string name="copied">Copied</string>
     <string name="copy_too_long">That text is too long for Android’s clipboard</string>
