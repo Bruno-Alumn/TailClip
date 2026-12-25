@@ -88,9 +88,10 @@ final class PasteboardWatcher {
         }
     }
     var onCopy: (Copied) -> Void = { _ in }
-    /// Something was copied in this app, or in one that isn't known, and is about to be read. Not
-    /// called if it can be told already that it stays here.
-    var willRead: (Source?) -> Void = { _ in }
+    /// Something was copied in this app, or in one that isn't known, and is about to be read.
+    /// `isText` is false if there is a file or picture with it. Not called if it can be told
+    /// already that it stays here.
+    var willRead: (_ app: Source?, _ isText: Bool) -> Void = { _, _ in }
     /// Whether to read what was copied in this app.
     var mayRead: (Source) -> Bool = { _ in true }
 
@@ -173,7 +174,9 @@ final class PasteboardWatcher {
         reading = cc
         let app = app(), types = Set((pb.types ?? []).map(\.rawValue))
         // Another app that made it is named in the contents, and those aren't read yet.
-        if !types.isEmpty, types.isDisjoint(with: Self.privateTypes), !types.contains(Self.sourceType) { willRead(types.contains(Self.remoteType) ? nil : app) }
+        if !types.isEmpty, types.isDisjoint(with: Self.privateTypes), !types.contains(Self.sourceType) {
+            willRead(types.contains(Self.remoteType) ? nil : app, types.isDisjoint(with: Self.fileTypes))
+        }
         read(cc, from: app, tries: 20)
     }
 
@@ -219,6 +222,9 @@ final class PasteboardWatcher {
             }
         }
     }
+
+    /// Files, and pictures an app can copy.
+    private static let fileTypes = Set((pictures + [.fileURL, .init("NSFilenamesPboardType")]).map(\.rawValue))
 
     private var isPrivate: Bool { !Self.privateTypes.isDisjoint(with: (pb.types ?? []).map(\.rawValue)) }
 

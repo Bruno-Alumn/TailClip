@@ -51,10 +51,10 @@ final class PasteboardTests: XCTestCase {
 
     func testWhatIsAboutToBeReadIsSaidUnlessItStaysHere() async {
         let front = PasteboardWatcher.Source(id: "a.b", name: "AB")
-        var said: [PasteboardWatcher.Source?] = []
+        var said: [PasteboardWatcher.Source?] = [], texts: [Bool] = []
         watcher = PasteboardWatcher(pb, idle: { 0 }, inFront: { front })
         watcher.onCopy = { [unowned self] in copied.append($0) }
-        watcher.willRead = { [unowned self] in XCTAssertTrue(copied.isEmpty); said.append($0) }
+        watcher.willRead = { [unowned self] in XCTAssertTrue(copied.isEmpty); said.append($0); texts.append($1) }
         watcher.start()
         func copy(_ type: String?, _ value: String = "") async {
             copied = []
@@ -66,17 +66,22 @@ final class PasteboardTests: XCTestCase {
         }
         await copy(nil)
         XCTAssertEqual(said, [front])
-        XCTAssertEqual(texts, ["text"])
+        XCTAssertEqual(self.texts, ["text"])
         await copy("com.apple.is-remote-clipboard")
         XCTAssertEqual(said, [front, nil], "from another device, whatever is in front here")
         for type in PasteboardWatcher.privateTypes { await copy(type) }
         await copy("org.nspasteboard.source", "c.d")
+        XCTAssertEqual(texts, [true, true])
+        for type in ["public.png", "public.tiff", "public.jpeg"] { await copy(type) }
+        await copy("public.file-url", "file:///tmp/a")
+        await copy("public.html", "<b>text</b>")
+        XCTAssertEqual(texts.dropFirst(2), [false, false, false, false, true])
         watcher.write(text: "from another device")
         watcher.paused = true
         pb.clearContents()
         pb.setString("while paused", forType: .string)
         XCTAssertFalse(watcher.isBehind())
-        XCTAssertEqual(said.count, 2)
+        XCTAssertEqual(said.count, 7)
     }
 
     func testACopyIsNoticedWhileNobodyTouchesTheMac() async {

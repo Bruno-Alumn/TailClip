@@ -156,6 +156,16 @@ final class AppModelTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(400))
         XCTAssertEqual(connections, 0)
         front = PasteboardWatcher.Source(id: "a.mail", name: "Mail")
+        // Nor for a picture or file that won't be sent.
+        app.syncFiles = false
+        pb.clearContents()
+        pb.setData(Self.picture, forType: .png)
+        try await Task.sleep(for: .milliseconds(400))
+        pb.clearContents()
+        pb.writeObjects([dir as NSURL])
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(connections, 0)
+        app.syncFiles = true
         copy("start")
         await until { connections == 1 }
         XCTAssertEqual(connections, 1)
