@@ -9,12 +9,15 @@ import SwiftUI
 enum QuickPanel {
     private(set) static var panel: NSPanel?
 
-    static func toggle(_ model: AppModel = .shared) {
+    /// With `pastes`, the app in front gets the clip that is chosen, if the user wants that.
+    static func toggle(pastes: Bool = false) {
+        let model = AppModel.shared
         if panel != nil { return close() }
         if model.keyIsLocked { return model.unlockKey() }
         guard model.phase == .running else { return WelcomeWindow.show() }
         let list = QuickList(model)
         list.done = { close() }
+        list.pastes = pastes && model.pasteChosen && Shortcut.Paste.isAllowed
         let p = KeyPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         p.list = list
         p.contentViewController = NSHostingController(rootView: QuickView(list: list).environment(model))
@@ -36,6 +39,7 @@ enum QuickPanel {
 
     static func close() {
         let p = panel
+        (p as? KeyPanel)?.list?.isOpen = false
         panel = nil // First: closing takes the keyboard away, which closes it.
         p?.close()
     }
@@ -91,6 +95,19 @@ final class QuickList {
     @ObservationIgnored private var mouse = NSEvent.mouseLocation
     /// The panel's work is done.
     @ObservationIgnored var done: () -> Void = {}
+    /// Whether the clip that is chosen is also pasted.
+    @ObservationIgnored var pastes = false
+    /// Someone who closed it while a file was fetched is doing something else by now.
+    @ObservationIgnored var isOpen = true
+
+    /// The chosen clip is on the clipboard.
+    private func copied() {
+        guard isOpen else { return }
+        done()
+        guard pastes, Shortcut.Paste.isAllowed else { return }
+        // Once the app in front has the keyboard back.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { Shortcut.Paste.press() }
+    }
 
     init(_ model: AppModel) {
         self.model = model
@@ -145,12 +162,10 @@ final class QuickList {
             if model.canDownload { model.download(); return true }
             // Its image or file is still on its way.
             guard clips[i].kind == "text" || model.newestFile != nil else { return true }
-            model.copyNewest(plain: plain)
-            done()
+            model.copyNewest(plain: plain) { [weak self] in self?.copied() }
         } else {
-            model.copyAgain(clips[i].id, plain: plain)
             // An image or file may have to be fetched first: the row shows it.
-            if clips[i].kind == "text" { done() }
+            model.copyAgain(clips[i].id, plain: plain) { [weak self] in self?.copied() }
         }
         return true
     }
@@ -204,7 +219,7 @@ struct QuickView: View {
                 Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 8)
             }
             HStack(spacing: 12) {
-                Text("↑↓ choose"); Text("↩ copy"); Text("⇧↩ copy as plain text"); Text("⌘P pin"); Text("esc close")
+                Text("↑↓ choose"); Text(list.pastes ? "↩ paste" : "↩ copy"); Text(list.pastes ? "⇧↩ paste as plain text" : "⇧↩ copy as plain text"); Text("⌘P pin"); Text("esc close")
             }
             .font(.system(size: 10.5)).foregroundStyle(.secondary).padding(.horizontal, 8).padding(.bottom, 1).accessibilityHidden(true)
         }

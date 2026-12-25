@@ -77,6 +77,8 @@ export global AppState {
     in-out property <bool> updating;
     in-out property <string> welcome-error;
     in-out property <int> settings-tab;
+    // Why the last copy on this computer didn't go out, or not all of it.
+    in-out property <string> not-sent;
     in-out property <string> tray-hint: "TailClip lives in the notification area, next to the clock. Click its icon to see the latest clip, or to add your phone and other computers.";
 
     // With true, a text goes on the clipboard without its formatting.
@@ -108,6 +110,9 @@ export global AppState {
     in-out property <int> shortcut;
     in-out property <bool> shortcut-taken;
     callback set-shortcut(int);
+    // Whether the chosen clip is pasted into the app those keys were pressed in.
+    in-out property <bool> paste;
+    callback set-paste(bool);
     callback leave-group();
     callback remove-device(string);
     callback check-updates();
@@ -418,6 +423,12 @@ export component Flyout inherits Window {
                         }
                     }
 
+                    if AppState.not-sent != "": HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        Text { text: AppState.not-sent; wrap: word-wrap; font-size: 12px; color: Palette.foreground.with-alpha(0.7); }
+                    }
+
                     if AppState.recent.length > 0 || AppState.search != "": RecentClips { rows-in-view: AppState.notice-title == "" ? 4 : 2; }
 
                     if !AppState.has-clip: VerticalLayout {
@@ -543,6 +554,11 @@ export component SettingsWindow inherits Window {
                             label: "Open TailClip with";
                             hint: AppState.shortcut-taken ? "Another app uses these keys. Choose others." : "From any app: choose a clip with the arrow keys or type to find it, press Enter, and paste. Shift+Enter leaves out its formatting.";
                             ComboBox { accessible-label: "Open TailClip with"; model: AppState.shortcuts; current-index <=> AppState.shortcut; width: 170px; selected => { AppState.set-shortcut(self.current-index); } }
+                        }
+                        if AppState.shortcuts.length > 0 && AppState.shortcut > 0: Row {
+                            label: "Paste the clip you choose";
+                            hint: "At once, into the app where you pressed these keys. Not into one that runs as administrator.";
+                            Switch { accessible-label: "Paste the clip you choose"; checked <=> AppState.paste; toggled => { AppState.set-paste(self.checked); } }
                         }
                         if AppState.can-auto-update: Row {
                             label: "Install updates automatically";

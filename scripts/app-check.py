@@ -126,7 +126,6 @@ class WindowsClipboard:
 
     def press(self, *keys):
         """Presses keys one after another, each as "ctrl+alt+v"."""
-        codes = {**{c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz"}, "shift": 0x10, "ctrl": 0x11, "alt": 0x12, "Down": 0x28, "Return": 0x0D, "BackSpace": 0x08, "Escape": 0x1B}
         self.run("""
             $k=Add-Type -PassThru -Name K -Namespace W -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint up, UIntPtr extra);'
             foreach ($together in $env:V_keys.Split(' ')) {
@@ -135,7 +134,31 @@ class WindowsClipboard:
                 [array]::Reverse($c)
                 foreach ($x in $c) { $k::keybd_event($x,0,2,[UIntPtr]::Zero) }
                 Start-Sleep -Milliseconds 300
-            }""", keys=" ".join("+".join(str(codes[k]) for k in together.split("+")) for together in keys))
+            }""", keys=self.codes(keys))
+
+    def codes(self, keys):
+        codes = {**{c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz"}, "shift": 0x10, "ctrl": 0x11, "alt": 0x12, "Down": 0x28, "Return": 0x0D, "BackSpace": 0x08, "Escape": 0x1B}
+        return " ".join("+".join(str(codes[k]) for k in together.split("+")) for together in keys)
+
+    def typed_into_a_window(self, *keys):
+        """What a text field in an app of its own has in it after these keys were pressed there."""
+        return self.run("""
+            $k=Add-Type -PassThru -Name K -Namespace W -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint up, UIntPtr extra);'
+            function Pump($ms) { $end=[DateTime]::Now.AddMilliseconds($ms); while ([DateTime]::Now -lt $end) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 10 } }
+            $f=New-Object Windows.Forms.Form; $f.Text='Letter'; $f.StartPosition='Manual'; $f.Location='40,40'; $t=New-Object Windows.Forms.TextBox; $t.Width=250; $f.Controls.Add($t)
+            # A key that does nothing: Windows lets an app come to the front that was used last.
+            $k::keybd_event(0x87,0,0,[UIntPtr]::Zero); $k::keybd_event(0x87,0,2,[UIntPtr]::Zero)
+            $f.Show(); $f.Activate(); [void]$t.Focus(); Pump 1000
+            if ([Windows.Forms.Form]::ActiveForm -ne $f) { throw "the window with the text field isn't in front" }
+            foreach ($together in $env:V_keys.Split(' ')) {
+                $c=@($together.Split('+')|%{[byte]$_})
+                foreach ($x in $c) { $k::keybd_event($x,0,0,[UIntPtr]::Zero) }
+                Pump 100
+                [array]::Reverse($c)
+                foreach ($x in $c) { $k::keybd_event($x,0,2,[UIntPtr]::Zero) }
+                Pump 1500
+            }
+            [Console]::Write($t.Text); $f.Close()""", keys=self.codes(keys))
 
     def click(self, app, name, tab="", tray=False):
         """Clicks the button called `name` in a window of the process `app`, as a screen reader
@@ -146,7 +169,9 @@ class WindowsClipboard:
             $A=[Windows.Automation.AutomationElement]
             function Find($name) {
                 $mine=New-Object Windows.Automation.PropertyCondition $A::ProcessIdProperty,([int]$env:V_app)
-                $like=New-Object Windows.Automation.PropertyCondition $A::NameProperty,$name
+                # Not the label next to a switch, which has the same name.
+                $text=New-Object Windows.Automation.PropertyCondition $A::ControlTypeProperty,([Windows.Automation.ControlType]::Text)
+                $like=New-Object Windows.Automation.AndCondition (New-Object Windows.Automation.PropertyCondition $A::NameProperty,$name),(New-Object Windows.Automation.NotCondition $text)
                 foreach ($w in $A::RootElement.FindAll('Children',$mine)) { $e=$w.FindFirst('Descendants',$like); if ($e) { return $e } }
             }
             function Wait($name) {
@@ -171,7 +196,9 @@ class WindowsClipboard:
                 [void][W.U]::PostMessage($w,6002,[IntPtr]1,[IntPtr]0x202)
             }
             if ($env:V_tab) { (Wait $env:V_tab).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
-            (Wait $env:V_name).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()""",
+            $e=Wait $env:V_name; $switch=$null
+            if ($e.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$switch)) { $switch.Toggle() }
+            else { $e.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() }""",
                  app=app, name=name, tab=tab, tray="yes" if tray else "") != "no taskbar"
 
 
@@ -677,6 +704,21 @@ class Check:
         self.panel_takes("panel with a pinned text and newer ones", "Down", "Return")
         until("the pinned text is on the clipboard", lambda: self.clip.text() == "my address")
 
+    def chosen_clip_is_pasted(self):
+        """With that setting on, into the text field where the keys were pressed that opened the panel."""
+        if not self.taskbar:
+            print("::warning::app-check: what covers the screen takes the keys, so nothing was pasted")
+            return
+        self.clip.click(self.app.pid, "Settings…", tray=True)
+        self.clip.click(self.app.pid, "Paste the clip you choose", tab="General")
+        self.screenshot("settings")
+        for text in ("dear all", "the latest one"):
+            self.send(text=text)
+            until(f"“{text}” is on the clipboard", lambda: self.clip.text() == text)
+        got = self.clip.typed_into_a_window("ctrl+alt+v", "Return", "ctrl+alt+v", "Down", "shift+Return")
+        if got != "the latest onedear all":
+            raise Failed(f"the text field has “{got}” in it")
+
     def panel_takes(self, name, *keys, before_the_last=None, meanwhile=None):
         """Opens the panel without a click and presses keys in it. `meanwhile` happens before the last one."""
         if WINDOWS:
@@ -776,7 +818,8 @@ class Check:
                   self.several_files_arrive, self.edited_files_leave, self.cut_off_file_arrives_after_a_restart,
                   self.late_file_arrives_with_its_device, self.large_file_waits, self.long_text]
         if WINDOWS or shutil.which("xdotool"):
-            checks += [self.older_clip_is_chosen_with_the_keyboard, self.pinned_text_stays_at_the_top]
+            # A pinned text comes first in the list, so that one is last.
+            checks += [self.older_clip_is_chosen_with_the_keyboard, *([self.chosen_clip_is_pasted] if WINDOWS else []), self.pinned_text_stays_at_the_top]
         if self.clip.set_secret:
             checks += [self.password_stays, self.cells_are_text, self.formatted_text_leaves]
         if not WINDOWS and shutil.which("dunstctl"):  # A notification service that takes orders.

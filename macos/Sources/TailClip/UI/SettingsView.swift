@@ -37,6 +37,18 @@ private struct GeneralTab: View {
                 }
                 Text(model.shortcutTaken ? "Another app uses these keys. Choose others." : "From any app: choose a clip with the arrow keys or type to find it, press Return, and paste. ⇧Return leaves out its formatting.")
                     .font(.callout).foregroundStyle(model.shortcutTaken ? .orange : .secondary)
+                if model.shortcut != .off {
+                    Toggle("Paste the clip you choose", isOn: $model.pasteChosen)
+                    if model.pasteChosen, !model.mayPaste {
+                        HStack {
+                            Text("macOS has to allow it: turn on TailClip under Accessibility.").font(.callout).foregroundStyle(.orange)
+                            Spacer()
+                            Button("Open Accessibility Settings") { model.openPasteSettings() }
+                        }
+                    } else {
+                        Text("At once, into the app where you pressed these keys.").font(.callout).foregroundStyle(.secondary)
+                    }
+                }
                 Toggle("Install updates automatically", isOn: $model.autoUpdate)
                 Text("While you aren’t using this Mac. TailClip restarts by itself.").font(.callout).foregroundStyle(.secondary)
             }

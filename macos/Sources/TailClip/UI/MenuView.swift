@@ -18,6 +18,7 @@ struct MenuView: View {
                 } else {
                     notices
                     newestCard
+                    notSent
                     if !model.recent.isEmpty { recentList }
                 }
             }
@@ -118,6 +119,12 @@ struct MenuView: View {
                    message: model.updateByHand ? "Download it and drag it to Applications to update." : model.updateNote ?? "It takes a few seconds, and your settings stay as they are.",
                    action: model.updateAction) { model.installUpdate() }
                 .disabled(model.updating)
+        }
+    }
+
+    @ViewBuilder private var notSent: some View {
+        if let why = model.notSent {
+            Text(why).font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 11)
         }
     }
 

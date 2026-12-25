@@ -91,6 +91,13 @@ struct App {
     /// Files that were left out of a clip made here because they can't be read: (the clip's
     /// SHA-256, how many).
     left_out: RefCell<Option<(String, usize)>>,
+    /// Why what was copied last on this computer didn't go out, or not all of it.
+    not_sent: RefCell<Option<String>>,
+    /// The window in which the keys were pressed that opened the panel, to paste into. 0 if it
+    /// was opened from the tray.
+    pastes_into: Cell<isize>,
+    /// Counts how often the panel was opened.
+    openings: Cell<usize>,
     /// The large file that was asked for last, and what there is to say about it (its clip's
     /// SHA-256, the note).
     asked_for: RefCell<Option<(String, &'static str)>>,
@@ -133,6 +140,8 @@ struct InTray {
     arriving: Option<(String, u8)>,
     /// The latest clip is a web address.
     link: bool,
+    /// Why what was copied last on this computer didn't go out, or not all of it.
+    not_sent: Option<String>,
     /// A problem the user can fix from the menu: (what's wrong, the action).
     fix: Option<(String, String)>,
 }
@@ -223,6 +232,9 @@ fn main() {
         search: RefCell::default(),
         recent_note: RefCell::new(None),
         left_out: RefCell::new(None),
+        not_sent: RefCell::new(None),
+        pastes_into: Cell::new(0),
+        openings: Cell::new(0),
         asked_for: RefCell::new(None),
         hub: RefCell::new(None),
         hub_ok: Cell::new(false),
@@ -346,6 +358,7 @@ impl App {
         g.on_unpair_hub(|| with_app(|a| a.unpair_hub()));
         g.on_leave_group(|| with_app(|a| a.leave_group()));
         g.on_set_shortcut(|which| with_app(|a| a.set_shortcut(which as usize)));
+        g.on_set_paste(|v| with_app(|a| a.set_paste(v)));
         g.on_remove_device(|id| with_app(|a| a.remove_device(&id)));
         g.on_check_updates(|| with_app(|a| a.check_updates(true)));
         g.on_open_source(|| {
@@ -375,6 +388,7 @@ impl App {
         }
         self.before_showing();
         self.flyout.invoke_start_over();
+        self.openings.set(self.openings.get() + 1);
         self.flyout_focused.set(false);
         // On Wayland every opening is a new window, and Slint tells a window its size limits
         // only when they change. Without them sway tiles the panel across the screen instead of
@@ -404,6 +418,8 @@ impl App {
         }
         self.before_showing();
         self.flyout.invoke_start_over();
+        self.pastes_into.set(0);
+        self.openings.set(self.openings.get() + 1);
         let _ = self.flyout.show();
         self.flyout_at.set((cx, icon_top, icon_bottom));
         let size = self.flyout.window().size();
@@ -568,6 +584,7 @@ impl App {
             waiting: newest.as_ref().filter(|_| waiting).map(|c| format!("{}, {}", core::one_line(c), file_size(c.size))),
             arriving: newest.as_ref().zip(arriving).map(|(c, percent)| (core::one_line(c), percent / 10)),
             link: newest.as_ref().is_some_and(|c| core::link(c).is_some()),
+            not_sent: self.not_sent.borrow().clone(),
             fix: (!notice_action.is_empty()).then(|| (notice_title.to_string(), notice_action.to_string())),
         };
         let mut recent = node.as_ref().map(|n| n.recent()).unwrap_or_default();
@@ -668,6 +685,8 @@ impl App {
             if let Some(t) = &thumb {
                 g.set_clip_thumb(t.clone());
             }
+            g.set_not_sent(self.not_sent.borrow().clone().unwrap_or_default().into());
+            g.set_paste(settings.paste);
             g.set_notice_title(notice_title.into());
             g.set_notice_text(notice_text.into());
             g.set_notice_action(notice_action.into());
@@ -829,6 +848,7 @@ impl App {
     // ------------------------------------------------------------------ everywhere → here
 
     fn on_received(&self, c: Clip) {
+        self.not_sent.take();
         self.apply(c);
         self.refresh();
     }
@@ -957,6 +977,7 @@ impl App {
         if item.device == node.me().name || settings.paused {
             return;
         }
+        self.not_sent.take();
         // A peer's clip already went to the whole group directly; apply its hub copy here
         // (in case the direct push didn't get through) but don't send it on again.
         let from_peer = node.state.lock().unwrap().peers.values().any(|p| p.info.name == item.device);
@@ -1094,14 +1115,24 @@ impl App {
         let Some(node) = self.node.borrow().clone() else { return };
         let Some(c) = node.newest() else { return };
         let _ = self.flyout.hide();
+        self.not_sent.take();
         let mut last = self.last_sha.lock().unwrap();
         last.clone_from(&c.sha256);
         if c.kind == "text" {
             let (text, html) = (c.text.unwrap_or_default(), c.html.filter(|_| !plain));
-            put(&last, &self.last_sha, move || clip::write_text(&text, html.as_deref(), false));
+            if put(&last, &self.last_sha, move || clip::write_text(&text, html.as_deref(), false)) {
+                self.paste();
+            }
         } else if let Some(f) = self.files_of(&c) {
             let last_sha = Arc::clone(&self.last_sha);
-            self.rt.spawn_blocking(move || put_files(&f, is_png(&c), &c.sha256, &last_sha));
+            self.rt.spawn_blocking(move || {
+                let picture = is_png(&c).then(|| clip::picture(&f[0])).flatten();
+                let last = last_sha.lock().unwrap();
+                // Unless something else came in between.
+                if *last == c.sha256 && put_picture_or_files(picture, &f, &last, &last_sha) {
+                    on_ui(|a| a.paste());
+                }
+            });
         }
     }
 
@@ -1129,6 +1160,7 @@ impl App {
         let Some(node) = self.node.borrow().clone() else { return };
         let Some(mut c) = node.recent_clip(sha) else { return };
         c.html.take_if(|_| plain);
+        self.not_sent.take();
         let newest = node.newest().map(|n| n.id);
         let to = CopiedHere { stamp: node.stamp_now(), node, hub: self.hub.borrow().clone(), sync_files: true, paused: self.settings.borrow().paused };
         let paused = to.paused;
@@ -1139,7 +1171,9 @@ impl App {
             let mut last = last.lock().unwrap();
             last.clone_from(&c.sha256);
             let (text, html) = (c.text.clone().unwrap_or_default(), c.html.clone());
-            put(&last, &self.last_sha, move || clip::write_text(&text, html.as_deref(), false));
+            if put(&last, &self.last_sha, move || clip::write_text(&text, html.as_deref(), false)) {
+                self.paste();
+            }
             if !paused {
                 send_everywhere(to.node.new_clip_again(c), None, to);
             }
@@ -1152,6 +1186,7 @@ impl App {
         *self.recent_note.borrow_mut() = Some((c.sha256.clone(), FETCHING));
         self.refresh();
         let (known, last_sha) = (self.files_of(&c), Arc::clone(&self.last_sha));
+        let opening = self.openings.get();
         let (last_then, changes) = (last_sha.lock().unwrap().clone(), CHANGES.load(Ordering::SeqCst));
         self.rt.spawn_blocking(move || {
             let same = |p: &Vec<PathBuf>| match c.items {
@@ -1174,9 +1209,10 @@ impl App {
             // Something newer came while it was fetched, or was copied here, a password even:
             // that stays.
             let current = to.node.newest().map(|n| n.id) == newest && *last == last_then && CHANGES.load(Ordering::SeqCst) == changes;
+            let mut there = false;
             if current {
                 last.clone_from(&c.sha256);
-                put_picture_or_files(picture, &files, &last, &last_sha);
+                there = put_picture_or_files(picture, &files, &last, &last_sha);
             }
             let sha = c.sha256.clone();
             if current && !paused {
@@ -1189,7 +1225,14 @@ impl App {
                 a.recent_note.borrow_mut().take_if(|(s, _)| *s == sha);
                 a.keep_files(&sha, files);
                 if current {
-                    let _ = a.flyout.hide();
+                    // Someone who closed it while the file was fetched is doing something else,
+                    // and may have opened it again for that.
+                    if a.flyout.window().is_visible() && a.openings.get() == opening {
+                        let _ = a.flyout.hide();
+                        if there {
+                            a.paste();
+                        }
+                    }
                 }
                 a.refresh();
             });
@@ -1275,8 +1318,12 @@ impl App {
         {
             // One that is open without the keyboard gets it, and stays.
             if !self.flyout.window().is_visible() || self.flyout_focused.get() {
+                let from = clip::window_in_front();
                 // Where the tray icons are, as if one at the edge had been clicked.
                 self.toggle_flyout(f64::NAN, f64::INFINITY, f64::INFINITY);
+                self.pastes_into.set(from);
+            } else {
+                self.pastes_into.set(clip::window_in_front());
             }
             use slint::winit_030::WinitWindowAccessor;
             if self.flyout.window().is_visible() {
@@ -1285,6 +1332,23 @@ impl App {
         }
         #[cfg(not(windows))]
         self.toggle_flyout_here();
+    }
+
+    fn set_paste(&self, v: bool) {
+        self.settings.borrow_mut().paste = v;
+        self.settings.borrow().save();
+    }
+
+    /// Pastes what is on the clipboard now into the app the panel was opened from, if the user
+    /// wants that. Call it once the panel is closed.
+    fn paste(&self) {
+        let window = self.pastes_into.take();
+        #[cfg(windows)]
+        if window != 0 && self.settings.borrow().paste {
+            clip::paste_into(window);
+        }
+        #[cfg(not(windows))]
+        let _ = window;
     }
 
     fn set_login(&self, on: bool) {
@@ -1434,6 +1498,15 @@ impl App {
 
 /// Reads what was copied on this computer and sends it everywhere.
 fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
+    // Tells the panel why it isn't sent, or not all of it.
+    let not_sent = |why: Option<String>| {
+        on_ui(move |a| {
+            if a.not_sent.replace(why.clone()) != why {
+                a.refresh();
+            }
+        })
+    };
+    not_sent(None);
     if to.paused {
         // GNOME brings a password back once the app it came from has closed, without its mark.
         // The clipboard code only knows it again if it has seen it, so it is read, and dropped.
@@ -1479,6 +1552,7 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
     let (clip, path) = match copied {
         Some(clip::Copied::Text(t, html)) => {
             if t.len() > core::MAX_TEXT {
+                not_sent(Some("What you copied last wasn’t sent: a text can have up to 8 MB.".into()));
                 return not_ours_to_send();
             }
             (share(Clip::rich(t, html), None), None)
@@ -1511,19 +1585,49 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
             }
             // One that arrives everywhere, or one alone that others can ask for.
             let most = if files.len() == 1 { core::MAX_FILE } else { core::MAX_UNASKED };
-            let Some(f) = files.into_iter().find(|f| f.metadata().is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= most)) else { return not_ours_to_send() };
-            // Reading gigabytes takes a while. What is copied meanwhile takes over, and mustn't wait.
-            let Ok((sha, size)) = core::sha256_file_while(&f, || CHANGES.load(Ordering::SeqCst) == changes) else { return };
+            let too_much = (files.len() > 1 || files[0].is_dir()) && bundle::is_too_much(&files);
+            let Some(f) = files.iter().find(|f| f.metadata().is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= most)).cloned() else {
+                not_sent(Some(if too_much { format!("What you copied last wasn’t sent: {TOGETHER}") } else { why_not(&files[0]) }));
+                return not_ours_to_send();
+            };
             let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+            // Reading gigabytes takes a while. What is copied meanwhile takes over, and mustn't wait.
+            let same = || CHANGES.load(Ordering::SeqCst) == changes;
+            let Ok((sha, size)) = core::sha256_file_while(&f, same) else {
+                if same() {
+                    not_sent(Some(why_not(&f)));
+                    not_ours_to_send();
+                }
+                return;
+            };
             let mime = mime_for(&name);
             let kind = if mime.starts_with("image/") { "image" } else { "file" };
-            (share(Clip::file(kind, name, mime, sha, size), Some(&f)), Some((f.clone(), vec![f])))
+            let part = too_much.then(|| (sha.clone(), format!("Only “{name}” was sent: {TOGETHER}")));
+            let clip = share(Clip::file(kind, name, mime, sha, size), Some(&f));
+            // Or it was sent before.
+            if let Some((_, why)) = part.filter(|(sha, _)| clip.is_some() || *last_sha.lock().unwrap() == *sha) {
+                not_sent(Some(why));
+            }
+            (clip, Some((f.clone(), vec![f])))
         }
         _ => return not_ours_to_send(),
     };
     match clip {
         Some(clip) => send_everywhere(clip, path, to),
         None => on_ui(|a| a.refresh()),
+    }
+}
+
+const TOGETHER: &str = "files and folders can have up to 150 MB and 2,000 items together.";
+
+/// Why a file that was copied alone wasn't sent.
+fn why_not(file: &Path) -> String {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    match file.metadata() {
+        Ok(m) if m.is_file() && m.len() > core::MAX_FILE => format!("“{name}” wasn’t sent: a file can have up to 2 GB."),
+        Ok(m) if m.is_file() && m.len() == 0 => format!("“{name}” wasn’t sent: it’s empty."),
+        Ok(m) if !m.is_file() => format!("“{name}” couldn’t be sent."),
+        _ => format!("“{name}” wasn’t sent: TailClip can’t read it."),
     }
 }
 
@@ -1649,12 +1753,13 @@ fn put_files(paths: &[PathBuf], as_picture: bool, sha: &str, last_sha: &Arc<Mute
     true
 }
 
-fn put_picture_or_files(picture: Option<clip::Picture>, files: &[PathBuf], sha: &str, last_sha: &Arc<Mutex<String>>) {
+/// Whether it is there now, as with `put`.
+fn put_picture_or_files(picture: Option<clip::Picture>, files: &[PathBuf], sha: &str, last_sha: &Arc<Mutex<String>>) -> bool {
     match picture {
         Some(p) => put(sha, last_sha, move || clip::write_picture(&p)),
         None => {
             let (files, of) = (files.to_vec(), sha.to_string());
-            put(sha, last_sha, move || write_files(&files, &of));
+            put(sha, last_sha, move || write_files(&files, &of))
         }
     }
 }
@@ -1662,10 +1767,10 @@ fn put_picture_or_files(picture: Option<clip::Picture>, files: &[PathBuf], sha: 
 /// Puts something on the clipboard with `write`, which returns false while another app doesn't
 /// let go of it: then it goes on trying for a while. `sha` is what `last_sha` says, which the
 /// caller holds. Once it says something else, or another app has copied something, this is no
-/// longer what belongs there.
-fn put(sha: &str, last_sha: &Arc<Mutex<String>>, write: impl Fn() -> bool + Send + 'static) {
+/// longer what belongs there. Returns whether it is there already.
+fn put(sha: &str, last_sha: &Arc<Mutex<String>>, write: impl Fn() -> bool + Send + 'static) -> bool {
     if write() {
-        return;
+        return true;
     }
     let (sha, last_sha, changes) = (sha.to_string(), Arc::clone(last_sha), CHANGES.load(Ordering::SeqCst));
     std::thread::spawn(move || {
@@ -1683,6 +1788,7 @@ fn put(sha: &str, last_sha: &Arc<Mutex<String>>, write: impl Fn() -> bool + Send
             last.clear();
         }
     });
+    false
 }
 
 // ---------------------------------------------------------------------- helpers
@@ -2160,6 +2266,18 @@ fn reveal(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_why_a_file_was_not_sent() {
+        let dir = std::env::temp_dir().join(format!("tailclip-why-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.txt");
+        std::fs::File::create(&empty).unwrap();
+        assert_eq!(why_not(&empty), "“empty.txt” wasn’t sent: it’s empty.");
+        assert_eq!(why_not(&dir.join("gone")), "“gone” wasn’t sent: TailClip can’t read it.");
+        assert!(why_not(&dir).ends_with("couldn’t be sent."));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn clip(kind: &str, name: &str, mime: &str) -> Clip {
         Clip {

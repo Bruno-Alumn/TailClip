@@ -147,6 +147,7 @@ replaced.
 | Select text on Android, then **TailClip** in the menu over it | Sends the text without copying it first (the entry may be under **⋮**) |
 | **Send clipboard** on Android | Sends the phone's clipboard to your other devices: a Quick Settings tile, a button in TailClip's notification, and in the menu when you hold the app's icon |
 | **Settings › General › Open recent clips with** (Mac) or **Open TailClip with** (Windows) | Sets a keyboard shortcut: choose an older clip with the arrow keys or type to find it, press Return, and paste. Shift+Return leaves out its formatting. On Linux, have your desktop's shortcut settings run `tailclip-app --panel` |
+| **Settings › General › Paste the clip you choose** (Mac and Windows) | Off by default. The clip you choose with that shortcut goes straight into the app you are in. macOS asks you to allow TailClip under Accessibility first |
 | **Pin** under the latest clip, or the pin on an older one (hold it on Android) | Keeps a text at the top of the list on this device, until you unpin it |
 | **Pause Syncing** | Stops sending and receiving until you turn it back on |
 | **Settings › Devices** | Shows your devices, who's online, and the code for adding another. **Remove** takes an old device off the list |

@@ -3,6 +3,12 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.25.0] - 2026-12-25
+
+### Added
+- Mac and Windows: TailClip can paste the clip you choose straight into the app you are in. Turn on **Paste the clip you choose** in Settings, under the shortcut that opens your recent clips. macOS asks you to allow it once.
+- Mac, Windows and Linux: when something you copied wasn't sent, TailClip says so and why: a text over 8 MB, a file over 2 GB, files and folders over 150 MB together, or a file it can't read.
+
 ## [0.24.0] - 2026-12-25
 
 ### Added

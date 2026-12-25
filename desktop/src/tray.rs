@@ -256,6 +256,9 @@ impl ksni::Tray for LinuxTray {
             items.push(StandardItem { label: menu_label(problem), enabled: false, ..Default::default() }.into());
             items.push(StandardItem { label: action.clone(), activate: Box::new(|_| on_ui(|a| a.notice_clicked())), ..Default::default() }.into());
         }
+        if let Some(why) = &self.now.not_sent {
+            items.push(StandardItem { label: why.replace('_', "__"), enabled: false, ..Default::default() }.into());
+        }
         items.push(MenuItem::Separator);
         if let Some(l) = &self.now.latest {
             items.push(StandardItem { label: format!("Copy “{}”", menu_label(l)), activate: Box::new(|_| on_ui(|a| a.copy_clip(false))), ..Default::default() }.into());
@@ -307,7 +310,7 @@ impl App {
         use std::sync::atomic::{AtomicBool, Ordering};
         let there = std::sync::Arc::new(AtomicBool::new(true));
         // Dark until the desktop says otherwise: most bars are.
-        let tray = LinuxTray { now: InTray { status: "Starting…".into(), paused: false, latest: None, waiting: None, arriving: None, link: false, fix: None }, recent: vec![], dark: true, there: there.clone() };
+        let tray = LinuxTray { now: InTray { status: "Starting…".into(), paused: false, latest: None, waiting: None, arriving: None, link: false, not_sent: None, fix: None }, recent: vec![], dark: true, there: there.clone() };
         // A tray that isn't there yet is waited for: at login the bar may start after TailClip.
         match self.rt.block_on(tray.assume_sni_available(true).spawn()) {
             Ok(h) => {

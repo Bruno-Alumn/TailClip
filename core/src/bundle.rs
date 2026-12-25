@@ -40,7 +40,10 @@ struct Entry {
 /// Packs files and folders into `dir`, under the SHA-256 of the result. None if there is
 /// nothing to pack or too much of it.
 pub fn pack(paths: &[PathBuf], dir: &Path) -> io::Result<Option<Packed>> {
-    let Some(Collected { names, entries, unreadable, .. }) = collect(paths) else { return Ok(None) };
+    let Ok(Collected { names, entries, unreadable, .. }) = collect(paths) else { return Ok(None) };
+    if names.is_empty() {
+        return Ok(None);
+    }
     fs::create_dir_all(dir)?;
     let part = dir.join(format!("{}.part", uuid::Uuid::new_v4().simple()));
     let made = write_zip(&part, &entries).and_then(|()| sha256_file(&part)).and_then(|(sha256, size)| {
@@ -78,8 +81,14 @@ struct Collected {
     unreadable: usize,
 }
 
-/// None if there is nothing to pack, or too much.
-fn collect(paths: &[PathBuf]) -> Option<Collected> {
+/// Whether `pack` turns these down because they are too large together, or too many.
+pub fn is_too_much(paths: &[PathBuf]) -> bool {
+    collect(paths).is_err()
+}
+
+struct TooMuch;
+
+fn collect(paths: &[PathBuf]) -> Result<Collected, TooMuch> {
     let mut all = Collected { bytes: 22, ..Default::default() };
     let mut taken = HashSet::new();
     for path in paths {
@@ -93,7 +102,7 @@ fn collect(paths: &[PathBuf]) -> Option<Collected> {
             all.names.push(name);
         }
     }
-    (!all.names.is_empty()).then_some(all)
+    Ok(all)
 }
 
 impl Collected {
@@ -104,17 +113,17 @@ impl Collected {
         ok
     }
 
-    /// Adds a file or a folder with what is in it. Whether it was added; None if it gets too much.
-    fn add(&mut self, name: String, path: &Path, meta: &fs::Metadata) -> Option<bool> {
+    /// Adds a file or a folder with what is in it. Whether it was added.
+    fn add(&mut self, name: String, path: &Path, meta: &fs::Metadata) -> Result<bool, TooMuch> {
         let folder = meta.is_dir();
         if !folder && !meta.is_file() {
-            return Some(false);
+            return Ok(false);
         }
         let size = if folder { 0 } else { meta.len() };
         // With its two headers, which carry its name.
         self.bytes += size + 76 + 2 * (name.len() as u64 + u64::from(folder));
         if self.bytes > MAX_BYTES || self.entries.len() >= MAX_ENTRIES || name.len() > 4_000 {
-            return None;
+            return Err(TooMuch);
         }
         self.entries.push((Entry { name: name.clone(), folder, size }, path.to_path_buf()));
         if folder {
@@ -127,7 +136,7 @@ impl Collected {
                 }
             }
         }
-        Some(true)
+        Ok(true)
     }
 }
 
@@ -399,7 +408,7 @@ fn holds(path: &Path, top: &[Stored]) -> bool {
         return false;
     }
     let mut there = Collected::default();
-    if there.add(top[0].0.name.clone(), path, &meta) != Some(true) || there.entries.len() != top.len() {
+    if !matches!(there.add(top[0].0.name.clone(), path, &meta), Ok(true)) || there.entries.len() != top.len() {
         return false;
     }
     let want: HashMap<&str, _> = top.iter().map(|(e, _, crc)| (e.name.as_str(), (e, crc))).collect();
@@ -554,7 +563,9 @@ mod tests {
         let big = File::create(from.0.join("v1.2/big")).unwrap();
         big.set_len(MAX_BYTES - around).unwrap();
         assert!(pack(&[from.0.join("v1.2")], &to.0).unwrap().is_none());
+        assert!(is_too_much(&[from.0.join("v1.2")]));
         big.set_len(MAX_BYTES - around - 1).unwrap();
+        assert!(!is_too_much(&[from.0.join("v1.2")]) && !is_too_much(&[from.0.join("nothing here")]));
         assert_eq!(pack(&[from.0.join("v1.2")], &to.0).unwrap().unwrap().size, MAX_BYTES);
         fs::remove_file(from.0.join("v1.2/big")).unwrap();
         for i in 0..MAX_ENTRIES {

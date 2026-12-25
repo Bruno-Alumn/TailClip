@@ -24,6 +24,9 @@ pub struct Settings {
     /// Linux the desktop runs `tailclip-app --panel` for the keys it is told.
     #[serde(default)]
     pub shortcut: usize,
+    /// Paste the clip that was chosen in the panel into the app those keys were pressed in.
+    #[serde(default)]
+    pub paste: bool,
     /// The update last installed that way, whether or not it worked: a failed one isn't tried
     /// again, since the installer then opens this version again.
     #[serde(default)]

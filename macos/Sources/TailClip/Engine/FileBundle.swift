@@ -56,6 +56,12 @@ enum FileBundle {
         return Packed(file: file, contents: contents, name: title + ".zip", items: UInt32(names.count), unreadable: all.unreadable)
     }
 
+    /// Whether `pack` turns these down because they are too large together, or too many.
+    static func isTooMuch(_ urls: [URL]) -> Bool {
+        do { _ = try collect(urls) } catch { return true }
+        return false
+    }
+
     private struct Collected {
         /// The names at the top.
         var names: [String] = []

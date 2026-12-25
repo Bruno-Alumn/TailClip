@@ -29,6 +29,46 @@ enum Shortcut: String, CaseIterable, Identifiable {
     @MainActor private static var registered: EventHotKeyRef?
     @MainActor private static var listening = false
 
+    /// Pressing ⌘V in the app in front, for the clip that was chosen. macOS has to allow that:
+    /// TailClip then stands under Accessibility in its privacy settings.
+    @MainActor
+    enum Paste {
+        static var isAllowed: Bool { allowed() }
+        static var allowed: () -> Bool = { CGPreflightPostEventAccess() }
+
+        /// Puts TailClip in that list, and shows macOS's question the first time.
+        static func ask() { CGRequestPostEventAccess() }
+
+        /// Tests don't press keys.
+        static var press: () -> Void = {
+            // Of its own, so a Shift that is still held from ⇧Return doesn't count.
+            let source = CGEventSource(stateID: .privateState)
+            let key = keyCode(for: "v") ?? CGKeyCode(kVK_ANSI_V)
+            for down in [true, false] {
+                let e = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down)
+                e?.flags = .maskCommand
+                e?.post(tap: .cgSessionEventTap)
+            }
+        }
+
+        /// The key that types this character along with ⌘. It is another one on a Dvorak keyboard,
+        /// and one that only types other letters, such as a Russian one, has it where the Latin
+        /// one it goes with does.
+        static func keyCode(for character: String) -> CGKeyCode? {
+            guard let layout = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+                  let raw = TISGetInputSourceProperty(layout, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+            let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+            return data.withUnsafeBytes { bytes in
+                guard let layout = bytes.bindMemory(to: UCKeyboardLayout.self).baseAddress else { return nil }
+                return (0..<128).first { code in
+                    var dead: UInt32 = 0, length = 0, typed = [UniChar](repeating: 0, count: 4)
+                    let ok = UCKeyTranslate(layout, code, UInt16(kUCKeyActionDisplay), UInt32(cmdKey >> 8), UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysMask), &dead, 4, &length, &typed)
+                    return ok == noErr && String(utf16CodeUnits: typed, count: length).lowercased() == character
+                }
+            }
+        }
+    }
+
     /// Has macOS call `QuickPanel.toggle` when these keys are pressed, in place of those chosen
     /// before. This needs no permission: the app hears of these keys only. Returns false if
     /// another app has them.
@@ -39,7 +79,7 @@ enum Shortcut: String, CaseIterable, Identifiable {
         if !Self.listening {
             var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
             InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
-                MainActor.assumeIsolated { QuickPanel.toggle() }
+                MainActor.assumeIsolated { QuickPanel.toggle(pastes: true) }
                 return noErr
             }, 1, &pressed, nil, nil)
             Self.listening = true

@@ -3,13 +3,17 @@ use clipboard_win::{formats, get, raw, register_format, Clipboard, Setter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::DataExchange::AddClipboardFormatListener;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, RegisterClassW, HWND_MESSAGE, WM_CLIPBOARDUPDATE, WM_HOTKEY, WNDCLASSW,
+    GetForegroundWindow, SetForegroundWindow, CreateWindowExW, DefWindowProcW, RegisterClassW, HWND_MESSAGE, WM_CLIPBOARDUPDATE, WM_HOTKEY, WNDCLASSW,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
+};
 
 static ON_CHANGE: OnceLock<fn()> = OnceLock::new();
 static ON_KEYS: OnceLock<fn()> = OnceLock::new();
@@ -67,6 +71,36 @@ pub fn shortcut(which: usize, pressed: fn()) -> bool {
         UnregisterHotKey(window, 1);
         modifiers == 0 || RegisterHotKey(window, 1, modifiers | MOD_NOREPEAT, b'V'.into()) != 0
     }
+}
+
+/// The window that has the keyboard, or 0.
+pub fn window_in_front() -> isize {
+    // SAFETY: takes nothing.
+    unsafe { GetForegroundWindow() as isize }
+}
+
+/// Presses Ctrl+V in this window, which had the keyboard before the panel took it. Does nothing
+/// if it doesn't get it back: what was chosen is on the clipboard.
+pub fn paste_into(window: isize) {
+    std::thread::spawn(move || {
+        let end = Instant::now() + Duration::from_secs(1);
+        // SAFETY: a window that is gone by now is an error like any other.
+        if window_in_front() != window {
+            unsafe { SetForegroundWindow(window as HWND) };
+        }
+        // Shift may still be held from Shift+Enter, and would make it another shortcut.
+        let held = || [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].iter().any(|k| unsafe { GetAsyncKeyState(i32::from(*k)) } < 0);
+        while window_in_front() != window || held() {
+            if Instant::now() > end {
+                return tailclip_core::log("nothing pasted: the app didn't get the keyboard back");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let key = |vk, flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
+        let keys = [key(VK_CONTROL, 0), key(VK_V, 0), key(VK_V, KEYEVENTF_KEYUP), key(VK_CONTROL, KEYEVENTF_KEYUP)];
+        // SAFETY: as many inputs as it is told, of the size it is told.
+        unsafe { SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) };
+    });
 }
 
 /// Calls `on_change` on this (the UI) thread whenever another app changes the clipboard.

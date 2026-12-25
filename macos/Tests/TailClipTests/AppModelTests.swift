@@ -240,6 +240,62 @@ final class AppModelTests: XCTestCase {
         XCTAssertFalse(list.choose(3), "there is no fourth")
     }
 
+    func testTheChosenClipIsPastedOnlyWhileThePanelIsOpen() async {
+        copy("one")
+        await until { self.app.newest?.text == "one" }
+        let before = Shortcut.Paste.allowed, press = Shortcut.Paste.press
+        defer { (Shortcut.Paste.allowed, Shortcut.Paste.press) = (before, press) }
+        var pasted: [String?] = []
+        Shortcut.Paste.allowed = { true }
+        Shortcut.Paste.press = { pasted.append(self.onClipboard) }
+        func choose(pastes: Bool, open: Bool = true) async {
+            let list = QuickList(app)
+            (list.pastes, list.isOpen) = (pastes, open)
+            XCTAssertTrue(list.choose(list.clips.count - 1))
+            try? await Task.sleep(for: .milliseconds(120))
+        }
+        await choose(pastes: false)
+        await choose(pastes: true, open: false)
+        XCTAssertEqual(pasted, [])
+        await choose(pastes: true)
+        XCTAssertEqual(pasted, ["start"])
+        Shortcut.Paste.allowed = { false }
+        await choose(pastes: true)
+        XCTAssertEqual(pasted, ["start"], "macOS doesn't allow it")
+        XCTAssertNotNil(Shortcut.Paste.keyCode(for: "v"))
+        XCTAssertNil(Shortcut.Paste.keyCode(for: "vv"))
+    }
+
+    func testTellsWhyACopyWasNotSent() async throws {
+        copy(String(repeating: "x", count: maxText + 1))
+        await until { self.app.notSent != nil }
+        XCTAssertEqual(app.notSent?.hasSuffix("a text can have up to 8 MB."), true)
+        copy("short")
+        await until { self.app.newest?.text == "short" }
+        XCTAssertNil(app.notSent)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // Files with nothing in them, which take no space.
+        func file(_ name: String, _ size: UInt64) throws -> URL {
+            let url = dir.appendingPathComponent(name)
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            try FileHandle(forWritingTo: url).truncate(atOffset: size)
+            return url
+        }
+        let small = try file("small.bin", 10), large = try file("large.bin", maxUnasked)
+        XCTAssertEqual(AppModel.whyNot(try file("empty.txt", 0)), "“empty.txt” wasn’t sent: it’s empty.")
+        XCTAssertEqual(AppModel.whyNot(try file("film.mov", maxFile + 1)), "“film.mov” wasn’t sent: a file can have up to 2 GB.")
+        XCTAssertEqual(AppModel.whyNot(dir.appendingPathComponent("gone")), "“gone” wasn’t sent: TailClip can’t read it.")
+        XCTAssertTrue(FileBundle.isTooMuch([small, large]))
+        XCTAssertFalse(FileBundle.isTooMuch([small]))
+        pb.clearContents()
+        pb.writeObjects([large as NSURL, small as NSURL])
+        await until { self.app.notSent != nil }
+        XCTAssertEqual(app.notSent?.hasPrefix("Only “large.bin” was sent"), true)
+    }
+
     func testAnOlderClipIsFoundByTypingAndCopiedPlain() async {
         for t in ["the budget", "two", "three"] {
             phone.share(kind: "text", text: t, html: "<b>\(t)</b>")

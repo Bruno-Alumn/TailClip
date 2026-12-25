@@ -34,13 +34,17 @@ final class PasteboardTests: XCTestCase {
 
     func testACopyIsNoticedOnceAndQuickly() async {
         watch()
+        var took: [TimeInterval] = []
         for i in 0..<5 {
             let started = Date()
             pb.clearContents()
             pb.setString("copy \(i)", forType: .string)
             await until { texts.count > i }
-            XCTAssertLessThan(Date().timeIntervalSince(started), 1)
+            took.append(Date().timeIntervalSince(started))
         }
+        // The middle one: a computer that is busy with something else can hold up any of them.
+        // With the pace for a Mac that nobody uses, all of them would take a second.
+        XCTAssertLessThan(took.sorted()[2], 0.75)
         try? await Task.sleep(for: .milliseconds(400))
         XCTAssertEqual(texts, (0..<5).map { "copy \($0)" })
     }

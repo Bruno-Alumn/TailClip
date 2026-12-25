@@ -93,6 +93,16 @@ final class AppModel {
             shortcutTaken = !shortcut.register()
         }
     }
+    /// Pastes the clip that is chosen there into the app those keys were pressed in.
+    var pasteChosen: Bool {
+        didSet {
+            UserDefaults.standard.set(pasteChosen, forKey: "pasteChosen")
+            if pasteChosen, !oldValue, !Shortcut.Paste.isAllowed { Shortcut.Paste.ask() }
+            mayPaste = Shortcut.Paste.isAllowed
+        }
+    }
+    /// Whether macOS lets TailClip do that.
+    private(set) var mayPaste = Shortcut.Paste.isAllowed
     /// Another app has those keys.
     private(set) var shortcutTaken = false
     var deviceName: String {
@@ -126,6 +136,10 @@ final class AppModel {
     @ObservationIgnored private var underWay = 0
     /// Files that were left out of a clip made here because they can't be read.
     private var unreadable: (sha: String, count: Int) = ("", 0)
+    /// Why what was copied last on this Mac didn't go out, or not all of it.
+    private(set) var notSent: String?
+    /// Counts what is copied here: reading one can take longer than the next.
+    @ObservationIgnored private var copies = 0
     /// The image or file that goes on the clipboard once it is here, and how the clipboard was
     /// when we heard of it.
     private var awaited: Awaited?
@@ -143,6 +157,7 @@ final class AppModel {
         paused = UserDefaults.standard.bool(forKey: "paused")
         syncFiles = UserDefaults.standard.object(forKey: "syncFiles") as? Bool ?? true
         autoUpdate = UserDefaults.standard.bool(forKey: "autoUpdate")
+        pasteChosen = UserDefaults.standard.bool(forKey: "pasteChosen")
         shortcut = UserDefaults.standard.string(forKey: "shortcut").flatMap(Shortcut.init) ?? .off
         deviceName = UserDefaults.standard.string(forKey: "deviceName") ?? Host.current().localizedName ?? "Mac"
         watcher.onCopy = { [weak self] c in self?.copiedHere(c) }
@@ -374,6 +389,7 @@ final class AppModel {
 
     private func opened() {
         access = watcher.access
+        mayPaste = Shortcut.Paste.isAllowed
         recentNote = nil
         node?.lookNow()
     }
@@ -411,12 +427,15 @@ final class AppModel {
 
     private func copiedHere(_ c: PasteboardWatcher.Copied) {
         access = watcher.access
+        notSent = nil
+        copies += 1
         guard let node, !paused else { return }
         // A text copied while a large file is still read doesn't wait for it: the stamps say what came last.
         let copied = node.stampNow()
         copiesUnderWay += 1
+        let which = copies
         Task {
-            await share(c, copied)
+            await share(c, copied) { [self] in if copies == which { notSent = $0 } }
             copiesUnderWay -= 1
         }
     }
@@ -448,11 +467,15 @@ final class AppModel {
         }
     }
 
-    /// `copied` is when, as the clip's stamp.
-    private func share(_ c: PasteboardWatcher.Copied, _ copied: UInt64) async {
+    /// `copied` is when, as the clip's stamp. `wasNotSent` gets the reason if it isn't sent, or not
+    /// all of it.
+    private func share(_ c: PasteboardWatcher.Copied, _ copied: UInt64, wasNotSent: (String?) -> Void) async {
         switch c {
         case .text(let s, let rich):
-            guard s.utf8.count <= maxText else { return }
+            guard s.utf8.count <= maxText else {
+                wasNotSent("What you copied last wasn’t sent: a text can have up to 8 MB.")
+                return
+            }
             let (contents, html) = await aside { (Node.Contents(s), rich?.html) }
             guard let node, contents.sha != lastSha, node.share(kind: "text", text: s, html: html, contents: contents, copied: copied) != nil else { return }
             (lastSha, awaited) = (contents.sha, nil)
@@ -480,13 +503,20 @@ final class AppModel {
                 unreadable = (b.contents.sha, b.unreadable)
                 return notify(b.unreadable == 1 ? "One item wasn’t sent" : "\(b.unreadable) items weren’t sent", "TailClip isn’t allowed to read them. The rest is on your other devices.")
             }
+            let tooMuch = urls.count > 1 || urls.first.map(Self.isFolder) == true ? await aside { FileBundle.isTooMuch(urls) } : false
             let found: (URL, Node.Contents)? = await aside {
                 // One that arrives everywhere, or one alone that others can ask for.
                 let most = Int(urls.count == 1 ? maxFile : maxUnasked)
                 let url = urls.first { u in (1...most).contains((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
                 return url.flatMap { u in Node.Contents(u).map { (u, $0) } }
             }
-            guard let node, let (url, contents) = found, contents.sha != lastSha else { return }
+            guard let (url, contents) = found else {
+                wasNotSent(tooMuch ? "What you copied last wasn’t sent: \(Self.together)" : urls.first.map(Self.whyNot))
+                return
+            }
+            // Once it is there, now or since before.
+            defer { if tooMuch, contents.sha == lastSha { wasNotSent("Only “\(url.lastPathComponent)” was sent: \(Self.together)") } }
+            guard let node, contents.sha != lastSha else { return }
             let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
             send(url, contents, name: url.lastPathComponent, mime: mime, kind: mime.hasPrefix("image/") ? "image" : "file", node, copied: copied)
         }
@@ -504,6 +534,19 @@ final class AppModel {
 
     /// What the panel adds to a clip that isn't everything that was copied.
     func leftOut(of c: Clip) -> String { unreadable.sha == c.sha256 && unreadable.count > 0 ? " · \(unreadable.count) couldn’t be read" : "" }
+
+    private static let together = "files and folders can have up to 150 MB and 2,000 items together."
+
+    /// Why a file that was copied alone wasn't sent.
+    static func whyNot(_ file: URL) -> String {
+        let name = file.lastPathComponent
+        guard !isFolder(file) else { return "“\(name)” couldn’t be sent." }
+        switch (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+        case 0: return "“\(name)” wasn’t sent: it’s empty."
+        case let size? where size > maxFile: return "“\(name)” wasn’t sent: a file can have up to 2 GB."
+        default: return "“\(name)” wasn’t sent: TailClip can’t read it."
+        }
+    }
 
     private static func isFolder(_ url: URL) -> Bool { (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
 
@@ -526,6 +569,7 @@ final class AppModel {
     private func received(_ c: Clip) { afterCopying { self.apply(c) } }
 
     private func apply(_ c: Clip) {
+        notSent = nil
         // Not if it was overtaken by something copied here since.
         guard let node, c.origin != node.me.id, c.sha256 != lastSha || watcher.changes != lastChanges, !paused, node.newest?.id == c.id else { return }
         // Pass it on to hub-only devices too (the hub drops it if it already has it), unless it
@@ -633,7 +677,7 @@ final class AppModel {
     }
 
     private func write(text: String, html: String? = nil, sha: String, hereOnly: Bool = false) {
-        (lastSha, awaited) = (sha, nil)
+        (lastSha, awaited, notSent) = (sha, nil, nil)
         watcher.write(text: text, html: html, hereOnly: hereOnly)
         lastChanges = watcher.changes
     }
@@ -668,7 +712,7 @@ final class AppModel {
         guard awaited == mine else { return .overtaken }
         awaited = nil
         guard watcher.isUnchanged(since: mine.changes) else { return .clipboardInUse }
-        lastSha = mine.sha
+        (lastSha, notSent) = (mine.sha, nil)
         if let png { watcher.write(png: png, file: Self.wasAFile(files[0]) ? files[0] : nil, hereOnly: hereOnly) } else { watcher.write(files: files, hereOnly: hereOnly) }
         lastChanges = watcher.changes
         return .done
@@ -724,24 +768,25 @@ final class AppModel {
 
     // MARK: actions
 
-    /// `plain` leaves out the formatting of a text.
-    func copyNewest(plain: Bool = false) {
+    /// `plain` leaves out the formatting of a text. Calls `then` once it is on the clipboard.
+    func copyNewest(plain: Bool = false, then: @escaping () -> Void = {}) {
         guard let c = newest else { return }
-        if c.isText, let t = c.text { write(text: t, html: plain ? nil : c.html, sha: c.sha256) }
+        if c.isText, let t = c.text { write(text: t, html: plain ? nil : c.html, sha: c.sha256); then() }
         else if !newestFiles.isEmpty {
             let mine = expect(c.sha256), files = newestFiles
-            Task { _ = await put(files, mine, asPicture: c.isPNG) }
+            Task { if await put(files, mine, asPicture: c.isPNG) == .done { then() } }
         }
     }
 
     /// Puts an older clip on the clipboard and makes it the newest one everywhere, as if it had
     /// been copied again now. While syncing is paused, it stays on this Mac, like any copy.
-    func copyAgain(_ id: Recent.ID, plain: Bool = false) {
+    func copyAgain(_ id: Recent.ID, plain: Bool = false, then: @escaping () -> Void = {}) {
         guard let node, let c = node.recent.first(where: { $0.id == id }), askedFor != AskedFor(sha: c.sha256) else { return }
         recentNote = nil
         if c.isText, let t = c.text {
             let html = plain ? nil : c.html
             write(text: t, html: html, sha: c.sha256)
+            defer { then() }
             guard !paused else { lastSha = ""; return }
             node.share(kind: "text", text: t, html: html, contents: Node.Contents(c))
             if let hub { Task { await hub.sendText(t) } }
@@ -765,6 +810,7 @@ final class AppModel {
             if let from = bundled[c.sha256], await aside({ FileBundle.pack(from, into: Storage.blobDir)?.contents.sha == c.sha256 }) { files = from }
             else if node.isOwnCopy(held), !ours { files = await download(held, as: c) }
             guard await put(files, mine, asPicture: c.isPNG) == .done, self.node === node else { return }
+            defer { then() }
             guard !paused else { lastSha = ""; return }
             guard syncFiles else { return }
             send(c.items == nil ? files[0] : held, Node.Contents(c), name: c.name ?? files[0].lastPathComponent, mime: c.mime ?? "application/octet-stream", kind: c.kind, node, items: c.items, files: files)
@@ -806,6 +852,11 @@ final class AppModel {
 
     func openClipboardSettings() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Pasteboard")!)
+    }
+
+    func openPasteSettings() {
+        Shortcut.Paste.ask()
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
 
     var launchAtLogin: Bool {
