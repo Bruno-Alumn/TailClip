@@ -327,7 +327,8 @@ class PeerNode(
     private fun handle(s: Socket) {
         s.soTimeout = requestTimeoutMs
         val input = BufferedInputStream(s.getInputStream())
-        val request = (readLine(input) ?: return).split(" ")
+        // A computer may connect while it is still reading what was copied, and then have nothing to say.
+        val request = (try { readLine(input) } catch (_: SocketTimeoutException) { null } ?: return).split(" ")
         val headers = HashMap<String, String>()
         while (true) {
             val line = readLine(input) ?: return

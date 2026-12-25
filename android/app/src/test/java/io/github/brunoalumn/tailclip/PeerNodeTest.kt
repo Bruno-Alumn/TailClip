@@ -1391,6 +1391,30 @@ class PeerNodeTest {
         assertEquals(heard + 1, b.applied.size)
     }
 
+    @Test fun `a connection opened early costs nothing if nobody uses it`() {
+        val (a, b) = pair()
+        val port = b.addr.substringAfterLast(':').toInt()
+        var changes = 0
+        val node = PeerNode(b, 0, requestTimeoutMs = 500, onChange = { changes++ })
+        node.listen()
+        try {
+            val there = node.me().addr.substringAfterLast(':').toInt()
+            Socket("127.0.0.1", there).close()
+            // Nor does one that says nothing for too long: it is closed without a word.
+            Socket("127.0.0.1", there).use { assertEquals(-1, it.getInputStream().read()) }
+            assertEquals(0, changes)
+        } finally {
+            node.stop()
+        }
+        // One that is used after a while is as good as any.
+        Socket("127.0.0.1", port).use { s ->
+            Thread.sleep(300)
+            s.getOutputStream().write("GET /v1/hello HTTP/1.1\r\nX-TailClip-Key: ${PeerNode.requestToken(Base64.getUrlDecoder().decode(key))}\r\n\r\n".toByteArray())
+            assertEquals("first", Message(s.getInputStream().readBytes()).json.getJSONObject("newest").getString("text"))
+        }
+        assertTrue(a.sees(b))
+    }
+
     @Test fun `the bytes of a text are counted without making them`() {
         for (s in listOf("", "plain", "ünïcode ✓", "🙂 and 請求書", "\u007f\u0080\u07ff\u0800\uffff")) assertEquals(s, s.toByteArray().size, utf8Size(s))
     }
