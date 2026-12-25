@@ -49,8 +49,9 @@ struct Clip: Codable, Equatable, Identifiable {
 
         func isAfter(_ o: Place) -> Bool { stamp != o.stamp ? stamp > o.stamp : origin > o.origin }
 
-        /// `<stamp>-<origin>`. Nil if the origin can't go in a header: it comes from another device.
-        var header: String? { Self.isPlain(origin) ? "\(stamp)-\(origin)" : nil }
+        /// `<stamp>-<origin>`. Nil if the origin can't go in a header, or would make it so long that
+        /// others turn the request down: it comes from another device.
+        var header: String? { origin.utf8.count <= 200 && Self.isPlain(origin) ? "\(stamp)-\(origin)" : nil }
 
         fileprivate static func isPlain(_ s: String) -> Bool { s.utf8.allSatisfy { (0x20...0x7E).contains($0) } }
     }

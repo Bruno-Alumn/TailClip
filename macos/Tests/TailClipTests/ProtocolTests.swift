@@ -95,7 +95,8 @@ final class ProtocolTests: XCTestCase {
         let back = Clip.Place(header: "5-a-b")
         XCTAssertEqual(back?.stamp, 5)
         XCTAssertEqual(back?.origin, "a-b")
-        for origin in ["ü", "a\r\nX-Extra: 1", "a\0", "\u{7F}"] {
+        XCTAssertEqual(Clip.Place(stamp: 5, origin: String(repeating: "a", count: 200)).header?.count, 202)
+        for origin in ["ü", "a\r\nX-Extra: 1", "a\0", "\u{7F}", String(repeating: "a", count: 201)] {
             var c = c
             c.origin = origin
             XCTAssertNil(c.place.header, origin)
