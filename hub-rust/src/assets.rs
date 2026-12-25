@@ -85,18 +85,27 @@ pub fn gzip(data: &[u8], level: u32) -> Vec<u8> {
     out.finish().unwrap_or_default()
 }
 
+/// Writes this hub's version into the page. A browser can show one it kept from before an
+/// update, and that page can only tell by comparing.
+fn with_version(path: &str, data: Bytes) -> Bytes {
+    if path != "web/index.html" {
+        return data;
+    }
+    String::from_utf8_lossy(&data).replacen("__HUB_VERSION__", crate::update::VERSION, 1).into()
+}
+
 /// Returns a file of the web app by its path in the repository. Packing and hashing the
 /// ones in the binary happens once.
 pub fn web(path: &str) -> Option<Asset> {
     static READY: Mutex<Vec<(String, Asset)>> = Mutex::new(Vec::new());
     match get(path)? {
-        Cow::Owned(edited) => Some(Asset::new(path, edited.into())),
+        Cow::Owned(edited) => Some(Asset::new(path, with_version(path, edited.into()))),
         Cow::Borrowed(embedded) => {
             let mut ready = READY.lock().unwrap();
             if let Some((_, asset)) = ready.iter().find(|(p, _)| p == path) {
                 return Some(asset.clone());
             }
-            let asset = Asset::new(path, Bytes::from_static(embedded));
+            let asset = Asset::new(path, with_version(path, Bytes::from_static(embedded)));
             ready.push((path.to_string(), asset.clone()));
             Some(asset)
         }

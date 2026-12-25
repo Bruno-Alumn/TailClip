@@ -398,8 +398,10 @@ struct AppState {
     saved: Mutex<u64>,
     /// Small pictures for the web app's list by `file_id`, `None` where there can't be one.
     thumbs: Mutex<HashMap<String, Option<Arc<thumb::Thumb>>>>,
-    /// Making one takes the memory of the whole picture, so it is one at a time.
-    making_thumb: Mutex<()>,
+    /// Making one takes the memory of the whole picture, so it is one at a time. While it
+    /// lasts, this file has the picture's `file_id`: should the hub not survive it, the
+    /// next start leaves that picture alone.
+    making_thumb: Mutex<PathBuf>,
     tx: broadcast::Sender<SseBroadcast>,
     updater: update::Updater,
 }
@@ -448,6 +450,13 @@ impl AppState {
             }
         }
 
+        let making_thumb = ddir.join("making-thumb");
+        let mut thumbs = HashMap::new();
+        if let Ok(fid) = fs::read_to_string(&making_thumb) {
+            thumbs.insert(fid, None);
+            let _ = fs::remove_file(&making_thumb);
+        }
+
         let (tx, _) = broadcast::channel(64);
         Arc::new(Self {
             token,
@@ -464,8 +473,8 @@ impl AppState {
                 pending: HashSet::new(),
             }),
             saved: Mutex::new(0),
-            thumbs: Mutex::new(HashMap::new()),
-            making_thumb: Mutex::new(()),
+            thumbs: Mutex::new(thumbs),
+            making_thumb: Mutex::new(making_thumb),
             tx,
             updater: update::Updater::new(),
         })
@@ -1055,12 +1064,14 @@ fn thumb_of(state: &AppState, fid: &str) -> Option<Arc<thumb::Thumb>> {
     if let Some(thumb) = ready() {
         return thumb;
     }
-    let _turn = state.making_thumb.lock().unwrap_or_else(|e| e.into_inner());
+    let making = state.making_thumb.lock().unwrap_or_else(|e| e.into_inner());
     // Another request may have made it while this one waited.
     if let Some(thumb) = ready() {
         return thumb;
     }
+    let _ = fs::write(&*making, fid);
     let made = thumb::make(&state.files_dir.join(fid)).map(Arc::new);
+    let _ = fs::remove_file(&*making);
     state.thumbs.lock().unwrap().insert(fid.to_string(), made.clone());
     made
 }
@@ -1203,9 +1214,16 @@ fn start_install(state: Arc<AppState>) {
             // Give open event streams a moment to deliver the "restarting" state.
             tokio::time::sleep(Duration::from_millis(700)).await;
             stop_clipboard_watcher();
-            update::exec_into(&exe);
+            restart(&state, || update::exec_into(&exe)).await;
         }
     });
+}
+
+/// Saves what is still on its way to the disk, then runs `exec`, which replaces this
+/// process along with every write that isn't finished.
+async fn restart(state: &Arc<AppState>, exec: impl FnOnce()) {
+    state.save_soon().await;
+    exec();
 }
 
 /// Checks for a release shortly after start and then every few hours.
@@ -1665,13 +1683,23 @@ fn apply_remote_item(
         .filename
         .clone()
         .unwrap_or_else(|| format!("clip-{}.bin", item.id));
+    let is_png = item.kind == "image"
+        && (item.mime.as_deref() == Some("image/png") || fname.to_lowercase().ends_with(".png"));
+    // The folder may have been deleted since the start.
+    let _ = fs::create_dir_all(dl_dir);
     let dest = unique_dest(dl_dir, &fname, &stored);
     if !dest.exists() && copy_file(&stored, &dest).is_err() {
         let _ = fs::remove_file(&dest);
-        return;
+        // A picture can still be pasted. Of any other file there is nothing to paste then.
+        if !is_png {
+            send_notify(
+                notify_bin,
+                &format!("{fname} from {}", item.device),
+                "Couldn't save it to Downloads/TailClip.",
+            );
+            return;
+        }
     }
-    let is_png = item.kind == "image"
-        && (item.mime.as_deref() == Some("image/png") || fname.to_lowercase().ends_with(".png"));
     if is_png {
         let Ok(data) = fs::read(&stored) else {
             return;
@@ -2216,6 +2244,7 @@ async fn async_main() {
             }
         } => {},
     }
+    state.save_soon().await;
 }
 
 #[cfg(test)]
@@ -2567,7 +2596,10 @@ mod tests {
     fn test_a_browser_gets_the_page_packed_and_only_once() {
         block_on(async {
             let hub = test_hub().await;
-            let page = assets::get("web/index.html").unwrap();
+            let page = assets::web("web/index.html").unwrap().data;
+            // It knows which hub it came from, to notice when that has been updated.
+            let named = format!("const PAGE_VERSION = \"{VERSION}\";");
+            assert!(String::from_utf8_lossy(&page).contains(&named));
             let plain = request(&hub, "GET", "/", &[("Accept-Encoding", "gzip;q=0, br")], b"").await;
             assert_eq!(plain.body, *page);
             assert!(plain.header("content-encoding").is_none());
@@ -2684,6 +2716,116 @@ mod tests {
             let up = request(&hub, "POST", "/api/clip", &[("Content-Type", "image/png"), ("X-TailClip-Filename", "b.png")], b"no picture").await;
             let path = format!("/api/files/{}?inline=1&thumb=1", up.json()["item"]["id"].as_str().unwrap());
             assert_eq!(request(&hub, "GET", &path, &[], b"").await.body, b"no picture");
+        });
+    }
+
+    /// What the page does with the hub's events, in a browser made of stand-ins.
+    #[test]
+    fn test_web_page_keeps_up_with_the_hub() {
+        run_check("node", &["../web/test.mjs"]);
+    }
+
+    /// Python has parts that can be missing or broken. The agent has to start without them:
+    /// after an update there would be nothing left to put it right.
+    #[test]
+    fn test_mac_agent_starts_without_ctypes() {
+        run_check("python3", &["-c", r#"
+import importlib.util, sys
+sys.dont_write_bytecode = True
+sys.modules["ctypes"] = None
+spec = importlib.util.spec_from_file_location("agent", "../clients/macos_agent.py")
+agent = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(agent)
+assert agent.change_count is agent.osascript_counter
+"#]);
+    }
+
+    /// Runs a check in another language, where that is installed.
+    fn run_check(program: &str, args: &[&str]) {
+        match Command::new(program).args(args).output() {
+            Err(_) => eprintln!("skipped: {program} isn't installed"),
+            Ok(o) => assert!(
+                o.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        }
+    }
+
+    #[test]
+    fn test_nothing_is_lost_when_an_update_restarts_the_hub() {
+        block_on(async {
+            let hub = test_hub().await;
+            hub.state.insert(clip("just-in-time"));
+            let mut saved = String::new();
+            restart(&hub.state, || saved = fs::read_to_string(&hub.state.history_file).unwrap_or_default()).await;
+            assert!(saved.contains("just-in-time"));
+        });
+    }
+
+    #[test]
+    fn test_a_picture_the_hub_did_not_survive_is_left_alone() {
+        block_on(async {
+            let hub = test_hub().await;
+            let icon = assets::get("web/icons/icon-512.png").unwrap();
+            for name in ["one", "two"] {
+                fs::write(hub.state.files_dir.join(name), &icon).unwrap();
+            }
+            assert!(thumb_of(&hub.state, "one").is_some());
+            let marker = hub.dir.join("making-thumb");
+            assert!(!marker.exists());
+            fs::write(&marker, "one").unwrap();
+            let next = AppState::open(TOKEN.into(), "127.0.0.1".into(), 0, hub.dir.clone(), 30, 1);
+            assert!(thumb_of(&next, "one").is_none());
+            assert!(thumb_of(&next, "two").is_some());
+            assert!(!marker.exists());
+        });
+    }
+
+    #[test]
+    fn test_a_received_picture_can_be_pasted_even_if_it_cannot_be_saved() {
+        block_on(async {
+            let hub = test_hub().await;
+            let copied = hub.dir.join("copied");
+            let tool = |name: &str, does: String| {
+                let path = hub.dir.join(name);
+                fs::write(&path, format!("#!/bin/sh\n{does}\n")).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                path.to_string_lossy().into_owned()
+            };
+            let wl_copy = tool("wl-copy", format!("cat > '{}'", copied.display()));
+            let told = hub.dir.join("told");
+            let notify = tool("notify", format!("echo \"$*\" >> '{}'", told.display()));
+            let receive = |id: &str, kind: &str, dl: &Path| {
+                fs::write(hub.state.files_dir.join(id), format!("bytes of {id}")).unwrap();
+                let item = ClipItem {
+                    text: None,
+                    kind: kind.into(),
+                    filename: Some(id.into()),
+                    file_id: Some(id.into()),
+                    ..clip(id)
+                };
+                let sync = Mutex::new(AgentSyncState { last_sha: String::new(), writes: 0 });
+                apply_remote_item(&hub.state, &sync, &wl_copy, &notify, dl, &item);
+                fs::read_to_string(&copied).unwrap_or_default()
+            };
+            // Deleted: it is made again.
+            let deleted = hub.dir.join("downloads/TailClip");
+            assert_eq!(receive("a.png", "image", &deleted), "bytes of a.png");
+            assert_eq!(fs::read_to_string(deleted.join("a.png")).unwrap(), "bytes of a.png");
+            // No folder can be made there.
+            let blocked = hub.dir.join("copied/TailClip");
+            assert_eq!(receive("b.png", "image", &blocked), "bytes of b.png");
+            // Nothing to paste, but a word about it.
+            assert_eq!(receive("c.zip", "file", &blocked), "bytes of b.png");
+            for _ in 0..200 {
+                if fs::read_to_string(&told).is_ok_and(|t| t.contains("Couldn't save")) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("nobody was told");
         });
     }
 

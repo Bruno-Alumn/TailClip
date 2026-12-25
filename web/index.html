@@ -483,6 +483,8 @@ details.more-info p { margin-top: 8px; }
 
 <script>
 "use strict";
+// The hub this page came with; the hub fills it in.
+const PAGE_VERSION = "__HUB_VERSION__";
 const $ = (s, r = document) => r.querySelector(s);
 
 // ---------- icons ----------
@@ -853,13 +855,24 @@ function renderSetup() {
 }
 
 // ---------- data ----------
+const loading = new Set(); // for each list on its way: the changes since it was asked for
 async function loadHistory(asked = api("/api/history")) {
-  const d = await (await asked).json();
-  state.items = d.items || [];
-  if (d.peers) state.peers = d.peers;
+  const since = [];
+  loading.add(since);
+  try {
+    const d = await (await asked).json();
+    // The list may be from before those changes; one that has them already stays the same.
+    state.items = since.reduce((items, how) => how(items), d.items || []);
+    if (d.peers) state.peers = d.peers;
+  } finally { loading.delete(since); }
   state.loaded = true;
   $("#latest").dataset.id = "";
   renderItems(); renderPeers();
+}
+function change(how) {
+  for (const since of loading) since.push(how);
+  state.items = how(state.items);
+  renderItems();
 }
 
 function setOnline(ok) {
@@ -894,8 +907,9 @@ function connect() {
   // one this page doesn't have, and drop those that were deleted while it was away.
   es.addEventListener("hello", (e) => {
     const h = JSON.parse(e.data || "{}");
-    // The hub was updated while this page was open: load the new web app.
-    if (h.version && state.info?.version && h.version !== state.info.version) { location.reload(); return; }
+    // The hub was updated while this page was open, or the browser kept the page from
+    // before that: load the new web app.
+    if (h.version && h.version !== PAGE_VERSION) { location.reload(); return; }
     setUpdate(h.update);
     setOnline(true);
     const have = new Map(state.items.map((x) => [x.id, x]));
@@ -908,12 +922,11 @@ function connect() {
   es.addEventListener("peers", (e) => { state.peers = JSON.parse(e.data); renderPeers(); });
   es.addEventListener("clip", (e) => {
     const it = JSON.parse(e.data);
-    state.items = [it, ...state.items.filter((x) => x.id !== it.id)].slice(0, 50);
-    renderItems();
+    change((items) => [it, ...items.filter((x) => x.id !== it.id)].slice(0, 50));
     if (it.device !== myName) announce(`New ${it.kind} from ${it.device}`);
   });
-  es.addEventListener("delete", (e) => { const { id } = JSON.parse(e.data); clearTimeout(deleting.get(id)); deleting.delete(id); state.items = state.items.filter((x) => x.id !== id); renderItems(); });
-  es.addEventListener("clear", () => { state.items = []; renderItems(); });
+  es.addEventListener("delete", (e) => { const { id } = JSON.parse(e.data); clearTimeout(deleting.get(id)); deleting.delete(id); change((items) => items.filter((x) => x.id !== id)); });
+  es.addEventListener("clear", () => change(() => []));
 }
 
 // ---------- sending ----------
