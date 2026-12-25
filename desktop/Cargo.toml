@@ -56,3 +56,10 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# On Windows every copied picture is packed as a PNG: a fifth less work, and the app stays as small.
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
