@@ -12,7 +12,7 @@ final class Early {
 
     /// Has `connect` make a connection to `addr`, unless there is one or one is being made. It is
     /// closed if nobody takes it in time.
-    func open(_ addr: String, connect: @escaping @Sendable (String) async -> Connection? = { await Connection(to: $0) }) {
+    func open(_ addr: String, connect: @escaping @Sendable (String) async -> Connection? = { try? await Connection(to: $0) }) {
         let id = UUID()
         lock.withLock {
             guard all[addr] == nil else { return }
@@ -36,8 +36,9 @@ final class Early {
     func closeAll() { lock.withLock { all = [:] } }
 }
 
-/// One of them, closed when nobody has it any more. URLSession can't send on a connection that is
-/// there already, so this speaks the little HTTP that a clip takes. A plain socket, because
+/// One of them, or one for a clip with its file, closed when nobody has it any more. URLSession can't
+/// send on a connection that is there already, and has no time limit for all of a request that
+/// moves, so this speaks the little HTTP that a clip takes. A plain socket, because
 /// Network.framework may go through a proxy, which must not get a clip.
 final class Connection: Sendable {
     private static let queue = DispatchQueue(label: "tailclip.early", qos: .userInitiated, attributes: .concurrent)
@@ -47,17 +48,19 @@ final class Connection: Sendable {
     private init(_ socket: Int32) { self.socket = socket }
     deinit { close(socket) }
 
-    /// Nil if it can't be made within `limit` seconds, or would leave Tailscale.
-    convenience init?(to addr: String, limit: TimeInterval = 3) async {
-        let made: Int32? = await Self.aside {
+    /// Fails with `.cannotConnectToHost` if it can't be made within `limit` seconds or would leave
+    /// Tailscale, and with `.badURL` if `addr` isn't an IPv4 address and a port.
+    convenience init(to addr: String, limit: TimeInterval = 3) async throws {
+        let made: Result<Int32, URLError> = await Self.aside {
             let parts = addr.split(separator: ":")
             var to = sockaddr_in()
             to.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             to.sin_family = sa_family_t(AF_INET)
-            guard parts.count == 2, let port = UInt16(parts[1]), inet_pton(AF_INET, String(parts[0]), &to.sin_addr) == 1, Tailnet.staysInside(addr) else { return nil }
+            guard parts.count == 2, let port = UInt16(parts[1]), inet_pton(AF_INET, String(parts[0]), &to.sin_addr) == 1 else { return .failure(URLError(.badURL)) }
+            guard Tailnet.staysInside(addr) else { return .failure(URLError(.cannotConnectToHost)) }
             to.sin_port = port.bigEndian
             let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-            guard s >= 0 else { return nil }
+            guard s >= 0 else { return .failure(URLError(.cannotConnectToHost)) }
             // A device that hangs up must not end the app, and the end of a clip must not wait
             // until its start is confirmed.
             var on: Int32 = 1, failed: Int32 = 0, size = socklen_t(MemoryLayout<Int32>.size)
@@ -69,46 +72,45 @@ final class Connection: Sendable {
             } == 0 || errno == EINPROGRESS
             guard begun, Self.wait(s, for: POLLOUT, until: Date() + limit), getsockopt(s, SOL_SOCKET, SO_ERROR, &failed, &size) == 0, failed == 0 else {
                 Darwin.close(s)
-                return nil
+                return .failure(URLError(.cannotConnectToHost))
             }
-            return s
+            return .success(s)
         }
-        guard let made else { return nil }
-        self.init(made)
+        try self.init(made.get())
     }
 
     /// The answer to a request. Fails if there was none, or not a plain and whole one: the request
     /// is then to be made again in the usual way. `r`'s time limit is for each step of sending it, and
-    /// for the answer, which gets longer if there is a lot of it.
-    func send(_ r: URLRequest) async throws -> (Data, URLResponse) {
+    /// for the answer, which gets longer if there is a lot of it. `all` seconds are for everything.
+    func send(_ r: URLRequest, within all: TimeInterval = .infinity) async throws -> (Data, URLResponse) {
         guard let url = r.url, let host = url.host, let port = url.port else { throw URLError(.badURL) }
-        let body = r.httpBody ?? Data(), limit = r.timeoutInterval
+        let body = r.httpBody ?? Data(), limit = r.timeoutInterval, last = all.isFinite ? Date() + all : .distantFuture
         let headers = (r.allHTTPHeaderFields ?? [:]).map { "\($0): \($1)\r\n" }.joined()
-        let all = Data("\(r.httpMethod ?? "GET") \(url.path) HTTP/1.1\r\nHost: \(host):\(port)\r\nConnection: close\r\nContent-Length: \(body.count)\r\n\(headers)\r\n".utf8) + body
+        let request = Data("\(r.httpMethod ?? "GET") \(url.path) HTTP/1.1\r\nHost: \(host):\(port)\r\nConnection: close\r\nContent-Length: \(body.count)\r\n\(headers)\r\n".utf8) + body
         return try await Self.aside { [self] in
             Result {
-                try write(all, limit)
-                return try answer(limit, from: url)
+                try write(request, limit, last)
+                return try answer(limit, last, from: url)
             }
         }.get()
     }
 
-    private func write(_ all: Data, _ limit: TimeInterval) throws {
+    private func write(_ all: Data, _ limit: TimeInterval, _ last: Date) throws {
         try all.withUnsafeBytes { all in
             var done = 0
             while done < all.count {
-                guard Self.wait(socket, for: POLLOUT, until: Date() + limit) else { throw URLError(.timedOut) }
+                guard Self.wait(socket, for: POLLOUT, until: min(Date() + limit, last)) else { throw tooLate() }
                 let n = Darwin.send(socket, all.baseAddress! + done, all.count - done, 0)
                 if n > 0 { done += n } else if errno != EAGAIN { throw URLError(.networkConnectionLost) }
             }
         }
     }
 
-    private func answer(_ limit: TimeInterval, from url: URL) throws -> (Data, URLResponse) {
+    private func answer(_ limit: TimeInterval, _ last: Date, from url: URL) throws -> (Data, URLResponse) {
         let end = Date() + limit
         var all = Data(), piece = Data(count: 64 * 1024), response: HTTPURLResponse?, start = 0, length = 0
         while true {
-            guard Self.wait(socket, for: POLLIN, until: end + Double(all.count) / 100_000) else { throw URLError(.timedOut) }
+            guard Self.wait(socket, for: POLLIN, until: min(end + Double(all.count) / 100_000, last)) else { throw tooLate() }
             let n = piece.withUnsafeMutableBytes { recv(socket, $0.baseAddress, $0.count, 0) }
             if n < 0, errno == EAGAIN { continue }
             guard n > 0 else { throw URLError(.networkConnectionLost) }
@@ -128,6 +130,13 @@ final class Connection: Sendable {
             }
             if let response, all.count - start >= length { return (all.subdata(in: start..<start + length), response) }
         }
+    }
+
+    /// What isn't sent by now is dropped, or it would be in front of the next try.
+    private func tooLate() -> URLError {
+        var drop = linger(l_onoff: 1, l_linger: 0)
+        setsockopt(socket, SOL_SOCKET, SO_LINGER, &drop, socklen_t(MemoryLayout<linger>.size))
+        return URLError(.timedOut)
     }
 
     private static func wait(_ socket: Int32, for what: Int32, until end: Date) -> Bool {

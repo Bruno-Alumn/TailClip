@@ -845,6 +845,8 @@ final class SyncTests: XCTestCase {
             case forever(Data, Data)
             /// Nothing, and the connection stays open.
             case silence
+            /// An answer after that many seconds.
+            case late(TimeInterval, Int)
         }
 
         struct Request { var head: String, body: Data
@@ -855,6 +857,8 @@ final class SyncTests: XCTestCase {
         private let l = try! NWListener(using: .tcp, on: .any), queue = DispatchQueue(label: "other")
         private var answers: [Answer], open: [NWConnection] = [], got: [Request] = [], made = 0, left = 0
         var accepts = "deflate, file=1000000"
+        /// Reads 3 kB every 50 ms.
+        var slowly = false
 
         init(_ answers: [Answer]) {
             self.answers = answers
@@ -875,14 +879,14 @@ final class SyncTests: XCTestCase {
             c.start(queue: queue)
             var all = Data()
             func more() {
-                c.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { d, _, done, e in
+                c.receive(minimumIncompleteLength: 1, maximumLength: self.slowly ? 3_000 : 1 << 20) { d, _, done, e in
                     all += d ?? Data()
                     if let end = all.range(of: Data("\r\n\r\n".utf8)) {
                         let head = String(decoding: all[..<end.lowerBound], as: UTF8.self) + "\r\n", body = all[end.upperBound...]
                         let length = head.lowercased().components(separatedBy: "content-length: ").dropFirst().first.flatMap { Int($0.prefix { !$0.isNewline }) }
                         if body.count >= length ?? 0 { return self.answer(Request(head: head, body: Data(body)), on: c) }
                     }
-                    if done || e != nil { self.left += 1; c.cancel() } else { more() }
+                    if done || e != nil { self.left += 1; c.cancel() } else if self.slowly { self.queue.asyncAfter(deadline: .now() + 0.05, execute: more) } else { more() }
                 }
             }
             more()
@@ -906,6 +910,8 @@ final class SyncTests: XCTestCase {
                 func next(_ d: Data) { c.send(content: d, completion: .contentProcessed { if $0 == nil { next(more) } }) }
                 next(head)
             case .silence: break
+            case .late(let seconds, let status):
+                queue.asyncAfter(deadline: .now() + seconds) { c.send(content: Data("HTTP/1.1 \(status) Whatever\r\nContent-Length: 2\r\n\r\n{}".utf8), completion: .contentProcessed { _ in c.cancel() }) }
             }
         }
 
@@ -1074,15 +1080,85 @@ final class SyncTests: XCTestCase {
     }
 
     func testAFileThatTakesTooLongIsLeftOutForAWhile() async throws {
-        let a = await device(.generate(), "A"), o = try await other(of: a, .silence, .status(200))
+        for early in [false, true] {
+            let a = await device(.generate(), "A"), o = try await other(of: a, .silence, .status(200))
+            defer { o.stop() }
+            if early {
+                a.getReady()
+                await until { o.connections == 1 }
+            }
+            let started = Date()
+            a.share(kind: "file", file: try file(1_000_000).url, name: "f", mime: "x/y")
+            await until { o.requests.count == 1 }
+            await until { a.taken(by: "other").file == 0 }
+            let took = Date().timeIntervalSince(started)
+            XCTAssertTrue((4.8..<6).contains(took), "\(took) s")
+            await until { o.requests.count == 2 }
+            XCTAssertEqual(o.requests.map(\.file), [1_000_000, nil])
+            a.share(kind: "file", file: try file(600).url, name: "f", mime: "x/y")
+            await until { o.requests.count == 3 }
+            XCTAssertEqual(o.requests.map(\.file), [1_000_000, nil, nil])
+            XCTAssertEqual(a.peers.map(\.online), [true])
+        }
+    }
+
+    func testAFileThatMovesSlowlyHasNoMoreTime() async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .status(200))
         defer { o.stop() }
-        a.share(kind: "file", file: try file(700).url, name: "f", mime: "x/y")
-        await until { o.requests.count == 2 }
-        XCTAssertEqual(o.requests.map(\.file), [700, nil])
-        a.share(kind: "file", file: try file(600).url, name: "f", mime: "x/y")
-        await until { o.requests.count == 3 }
-        XCTAssertEqual(o.requests.map(\.file), [700, nil, nil])
+        // 60 kB/s, in steps that are far shorter than any limit.
+        o.slowly = true
+        let started = Date()
+        a.share(kind: "file", file: try file(1_000_000).url, name: "f", mime: "x/y")
+        await until(8) { a.taken(by: "other").file == 0 }
+        let took = Date().timeIntervalSince(started)
+        XCTAssertTrue((4.8..<6).contains(took), "\(took) s")
+        await until { o.requests.count == 1 }
+        XCTAssertEqual(o.requests.map(\.file), [nil])
         XCTAssertEqual(a.peers.map(\.online), [true])
+    }
+
+    func testTheTryAfterAFileThatTookTooLongHasMoreTime() async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .silence, .late(5, 200))
+        defer { o.stop() }
+        a.share(kind: "file", file: try file(500_000).url, name: "f", mime: "x/y")
+        await until(6) { a.taken(by: "other").file == 0 }
+        XCTAssertEqual(a.taken(by: "other").file, 0, "whatever comes of the second try")
+        await until { o.requests.count == 2 }
+        // 3 s would be the limit for so short a request, and 5 more are for what is in front of it.
+        try await Task.sleep(for: .seconds(5.5))
+        XCTAssertEqual(a.peers.map(\.online), [true])
+        XCTAssertEqual(o.requests.count, 2)
+    }
+
+    func testADeviceThatIsAsleepIsntWaitedForAsLongAsItsFileWouldTake() async throws {
+        let a = await device(.generate(), "A")
+        // macOS answers for no address of this kind but 127.0.0.1: connecting neither works nor fails.
+        let peer = Data(#"{"id":"other","name":"Other","platform":"linux","addr":"127.0.0.77:8788"}"#.utf8).base64urlNoPad
+        _ = try await get(a, "/v1/newest", ["X-TailClip-Peer": peer, "X-TailClip-Accept": "file=1000000"])
+        let started = Date()
+        a.share(kind: "file", file: try file(1_000_000).url, name: "f", mime: "x/y")
+        await until(20) { !a.peers.contains(where: \.online) }
+        let took = Date().timeIntervalSince(started)
+        XCTAssertTrue((2.8..<4.5).contains(took), "\(took) s")
+        XCTAssertEqual(a.taken(by: "other").file, 1_000_000, "not because of the file")
+    }
+
+    func testAnEndBeforeAnyoneWaitsForItIsntLost() async {
+        // As with a request of a task that was cancelled already.
+        let early = Ending<Int>(), late = Ending<Int>()
+        early.come(1)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { late.come(2) }
+        var ends: [Int] = []
+        Task { ends.append(await late.wait()) }
+        Task { ends.append(await early.wait()) }
+        await until(2) { ends.count == 2 }
+        XCTAssertEqual(ends, [1, 2])
+
+        let (a, b) = await pair(.generate())
+        let asking = Task { await b.greet(a.me.addr) }
+        asking.cancel()
+        let answered = await asking.value
+        XCTAssertFalse(answered)
     }
 
     func testAFileEditedWhileItIsSharedIsntTrusted() async throws {
@@ -1290,7 +1366,7 @@ final class SyncTests: XCTestCase {
         for works in [true, false, true] {
             early.open(addr) { addr in
                 try? await Task.sleep(for: .milliseconds(200))
-                return works ? await Connection(to: addr) : nil
+                return works ? try? await Connection(to: addr) : nil
             }
             early.open(addr) { _ in XCTFail("one is on its way"); return nil }
             let before = Date(), got = await early.take(addr)
@@ -1302,7 +1378,7 @@ final class SyncTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 3)
         // Only addresses, and nothing that asks for names.
         for bad in ["localhost:80", "1.2.3:80", "127.0.0.1", "127.0.0.1:x", "127.0.0.1:99999", ""] {
-            let made = await Connection(to: bad)
+            let made = try? await Connection(to: bad)
             XCTAssertNil(made, bad)
         }
     }

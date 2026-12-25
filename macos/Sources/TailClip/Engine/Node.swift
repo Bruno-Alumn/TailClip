@@ -515,14 +515,15 @@ final class Node {
         // Only on the session's queue, one call after another.
         private var all = Data()
         private var tooLong = false
-        private var done: CheckedContinuation<(Data, URLResponse), Error>?
+        private let ending = Ending<Result<(Data, URLResponse), Error>>()
 
         func to(_ r: URLRequest, _ session: URLSession) async throws -> (Data, URLResponse) {
             let task = session.dataTask(with: r)
             task.delegate = self
             return try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { done = $0; task.resume() }
-            } onCancel: { task.cancel() }
+                task.resume()
+                return await ending.wait()
+            } onCancel: { task.cancel() }.get()
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -532,17 +533,16 @@ final class Node {
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             if let response = task.response, error == nil, !tooLong {
-                done?.resume(returning: (all, response))
+                ending.come(.success((all, response)))
             } else {
-                done?.resume(throwing: tooLong ? URLError(.dataLengthExceedsMaximum) : error ?? URLError(.badServerResponse))
+                ending.come(.failure(tooLong ? URLError(.dataLengthExceedsMaximum) : error ?? URLError(.badServerResponse)))
             }
-            done = nil
         }
     }
 
     /// The answer to a request, unpacked if it came packed. Nothing if it can't be.
-    private func ask(_ r: URLRequest, on early: Connection? = nil) async throws -> (Data, HTTPURLResponse) {
-        let (data, resp) = if let early { try await early.send(r) } else { try await Answer().to(r, session) }
+    private func ask(_ r: URLRequest, on connection: Connection? = nil, within all: TimeInterval = .infinity) async throws -> (Data, HTTPURLResponse) {
+        let (data, resp) = if let connection { try await connection.send(r, within: all) } else { try await Answer().to(r, session) }
         guard let resp = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         guard let packed = resp.value(forHTTPHeaderField: Packing.encoding) else { return (data, resp) }
         return (packed.lowercased() == Packing.name ? (try? Packing.unpack(data, atMost: HTTPServer.maxAnswer)) ?? Data() : Data(), resp)
@@ -755,17 +755,26 @@ final class Node {
         }
     }
 
+    /// How long a try with a file may take to be sent and answered. Where that isn't enough, the
+    /// clip would only wait for its file.
+    private static let withFile: TimeInterval = 5
+
     private func push(_ clip: Body, to p: PeerInfo) async {
         let started = Date()
+        /// How much an earlier try may have left on the way.
+        var before = 0
         func send(_ form: Body.Form, on early: Connection?) async throws -> (Data, HTTPURLResponse) {
             // A long text on a slow connection is still on its way after it has been handed over.
-            var r = try request(p.addr, "/v1/clip", method: "POST", body: form.body, timeout: 3 + Double(form.body.count) / 100_000)
+            var r = try request(p.addr, "/v1/clip", method: "POST", body: form.body, timeout: 3 + Double(before + form.body.count) / 100_000)
             if let (name, value) = form.header { r.setValue(value, forHTTPHeaderField: name) }
-            let answer = try await ask(r, on: early)
+            var connection = early
+            // For a time limit of its own: a device that is asleep needn't be waited for as long.
+            if form.hasFile, early == nil { connection = try await Connection(to: p.addr) }
+            let answer = try await ask(r, on: connection, within: form.hasFile ? Self.withFile : .infinity)
             heard(from: p.id, answer.1.value(forHTTPHeaderField: Packing.accept))
             return answer
         }
-        var answer: (Data, HTTPURLResponse)?, tooSlow = false
+        var answer: (Data, HTTPURLResponse)?
         var form = await clip.best(for: taken(by: p.id)), connection = await early.take(p.addr)
         while true {
             let early = connection
@@ -778,19 +787,22 @@ final class Node {
             } catch {
                 answer = nil
                 // An early connection that fails says nothing about the device, and a clip that
-                // arrives twice changes nothing. With a file, it may have broken off because of
-                // that, or the file takes too long on a slow link.
+                // arrives twice changes nothing. With a file, that can be what is wrong, unless
+                // the device wasn't even reached.
                 let code = (error as? URLError)?.code
-                let aboutFile = form.hasFile && [.networkConnectionLost, .cannotParseResponse, .timedOut].contains(code)
-                guard early != nil || aboutFile else { break }
-                if form.hasFile { (form, tooSlow) = (clip.plain, code == .timedOut) }
+                guard early != nil || form.hasFile && code != .cannotConnectToHost else { break }
+                guard form.hasFile else { continue }
+                if code == .timedOut {
+                    before = form.body.count
+                    q.sync { withoutFiles[p.id] = Date() + 600 }
+                }
+                form = clip.plain
             }
         }
         guard let (data, resp) = answer else {
             if !Task.isCancelled { markOffline(p.id) }
             return
         }
-        if tooSlow { q.sync { withoutFiles[p.id] = Date() + 600 } }
         switch resp.statusCode {
         case 200:
             learn(PeerInfo(id: p.id, name: p.name, platform: p.platform, addr: p.addr), seen: true)
@@ -955,7 +967,7 @@ final class Node {
         /// To read once it has ended.
         private(set) var answer: HTTPURLResponse?
         private var end: End?
-        private var done: CheckedContinuation<End, Never>?
+        private let ending = Ending<End>()
 
         init(into part: URL, here: UInt64, size: UInt64, progress: @escaping (UInt64) -> Void) {
             (self.part, self.here, self.size, self.progress) = (part, here, size, progress)
@@ -964,7 +976,8 @@ final class Node {
         func run(_ task: URLSessionDataTask) async -> End {
             task.delegate = self
             return await withTaskCancellationHandler {
-                await withCheckedContinuation { done = $0; task.resume() }
+                task.resume()
+                return await ending.wait()
             } onCancel: { task.cancel() }
         }
 
@@ -1020,8 +1033,7 @@ final class Node {
             try? out?.close()
             // Packed bytes that stop too early are a broken connection, whatever the system says.
             let cut = unpacker?.ended == false
-            done?.resume(returning: end ?? (error == nil && here == size && !cut ? .complete : .broken(error as? URLError ?? (cut ? URLError(.networkConnectionLost) : nil))))
-            done = nil
+            ending.come(end ?? (error == nil && here == size && !cut ? .complete : .broken(error as? URLError ?? (cut ? URLError(.networkConnectionLost) : nil))))
         }
     }
 
@@ -1070,6 +1082,34 @@ final class Node {
         blobs = blobs.suffix(Storage.keepBlobs)
         unsent.formIntersection(blobs.map(\.sha))
         disk.async { Storage.pruneBlobs(in: self.blobDir, keeping: [sha, self.newest?.sha256]) }
+    }
+}
+
+/// How something ended, for the one who waits for it. That can be known before anyone waits: a
+/// request of a task that was cancelled ends at once.
+final class Ending<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var known: T?
+    private var waiter: CheckedContinuation<T, Never>?
+
+    /// To call once.
+    func come(_ end: T) {
+        let waiter = lock.withLock {
+            known = end
+            return self.waiter
+        }
+        waiter?.resume(returning: end)
+    }
+
+    /// To call once.
+    func wait() async -> T {
+        await withCheckedContinuation { c in
+            let end = lock.withLock {
+                if known == nil { waiter = c }
+                return known
+            }
+            if let end { c.resume(returning: end) }
+        }
     }
 }
 
