@@ -722,6 +722,8 @@ impl Drop for Staged {
     }
 }
 
+/// How long a clip's file may take to be handed over along with it.
+const WITH_FILE: Duration = Duration::from_secs(5);
 /// How long a device gets no files along with its clips after one took too long.
 const SLOW_FOR: Duration = Duration::from_secs(600);
 
@@ -1340,11 +1342,13 @@ impl Node {
                     req = req.header(packed::FILE, file.to_string());
                 }
                 let on_its_way = |bytes: usize| Duration::from_secs(bytes as u64 / 100_000);
+                // A file that takes long is better fetched: the clip waits for all of it here.
+                let (send, body_is) = if file > 0 { (WITH_FILE, 0) } else { (Duration::from_secs(60), body.len()) };
                 req.config()
                     .timeout_connect(Some(CONNECT + on_its_way(before)))
                     // A long text on a slow connection is still on its way after it has been handed over.
-                    .timeout_send_body(Some(Duration::from_secs(60) + on_its_way(before + body.len())))
-                    .timeout_recv_response(Some(Duration::from_secs(5) + on_its_way(before + body.len())))
+                    .timeout_send_body(Some(send + on_its_way(before + body_is)))
+                    .timeout_recv_response(Some(Duration::from_secs(5) + on_its_way(before + body_is)))
                     .build()
                     .send(body)
             }

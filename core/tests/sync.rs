@@ -1183,6 +1183,7 @@ async fn read_request(s: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_clip_whose_file_takes_too_long_goes_without_it() {
     use tokio::io::AsyncWriteExt;
+    const LARGE: &str = "X-TailClip-Accept: deflate, file=1000000";
     let tries = [false, true].map(|given| {
         tokio::spawn(async move {
             let a = Device::start(&GroupKey::generate(), "A").await;
@@ -1200,13 +1201,13 @@ async fn a_clip_whose_file_takes_too_long_goes_without_it() {
                 let (n, c) = (Arc::clone(&a.node), clip.clone());
                 tokio::task::spawn_blocking(move || n.give("fake", c)).await.unwrap()
             };
-            let _ = tokio::join!(a.copy("so that it says what it takes"), answer_next(&[FILES]));
+            let _ = tokio::join!(a.copy("so that it says what it takes"), answer_next(&[LARGE]));
 
-            let clip = a.file("small", b"small");
+            let clip = a.file("small", &[7; 900_000]);
             let (done, _) = tokio::join!(send(&clip), async {
                 let (mut slow, _) = listener.accept().await.unwrap();
-                assert_eq!(header_of(&read_request(&mut slow).await.0, "x-tailclip-file").as_deref(), Some("5"));
-                let (head, body) = tokio::time::timeout(Duration::from_secs(10), answer_next(&[FILES])).await.expect("a second try");
+                assert_eq!(header_of(&read_request(&mut slow).await.0, "x-tailclip-file").as_deref(), Some("900000"));
+                let (head, body) = tokio::time::timeout(Duration::from_secs(10), answer_next(&[LARGE])).await.expect("a second try");
                 assert_eq!(header_of(&head, "x-tailclip-file"), None);
                 assert_eq!(serde_json::from_slice::<Clip>(&body).unwrap().sha256, clip.sha256);
             });
@@ -1215,7 +1216,7 @@ async fn a_clip_whose_file_takes_too_long_goes_without_it() {
 
             // Nobody waits for that a second time.
             let next = a.file("next", b"next");
-            let (done, (head, _)) = tokio::join!(send(&next), answer_next(&[FILES]));
+            let (done, (head, _)) = tokio::join!(send(&next), answer_next(&[LARGE]));
             assert_eq!((done, header_of(&head, "x-tailclip-file")), (Ok(()), None));
         })
     });

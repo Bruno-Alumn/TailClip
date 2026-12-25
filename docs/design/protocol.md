@@ -76,6 +76,8 @@ all three.
   - If the connection breaks off, no answer comes in time, or it is a 4xx other than 401 and 413,
     send the clip once more without the file, before the peer counts as offline. If that was a
     connection made early, this is also its second try: there is no third with the file.
+  - Wait for that answer as long as for one to a short text, 5 s, whatever the file's size: where it takes
+    longer, the clip would only wait for its file.
   - If no answer came in time, what is left of the file may still be in front of the second try: give that
     as much longer. For the next 10 minutes, that peer gets its clips without files.
 - **Only through Tailscale:** before a call to an address in 100.64.0.0/10, check
