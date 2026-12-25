@@ -219,6 +219,29 @@ async fn long_text_arrives_and_too_long_doesnt_cost_the_connection() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_long_text_may_take_a_while_to_get_there() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let b = Device::start(&GroupKey::generate(), "B").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let info = PeerInfo { id: "slow".into(), name: "Slow".into(), platform: "linux".into(), addr: listener.local_addr().unwrap().to_string(), version: String::new() };
+    b.node.state.lock().unwrap().peers.insert(info.id.clone(), Peer { info, online: true, lost: None });
+    let text = "x".repeat(1_000_000);
+    let slow = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut got = 0;
+        let mut buf = vec![0u8; 1 << 16];
+        while got < 1_000_000 {
+            got += s.read(&mut buf).await.unwrap();
+        }
+        // Longer than a short text may take.
+        tokio::time::sleep(Duration::from_millis(5_500)).await;
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"accepted\":true,\"newest\":null}").await.unwrap();
+    });
+    assert_eq!(b.copy(&text).await, [Ok(true)]);
+    slow.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn files_survive_a_restart_and_come_from_whoever_has_them() {
     let key = GroupKey::generate();
     let (mut a, b) = pair(&key).await;
@@ -314,6 +337,91 @@ async fn a_file_is_fetched_once_its_device_is_back() {
     assert!(started.elapsed() < Duration::from_secs(4), "before the next try");
 }
 
+/// A device that answers each request for a file with the next of `answers`, and returns the
+/// `Range` headers it got.
+async fn answering(b: &Device, answers: Vec<Vec<u8>>) -> tokio::task::JoinHandle<Vec<Option<String>>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let info = PeerInfo { id: "half".into(), name: "Half".into(), platform: "linux".into(), addr: listener.local_addr().unwrap().to_string(), version: String::new() };
+    b.node.state.lock().unwrap().peers.insert(info.id.clone(), Peer { info, online: true, lost: None });
+    tokio::spawn(async move {
+        let mut ranges = vec![];
+        for answer in answers {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(s.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap().to_lowercase();
+            ranges.push(head.lines().find_map(|l| l.strip_prefix("range: ")).map(str::to_string));
+            s.write_all(&answer).await.unwrap();
+        }
+        ranges
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_was_cut_off_goes_on_where_it_stopped() {
+    let key = GroupKey::generate();
+    let (a, b) = pair(&key).await;
+    let data: Vec<u8> = (0..6_000_000u32).map(|i| (i % 251) as u8).collect();
+    let (blobs, half) = (b.dir.join("blobs"), data.len() / 2);
+    let left = |clip: &Clip| blobs.join(format!("{}.part", clip.sha256));
+    let whole = |body: &[u8]| [format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len()).as_bytes(), body].concat();
+
+    // The connection breaks halfway. What came is kept, and the device counts as offline.
+    let clip = a.file("film.mov", &data);
+    b.node.state.lock().unwrap().peers.clear();
+    let mut progress = b.node.events.subscribe();
+    let device = answering(&b, vec![whole(&data[..half])]).await;
+    assert_eq!(b.fetch(&clip).await, None);
+    assert_eq!(device.await.unwrap(), [None]);
+    assert_eq!(std::fs::read(left(&clip)).unwrap(), &data[..half]);
+    assert!(!b.node.state.lock().unwrap().peers["half"].online);
+    assert!(matches!(progress.try_recv(), Ok(Event::Arriving)));
+    assert_eq!(b.node.arriving(&clip), None, "nothing is on its way any more");
+
+    // The next one has the rest.
+    b.greet(&a).await;
+    b.node.state.lock().unwrap().peers.remove("half");
+    let got = b.fetch(&clip).await.expect("the rest");
+    assert!(std::fs::read(&got).unwrap() == data);
+    assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), 1, "nothing is left over");
+
+    // Asked for exactly that; and one that knows no better sends it all.
+    let again = |bytes: &[u8]| {
+        std::fs::remove_file(&got).unwrap();
+        std::fs::write(left(&clip), bytes).unwrap();
+        b.node.state.lock().unwrap().peers.clear();
+    };
+    let rest = [format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {half}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len() - 1, data.len(), data.len() - half).as_bytes(), &data[half..]].concat();
+    for (answer, name) in [(rest, "part"), (whole(&data), "0f.part")] {
+        again(&data[..half]);
+        // The second as an app leaves it that is closed in the middle of a download.
+        let file = blobs.join(format!("{}.{name}", clip.sha256));
+        std::fs::rename(left(&clip), &file).unwrap();
+        std::fs::File::options().write(true).open(file).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(90)).unwrap();
+        let device = answering(&b, vec![answer]).await;
+        assert!(std::fs::read(b.fetch(&clip).await.expect("fetched")).unwrap() == data);
+        assert_eq!(device.await.unwrap(), [Some(format!("bytes={half}-"))]);
+    }
+
+    // Other ways to ask get the whole file, and one for more than there is gets nothing.
+    let token = format!("X-TailClip-Key: {}", a.node.token);
+    for (range, expected) in [("bytes=5999999-", 206), ("bytes=6000000-", 416), ("bytes=18446744073709551615-", 416), ("bytes=18446744073709551616-", 200),
+                              ("bytes=0-", 200), ("bytes=-5", 200), ("bytes=5-3", 200), ("bytes=1-2,4-5", 200), ("pages=1-", 200)] {
+        let got = answer_to(a.addr, format!("GET /v1/blob/{} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n{token}\r\nRange: {range}\r\n\r\n", clip.sha256).as_bytes()).await;
+        assert_eq!(got, Some(expected), "{range}");
+    }
+
+    // What was left isn't the start of this file: it goes, and the next try starts over.
+    again(&vec![7; half]);
+    b.greet(&a).await;
+    assert_eq!(b.fetch(&clip).await, None);
+    assert!(!left(&clip).exists());
+    assert!(std::fs::read(b.fetch(&clip).await.expect("fetched")).unwrap() == data);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hash_that_isnt_one_never_reaches_the_disk() {
     let key = GroupKey::generate();
@@ -401,7 +509,7 @@ fn old_files_are_cleared_out() {
         std::fs::write(&p, "x").unwrap();
         age(&p, i);
     }
-    for (name, minutes) in [("stuck.part", 120), ("running.part", 1)] {
+    for (name, minutes) in [("stuck.part", 25 * 60), ("running.part", 23 * 60)] {
         std::fs::write(dir.join(name), "x").unwrap();
         age(&dir.join(name), minutes);
     }

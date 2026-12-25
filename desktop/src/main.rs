@@ -117,6 +117,8 @@ struct InTray {
     status: String,
     paused: bool,
     latest: Option<String>,
+    /// Its file, while a large one is on its way, and how much of it is here, in tenths.
+    arriving: Option<(String, u8)>,
     /// The latest clip is a web address.
     link: bool,
     /// A problem the user can fix from the menu: (what's wrong, the action).
@@ -431,6 +433,7 @@ impl App {
         };
         // None while the newest clip's file is still on its way, or was never fetched.
         let newest_file = newest.as_ref().and_then(|c| self.files_of(c));
+        let arriving = node.as_ref().zip(newest.as_ref()).and_then(|(n, c)| n.arriving(c));
         let online = peers.iter().filter(|p| p.online).count();
         let listening = me.as_ref().is_some_and(|m| !m.addr.is_empty());
         let status = if node.is_none() {
@@ -463,6 +466,7 @@ impl App {
             status: if settings.paused { "Paused".into() } else { status.clone() },
             paused: settings.paused,
             latest: newest.as_ref().filter(|c| c.kind == "text" || newest_file.is_some()).map(core::one_line),
+            arriving: newest.as_ref().zip(arriving).map(|(c, percent)| (core::one_line(c), percent / 10)),
             link: newest.as_ref().is_some_and(|c| core::link(c).is_some()),
             fix: (!notice_action.is_empty()).then(|| (notice_title.to_string(), notice_action.to_string())),
         };
@@ -530,7 +534,8 @@ impl App {
                 g.set_clip_name(c.title().into());
                 g.set_clip_is_several(c.items.is_some_and(|n| n > 1));
                 let left_out = self.left_out.borrow().as_ref().filter(|(sha, _)| *sha == c.sha256).map(|(_, n)| format!(" · {n} couldn’t be read"));
-                g.set_clip_meta(format!("{} · {}{}", c.origin_name, relative_time(&c.created_at), left_out.unwrap_or_default()).into());
+                let more = arriving.map(|percent| format!(" · {percent}% received")).or(left_out).unwrap_or_default();
+                g.set_clip_meta(format!("{} · {}{more}", c.origin_name, relative_time(&c.created_at)).into());
                 g.set_clip_has_file(newest_file.is_some());
             }
             g.set_clip_has_thumb(thumb.is_some());
@@ -569,7 +574,7 @@ impl App {
             while let Some(e) = n.next_event(&mut events).await {
                 on_ui(move |a| match e {
                     Event::Received(c) => a.on_received(c),
-                    Event::PeersChanged => a.refresh(),
+                    Event::PeersChanged | Event::Arriving => a.refresh(),
                 });
             }
         });

@@ -3,6 +3,18 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.16.0] - 2026-12-25
+
+### Added
+- The apps show how much of a large file has arrived.
+
+### Changed
+- An image or file that is cut off halfway goes on where it stopped, also from another device that has it. Before, it started over. Both devices need this version.
+- Mac: a large file on a slow connection is no longer given up on after 10 minutes.
+
+### Fixed
+- A device on a slow connection showed as offline after you sent it a very long text.
+
 ## [0.15.0] - 2026-12-25
 
 ### Added

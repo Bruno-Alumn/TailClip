@@ -16,6 +16,8 @@ final class HTTPServer {
         var status: Int
         var contentType = "application/json"
         var body = Data()
+        /// Which part of a file this is.
+        var range: String?
 
         static func json<T: Encodable>(_ v: T) -> Response { Response(status: 200, body: (try? jsonEncoder.encode(v)) ?? Data("null".utf8)) }
         static let unauthorized = refusal(401)
@@ -217,10 +219,10 @@ final class HTTPServer {
     }
 
     private func send(_ r: Response, on c: NWConnection, _ watchdog: Watchdog) {
-        let reasons = [200: "OK", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 413: "Content Too Large", 431: "Request Header Fields Too Large"]
+        let reasons = [200: "OK", 206: "Partial Content", 416: "Range Not Satisfiable", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 413: "Content Too Large", 431: "Request Header Fields Too Large"]
         // A file's type comes from the device it was copied on. Nothing in it may start a line of its own.
         let type = r.contentType.filter { ($0.asciiValue ?? 0) >= 0x20 && $0.asciiValue != 0x7F }
-        let head = Data("HTTP/1.1 \(r.status) \(reasons[r.status] ?? "Error")\r\nContent-Type: \(type.isEmpty ? "application/octet-stream" : type)\r\nContent-Length: \(r.body.count)\r\nConnection: close\r\n\r\n".utf8)
+        let head = Data("HTTP/1.1 \(r.status) \(reasons[r.status] ?? "Error")\r\nContent-Type: \(type.isEmpty ? "application/octet-stream" : type)\r\nContent-Length: \(r.body.count)\(r.range.map { "\r\nContent-Range: \($0)" } ?? "")\r\nConnection: close\r\n\r\n".utf8)
         // Piece by piece: a file is mapped from disk, and shouldn't be copied into memory whole.
         func send(_ head: Data, from start: Data.Index) {
             let end = r.body.index(start, offsetBy: 256 * 1024, limitedBy: r.body.endIndex) ?? r.body.endIndex

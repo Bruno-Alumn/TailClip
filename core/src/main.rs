@@ -165,7 +165,7 @@ async fn run() {
                     }
                     None => log("→ couldn't fetch the file"),
                 },
-                Event::PeersChanged => {}
+                Event::PeersChanged | Event::Arriving => {}
             }
         }
     });

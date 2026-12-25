@@ -22,6 +22,8 @@ final class Node {
     private let saving = NSLock()
     let server = HTTPServer()
     private let session: URLSession
+    /// For images and files.
+    private let files: URLSession
     private var monitor: NWPathMonitor?
     private var timer: DispatchSourceTimer?
     private var networkChange: DispatchWorkItem?
@@ -56,6 +58,10 @@ final class Node {
     /// How many images and files are being fetched right now, not only waited for.
     private var fetches = 0
     var isFetching: Bool { q.sync { fetches > 0 } }
+    /// How much of a large file is here: its SHA-256 and a percentage.
+    private var arriving: (sha: String, percent: Int)?
+    /// How much of this clip's file has arrived, in percent, while a large one is on its way.
+    func arriving(_ c: Clip) -> Int? { q.sync { arriving?.sha == c.sha256 ? arriving?.percent : nil } }
 
     /// Called on the main queue.
     var onReceived: (Clip) -> Void = { _ in }
@@ -83,6 +89,9 @@ final class Node {
         // Straight to the device: a proxy set for the web can't reach the tailnet.
         cfg.connectionProxyDictionary = [:]
         session = URLSession(configuration: cfg)
+        // A large file on a slow link may take its time, as long as it keeps coming.
+        cfg.timeoutIntervalForResource = 86_400
+        files = URLSession(configuration: cfg)
         server.allows = { [weak self] headers in self?.holdsKey(headers) ?? false }
         server.handler = { [weak self] r in self?.handle(r) ?? .notFound }
         server.onFailure = { [weak self] in self?.changed() }
@@ -258,7 +267,12 @@ final class Node {
             guard let blob = q.sync(execute: { blobs.last { $0.sha == sha } }),
                   let data = try? Data(contentsOf: URL(fileURLWithPath: blob.path), options: .mappedIfSafe) else { return .notFound }
             let mime = q.sync { newestClip?.sha256 == sha ? newestClip?.mime : nil } ?? "application/octet-stream"
-            return HTTPServer.Response(status: 200, contentType: mime, body: data)
+            // "bytes=1000-": the device has the first 1000 from an earlier try.
+            guard let range = r.headers["range"], range.hasPrefix("bytes="), range.hasSuffix("-"), let from = UInt64(range.dropFirst(6).dropLast()), from > 0 else {
+                return HTTPServer.Response(status: 200, contentType: mime, body: data)
+            }
+            guard from < UInt64(data.count) else { return HTTPServer.Response(status: 416, range: "bytes */\(data.count)") }
+            return HTTPServer.Response(status: 206, contentType: mime, body: data[Int(from)...], range: "bytes \(from)-\(data.count - 1)/\(data.count)")
         default: return .notFound
         }
     }
@@ -482,7 +496,8 @@ final class Node {
 
     private func push(_ clip: Data, to p: PeerInfo) async {
         let started = Date()
-        guard let (data, resp) = try? await session.data(for: request(p.addr, "/v1/clip", method: "POST", body: clip)) else {
+        // A long text on a slow connection is still on its way after it has been handed over.
+        guard let (data, resp) = try? await session.data(for: request(p.addr, "/v1/clip", method: "POST", body: clip, timeout: 3 + Double(clip.count) / 100_000)) else {
             if !Task.isCancelled { markOffline(p.id) }
             return
         }
@@ -524,24 +539,143 @@ final class Node {
             let origin = all.filter { $0.info.id == clip.origin }, others = all.filter { $0.info.id != clip.origin }
             return (origin + others.filter(\.online) + others.filter { !$0.online }).map(\.info)
         }
-        for p in sources {
-            let tmp: URL, resp: URLResponse
-            do {
-                (tmp, resp) = try await session.download(for: request(p.addr, "/v1/blob/\(clip.sha256)", timeout: 30))
-            } catch {
-                // So that its next hello counts as coming back.
-                if let e = error as? URLError, [.cannotConnectToHost, .timedOut, .networkConnectionLost, .notConnectedToInternet].contains(e.code) { markOffline(p.id) }
-                continue
-            }
-            guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                  let d = try? Data(contentsOf: tmp, options: .mappedIfSafe), d.sha256Hex == clip.sha256 else { continue }
-            try? FileManager.default.removeItem(at: dest)
-            try? FileManager.default.moveItem(at: tmp, to: dest)
+        // What an earlier try left behind, under a name of its own meanwhile: the same file may
+        // be on its way for two reasons at once.
+        let fm = FileManager.default
+        let left = blobDir.appendingPathComponent("\(clip.sha256).part"), part = blobDir.appendingPathComponent("\(clip.sha256).\(UUID().uuidString).part")
+        if let l = leftover(clip.sha256) { try? fm.moveItem(at: l, to: part) }
+        var found = false
+        for p in sources where !found { found = await fetch(clip, from: p, into: part) }
+        if q.sync(execute: { defer { arriving = nil }; return arriving != nil }) { changed() }
+        if found {
+            try? fm.removeItem(at: dest)
+            try? fm.moveItem(at: part, to: dest)
             keepBlob(clip.sha256, dest)
             save()
             return dest
         }
+        if Self.size(part) > Self.size(left) {
+            try? fm.removeItem(at: left)
+            try? fm.moveItem(at: part, to: left)
+        } else {
+            try? fm.removeItem(at: part)
+        }
         return nil
+    }
+
+    /// What there is of a file that didn't arrive whole: left by a try that ended, or by an app
+    /// that was closed in the middle of one. A download that is going on writes at least every 30 seconds.
+    private func leftover(_ sha: String) -> URL? {
+        let all = (try? FileManager.default.contentsOfDirectory(at: blobDir, includingPropertiesForKeys: nil)) ?? []
+        return all.filter { u in
+            guard u.lastPathComponent.hasPrefix(sha), u.pathExtension == "part" else { return false }
+            let day = try? FileManager.default.attributesOfItem(atPath: u.path)[.modificationDate] as? Date
+            return u.lastPathComponent == "\(sha).part" || (day?.timeIntervalSinceNow ?? 0) < -60
+        }.max { Self.size($0) < Self.size($1) }
+    }
+
+    private static func size(_ file: URL) -> UInt64 { (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? UInt64) ?? 0 }
+
+    /// Fetches what is missing of a clip's file into `part`. Returns whether it is all there, and
+    /// the right one.
+    private func fetch(_ clip: Clip, from p: PeerInfo, into part: URL) async -> Bool {
+        var here = Self.size(part)
+        if here >= clip.size { here = 0 }
+        guard var r = try? request(p.addr, "/v1/blob/\(clip.sha256)", timeout: 30) else { return false }
+        if here > 0 { r.setValue("bytes=\(here)-", forHTTPHeaderField: "Range") }
+        let arrival = Arrival(into: part, here: here, size: clip.size) { [weak self] in self?.hasArrived(clip, $0) }
+        switch await arrival.run(files.dataTask(with: r)) {
+        case .broken(let e):
+            // So that its next hello counts as coming back.
+            if [.cannotConnectToHost, .timedOut, .networkConnectionLost, .notConnectedToInternet].contains(e?.code) { markOffline(p.id) }
+            return false
+        case .refused: return false
+        case .useless: break
+        case .complete: if Contents(part)?.sha == clip.sha256 { return true }
+        }
+        try? FileManager.default.removeItem(at: part)
+        return false
+    }
+
+    /// Smaller files are here before anyone could read how far they are.
+    private static let large: UInt64 = 5_000_000
+
+    private func hasArrived(_ clip: Clip, _ bytes: UInt64) {
+        guard clip.size >= Self.large else { return }
+        let percent = Int(min(bytes, clip.size) * 100 / clip.size)
+        let news = q.sync {
+            guard arriving?.sha != clip.sha256 || arriving?.percent != percent else { return false }
+            arriving = (clip.sha256, percent)
+            return true
+        }
+        if news { changed() }
+    }
+
+    /// Writes a file to disk as it comes in, after what is there from an earlier try.
+    private final class Arrival: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        enum End {
+            case complete
+            /// What came until then can stay.
+            case broken(URLError?)
+            /// The device doesn't have it.
+            case refused
+            /// What is there can't be the start of this file, or the disk is full.
+            case useless
+        }
+
+        private let part: URL
+        private let size: UInt64
+        private let progress: (UInt64) -> Void
+        // Only on the session's queue, one call after another.
+        private var here: UInt64
+        private var out: FileHandle?
+        private var end: End?
+        private var done: CheckedContinuation<End, Never>?
+
+        init(into part: URL, here: UInt64, size: UInt64, progress: @escaping (UInt64) -> Void) {
+            (self.part, self.here, self.size, self.progress) = (part, here, size, progress)
+        }
+
+        func run(_ task: URLSessionDataTask) async -> End {
+            task.delegate = self
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { done = $0; task.resume() }
+            } onCancel: { task.cancel() }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            let r = response as? HTTPURLResponse
+            switch r?.statusCode {
+            case 206 where here > 0 && r?.value(forHTTPHeaderField: "Content-Range")?.hasPrefix("bytes \(here)-") == true:
+                out = try? FileHandle(forWritingTo: part)
+                _ = try? out?.seekToEnd()
+            // The whole file: nothing was here, or that device is older than 0.16.
+            case 200:
+                here = 0
+                FileManager.default.createFile(atPath: part.path, contents: nil)
+                out = try? FileHandle(forWritingTo: part)
+            case 416: end = .useless
+            default: end = .refused
+            }
+            if out == nil, end == nil { end = .refused }
+            completionHandler(end == nil ? .allow : .cancel)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard end == nil else { return }
+            guard here + UInt64(data.count) <= size, let out, (try? out.write(contentsOf: data)) != nil else {
+                end = .useless
+                return dataTask.cancel()
+            }
+            here += UInt64(data.count)
+            progress(here)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            try? out?.close()
+            done?.resume(returning: end ?? (error == nil && here == size ? .complete : .broken(error as? URLError)))
+            done = nil
+        }
     }
 
     /// Fetches an announced image or file, trying again after each of `waits` (seconds): the

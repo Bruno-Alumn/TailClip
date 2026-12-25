@@ -16,6 +16,8 @@
     </plurals>
     <string name="status_connected_alone">Connected to your hub</string>
     <string name="status_connecting">Looking for your devices…</string>
+    <!-- How much of a file has arrived: "45% of 120 MB" -->
+    <string name="arriving">%1$d%% of %2$s</string>
     <string name="status_offline">Can’t reach your devices. Is Tailscale on?</string>
     <string name="status_tailscale_off">Tailscale is off. Tap to turn it on.</string>
     <string name="status_stopped">Android stopped TailClip. Tap to sync again.</string>

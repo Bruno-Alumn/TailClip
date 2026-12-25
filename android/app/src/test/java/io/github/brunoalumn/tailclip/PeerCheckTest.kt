@@ -53,6 +53,8 @@ class PeerCheckTest {
             ask("/local/send", JSONObject().put("path", theirs.path))
             until("the phone has the image clip") { phone.node.newest?.optString("name") == "from rust.png" }
             assertEquals("image", phone.node.newest!!.getString("kind"))
+            // The first half is here from an earlier try.
+            File(phone.blobDir, phone.node.newest!!.getString("sha256") + ".part").writeBytes(theirs.readBytes().copyOf(1_000_000))
             assertArrayEquals(theirs.readBytes(), phone.node.fetchBlob(phone.node.newest!!)?.readBytes())
 
             // Several files together.

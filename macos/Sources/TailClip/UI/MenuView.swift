@@ -123,7 +123,10 @@ struct MenuView: View {
                         thumb(c).frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         VStack(alignment: .leading, spacing: 2) {
                             Text(c.title ?? "File").font(.system(size: 12.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                            Text(fileSize(c.size)).font(.system(size: 11)).foregroundStyle(.secondary)
+                            Text(model.arriving.map { "\($0)% of \(fileSize(c.size))" } ?? fileSize(c.size)).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                            if let percent = model.arriving {
+                                ProgressView(value: Double(percent), total: 100).controlSize(.small).accessibilityLabel("Receiving")
+                            }
                         }
                     }
                 }

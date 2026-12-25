@@ -39,7 +39,7 @@ server to keep running.
 - Copy a file in Finder, Explorer or your Linux file manager and paste the real file on another computer, up to 150 MB. Copy several files or a whole folder, and all of it arrives. Share several photos from your phone and paste them all at once.
 - Every file you receive is also saved in `Downloads/TailClip`.
 - A notification tells you when an image or file has arrived.
-- If a device goes to sleep right after you copy a file there, the file arrives on your others as soon as that device is back.
+- If a device goes to sleep right after you copy a file there, the file arrives on your others as soon as that device is back. One that was cut off halfway goes on where it stopped.
 - On Android, the TailClip app puts text from your computers on the phone's clipboard while it sits in the background, saves images and files to `Download/TailClip`, and adds **TailClip** to the share menu and a **Send clipboard** tile to Quick Settings.
 - The last 10 clips are listed in each app, so you can copy an older one again.
 - Cells from a spreadsheet arrive as text you can edit, not as a picture.
@@ -218,8 +218,9 @@ phone for the first time.
 
 The apps send files up to 150 MB. On mobile data, the Android app waits with
 files over 25 MB until you tap them or turn on **Download large files on mobile
-data**. If the device that has the file went offline, the others fetch it as soon
-as it's back, for up to a day, as long as you don't copy something newer.
+data**. While a large file is on its way, the app shows how much of it is here.
+If the device that has the file went offline, the others fetch it, or the rest of
+it, as soon as it's back, for up to a day, as long as you don't copy something newer.
 </details>
 
 ## Privacy
@@ -234,8 +235,9 @@ devices share one group key, kept in the Keychain on a Mac and in each app's
 private storage elsewhere, out of backups. Every request between devices
 carries a key derived from it, so devices outside your group get nothing.
 
-Each app makes one kind of request of its own: every 6 hours it asks GitHub's
-API for the latest TailClip release, sending nothing but its version number.
+Each app makes one kind of request of its own: every 6 hours it fetches the
+latest TailClip release's list of files from GitHub, sending nothing but its
+version number.
 Nothing downloads until you choose to update, or switch on automatic updates.
 
 Each device stores only the newest clip, plus recent images and files so other

@@ -5,6 +5,7 @@ import XCTest
 /// Real nodes talking HTTP to each other on 127.0.0.1. The same cases as core/tests/sync.rs.
 final class SyncTests: XCTestCase {
     private var dirs: [URL] = []
+    private var wasTold = false
 
     override func tearDown() {
         for d in dirs { try? FileManager.default.removeItem(at: d) }
@@ -152,6 +153,101 @@ final class SyncTests: XCTestCase {
         }
     }
 
+    /// A device that answers its one request with `answer`, and hangs up once `enough`. Returns
+    /// its address, and later what it was sent.
+    private func answering(_ answer: Data, enough: @escaping () -> Bool = { true }) async throws -> (addr: String, asked: () async -> String) {
+        let l = try NWListener(using: .tcp, on: .any), asked = expectation(description: "asked")
+        var head = ""
+        l.newConnectionHandler = { c in
+            c.start(queue: .main)
+            c.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { d, _, _, _ in
+                head = String(decoding: d ?? Data(), as: UTF8.self)
+                asked.fulfill()
+                c.send(content: answer, completion: .contentProcessed { _ in
+                    Task {
+                        await self.until { enough() }
+                        c.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in l.cancel() })
+                    }
+                })
+            }
+        }
+        l.start(queue: .main)
+        while (l.port?.rawValue ?? 0) == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        return ("127.0.0.1:\(l.port!.rawValue)", { await self.fulfillment(of: [asked], timeout: 5); return head })
+    }
+
+    func testAFileThatWasCutOffGoesOnWhereItStopped() async throws {
+        let key = GroupKey.generate()
+        let a = await device(key, "A")
+        let data = Data((0..<6_000_000).map { UInt8($0 % 251) }), half = 3_000_000
+        let file = tempDir().appendingPathComponent("film.mov")
+        try data.write(to: file)
+        let clip = try XCTUnwrap(a.share(kind: "file", file: file, name: "film.mov", mime: "video/quicktime"))
+        func whole(_ body: Data) -> Data { Data("HTTP/1.1 200 OK\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n".utf8) + body }
+
+        // The connection breaks halfway. What came is kept, and the device counts as offline.
+        let dir = tempDir(), blobs = dir.appendingPathComponent("blobs"), left = blobs.appendingPathComponent("\(clip.sha256).part")
+        func only(_ addr: String) -> Node {
+            let b = Node(key: key, name: "B", dir: dir)
+            b.learn(PeerInfo(id: "half", name: "Half", platform: "linux", addr: addr, version: ""), seen: true)
+            return b
+        }
+        let first = Node(key: key, name: "B", dir: dir)
+        var device = try await answering(whole(data[..<half])) { first.arriving(clip) == 50 && self.wasTold }
+        var b = first
+        b.learn(PeerInfo(id: "half", name: "Half", platform: "linux", addr: device.addr, version: ""), seen: true)
+        b.onChange = { if first.arriving(clip) == 50 { self.wasTold = true } }
+        let nothing = await b.fetchBlob(clip)
+        XCTAssertNil(nothing)
+        var asked = await device.asked()
+        XCTAssertFalse(asked.contains("Range:"))
+        XCTAssertEqual(try Data(contentsOf: left), data[..<half])
+        XCTAssertEqual(b.peers.map(\.online), [false])
+        XCTAssertTrue(wasTold, "that half of it is here")
+        XCTAssertNil(b.arriving(clip), "nothing is on its way any more")
+        b.onChange = {}
+
+        // The next one has the rest.
+        b = only(a.me.addr)
+        var got = await b.fetchBlob(clip)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(got)), data)
+
+        // Asked for exactly that; and one that knows no better sends it all.
+        let rest = Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes \(half)-\(data.count - 1)/\(data.count)\r\nContent-Length: \(data.count - half)\r\nConnection: close\r\n\r\n".utf8) + data[half...]
+        for (answer, name) in [(rest, "part"), (whole(data), "0F.part")] {
+            try FileManager.default.removeItem(at: XCTUnwrap(got))
+            // The second as an app leaves it that is closed in the middle of a download.
+            let file = blobs.appendingPathComponent("\(clip.sha256).\(name)")
+            try data[..<half].write(to: file)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -90)], ofItemAtPath: file.path)
+            device = try await answering(answer)
+            got = await only(device.addr).fetchBlob(clip)
+            XCTAssertEqual(try Data(contentsOf: XCTUnwrap(got)), data)
+            asked = await device.asked()
+            XCTAssertTrue(asked.contains("Range: bytes=\(half)-\r\n"), asked)
+        }
+
+        // What was left isn't the start of this file: it goes, and the next try starts over.
+        try FileManager.default.removeItem(at: XCTUnwrap(got))
+        try Data(repeating: 7, count: half).write(to: left)
+        b = only(a.me.addr)
+        let wrong = await b.fetchBlob(clip)
+        XCTAssertNil(wrong)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: left.path))
+        got = await b.fetchBlob(clip)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(got)), data)
+
+        // Other ways to ask get the whole file, and one for more than there is gets nothing.
+        for (range, expected) in [("bytes=5999999-", 206), ("bytes=6000000-", 416), ("bytes=18446744073709551615-", 416), ("bytes=18446744073709551616-", 200),
+                                  ("bytes=0-", 200), ("bytes=-5", 200), ("bytes=5-3", 200), ("bytes=1-2,4-5", 200), ("pages=1-", 200)] {
+            var r = URLRequest(url: URL(string: "http://\(a.me.addr)/v1/blob/\(clip.sha256)")!)
+            r.setValue(key.requestToken, forHTTPHeaderField: "X-TailClip-Key")
+            r.setValue(range, forHTTPHeaderField: "Range")
+            let status = try await (URLSession.shared.data(for: r).1 as? HTTPURLResponse)?.statusCode
+            XCTAssertEqual(status, expected, range)
+        }
+    }
+
     func testAnAddressThatIsntOneIsHarmless() async {
         let n = await device(.generate(), "A")
         for bad in ["", "[", "127.0.0.1:99999999", "127.0.0.1:1/ x"] {
@@ -176,9 +272,14 @@ final class SyncTests: XCTestCase {
             try Data("x".utf8).write(to: f)
             try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: Double(-60 * i))], ofItemAtPath: f.path)
         }
+        for (name, hours) in [("stuck.part", 25.0), ("running.part", 23)] {
+            let f = dir.appendingPathComponent(name)
+            try Data("x".utf8).write(to: f)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600 * hours)], ofItemAtPath: f.path)
+        }
         Storage.pruneBlobs(in: dir, newest: "clip29")
         let left = Set(try FileManager.default.contentsOfDirectory(atPath: dir.path))
-        XCTAssertEqual(left, Set((0...18).map { "clip\($0)" } + ["clip29"]))
+        XCTAssertEqual(left, Set((0...18).map { "clip\($0)" } + ["clip29", "running.part"]))
     }
 
     // MARK: the HTTP server

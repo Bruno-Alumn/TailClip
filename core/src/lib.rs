@@ -298,8 +298,18 @@ fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// What there is of a file that didn't arrive whole: left by a try that ended, or by an app that
+/// was closed in the middle of one. A download that is going on writes at least every 30 seconds.
+fn leftover(dir: &Path, sha: &str) -> Option<PathBuf> {
+    let ended = |name: &str, m: &fs::Metadata| name == format!("{sha}.part") || m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(60)));
+    fs::read_dir(dir).ok()?.flatten().filter_map(|e| {
+        let (name, meta) = (e.file_name().into_string().ok()?, e.metadata().ok()?);
+        (name.starts_with(sha) && name.ends_with(".part") && ended(&name, &meta)).then(|| (meta.len(), e.path()))
+    }).max_by_key(|(size, _)| *size).map(|(_, path)| path)
+}
+
 /// Deletes all but the `KEEP_BLOBS` most recent files from an app's blob folder, and
-/// downloads that never finished. The clip named by `newest` always stays.
+/// downloads that nobody went on with. The clip named by `newest` always stays.
 pub fn prune_blobs(dir: &Path, newest: Option<&str>) {
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -309,7 +319,7 @@ pub fn prune_blobs(dir: &Path, newest: Option<&str>) {
             continue;
         }
         if path.extension().is_some_and(|x| x == "part") {
-            if modified.elapsed().is_ok_and(|age| age > Duration::from_secs(3600)) {
+            if modified.elapsed().is_ok_and(|age| age > WORTH_WAITING) {
                 let _ = fs::remove_file(path);
             }
             continue;
@@ -512,6 +522,8 @@ impl From<&Clip> for Recent {
 pub enum Event {
     Received(Clip),
     PeersChanged,
+    /// More of a file has arrived, see `Node::arriving`.
+    Arriving,
 }
 
 pub struct Node {
@@ -531,6 +543,8 @@ pub struct Node {
     stirs: tokio::sync::watch::Sender<u64>,
     /// How many images and files are being fetched right now.
     fetching: std::sync::atomic::AtomicUsize,
+    /// How much of a large file is here: its SHA-256 and a percentage.
+    arriving: Mutex<Option<(String, u8)>>,
 }
 
 /// How long a file is worth waiting for when no device that is on has it.
@@ -597,6 +611,7 @@ impl Node {
             }),
             events: tokio::sync::broadcast::channel(64).0,
             blobs: Mutex::new(blobs),
+            arriving: Mutex::new(None),
             agent,
             dir,
             saving: Mutex::new(()),
@@ -822,6 +837,11 @@ impl Node {
                 .header("X-TailClip-Key", &self.token)
                 .header("X-TailClip-Peer", &self.peer_header())
                 .content_type("application/json")
+                .config()
+                // A long text on a slow connection is still on its way after it has been handed over.
+                .timeout_send_body(Some(Duration::from_secs(60 + json.len() as u64 / 100_000)))
+                .timeout_recv_response(Some(Duration::from_secs(5 + json.len() as u64 / 100_000)))
+                .build()
                 .send(json),
             None => self
                 .agent
@@ -1002,62 +1022,122 @@ impl Node {
             all.into_iter().map(|p| (p.info.id.clone(), p.info.addr.clone())).collect()
         };
         let _ = fs::create_dir_all(dir);
+        // What an earlier try left behind, under a name of its own meanwhile: the same file may
+        // be on its way for two reasons at once.
+        let left = dir.join(format!("{}.part", clip.sha256));
+        let part = dir.join(format!("{}.{}.part", clip.sha256, uuid::Uuid::new_v4().simple()));
+        if let Some(p) = leftover(dir, &clip.sha256) {
+            let _ = fs::rename(p, &part);
+        }
         let me = self.me().addr;
-        for (id, addr) in sources.into_iter().filter(|(_, addr)| stays_inside(addr, &me, sent_from)) {
-            let url = format!("http://{addr}/v1/blob/{}", clip.sha256);
-            let res = self
-                .agent
-                .get(&url)
-                .config()
-                // A large file on a slow link may take its time, as long as it keeps coming. A
-                // device that falls asleep partway makes room for the next one that has it.
-                .timeout_recv_body(None)
-                .timeout_per_read(Some(Duration::from_secs(30)))
-                .build()
-                .header("X-TailClip-Key", &self.token)
-                .header("X-TailClip-Peer", &self.peer_header())
-                .call();
-            let Ok(mut res) = res else {
-                // So that its next hello counts as coming back.
-                self.mark_offline(&id);
-                continue;
-            };
-            if !res.status().is_success() {
-                continue;
-            }
-            // A name of its own: the same file may be on its way for two reasons at once.
-            let tmp = dir.join(format!("{}.{}.part", clip.sha256, uuid::Uuid::new_v4().simple()));
-            let Ok(mut out) = fs::File::create(&tmp) else { continue };
-            let mut reader = res.body_mut().with_config().limit(clip.size.saturating_add(1)).reader();
-            let mut hasher = Sha256::new();
-            let mut buf = vec![0u8; 1 << 16];
-            let mut ok = true;
-            loop {
-                match std::io::Read::read(&mut reader, &mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        hasher.update(&buf[..n]);
-                        if std::io::Write::write_all(&mut out, &buf[..n]).is_err() {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            drop(out);
-            if ok && hex::encode(hasher.finalize()) == clip.sha256 && fs::rename(&tmp, &dest).is_ok() {
-                self.keep_blob(&clip.sha256, &dest);
-                self.save();
-                prune_blobs(dir, Some(&clip.sha256));
-                return Some(dest);
-            }
-            let _ = fs::remove_file(&tmp);
+        let found = sources.into_iter().filter(|(_, addr)| stays_inside(addr, &me, sent_from)).any(|(id, addr)| self.fetch_from(&id, &addr, clip, &part));
+        if self.arriving.lock().unwrap().take().is_some() {
+            let _ = self.events.send(Event::Arriving);
+        }
+        let size = |p: &Path| p.metadata().map_or(0, |m| m.len());
+        if found && fs::rename(&part, &dest).is_ok() {
+            self.keep_blob(&clip.sha256, &dest);
+            self.save();
+            prune_blobs(dir, Some(&clip.sha256));
+            return Some(dest);
+        }
+        if size(&part) <= size(&left) || fs::rename(&part, &left).is_err() {
+            let _ = fs::remove_file(&part);
         }
         None
+    }
+
+    /// Fetches what is missing of a clip's file into `part`. Returns whether it is all there, and
+    /// the right one.
+    fn fetch_from(&self, id: &str, addr: &str, clip: &Clip, part: &Path) -> bool {
+        let mut here = part.metadata().map_or(0, |m| m.len());
+        if here >= clip.size {
+            here = 0;
+        }
+        let mut req = self
+            .agent
+            .get(format!("http://{addr}/v1/blob/{}", clip.sha256))
+            .config()
+            // A large file on a slow link may take its time, as long as it keeps coming. A
+            // device that falls asleep partway makes room for the next one that has it.
+            .timeout_recv_body(None)
+            .timeout_per_read(Some(Duration::from_secs(30)))
+            .build()
+            .header("X-TailClip-Key", &self.token)
+            .header("X-TailClip-Peer", &self.peer_header());
+        if here > 0 {
+            req = req.header("Range", format!("bytes={here}-"));
+        }
+        let Ok(mut res) = req.call() else {
+            // So that its next hello counts as coming back.
+            self.mark_offline(id);
+            return false;
+        };
+        let rest = res.headers().get("content-range").and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with(&format!("bytes {here}-")));
+        let out = match res.status().as_u16() {
+            206 if here > 0 && rest => fs::OpenOptions::new().append(true).open(part),
+            // The whole file: nothing was here, or that device is older than 0.16.
+            200 => {
+                here = 0;
+                fs::File::create(part)
+            }
+            416 => {
+                let _ = fs::remove_file(part);
+                return false;
+            }
+            _ => return false,
+        };
+        let Ok(mut out) = out else { return false };
+        let mut reader = res.body_mut().with_config().limit(u64::MAX).reader();
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            match std::io::Read::read(&mut reader, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    // More than was announced, or, most likely, a full disk.
+                    if here + n as u64 > clip.size || std::io::Write::write_all(&mut out, &buf[..n]).is_err() {
+                        drop(out);
+                        let _ = fs::remove_file(part);
+                        return false;
+                    }
+                    here += n as u64;
+                    self.has_arrived(clip, here);
+                }
+                Err(_) => {
+                    self.mark_offline(id);
+                    break;
+                }
+            }
+        }
+        drop(out);
+        if here < clip.size {
+            return false;
+        }
+        let right = sha256_file(part).is_ok_and(|(sha, _)| sha == clip.sha256);
+        if !right {
+            let _ = fs::remove_file(part);
+        }
+        right
+    }
+
+    /// Below this, a file is here before anyone could read how far it is.
+    const LARGE: u64 = 5_000_000;
+
+    fn has_arrived(&self, clip: &Clip, bytes: u64) {
+        if clip.size < Self::LARGE {
+            return;
+        }
+        let now = Some((clip.sha256.clone(), (bytes.min(clip.size) * 100 / clip.size) as u8));
+        let mut arriving = self.arriving.lock().unwrap();
+        if *arriving != now {
+            *arriving = now;
+            let _ = self.events.send(Event::Arriving);
+        }
+    }
+
+    /// How much of this clip's file has arrived, in percent, while a large one is on its way.
+    pub fn arriving(&self, clip: &Clip) -> Option<u8> {
+        self.arriving.lock().unwrap().as_ref().filter(|(sha, _)| *sha == clip.sha256).map(|(_, percent)| *percent)
     }
 
     /// Fetches an announced image or file, trying again after each of `waits`: the device
@@ -1357,7 +1437,7 @@ pub mod server {
     use std::net::SocketAddr;
     use std::pin::Pin;
     use std::task::{Context, Poll};
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite};
 
     /// How long a connection may stand still. A large file on a slow link takes minutes, so
     /// only a pause counts, not the total time.
@@ -1511,11 +1591,16 @@ pub mod server {
         Json(PushReply { accepted, newest }).into_response()
     }
 
-    async fn blob(AxState(node): AxState<Arc<Node>>, axum::extract::Path(sha): axum::extract::Path<String>) -> Response {
+    async fn blob(AxState(node): AxState<Arc<Node>>, axum::extract::Path(sha): axum::extract::Path<String>, h: HeaderMap) -> Response {
         let Some(path) = node.blob(&sha) else { return StatusCode::NOT_FOUND.into_response() };
-        let Ok(file) = tokio::fs::File::open(&path).await else { return StatusCode::NOT_FOUND.into_response() };
+        let Ok(mut file) = tokio::fs::File::open(&path).await else { return StatusCode::NOT_FOUND.into_response() };
         let Ok(meta) = file.metadata().await else { return StatusCode::NOT_FOUND.into_response() };
         let mime = node.newest().filter(|c| c.sha256 == sha).and_then(|c| c.mime).unwrap_or_else(|| "application/octet-stream".into());
+        // "bytes=1000-": the device has the first 1000 from an earlier try.
+        let (size, from) = (meta.len(), h.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("bytes=")?.strip_suffix('-')?.parse::<u64>().ok()).unwrap_or(0));
+        if from > 0 && (from >= size || file.seek(std::io::SeekFrom::Start(from)).await.is_err()) {
+            return (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, format!("bytes */{size}"))]).into_response();
+        }
         // Sent piece by piece: a file can be 150 MB, and several devices may ask at once.
         let pieces = futures_util::stream::unfold(file, |mut file| async move {
             let mut buf = vec![0u8; 1 << 16];
@@ -1528,7 +1613,12 @@ pub mod server {
                 Err(e) => Some((Err(e), file)),
             }
         });
-        ([(header::CONTENT_TYPE, mime), (header::CONTENT_LENGTH, meta.len().to_string())], Body::from_stream(pieces)).into_response()
+        let mut answer = ([(header::CONTENT_TYPE, mime), (header::CONTENT_LENGTH, (size - from).to_string())], Body::from_stream(pieces)).into_response();
+        if from > 0 {
+            *answer.status_mut() = StatusCode::PARTIAL_CONTENT;
+            answer.headers_mut().insert(header::CONTENT_RANGE, format!("bytes {from}-{}/{size}", size - 1).parse().unwrap());
+        }
+        answer
     }
 
     #[derive(Deserialize)]

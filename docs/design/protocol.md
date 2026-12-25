@@ -120,7 +120,7 @@ and unpacks bundles; phones send files, but no folders.
 | `GET /v1/hello` | `Hello`. The receiver also learns the caller. |
 | `POST /v1/clip` with a `Clip` | `PushReply`. If the clip is newer, the receiver keeps it and applies it (`accepted: true`); otherwise it answers with its newer clip. |
 | `GET /v1/newest` | The receiver's newest `Clip`, or `null`. |
-| `GET /v1/blob/<sha256>` | The bytes of an image or file the receiver has, or 404. `Content-Type` is the clip's mime type. |
+| `GET /v1/blob/<sha256>` | The bytes of an image or file the receiver has, or 404. `Content-Type` is the clip's mime type. With `Range: bytes=<n>-`, only what comes after the first `n` bytes: 206 and `Content-Range: bytes <n>-<last>/<size>`, or 416 if there aren't that many. |
 
 ## Behavior
 
@@ -139,7 +139,8 @@ and unpacks bundles; phones send files, but no folders.
   - A peer with this device's own address is an earlier identity of this device:
     drop it, and don't take it back from gossip.
 - **Sending:** after a local copy, `POST /v1/clip` to every known peer in
-  parallel, with 3 s to connect.
+  parallel, with 3 s to connect. Wait for the answer a second longer for every 100 kB:
+  a long text on a slow connection is still on its way after it has been handed over.
 - **Offline:** a peer is offline when it doesn't answer, or answers 401. One
   that answers but turns a clip down is still online.
 - **Catching up:** `GET /v1/hello` to every known peer on start, after sleep,
@@ -158,7 +159,12 @@ and unpacks bundles; phones send files, but no folders.
     after a day, and whenever a device comes back in between. Stop once a newer
     clip arrives. A device that can't be reached for the file counts as
     offline, so that its next hello is noticed as its return.
-  - Keep the bytes only if their SHA-256 matches. Ask for and serve only names
+  - What arrived before a connection broke is kept for a day. The next try, from
+    whichever device, asks for the rest with `Range`. A device older than 0.16 answers
+    200 with the whole file: start over. A broken connection also makes the other device
+    count as offline.
+  - Keep the bytes only if the SHA-256 of the whole file matches; if it doesn't, throw
+    away what was kept too. Ask for and serve only names
     that are 64 lowercase hex digits.
   - Automatic downloads stop at 150 MB, and phones on mobile data at 25 MB.
   - A device serves only blobs it holds: its newest clip's, and the ones it

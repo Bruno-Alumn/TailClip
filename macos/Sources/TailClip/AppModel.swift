@@ -34,6 +34,8 @@ final class AppModel {
     private(set) var recent: [Recent] = []
     /// The older image or file that is on its way back to the clipboard.
     private(set) var fetching: Recent.ID?
+    /// How much of the latest clip's file is here, in percent, while a large one is on its way.
+    private(set) var arriving: Int?
     /// What went wrong with the last click in that list.
     private(set) var recentNote: String?
     private(set) var listening = false
@@ -185,6 +187,13 @@ final class AppModel {
                       size: 33, sha256: "", createdAt: ISO8601DateFormatter.now())
     }
 
+    /// The same with a large file that is on its way.
+    func loadFileSampleForSnapshot() {
+        newest = Clip(id: "f", origin: "b", originName: "Desktop PC", stamp: 1, kind: "file", name: "Site walkthrough.mov",
+                      size: 121_600_000, sha256: "", createdAt: ISO8601DateFormatter.now())
+        arriving = 45
+    }
+
     /// The same with a newer version to install.
     func loadUpdateSampleForSnapshot() {
         update = Release(sums: "0  TailClip-9.0.0.dmg")
@@ -290,6 +299,7 @@ final class AppModel {
             // The last clip's file isn't this one's: it must not be shown or copied as if it were.
             if clip?.sha256 != newestFileSha { newestFiles = [] }
         }
+        set(\.arriving, clip.flatMap(node.arriving))
         let older = node.recent.dropFirst()
         if !older.map(\.id).elementsEqual(recent.map(\.id)) { recent = older.map(Recent.init) }
         set(\.listening, node.listening)

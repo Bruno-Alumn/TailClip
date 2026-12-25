@@ -55,7 +55,10 @@ final class PeerCheckTests: XCTestCase {
         try data.dropFirst().write(to: theirs)
         _ = try await ask("/local/send", ["path": theirs.path])
         try await until("the Mac has the image clip") { node.newest?.kind == "image" && node.newest?.name == "from rust.png" }
-        let got = await node.fetchBlob(try XCTUnwrap(node.newest))
+        // The first half is here from an earlier try.
+        let image = try XCTUnwrap(node.newest)
+        try Data(contentsOf: theirs).prefix(1_000_000).write(to: dir.appendingPathComponent("blobs/\(image.sha256).part"))
+        let got = await node.fetchBlob(image)
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(got)), Data(data.dropFirst()))
 
         // Several files together, there and back.

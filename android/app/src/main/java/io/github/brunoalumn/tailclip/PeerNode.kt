@@ -7,6 +7,7 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.DatagramSocket
@@ -149,8 +150,9 @@ class PeerNode(
             .filter { it.id.isNotEmpty() }.associate { it.id to Peer(it, false) }
         newestClip?.let(recent::add)
         store.blobDir.mkdirs()
-        // Left over from downloads that were cut short.
-        store.blobDir.listFiles { f -> f.name.endsWith(".part") }?.forEach { it.delete() }
+        // Left over from downloads that were cut short. The newest clip's goes on where it stopped.
+        val sha = newestClip?.optString("sha256").orEmpty().ifEmpty { "none" }
+        store.blobDir.listFiles { f -> f.name.endsWith(".part") && !f.name.startsWith(sha) }?.forEach { it.delete() }
     }
 
     val newest: JSONObject? get() = synchronized(lock) { newestClip }
@@ -224,7 +226,8 @@ class PeerNode(
         accepting = null
     }
 
-    private class Reply(val status: Int, val json: String = "{}", val file: File? = null, val mime: String = "application/json")
+    /** `from`: how much of the file the other device has already. */
+    private class Reply(val status: Int, val json: String = "{}", val file: File? = null, val mime: String = "application/json", val from: Long = 0)
 
     private fun handle(s: Socket) {
         s.soTimeout = requestTimeoutMs
@@ -252,7 +255,7 @@ class PeerNode(
                     read += n
                 }
                 headers["x-tailclip-peer"]?.let { learnCaller(it, s.inetAddress) }
-                answer(request.getOrElse(0) { "" }, request.getOrElse(1) { "" }.substringBefore('?'), body)
+                answer(request.getOrElse(0) { "" }, request.getOrElse(1) { "" }.substringBefore('?'), body, headers["range"])
             }
         }
         send(s, reply)
@@ -264,13 +267,18 @@ class PeerNode(
         learn(if (from.isLoopbackAddress) info else info.copy(addr = "${from.hostAddress}:$PORT"), seen = true)
     }
 
-    private fun answer(method: String, path: String, body: ByteArray): Reply = when {
+    private fun answer(method: String, path: String, body: ByteArray, range: String?): Reply = when {
         method == "GET" && path == "/v1/hello" -> Reply(200, hello().toString())
         method == "GET" && path == "/v1/newest" -> Reply(200, newest?.toString() ?: "null")
         method == "GET" && path.startsWith("/v1/blob/") -> {
             val sha = path.removePrefix("/v1/blob/")
             val mime = newest?.takeIf { it.optString("sha256") == sha }?.optStringOrNull("mime")
-            blob(sha)?.let { Reply(200, file = it, mime = mime?.filter { c -> c in ' '..'~' } ?: "application/octet-stream") } ?: Reply(404)
+            // "bytes=1000-": the device has the first 1000 from an earlier try.
+            val from = range?.takeIf { it.startsWith("bytes=") && it.endsWith("-") }?.drop(6)?.dropLast(1)?.toULongOrNull() ?: 0u
+            val file = blob(sha)
+            if (file == null) Reply(404)
+            else if (from > 0u && from >= file.length().toULong()) Reply(416)
+            else Reply(if (from > 0u) 206 else 200, file = file, mime = mime?.filter { c -> c in ' '..'~' } ?: "application/octet-stream", from = from.toLong())
         }
         method == "POST" && path == "/v1/clip" -> {
             val clip = runCatching { JSONObject(String(body, Charsets.UTF_8)) }.getOrNull()
@@ -283,14 +291,15 @@ class PeerNode(
     }
 
     private fun send(s: Socket, r: Reply) {
-        val reason = mapOf(200 to "OK", 400 to "Bad Request", 401 to "Unauthorized", 404 to "Not Found", 413 to "Content Too Large")[r.status]
+        val reason = mapOf(200 to "OK", 206 to "Partial Content", 416 to "Range Not Satisfiable", 400 to "Bad Request", 401 to "Unauthorized", 404 to "Not Found", 413 to "Content Too Large")[r.status]
         val json = r.json.toByteArray()
-        val length = r.file?.length() ?: json.size.toLong()
+        val size = r.file?.length() ?: json.size.toLong()
+        val range = if (r.from > 0) "Content-Range: bytes ${r.from}-${size - 1}/$size\r\n" else ""
         val out = s.getOutputStream()
-        val head = "HTTP/1.1 ${r.status} $reason\r\nContent-Type: ${r.mime}\r\nContent-Length: $length\r\nConnection: close\r\n\r\n".toByteArray()
+        val head = "HTTP/1.1 ${r.status} $reason\r\nContent-Type: ${r.mime}\r\nContent-Length: ${size - r.from}\r\n${range}Connection: close\r\n\r\n".toByteArray()
         // In two parts, or without this, the second would wait for the other side to confirm the first.
         s.tcpNoDelay = true
-        if (r.file != null) Busy.during { out.write(head); r.file.inputStream().use { it.copyTo(out, 64 * 1024) } } else out.write(head + json)
+        if (r.file != null) Busy.during { out.write(head); r.file.inputStream().use { it.channel.position(r.from); it.copyTo(out, 64 * 1024) } } else out.write(head + json)
         out.flush()
     }
 
@@ -423,6 +432,8 @@ class PeerNode(
         c.doOutput = true
         c.setFixedLengthStreamingMode(body.size)
         c.setRequestProperty("Content-Type", "application/json")
+        // A long text on a slow connection is still on its way after it has been handed over.
+        c.readTimeout += body.size / 100
         c.outputStream.use { it.write(body) }
         when (val code = c.responseCode) {
             200 -> {
@@ -493,12 +504,7 @@ class PeerNode(
         val part = File.createTempFile("blob", ".part", store.blobDir)
         try {
             val packed = FileBundle.pack(files, part) ?: return null
-            val digest = MessageDigest.getInstance("SHA-256")
-            part.inputStream().use { from ->
-                val buf = ByteArray(64 * 1024)
-                while (true) digest.update(buf, 0, from.read(buf).also { if (it < 0) break })
-            }
-            val file = keep(part, hex(digest.digest()))
+            val file = keep(part, hash(part))
             announcing(file.name)
             return Together(file, packed, share(file.name, file.length()) {
                 put("kind", "file").put("name", packed.name).put("mime", "application/zip").put("items", packed.items)
@@ -526,8 +532,8 @@ class PeerNode(
     /** An image or file this phone holds, by SHA-256. */
     fun blob(sha: String): File? = if (SHA256.matches(sha)) File(store.blobDir, sha).takeIf { it.isFile } else null
 
-    /** Copies a stream into the blob folder. Null if it's longer than `limit`, or isn't `expected`. */
-    private fun store(input: InputStream, limit: Long, expected: String? = null): Pair<File, String>? {
+    /** Copies a stream into the blob folder. Null if it's longer than `limit`. */
+    private fun store(input: InputStream, limit: Long): Pair<File, String>? {
         store.blobDir.mkdirs()
         val part = File.createTempFile("blob", ".part", store.blobDir)
         try {
@@ -545,11 +551,19 @@ class PeerNode(
                 }
             }
             val sha = hex(digest.digest())
-            if (expected != null && sha != expected) return null
             return keep(part, sha) to sha
         } finally {
             part.delete()
         }
+    }
+
+    private fun hash(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { from ->
+            val buf = ByteArray(64 * 1024)
+            while (true) digest.update(buf, 0, from.read(buf).also { if (it < 0) break })
+        }
+        return hex(digest.digest())
     }
 
     /** Gives a finished file its place among those for other devices. */
@@ -560,6 +574,7 @@ class PeerNode(
         // The newest few stay for devices that haven't fetched them yet, and so does all of
         // an album being shared right now.
         val recent = System.currentTimeMillis() - KEEP_ALL_MS
+        store.blobDir.listFiles { f -> f.name.endsWith(".part") && f.lastModified() < System.currentTimeMillis() - KEEP_PART_MS }?.forEach { it.delete() }
         store.blobDir.listFiles { f -> f != file && !f.name.endsWith(".part") }.orEmpty()
             .sortedByDescending { it.lastModified() }.drop(KEEP_BLOBS - 1).filter { it.lastModified() < recent }.forEach { it.delete() }
         return file
@@ -574,22 +589,70 @@ class PeerNode(
         blob(sha)?.let { return it }
         val sources = peers.value.values.filter { it.info.addr.isNotEmpty() }
             .sortedWith(compareBy({ it.info.id != clip.optString("origin") }, { !it.online }))
-        for (p in sources) {
-            try {
-                val c = try {
-                    open(p.info.addr, "/v1/blob/$sha").apply { readTimeout = 30_000; responseCode }
-                } catch (e: IOException) {
-                    // So that its next hello counts as coming back.
-                    markOffline(p.info.id)
-                    throw e
-                }
-                if (c.responseCode != 200) { c.disconnect(); continue }
-                c.inputStream.use { store(it, clip.optLong("size"), sha) }?.let { return it.first }
-            } catch (e: IOException) {
-                Log.i(TAG, "couldn't get the file from ${p.info.name}: ${e.javaClass.simpleName}")
-            }
+        store.blobDir.mkdirs()
+        // What an earlier try left behind, under a name of its own meanwhile: the same file may
+        // be on its way for two reasons at once.
+        val left = File(store.blobDir, "$sha.part")
+        val part = File(store.blobDir, "$sha.${UUID.randomUUID()}.part")
+        leftover(sha)?.renameTo(part)
+        try {
+            if (sources.any { fetch(clip, sha, it.info, part) }) return keep(part, sha)
+        } finally {
+            arriving.value = null
+            if (part.length() <= left.length() || !part.renameTo(left)) part.delete()
         }
         return null
+    }
+
+    /**
+     * What there is of a file that didn't arrive whole: left by a try that ended, or by an app that
+     * was closed in the middle of one. A download that is going on writes at least every 30 seconds.
+     */
+    private fun leftover(sha: String): File? {
+        val ended = System.currentTimeMillis() - 60_000
+        return store.blobDir.listFiles { f -> f.name.startsWith(sha) && f.name.endsWith(".part") && (f.name == "$sha.part" || f.lastModified() < ended) }?.maxByOrNull { it.length() }
+    }
+
+    /** How much of a large file is here, while it is on its way: its SHA-256 and a percentage. */
+    val arriving = MutableStateFlow<Pair<String, Int>?>(null)
+
+    /** Fetches what is missing of a clip's file into `part`. Returns whether it is all there, and the right one. */
+    private fun fetch(clip: JSONObject, sha: String, p: PeerInfo, part: File): Boolean {
+        val size = clip.optLong("size")
+        var here = part.length().takeIf { it < size } ?: 0
+        try {
+            val c = open(p.addr, "/v1/blob/$sha")
+            c.readTimeout = 30_000
+            if (here > 0) c.setRequestProperty("Range", "bytes=$here-")
+            when (c.responseCode) {
+                206 -> if (here == 0L || c.getHeaderField("Content-Range")?.startsWith("bytes $here-") != true) { c.disconnect(); return false }
+                // The whole file: nothing was here, or that device is older than 0.16.
+                200 -> here = 0
+                416 -> { c.disconnect(); part.delete(); return false }
+                else -> { c.disconnect(); return false }
+            }
+            c.inputStream.use { from ->
+                val out = try { FileOutputStream(part, here > 0) } catch (_: IOException) { return false }
+                out.use {
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = from.read(buf)
+                        if (n < 0) break
+                        // More than was announced, or, most likely, no space left.
+                        if (here + n > size || runCatching { out.write(buf, 0, n) }.isFailure) { part.delete(); return false }
+                        here += n
+                        if (size >= LARGE) arriving.value = sha to (here * 100 / size).toInt()
+                    }
+                }
+            }
+            if (here < size) throw IOException("cut off")
+        } catch (e: IOException) {
+            // So that its next hello counts as coming back.
+            markOffline(p.id)
+            Log.i(TAG, "couldn't get the file from ${p.name}: ${e.javaClass.simpleName}")
+            return false
+        }
+        return (hash(part) == sha).also { if (!it) part.delete() }
     }
 
     /**
@@ -629,6 +692,10 @@ class PeerNode(
         /** Fewer than on a computer: storage on a phone is tighter. */
         private const val KEEP_BLOBS = 5
         private const val KEEP_ALL_MS = 15 * 60_000L
+        /** Nobody goes on with a download after this. */
+        private const val KEEP_PART_MS = 24 * 3_600_000L
+        /** Smaller files are here before anyone could read how far they are. */
+        private const val LARGE = 5_000_000L
         private val SHA256 = Regex("[0-9a-f]{64}")
         private val KEY_CHARS = (('A'..'Z') + ('a'..'z') + ('0'..'9') + '-' + '_').toSet()
 

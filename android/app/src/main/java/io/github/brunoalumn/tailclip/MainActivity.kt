@@ -121,6 +121,7 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.DateFormat
@@ -688,13 +689,16 @@ private fun Thumb(clip: Clip, size: Int) = key(clip.id) {
 private fun extOf(clip: Clip): String =
     clip.filename?.substringAfterLast('.', "")?.takeIf { it.length in 1..5 }?.uppercase() ?: "FILE"
 
+private val NOTHING = MutableStateFlow<Pair<String, Int>?>(null)
+
 @Composable
 private fun MetaLine(clip: Clip) {
     val ctx = LocalContext.current
+    val arriving by (P2P.node?.arriving ?: NOTHING).collectAsStateWithLifecycle()
     val me = remember { Prefs(ctx) }
     val parts = buildList {
         add(if (Incoming.isMine(me, clip)) stringResource(R.string.this_phone) else clip.device)
-        if (!clip.isText) add(fmtSize(clip.size))
+        if (!clip.isText) add(arriving?.takeIf { it.first == clip.sha256 }?.let { stringResource(R.string.arriving, it.second, fmtSize(clip.size)) } ?: fmtSize(clip.size))
         add(relativeTime(ctx, clip.createdAt))
     }
     Text(

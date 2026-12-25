@@ -249,6 +249,9 @@ impl ksni::Tray for LinuxTray {
                 items.push(StandardItem { label: "Open link".into(), activate: Box::new(|_| on_ui(|a| a.open_link())), ..Default::default() }.into());
             }
         }
+        if let Some((name, tenths)) = &self.now.arriving {
+            items.push(StandardItem { label: format!("Receiving “{}”, {tenths}0%", menu_label(name)), enabled: false, ..Default::default() }.into());
+        }
         if !self.recent.is_empty() {
             let copy = |(label, sha): &(String, String)| {
                 let sha = sha.clone();
@@ -259,7 +262,7 @@ impl ksni::Tray for LinuxTray {
             submenu.push(StandardItem { label: "Clear".into(), activate: Box::new(|_| on_ui(|a| a.clear_recent())), ..Default::default() }.into());
             items.push(SubMenu { label: "Recent".into(), submenu, ..Default::default() }.into());
         }
-        if self.now.latest.is_some() || !self.recent.is_empty() {
+        if self.now.latest.is_some() || self.now.arriving.is_some() || !self.recent.is_empty() {
             items.push(MenuItem::Separator);
         }
         items.push(CheckmarkItem { label: "Pause syncing".into(), checked: self.now.paused, activate: Box::new(|_| on_ui(|a| a.toggle_pause())), ..Default::default() }.into());
@@ -287,7 +290,7 @@ impl App {
         use std::sync::atomic::{AtomicBool, Ordering};
         let there = std::sync::Arc::new(AtomicBool::new(true));
         // Dark until the desktop says otherwise: most bars are.
-        let tray = LinuxTray { now: InTray { status: "Starting…".into(), paused: false, latest: None, link: false, fix: None }, recent: vec![], dark: true, there: there.clone() };
+        let tray = LinuxTray { now: InTray { status: "Starting…".into(), paused: false, latest: None, arriving: None, link: false, fix: None }, recent: vec![], dark: true, there: there.clone() };
         // A tray that isn't there yet is waited for: at login the bar may start after TailClip.
         match self.rt.block_on(tray.assume_sni_available(true).spawn()) {
             Ok(h) => {

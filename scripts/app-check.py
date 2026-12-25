@@ -424,10 +424,22 @@ class Check:
         self.copied_here("the daemon has the change", kind="file", items=3, origin_name=self.name())
 
     def cut_off_file_arrives_after_a_restart(self):
-        """The app ended after it heard of a file and before it had it."""
-        self.cut_off("cut off.bin")
+        """The app ended when it had half of a file."""
+        clip = self.cut_off("cut off.bin")
+        with open(self.path("cut off.bin"), "rb") as f:
+            whole = f.read()
+        blobs = self.path("local", "TailClip", "blobs") if WINDOWS else self.path("cache", "tailclip", "blobs")
+        os.makedirs(blobs, exist_ok=True)
+        half = os.path.join(blobs, clip["sha256"] + ".part")
+        with open(half, "wb") as f:
+            f.write(whole[:len(whole) // 2])
         self.start_app()
         until("the file is on the clipboard", lambda: [os.path.basename(f) for f in self.clip.files()] == ["cut off.bin"], 30)
+        with open(self.clip.files()[0], "rb") as f:
+            if f.read() != whole:
+                raise Failed("the file arrived damaged")
+        if os.path.exists(half):
+            raise Failed("the half of the file is still there")
         # Back to where the other checks begin.
         until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
 
@@ -463,6 +475,7 @@ class Check:
             state = json.load(f)
         with open(file, "w", encoding="utf-8") as f:
             json.dump(dict(state, newest=clip, clock=clip["stamp"]), f)
+        return clip
 
     def password_stays(self):
         before = self.newest().get("id")

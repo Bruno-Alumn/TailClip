@@ -88,13 +88,15 @@ enum Storage {
     /// How many images and files this Mac keeps for others to fetch.
     static let keepBlobs = 20
 
-    /// Deletes all but the most recent files from a blob folder. The one named by `newest` stays.
+    /// Deletes all but the most recent files from a blob folder, and what nobody went on with
+    /// for a day. The one named by `newest` stays.
     static func pruneBlobs(in dir: URL, newest: String?) {
         let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         let dated = files.filter { $0.lastPathComponent != newest }.map { u in
             (u, (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
         }
-        for (u, _) in dated.sorted(by: { $0.1 > $1.1 }).dropFirst(keepBlobs - (newest == nil ? 0 : 1)) {
+        for (u, day) in dated where u.pathExtension == "part" && day.timeIntervalSinceNow < -86_400 { try? FileManager.default.removeItem(at: u) }
+        for (u, _) in dated.filter({ $0.0.pathExtension != "part" }).sorted(by: { $0.1 > $1.1 }).dropFirst(keepBlobs - (newest == nil ? 0 : 1)) {
             try? FileManager.default.removeItem(at: u)
         }
     }

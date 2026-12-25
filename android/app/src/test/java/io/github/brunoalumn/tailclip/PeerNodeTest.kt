@@ -232,6 +232,78 @@ class PeerNodeTest {
         assertTrue(System.currentTimeMillis() - started < 30_000)
     }
 
+    /** A device `on` knows that answers one request with `answer`, and hangs up once `enough`. Returns what it was sent. */
+    private fun answering(on: TestDevice, answer: ByteArray, enough: () -> Boolean = { true }): () -> String {
+        val server = java.net.ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        var asked = ""
+        val t = thread {
+            server.use { it.accept() }.use { s ->
+                val input = s.getInputStream().bufferedReader()
+                asked = generateSequence { input.readLine()?.ifEmpty { null } }.joinToString("\n")
+                s.getOutputStream().write(answer)
+                until("enough", enough)
+            }
+        }
+        on.node.peers.value = mapOf("half" to PeerNode.Peer(PeerNode.PeerInfo("half", "Half", "linux", "127.0.0.1:${server.localPort}", ""), true))
+        return { t.join(10_000); asked }
+    }
+
+    @Test fun `a file that was cut off goes on where it stopped`() {
+        val (a, b) = pair()
+        val data = ByteArray(6_000_000) { (it % 251).toByte() }
+        val half = 3_000_000
+        a.node.sendFile(data.inputStream(), "film.mov", "video/quicktime")
+        val clip = b.applied.last()
+        val sha = clip.getString("sha256")
+        val left = File(b.blobDir, "$sha.part")
+        fun whole(body: ByteArray) = "HTTP/1.1 200 OK\r\nContent-Length: ${data.size}\r\nConnection: close\r\n\r\n".toByteArray() + body
+
+        // The connection breaks halfway. What came is kept, and the device counts as offline.
+        var asked = answering(b, whole(data.copyOf(half))) { b.node.arriving.value == sha to 50 }
+        assertNull(b.node.fetchBlob(clip))
+        assertFalse(asked().contains("Range:"))
+        assertArrayEquals(data.copyOf(half), left.readBytes())
+        assertEquals(listOf(false), b.node.peers.value.values.map { it.online })
+        assertNull("nothing is on its way any more", b.node.arriving.value)
+
+        // The phone restarts, and the next device has the rest.
+        b.sleep(); b.wake()
+        b.node.peers.value = emptyMap()
+        b.node.greet(a.addr)
+        assertArrayEquals(data, b.node.fetchBlob(clip)?.readBytes())
+        assertEquals(listOf(sha), b.blobDir.list()!!.toList())
+
+        // Asked for exactly that; and one that knows no better sends it all.
+        val rest = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes $half-${data.size - 1}/${data.size}\r\nContent-Length: ${data.size - half}\r\nConnection: close\r\n\r\n".toByteArray() + data.copyOfRange(half, data.size)
+        for ((answer, name) in listOf(rest to "part", whole(data) to "0f.part")) {
+            b.node.blob(sha)!!.delete()
+            // The second as an app leaves it that is closed in the middle of a download.
+            File(b.blobDir, "$sha.$name").apply { writeBytes(data.copyOf(half)); setLastModified(System.currentTimeMillis() - 90_000) }
+            asked = answering(b, answer)
+            assertArrayEquals(data, b.node.fetchBlob(clip)?.readBytes())
+            assertTrue(asked(), asked().contains("Range: bytes=$half-"))
+        }
+
+        // What was left isn't the start of this file: it goes, and the next try starts over.
+        b.node.blob(sha)!!.delete()
+        left.writeBytes(ByteArray(half) { 7 })
+        b.node.peers.value = emptyMap()
+        b.node.greet(a.addr)
+        assertNull(b.node.fetchBlob(clip))
+        assertFalse(left.exists())
+        assertArrayEquals(data, b.node.fetchBlob(clip)?.readBytes())
+
+        // Other ways to ask get the whole file, and one for more than there is gets nothing.
+        for ((range, expected) in listOf("bytes=5999999-" to 206, "bytes=6000000-" to 416, "bytes=18446744073709551615-" to 416, "bytes=18446744073709551616-" to 200,
+            "bytes=0-" to 200, "bytes=-5" to 200, "bytes=5-3" to 200, "bytes=1-2,4-5" to 200, "pages=1-" to 200)) {
+            val c = java.net.URL("http://${a.addr}/v1/blob/$sha").openConnection() as java.net.HttpURLConnection
+            c.setRequestProperty("X-TailClip-Key", PeerNode.requestToken(Base64.getUrlDecoder().decode(key)))
+            c.setRequestProperty("Range", range)
+            assertEquals(range, expected, c.responseCode)
+            c.disconnect()
+        }
+    }
+
     @Test fun `wrong bytes and hashes that aren't one are never kept`() {
         val (a, b) = pair()
         a.node.sendFile("hello".byteInputStream(), "report.pdf", "application/pdf")
