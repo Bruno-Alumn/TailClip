@@ -737,17 +737,20 @@ class PeerNode(
      */
     fun greet(addr: String): Boolean = greet(addr, patient = true) {}
 
-    /** `patient` waits for a long text that another device is sending already. `answered` is called before the answer is read. */
+    /** `patient` waits for a long text that another device is sending already. `answered` is called as soon as that device turns out not to be behind this one. */
     private fun greet(addr: String, patient: Boolean, answered: () -> Unit): Boolean = try {
         val c = open(addr, "/v1/hello")
         val mine = synchronized(lock) { shared }
         mine?.let(::have)?.let { c.setRequestProperty("X-TailClip-Have", it) }
-        val ok = c.responseCode == 200
-        if (ok) answered()
-        if (!ok) { c.disconnect(); false }
+        if (c.responseCode != 200) { c.disconnect(); false }
         // An older version answers like that every time: there is nothing to wait for.
-        else if (!patient || c.contentLengthLong <= LONG_ANSWER || !accepts(c.getHeaderField(ACCEPT)).packed) { met(addr, c)?.let(::handOver); true }
+        else if (!patient || c.contentLengthLong <= LONG_ANSWER || !accepts(c.getHeaderField(ACCEPT)).packed) {
+            // One that has missed something, too, doesn't know what else is new.
+            met(addr, c).also { if (it == null) answered() }?.let(::handOver)
+            true
+        }
         else if (synchronized(lock) { shared } === mine && longAnswers.tryLock()) {
+            answered()
             try { met(addr, c, Arriving(c.contentLengthLong).also { longAnswer = it }) } finally { longAnswers.unlock() }?.let(::handOver)
             true
         } else {

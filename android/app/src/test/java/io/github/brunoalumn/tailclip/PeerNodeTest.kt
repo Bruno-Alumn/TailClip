@@ -1470,10 +1470,10 @@ class PeerNodeTest {
     @Test fun `only its screen turned on, so a phone asks the computers first`() {
         val phone = device("Phone"); val other = device("Other")
         /** A computer that answers a hello after so long. */
-        fun computer(id: String, afterMs: Long): Pair<PeerNode.PeerInfo, AtomicInteger> {
+        fun computer(id: String, afterMs: Long, newest: JSONObject? = null): Pair<PeerNode.PeerInfo, AtomicInteger> {
             val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
             val info = PeerNode.PeerInfo(id, id, "linux", "127.0.0.1:${server.localPort}")
-            val hello = JSONObject().put("me", info.json()).put("clock", 0).put("newest", JSONObject.NULL).put("peers", JSONArray())
+            val hello = JSONObject().put("me", info.json()).put("clock", 0).put("newest", newest ?: JSONObject.NULL).put("peers", JSONArray())
             val asked = AtomicInteger()
             thread(isDaemon = true) {
                 while (true) server.accept().use { s ->
@@ -1502,8 +1502,11 @@ class PeerNodeTest {
             phone.node.catchUp("opened")
             until("the other phone was asked") { wire.calls.size == 1 }
 
-            // No computer answers within a second, or one is gone.
-            for (away in listOf(slow, PeerNode.PeerInfo("gone", "Gone", "linux", "127.0.0.1:1"))) {
+            // No computer answers within a second, or one is gone, or has just woken as well and is behind.
+            phone.node.sendText("old")
+            val old = JSONObject(phone.newest!!)
+            phone.node.sendText("newer")
+            for (away in listOf(slow, computer("behind", 0, old).first, PeerNode.PeerInfo("gone", "Gone", "linux", "127.0.0.1:1"))) {
                 val before = wire.calls.size
                 knows(away, tablet)
                 screenOn()
