@@ -769,6 +769,8 @@ final class SyncTests: XCTestCase {
         XCTAssertNil(nothing)
         _ = await device.asked()
         XCTAssertTrue(a.peers[0].online)
+        let kept = try FileManager.default.contentsOfDirectory(atPath: XCTUnwrap(dirs.last).appendingPathComponent("blobs").path)
+        XCTAssertEqual(kept, [], "it can't be the start of this file")
         let hello = try await answering(Data("HTTP/1.1 200 OK\r\nContent-Length: \(bomb.count)\r\nX-TailClip-Encoding: deflate\r\nConnection: close\r\n\r\n".utf8) + bomb)
         let answered = await a.greet(hello.addr)
         XCTAssertFalse(answered)
@@ -784,7 +786,7 @@ final class SyncTests: XCTestCase {
         var bare = clip
         (bare.text, bare.html) = (nil, nil)
         // The same clip, a later one, and one made at the same moment by a "greater" device.
-        for have in [clip.place.header, "\(clip.stamp + 1)-a", "\(clip.stamp)-zz-top"] {
+        for have in [try XCTUnwrap(clip.place.header), "\(clip.stamp + 1)-a", "\(clip.stamp)-zz-top"] {
             let newest = try await hello(have)
             XCTAssertEqual(newest, bare, have)
         }
@@ -792,7 +794,7 @@ final class SyncTests: XCTestCase {
             let newest = try await hello(have)
             XCTAssertEqual(newest, clip, have ?? "no header")
         }
-        let newest = try await get(b, "/v1/newest", ["X-TailClip-Have": clip.place.header]).1
+        let newest = try await get(b, "/v1/newest", ["X-TailClip-Have": try XCTUnwrap(clip.place.header)]).1
         XCTAssertEqual(try JSONDecoder().decode(Clip.self, from: newest), clip)
 
         // Turned down: with the newer clip, but only the name of the one that was sent.

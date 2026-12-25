@@ -49,8 +49,10 @@ struct Clip: Codable, Equatable, Identifiable {
 
         func isAfter(_ o: Place) -> Bool { stamp != o.stamp ? stamp > o.stamp : origin > o.origin }
 
-        /// `<stamp>-<origin>`
-        var header: String { "\(stamp)-\(origin)" }
+        /// `<stamp>-<origin>`. Nil if the origin can't go in a header: it comes from another device.
+        var header: String? { Self.isPlain(origin) ? "\(stamp)-\(origin)" : nil }
+
+        fileprivate static func isPlain(_ s: String) -> Bool { s.utf8.allSatisfy { (0x20...0x7E).contains($0) } }
     }
 
     var place: Place { Place(stamp: stamp, origin: origin) }
@@ -81,7 +83,7 @@ extension Clip.Place {
     init?(header: String) {
         // The first dash: an ID may have more of them.
         let parts = header.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
-        guard parts.count == 2, !parts[1].isEmpty, let stamp = UInt64(parts[0]) else { return nil }
+        guard parts.count == 2, !parts[1].isEmpty, Self.isPlain(String(parts[1])), let stamp = UInt64(parts[0]) else { return nil }
         self.init(stamp: stamp, origin: String(parts[1]))
     }
 }

@@ -67,6 +67,11 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNil(Packing.pack(Data(SystemRandomNumberGenerator.bytes(5_000))))
     }
 
+    func testWhatADeviceAcceptsIsAList() {
+        for yes in ["deflate", "br, deflate", "zstd,Deflate ,x;q=1"] { XCTAssertTrue(Packing.isAccepted(yes), yes) }
+        for no in [nil, "", "br", "deflated", "x-deflate, br"] { XCTAssertFalse(Packing.isAccepted(no), no ?? "nothing") }
+    }
+
     func testUnpackingStopsWhereItIsTold() throws {
         let bomb = try XCTUnwrap(Packing.pack(Data(count: 50_000_000)))
         struct Enough: Error {}
@@ -85,7 +90,12 @@ final class ProtocolTests: XCTestCase {
         let back = Clip.Place(header: "5-a-b")
         XCTAssertEqual(back?.stamp, 5)
         XCTAssertEqual(back?.origin, "a-b")
-        for bad in ["", "-", "5", "5-", "-a", "x-a", "-1-a", "18446744073709551616-a"] { XCTAssertNil(Clip.Place(header: bad), bad) }
+        for origin in ["ü", "a\r\nX-Extra: 1", "a\0", "\u{7F}"] {
+            var c = c
+            c.origin = origin
+            XCTAssertNil(c.place.header, origin)
+        }
+        for bad in ["", "-", "5", "5-", "-a", "x-a", "-1-a", "5-ü", "18446744073709551616-a"] { XCTAssertNil(Clip.Place(header: bad), bad) }
     }
 }
 
