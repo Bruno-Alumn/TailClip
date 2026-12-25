@@ -17,6 +17,19 @@ final class PasteboardWatcher {
         case files([URL])
     }
 
+    /// The app something was copied in.
+    struct Source: Codable, Hashable, Identifiable {
+        var id, name: String
+
+        init(id: String, name: String) { (self.id, self.name) = (id, name) }
+
+        /// Nil for one without a name of its own, and for TailClip.
+        init?(_ app: NSRunningApplication?) {
+            guard let app, app != .current, let id = app.bundleIdentifier, let name = app.localizedName else { return nil }
+            self.init(id: id, name: name)
+        }
+    }
+
     /// Many Mac apps only have RTF, which other systems' apps can't always read.
     enum Rich: Sendable {
         case html(String)
@@ -51,6 +64,7 @@ final class PasteboardWatcher {
     private let pb: NSPasteboard
     /// Seconds since anyone last touched this Mac's keyboard, mouse or trackpad.
     private let idle: () -> TimeInterval
+    private let inFront: () -> Source?
     private var lastChange: Int
     /// The change that is about to be read.
     private var reading: Int?
@@ -64,12 +78,15 @@ final class PasteboardWatcher {
         }
     }
     var onCopy: (Copied) -> Void = { _ in }
+    /// Whether to read what was copied in this app.
+    var mayRead: (Source) -> Bool = { _ in true }
 
     init(_ pasteboard: NSPasteboard = .general, idle: @escaping () -> TimeInterval = {
         CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
-    }) {
+    }, inFront: @escaping () -> Source? = { Source(NSWorkspace.shared.frontmostApplication) }) {
         pb = pasteboard
         self.idle = idle
+        self.inFront = inFront
         lastChange = pasteboard.changeCount
     }
 
@@ -115,12 +132,18 @@ final class PasteboardWatcher {
         timer?.invalidate()
     }
 
-    private func check() {
+    /// Another app came to the front. What was copied until now was copied in this one: the next
+    /// look at the clipboard may be a second away.
+    func left(_ app: Source?) { check { app } }
+
+    private func check() { check(from: inFront) }
+
+    private func check(from app: () -> Source?) {
         let cc = pb.changeCount
         guard cc != lastChange, !paused else { return }
         lastChange = cc
         reading = cc
-        read(cc, tries: 20)
+        read(cc, from: app(), tries: 20)
     }
 
     /// Goes up with every copy, here or by another device's clip.
@@ -136,7 +159,16 @@ final class PasteboardWatcher {
         return reading != nil
     }
 
-    private func read(_ change: Int, tries: Int) {
+    /// macOS doesn't tell which app copied something. It is the one in front, unless the copy names
+    /// another (nspasteboard.org) or comes from an iPhone or another Mac.
+    private func source(_ front: Source?) -> Source? {
+        if pb.types?.contains(.init("com.apple.is-remote-clipboard")) == true { return nil }
+        guard let id = pb.string(forType: .init("org.nspasteboard.source")), !id.isEmpty, id != front?.id else { return front }
+        let name = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id).map { FileManager.default.displayName(atPath: $0.path) }
+        return Source(id: id, name: name.map { $0.hasSuffix(".app") ? String($0.dropLast(4)) : $0 } ?? id)
+    }
+
+    private func read(_ change: Int, from front: Source?, tries: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.settle) { [weak self] in
             MainActor.assumeIsolated {
                 // Read, or not worth reading, unless another try or a newer change follows.
@@ -145,12 +177,14 @@ final class PasteboardWatcher {
                 guard self.pb.changeCount == change else { self.reading = nil; return }
                 guard let types = self.pb.types, !types.isEmpty else {
                     // Cleared for a copy the app is still preparing, which won't count as a change.
-                    if tries > 0 { self.read(change, tries: tries - 1) } else { self.reading = nil }
+                    if tries > 0 { self.read(change, from: front, tries: tries - 1) } else { self.reading = nil }
                     return
                 }
                 self.reading = nil
+                if self.isPrivate { return }
+                if let app = self.source(front), !self.mayRead(app) { return }
                 // Looked at again after reading, for an app that adds its mark last.
-                if !self.isPrivate, let copied = self.contents(), !self.isPrivate { self.onCopy(copied) }
+                if let copied = self.contents(), !self.isPrivate { self.onCopy(copied) }
             }
         }
     }

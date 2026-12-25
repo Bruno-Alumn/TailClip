@@ -743,6 +743,24 @@ class Check:
         if self.newest().get("id") != before:
             raise Failed("something marked as private was sent")
 
+    def app_that_was_turned_off_keeps_its_copies(self):
+        if not self.taskbar:
+            print("::warning::app-check: the settings can't be opened here, so no app was turned off")
+            return
+        self.clip.set_text("from an app that sends")
+        self.copied_here("the daemon has the text", text="from an app that sends")
+        me = self.clip.run("[Console]::Write((Get-Process -Id $PID).MainModule.FileVersionInfo.FileDescription.Trim())")
+        self.clip.click(self.app.pid, "Settings…", tray=True)
+        self.clip.click(self.app.pid, me, tab="General")
+        self.screenshot("app turned off")
+        self.clip.set_text("this stays here")
+        time.sleep(3)
+        if self.newest().get("text") != "from an app that sends":
+            raise Failed("it was sent nevertheless")
+        self.clip.click(self.app.pid, me, tab="General")
+        self.clip.set_text("and this doesn't")
+        self.copied_here("the daemon has the text again", text="and this doesn't")
+
     def cells_are_text(self):
         path = self.path("cells.png")
         with open(path, "wb") as f:
@@ -821,7 +839,7 @@ class Check:
             # A pinned text comes first in the list, so that one is last.
             checks += [self.older_clip_is_chosen_with_the_keyboard, *([self.chosen_clip_is_pasted] if WINDOWS else []), self.pinned_text_stays_at_the_top]
         if self.clip.set_secret:
-            checks += [self.password_stays, self.cells_are_text, self.formatted_text_leaves]
+            checks += [self.password_stays, self.app_that_was_turned_off_keeps_its_copies, self.cells_are_text, self.formatted_text_leaves]
         if not WINDOWS and shutil.which("dunstctl"):  # A notification service that takes orders.
             checks += [self.click_on_a_notification_shows_the_file]
         checks += [self.second_start_shows_the_window]

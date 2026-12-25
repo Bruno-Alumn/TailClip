@@ -3,6 +3,11 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.26.0] - 2026-12-25
+
+### Added
+- Mac and Windows: turn off sending for the apps you choose. What you copy in them stays on that computer, as a password from a password manager does. The apps you copy from are listed in Settings, under **Apps** on a Mac and **Send copies from** on Windows.
+
 ## [0.25.0] - 2026-12-25
 
 ### Added

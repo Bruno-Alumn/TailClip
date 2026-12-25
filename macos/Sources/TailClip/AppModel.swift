@@ -79,6 +79,35 @@ final class AppModel {
         }
     }
     var syncFiles: Bool { didSet { UserDefaults.standard.set(syncFiles, forKey: "syncFiles") } }
+    /// Apps whose copies stay on this Mac.
+    private(set) var silentApps: [PasteboardWatcher.Source] {
+        didSet { UserDefaults.standard.set(try? JSONEncoder().encode(silentApps), forKey: "silentApps") }
+    }
+    /// Apps that something was copied in since TailClip started, the latest first.
+    private var usedApps: [PasteboardWatcher.Source] = []
+    /// Those to choose from in Settings, by name.
+    var apps: [PasteboardWatcher.Source] {
+        (silentApps + usedApps.filter { !isSilent($0) }).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+    func isSilent(_ app: PasteboardWatcher.Source) -> Bool { silentApps.contains { $0.id == app.id } }
+    func setSends(_ sends: Bool, from app: PasteboardWatcher.Source) {
+        silentApps.removeAll { $0.id == app.id }
+        // It stays in the list either way, for a second thought.
+        if sends { used(app) } else { silentApps.append(app) }
+    }
+    private func used(_ app: PasteboardWatcher.Source) {
+        guard usedApps.first != app else { return }
+        usedApps = Array(([app] + usedApps.filter { $0.id != app.id }).prefix(8))
+    }
+
+    /// Something was copied in this app. Whether to read it.
+    private func copied(in app: PasteboardWatcher.Source) -> Bool {
+        guard let app = silentApps.first(where: { $0.id == app.id }) else { used(app); return true }
+        copies += 1
+        notSent = "What you copied last stays on this Mac: you turned off sending from \(app.name)."
+        return false
+    }
+
     /// Install updates without being asked, while nobody uses the Mac.
     var autoUpdate: Bool {
         didSet {
@@ -157,10 +186,12 @@ final class AppModel {
         paused = UserDefaults.standard.bool(forKey: "paused")
         syncFiles = UserDefaults.standard.object(forKey: "syncFiles") as? Bool ?? true
         autoUpdate = UserDefaults.standard.bool(forKey: "autoUpdate")
+        silentApps = UserDefaults.standard.data(forKey: "silentApps").flatMap { try? JSONDecoder().decode([PasteboardWatcher.Source].self, from: $0) } ?? []
         pasteChosen = UserDefaults.standard.bool(forKey: "pasteChosen")
         shortcut = UserDefaults.standard.string(forKey: "shortcut").flatMap(Shortcut.init) ?? .off
         deviceName = UserDefaults.standard.string(forKey: "deviceName") ?? Host.current().localizedName ?? "Mac"
         watcher.onCopy = { [weak self] c in self?.copiedHere(c) }
+        watcher.mayRead = { [weak self] app in self?.copied(in: app) ?? false }
     }
 
     func launch() {
@@ -182,6 +213,10 @@ final class AppModel {
                 if self?.keyIsLocked == true { self?.unlockKey() }
                 self?.node?.askEveryone()
             }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            let app = PasteboardWatcher.Source(n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+            MainActor.assumeIsolated { self?.watcher.left(app) }
         }
         // The panel or a window opened: show who is there now, not at the last look.
         NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] _ in
@@ -205,6 +240,7 @@ final class AppModel {
     func loadSampleForSnapshot() {
         listening = true
         access = .allowed
+        usedApps = [("com.apple.Safari", "Safari"), ("com.apple.mail", "Mail"), ("com.apple.TextEdit", "TextEdit")].map { PasteboardWatcher.Source(id: $0.0, name: $0.1) }
         peers = [
             Node.PeerState(info: PeerInfo(id: "a", name: "Galaxy S24 Ultra", platform: "android", version: "0.4.0"), online: true),
             Node.PeerState(info: PeerInfo(id: "b", name: "Desktop PC", platform: "windows", version: "0.4.0"), online: true),

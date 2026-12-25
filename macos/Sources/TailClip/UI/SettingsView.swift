@@ -9,6 +9,7 @@ struct SettingsView: View {
         TabView(selection: $tab) {
             GeneralTab().tabItem { Label("General", systemImage: "gearshape") }.tag("general")
             DevicesTab().tabItem { Label("Devices", systemImage: "laptopcomputer.and.iphone") }.tag("devices")
+            AppsTab().tabItem { Label("Apps", systemImage: "square.grid.2x2") }.tag("apps")
             AboutTab().tabItem { Label("About", systemImage: "info.circle") }.tag("about")
         }
         .frame(width: 500)
@@ -189,6 +190,36 @@ struct DevicesTab: View {
 /// A line of help under a section. A form would set it to the right, in the size of its rows.
 private func note(_ text: String) -> some View {
     Text(text).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+}
+
+// MARK: Apps
+
+struct AppsTab: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Form {
+            Section("Send copies from") {
+                ForEach(model.apps) { app in
+                    Toggle(isOn: Binding { !model.isSilent(app) } set: { model.setSends($0, from: app) }) {
+                        HStack(spacing: 8) {
+                            Image(nsImage: icon(app)).resizable().frame(width: 20, height: 20).accessibilityHidden(true)
+                            Text(app.name)
+                        }
+                    }
+                }
+                note(model.apps.isEmpty ? "The apps you copy from appear here. Turn one off, and what you copy in it stays on this Mac."
+                    : "Turn one off, and what you copy in it stays on this Mac. Apps appear here once you have copied something in them.")
+                note("macOS itself can still take it to your other Apple devices (Universal Clipboard). A Mac with TailClip among them sends it on.")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func icon(_ app: PasteboardWatcher.Source) -> NSImage {
+        let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.id)
+        return url.map { NSWorkspace.shared.icon(forFile: $0.path) } ?? NSWorkspace.shared.icon(for: .applicationBundle)
+    }
 }
 
 // MARK: About

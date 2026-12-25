@@ -24,6 +24,9 @@ pub struct Settings {
     /// Linux the desktop runs `tailclip-app --panel` for the keys it is told.
     #[serde(default)]
     pub shortcut: usize,
+    /// Apps whose copies stay on this computer. Windows only: Linux doesn't tell who copied.
+    #[serde(default)]
+    pub silent_apps: Vec<Source>,
     /// Paste the clip that was chosen in the panel into the app those keys were pressed in.
     #[serde(default)]
     pub paste: bool,
@@ -31,6 +34,14 @@ pub struct Settings {
     /// again, since the installer then opens this version again.
     #[serde(default)]
     pub auto_tried: Option<String>,
+}
+
+/// An app that something was copied in.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Source {
+    /// The name of its program, in lower case. Where that is can change with an update.
+    pub id: String,
+    pub name: String,
 }
 
 fn yes() -> bool {

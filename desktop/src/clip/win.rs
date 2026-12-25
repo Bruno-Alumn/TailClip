@@ -1,14 +1,17 @@
+use crate::settings::Source;
 use super::{from_html_format, may_be_rich, text_wins, to_html_format, Copied};
 use clipboard_win::{formats, get, raw, register_format, Clipboard, Setter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::DataExchange::AddClipboardFormatListener;
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+use windows_sys::Win32::System::DataExchange::{AddClipboardFormatListener, GetClipboardOwner};
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, SetForegroundWindow, CreateWindowExW, DefWindowProcW, RegisterClassW, HWND_MESSAGE, WM_CLIPBOARDUPDATE, WM_HOTKEY, WNDCLASSW,
+    FindWindowExW, GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, CreateWindowExW, DefWindowProcW, RegisterClassW, HWND_MESSAGE, WM_CLIPBOARDUPDATE, WM_HOTKEY, WNDCLASSW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
@@ -70,6 +73,110 @@ pub fn shortcut(which: usize, pressed: fn()) -> bool {
     unsafe {
         UnregisterHotKey(window, 1);
         modifiers == 0 || RegisterHotKey(window, 1, modifiers | MOD_NOREPEAT, b'V'.into()) != 0
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+/// The app that put on the clipboard what is there now, or the one in front if Windows doesn't
+/// know. None for TailClip itself.
+pub fn source() -> Option<Source> {
+    // SAFETY: a window that is gone by now belongs to process 0.
+    let process = |window: HWND| unsafe {
+        let mut id = 0;
+        GetWindowThreadProcessId(window, &mut id);
+        id
+    };
+    let program = |id: u32| (id != 0).then(|| program_of(id)).flatten();
+    // SAFETY: neither takes anything that has to be valid.
+    let (window, front) = unsafe { (GetClipboardOwner(), GetForegroundWindow()) };
+    let mut last = LAST_OWNER.lock().unwrap();
+    // An app that quits can write out in full what it had only announced. That is still its copy,
+    // also if it is gone before anyone can look.
+    // SAFETY: only asks whether there is such a window.
+    if window.is_null() && last.0 != 0 && unsafe { IsWindow(last.0 as HWND) } == 0 {
+        last.0 = 0;
+        return last.1.clone();
+    }
+    let source = source_of(process(window), front, process, program);
+    *last = (window as isize, source.clone());
+    source
+}
+
+/// The window that owned the clipboard at the last change, and its app.
+static LAST_OWNER: Mutex<(isize, Option<Source>)> = Mutex::new((0, None));
+
+/// Programs that keep the clipboard for others: Windows for apps from its store, and the browser
+/// that shows the contents of Teams, Outlook and others.
+const HELPERS: [&str; 3] = ["svchost.exe", "RuntimeBroker.exe", "msedgewebview2.exe"];
+
+fn source_of(owner: u32, front: HWND, process: impl Fn(HWND) -> u32, program: impl Fn(u32) -> Option<PathBuf>) -> Option<Source> {
+    let path = program(owner).filter(|p| !HELPERS.iter().any(|h| is_called(p, h))).or_else(|| {
+        let path = program(process(front))?;
+        if !is_called(&path, "ApplicationFrameHost.exe") {
+            return Some(path);
+        }
+        // It only draws the frame around them.
+        // SAFETY: the class name is alive, and ends with a zero.
+        program(process(unsafe { FindWindowExW(front, std::ptr::null_mut(), wide("Windows.UI.Core.CoreWindow").as_ptr(), std::ptr::null()) }))
+    })?;
+    // SAFETY: takes nothing.
+    if owner == unsafe { GetCurrentProcessId() } || std::env::current_exe().is_ok_and(|me| me == path) {
+        return None;
+    }
+    let id = path.file_name()?.to_str()?.to_lowercase();
+    let name = description(&path).unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+    Some(Source { id, name })
+}
+
+fn is_called(path: &Path, name: &str) -> bool {
+    path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name))
+}
+
+fn program_of(process: u32) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let (mut path, mut len) = ([0u16; 1024], 1024);
+    // SAFETY: the buffer is as long as it says, and the process is closed again.
+    let ok = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
+        if handle.is_null() {
+            return None;
+        }
+        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        ok != 0
+    };
+    ok.then(|| std::ffi::OsString::from_wide(&path[..len as usize]).into())
+}
+
+/// What a program calls itself in its properties: "Google Chrome" for chrome.exe.
+fn description(program: &Path) -> Option<String> {
+    let file = wide(program.to_str()?);
+    // SAFETY: the block is as long as Windows asked for. What it points to is inside the block,
+    // and as long as it says: bytes for the languages, characters with the zero for a text.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(file.as_ptr(), std::ptr::null_mut());
+        let mut block = vec![0u8; size as usize];
+        if size == 0 || GetFileVersionInfoW(file.as_ptr(), 0, size, block.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let find = |what: &str| {
+            let (mut at, mut len) = (std::ptr::null_mut(), 0);
+            (VerQueryValueW(block.as_ptr().cast(), wide(what).as_ptr(), &mut at, &mut len) != 0 && !at.is_null() && len > 0).then_some((at, len))
+        };
+        let (language, len) = find("\\VarFileInfo\\Translation")?;
+        if len < 4 {
+            return None;
+        }
+        let [language, page] = language.cast::<[u16; 2]>().read_unaligned();
+        let (text, len) = find(&format!("\\StringFileInfo\\{language:04x}{page:04x}\\FileDescription"))?;
+        // Some programs give the length in bytes.
+        let room = (block.as_ptr_range().end as usize).saturating_sub(text as usize) / 2;
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(text.cast::<u16>(), (len as usize).min(room)));
+        let text = text.split('\0').next().unwrap_or_default().trim();
+        (!text.is_empty()).then(|| text.to_string())
     }
 }
 

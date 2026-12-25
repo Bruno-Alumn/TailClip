@@ -11,7 +11,7 @@ mod settings;
 mod tray;
 mod update;
 
-use settings::Settings;
+use settings::{Settings, Source};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
@@ -84,6 +84,10 @@ struct App {
     files: RefCell<HashMap<String, Vec<PathBuf>>>,
     /// The clips before the newest one, as the panel shows them.
     recent: Rc<VecModel<RecentRow>>,
+    /// Apps that something was copied in since TailClip started, the latest first.
+    used_apps: RefCell<Vec<Source>>,
+    /// Those to choose from in the settings.
+    apps: Rc<VecModel<AppRow>>,
     /// What was typed into the panel to find one of them.
     search: RefCell<String>,
     /// What became of a recent clip that had to be fetched: (its SHA-256, what to show).
@@ -155,7 +159,14 @@ struct CopiedHere {
     sync_files: bool,
     /// Syncing is paused: nothing is sent.
     paused: bool,
+    /// It was copied in this app, and what is copied there stays here.
+    silent: Option<String>,
+    /// What `CHANGES` said then.
+    changes: u64,
 }
+
+/// The app that changed the clipboard last, if the system tells.
+static SOURCE: Mutex<Option<Source>> = Mutex::new(None);
 
 /// Goes up at once when another app changes the clipboard, also while syncing is paused.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
@@ -229,6 +240,8 @@ fn main() {
         copied,
         files: RefCell::default(),
         recent: Rc::default(),
+        used_apps: RefCell::default(),
+        apps: Rc::default(),
         search: RefCell::default(),
         recent_note: RefCell::new(None),
         left_out: RefCell::new(None),
@@ -266,6 +279,9 @@ fn main() {
     app.wire(&app.settings_win.global::<AppState>());
     app.wire(&app.welcome.global::<AppState>());
     app.flyout.global::<AppState>().set_recent(ModelRc::from(Rc::clone(&app.recent)));
+    app.settings_win.global::<AppState>().set_apps(ModelRc::from(Rc::clone(&app.apps)));
+    app.settings_win.global::<AppState>().set_knows_apps(cfg!(windows));
+    app.show_apps();
     app.watch_flyout_focus();
     // A name that was typed counts without Enter too.
     app.settings_win.window().on_close_requested(|| {
@@ -280,6 +296,11 @@ fn main() {
     app.make_tray();
     clip::watch(|| {
         CHANGES.fetch_add(1, Ordering::SeqCst);
+        // Now: the app may close, or another one come to the front.
+        #[cfg(windows)]
+        {
+            *SOURCE.lock().unwrap() = clip::source();
+        }
         SETTLING.with(|t| t.start(slint::TimerMode::SingleShot, SETTLE, || with_app(|a| a.on_local_copy())))
     });
 
@@ -358,6 +379,7 @@ impl App {
         g.on_unpair_hub(|| with_app(|a| a.unpair_hub()));
         g.on_leave_group(|| with_app(|a| a.leave_group()));
         g.on_set_shortcut(|which| with_app(|a| a.set_shortcut(which as usize)));
+        g.on_set_sends(|id, sends| with_app(|a| a.set_sends(&id, sends)));
         g.on_set_paste(|v| with_app(|a| a.set_paste(v)));
         g.on_remove_device(|id| with_app(|a| a.remove_device(&id)));
         g.on_check_updates(|| with_app(|a| a.check_updates(true)));
@@ -842,7 +864,45 @@ impl App {
             // The last clip isn't on the clipboard any more, so it counts as news again.
             self.last_sha.lock().unwrap().clear();
         }
-        let _ = self.copied.send(CopiedHere { stamp: node.stamp_now(), node, hub: self.hub.borrow().clone(), sync_files: settings.sync_files, paused: settings.paused });
+        let source = SOURCE.lock().unwrap().clone();
+        let silent = source.clone().filter(|s| settings.silent_apps.iter().any(|a| a.id == s.id)).map(|s| s.name);
+        let _ = self.copied.send(CopiedHere { stamp: node.stamp_now(), node, hub: self.hub.borrow().clone(), sync_files: settings.sync_files, paused: settings.paused, silent, changes: CHANGES.load(Ordering::SeqCst) });
+        drop(settings);
+        if let Some(app) = source {
+            self.used(app);
+        }
+    }
+
+    /// Something was copied in this app: it can be turned off now.
+    fn used(&self, app: Source) {
+        if self.used_apps.borrow().first() == Some(&app) {
+            return;
+        }
+        let mut used = self.used_apps.borrow_mut();
+        used.retain(|a| a.id != app.id);
+        used.insert(0, app);
+        used.truncate(8);
+        drop(used);
+        self.show_apps();
+    }
+
+    fn show_apps(&self) {
+        show_rows(&self.apps, app_rows(&self.settings.borrow().silent_apps, &self.used_apps.borrow()));
+    }
+
+    /// Whether what is copied in this app is sent from now on.
+    fn set_sends(&self, id: &str, sends: bool) {
+        let known = self.settings.borrow().silent_apps.iter().chain(self.used_apps.borrow().iter()).find(|a| a.id == id).cloned();
+        let Some(app) = known else { return };
+        self.settings.borrow_mut().silent_apps.retain(|a| a.id != id);
+        if sends {
+            // It stays in the list, for a second thought.
+            self.used(app);
+        } else {
+            self.settings.borrow_mut().silent_apps.push(app);
+        }
+        self.settings.borrow().save();
+        self.show_apps();
     }
 
     // ------------------------------------------------------------------ everywhere → here
@@ -1162,7 +1222,7 @@ impl App {
         c.html.take_if(|_| plain);
         self.not_sent.take();
         let newest = node.newest().map(|n| n.id);
-        let to = CopiedHere { stamp: node.stamp_now(), node, hub: self.hub.borrow().clone(), sync_files: true, paused: self.settings.borrow().paused };
+        let to = CopiedHere { stamp: node.stamp_now(), node, hub: self.hub.borrow().clone(), sync_files: true, paused: self.settings.borrow().paused, silent: None, changes: 0 };
         let paused = to.paused;
         if c.kind == "text" {
             let _ = self.flyout.hide();
@@ -1532,9 +1592,17 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
         }
         Some(clip)
     };
-    let changes = CHANGES.load(Ordering::SeqCst);
+    if let Some(app) = &to.silent {
+        not_sent(Some(format!("What you copied last stays on this computer: you turned off sending from {app}.")));
+        return not_ours_to_send();
+    }
+    let changes = to.changes;
     let _busy = Busy::new();
     let copied = clip::read();
+    // Something else is there by now, perhaps from an app that doesn't send. Its turn is next.
+    if CHANGES.load(Ordering::SeqCst) != changes {
+        return;
+    }
     // Several files, or a folder, go together. If they are too much for that, the first file
     // still goes, as from versions that never sent more.
     let bundle = match &copied {
@@ -1721,6 +1789,15 @@ fn pasteable(c: &Clip, blob: PathBuf, save: Option<&Node>) -> Option<Vec<PathBuf
     }
     let (dest, exists) = settings::unique_download(c.name.as_deref().unwrap_or("clip"), &c.sha256);
     exists.then(|| vec![dest])
+}
+
+/// The apps to choose from: the ones that were turned off and the ones used lately, by name.
+fn app_rows(silent: &[Source], used: &[Source]) -> Vec<AppRow> {
+    let row = |a: &Source, sends| AppRow { id: a.id.clone().into(), name: a.name.clone().into(), sends };
+    let sending = used.iter().filter(|u| silent.iter().all(|s| s.id != u.id)).map(|a| row(a, true));
+    let mut rows: Vec<_> = silent.iter().map(|a| row(a, false)).chain(sending).collect();
+    rows.sort_by_key(|r| (r.name.to_lowercase(), r.id.clone()));
+    rows
 }
 
 /// Brings a list in the panel up to date. Only rows that changed are touched, so the one
@@ -2266,6 +2343,14 @@ fn reveal(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_the_apps_by_name_and_each_once() {
+        let app = |id: &str, name: &str| Source { id: id.into(), name: name.into() };
+        let (chat, mail, old) = (app("chat.exe", "Chat"), app("mail.exe", "mail"), app("chat.exe", "Old Chat"));
+        let rows = app_rows(&[chat], &[mail, old]);
+        assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.sends)).collect::<Vec<_>>(), [("Chat", false), ("mail", true)]);
+    }
 
     #[test]
     fn says_why_a_file_was_not_sent() {

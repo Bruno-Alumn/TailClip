@@ -19,6 +19,7 @@ enum Snapshot {
         let screens: [(String, AnyView, CGFloat)] = [
             ("menu", AnyView(MenuView().environment(model).background(.regularMaterial)), 320),
             ("settings", AnyView(SettingsView().environment(model)), 500),
+            ("settings-apps", AnyView(AppsTab().environment(model)), 500),
             ("settings-devices", AnyView(DevicesTab().environment(model)), 500),
             ("welcome", AnyView(WelcomeView().environment(model)), 440),
             ("menu-update", AnyView(MenuView().environment(model).background(.regularMaterial)), 320),

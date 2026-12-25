@@ -10,6 +10,13 @@ export struct PeerRow {
     online: bool,
 }
 
+// An app that something was copied in, and whether that is sent.
+export struct AppRow {
+    id: string,
+    name: string,
+    sends: bool,
+}
+
 // A clip from before the newest one.
 export struct RecentRow {
     sha: string,
@@ -113,6 +120,10 @@ export global AppState {
     // Whether the chosen clip is pasted into the app those keys were pressed in.
     in-out property <bool> paste;
     callback set-paste(bool);
+    // The apps something was copied in, where the system tells (Windows only).
+    in-out property <[AppRow]> apps;
+    in-out property <bool> knows-apps;
+    callback set-sends(string, bool);
     callback leave-group();
     callback remove-device(string);
     callback check-updates();
@@ -577,6 +588,14 @@ export component SettingsWindow inherits Window {
                             hint: "Files up to 150 MB arrive on the clipboard and in the TailClip folder in Downloads. Larger ones, up to 2 GB, wait until you download them. Text always syncs.";
                             Switch { accessible-label: "Sync images and files"; checked <=> AppState.sync-files; toggled => { AppState.set-sync-files(self.checked); } }
                         }
+                    }
+                    if AppState.knows-apps: Section {
+                        title: "Send copies from";
+                        for app in AppState.apps: Row {
+                            label: app.name;
+                            Switch { accessible-label: app.name; checked <=> app.sends; toggled => { AppState.set-sends(app.id, self.checked); } }
+                        }
+                        Text { text: "Turn an app off, and what you copy in it stays on this computer. Apps appear here once you have copied something in them."; wrap: word-wrap; font-size: 12px; color: Palette.foreground.with-alpha(0.6); }
                     }
                 }
             }

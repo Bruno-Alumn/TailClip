@@ -15,6 +15,8 @@ final class AppModelTests: XCTestCase {
     private var dir: URL!
     private var folders: (downloads: URL, support: URL)!
     private var hub: HTTPServer?
+    /// The app things are copied in.
+    private var front: PasteboardWatcher.Source?
 
     override func setUp() async throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("tailclip-test-\(UUID().uuidString)")
@@ -29,7 +31,7 @@ final class AppModelTests: XCTestCase {
         await phone.greet(mac.me.addr)
         await mac.greet(phone.me.addr)
         pb = NSPasteboard.withUniqueName()
-        watcher = PasteboardWatcher(pb, idle: { 0 })
+        watcher = PasteboardWatcher(pb, idle: { 0 }, inFront: { [unowned self] in front })
         app = AppModel(watcher: watcher, phase: .running)
         app.paused = false
         app.syncFiles = true
@@ -264,6 +266,51 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(pasted, ["start"], "macOS doesn't allow it")
         XCTAssertNotNil(Shortcut.Paste.keyCode(for: "v"))
         XCTAssertNil(Shortcut.Paste.keyCode(for: "vv"))
+    }
+
+    func testWhatIsCopiedInAnAppThatWasTurnedOffStaysHere() async {
+        let silent = UserDefaults.standard.data(forKey: "silentApps")
+        defer { UserDefaults.standard.set(silent, forKey: "silentApps") }
+        let chat = PasteboardWatcher.Source(id: "test.chat", name: "Chat"), mail = PasteboardWatcher.Source(id: "test.mail", name: "Mail")
+        front = chat
+        copy("from the chat")
+        await until { self.app.newest?.text == "from the chat" }
+        XCTAssertEqual(app.apps, [chat])
+        app.setSends(false, from: chat)
+        copy("a secret")
+        await until { self.app.notSent != nil }
+        XCTAssertEqual(app.notSent?.hasSuffix("sending from Chat."), true)
+        XCTAssertEqual(app.newest?.text, "from the chat")
+        // Sent again by the other device, a clip doesn't count as still being here.
+        phone.share(kind: "text", text: "from the chat")
+        await until { self.onClipboard == "from the chat" }
+        XCTAssertEqual(onClipboard, "from the chat")
+
+        // Copied, and off to another app before TailClip looked.
+        front = mail
+        app.setSends(false, from: chat)
+        copy("one more secret")
+        watcher.left(chat)
+        await until { self.app.notSent != nil }
+        XCTAssertNotNil(app.notSent)
+        XCTAssertEqual(app.newest?.text, "from the chat")
+
+        copy("from the mail")
+        await until { self.app.newest?.text == "from the mail" }
+        XCTAssertEqual(app.newest?.text, "from the mail")
+        XCTAssertEqual(app.apps, [chat, mail])
+        // The copy itself says that it comes from the chat.
+        pb.clearContents()
+        pb.setString("another secret", forType: .string)
+        pb.setString("test.chat", forType: .init("org.nspasteboard.source"))
+        await until { self.app.notSent != nil }
+        XCTAssertEqual(app.newest?.text, "from the mail")
+        app.setSends(true, from: chat)
+        XCTAssertEqual(app.apps, [chat, mail])
+        front = chat
+        copy("no secret")
+        await until { self.app.newest?.text == "no secret" }
+        XCTAssertEqual(app.newest?.text, "no secret")
     }
 
     func testTellsWhyACopyWasNotSent() async throws {
