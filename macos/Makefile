@@ -35,7 +35,7 @@ dmg: bundle
 	rm -rf $(DMG) dist/dmg && mkdir -p dist/dmg
 	ditto $(BUNDLE) dist/dmg/$(APP).app
 	ln -s /Applications dist/dmg/Applications
-	hdiutil create -quiet -volname "$(APP)" -srcfolder dist/dmg -ov -format ULFO $(DMG)
+	hdiutil create -quiet -volname "$(APP)" -srcfolder dist/dmg -ov -format ULMO $(DMG)
 	rm -rf dist/dmg
 	@# On a busy Mac hdiutil can leave its working disk attached. Its lock on the image would
 	@# hold up notarytool for good.
