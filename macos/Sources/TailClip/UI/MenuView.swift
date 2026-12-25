@@ -183,8 +183,8 @@ struct MenuView: View {
                 VStack(spacing: 0) {
                     ForEach(Array(model.recent.enumerated()), id: \.element.id) { i, clip in
                         RecentRow(clip: clip, fetching: model.fetching == clip.id, arriving: model.arrivingOlder[clip.id]) { model.copyAgain(clip.id) }
-                            .keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: .command)
-                            .help("Copy again (⌘\(i + 1))")
+                            .keyboardShortcut(i < 9 ? KeyboardShortcut(KeyEquivalent(Character("\(i + 1)"))) : nil)
+                            .help(i < 9 ? "Copy again (⌘\(i + 1))" : "Copy again")
                     }
                 }
             }

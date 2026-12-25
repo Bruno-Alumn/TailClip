@@ -244,7 +244,7 @@ impl ksni::Tray for LinuxTray {
         }
         items.push(MenuItem::Separator);
         if let Some(l) = &self.now.latest {
-            items.push(StandardItem { label: format!("Copy “{}”", menu_label(l)), activate: Box::new(|_| on_ui(|a| a.copy_clip())), ..Default::default() }.into());
+            items.push(StandardItem { label: format!("Copy “{}”", menu_label(l)), activate: Box::new(|_| on_ui(|a| a.copy_clip(false))), ..Default::default() }.into());
             if self.now.link {
                 items.push(StandardItem { label: "Open link".into(), activate: Box::new(|_| on_ui(|a| a.open_link())), ..Default::default() }.into());
             }
@@ -258,7 +258,7 @@ impl ksni::Tray for LinuxTray {
         if !self.recent.is_empty() {
             let copy = |(label, sha): &(String, String)| {
                 let sha = sha.clone();
-                StandardItem { label: menu_label(label), activate: Box::new(move |_| { let sha = sha.clone(); on_ui(move |a| a.copy_recent(&sha)) }), ..Default::default() }.into()
+                StandardItem { label: menu_label(label), activate: Box::new(move |_| { let sha = sha.clone(); on_ui(move |a| a.copy_recent(&sha, false)) }), ..Default::default() }.into()
             };
             let mut submenu: Vec<MenuItem<Self>> = self.recent.iter().map(copy).collect();
             submenu.push(MenuItem::Separator);

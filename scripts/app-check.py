@@ -126,12 +126,13 @@ class WindowsClipboard:
 
     def press(self, *keys):
         """Presses keys one after another, each as "ctrl+alt+v"."""
-        codes = {"ctrl": 0x11, "alt": 0x12, "v": 0x56, "Down": 0x28, "Return": 0x0D, "Escape": 0x1B}
+        codes = {**{c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz"}, "shift": 0x10, "ctrl": 0x11, "alt": 0x12, "Down": 0x28, "Return": 0x0D, "BackSpace": 0x08, "Escape": 0x1B}
         self.run("""
             $k=Add-Type -PassThru -Name K -Namespace W -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint up, UIntPtr extra);'
             foreach ($together in $env:V_keys.Split(' ')) {
-                $c=$together.Split('+')|%{[byte]$_}
+                $c=@($together.Split('+')|%{[byte]$_})
                 foreach ($x in $c) { $k::keybd_event($x,0,0,[UIntPtr]::Zero) }
+                [array]::Reverse($c)
                 foreach ($x in $c) { $k::keybd_event($x,0,2,[UIntPtr]::Zero) }
                 Start-Sleep -Milliseconds 300
             }""", keys=" ".join("+".join(str(codes[k]) for k in together.split("+")) for together in keys))
@@ -618,23 +619,35 @@ class Check:
 
     def older_clip_is_chosen_with_the_keyboard(self):
         """The panel opens without a click, and the arrow keys and Enter copy the clip before the latest."""
-        for text in ("an older clip", "the latest clip"):
-            self.send(text=text)
+        for text in ("the budget", "an older clip", "the latest clip"):
+            self.send(text=text, html=f"<b>{text}</b>")
             until(f"“{text}” is on the clipboard", lambda: self.clip.text() == text)
+        if WINDOWS and not self.taskbar:
+            print("::warning::app-check: what covers the screen takes the keys, so they weren't pressed")
+            return
+        self.panel_takes("panel opened with keys", "Down", "Return")
+        until("the older clip is on the clipboard", lambda: self.clip.text() == "an older clip")
+        self.copied_here("the daemon has the older clip again", kind="text", text="an older clip", html="<b>an older clip</b>")
+        # Found by typing, and without its formatting.
+        self.panel_takes("panel with a search", *"budgx", "BackSpace", "shift+Return", before_the_last="panel found a clip")
+        until("the clip that was found is on the clipboard", lambda: self.clip.text() == "the budget")
+        if "<b>" in self.clip.html() or "html" in self.copied_here("the daemon has it too", kind="text", text="the budget"):
+            raise Failed("the formatting is still there")
+
+    def panel_takes(self, name, *keys, before_the_last=None):
+        """Opens the panel without a click and presses keys in it."""
         if WINDOWS:
-            if not self.taskbar:
-                print("::warning::app-check: what covers the screen takes the keys, so they weren't pressed")
-                return
             self.clip.press("ctrl+alt+v")
             press = self.clip.press
         else:
             subprocess.run([self.app_path, "--panel"], env=self.app_env, timeout=20, check=True)
             press = lambda *keys: subprocess.run(["xdotool", "key", "--delay", "300", *keys], check=True, timeout=20)
         time.sleep(2)
-        self.screenshot("panel opened with keys")
-        press("Down", "Return")
-        until("the older clip is on the clipboard", lambda: self.clip.text() == "an older clip")
-        self.copied_here("the daemon has the older clip again", kind="text", text="an older clip")
+        self.screenshot(name)
+        press(*keys[:-1])
+        if before_the_last:
+            self.screenshot(before_the_last)
+        press(keys[-1])
 
     def password_stays(self):
         before = self.newest().get("id")

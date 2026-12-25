@@ -3,6 +3,18 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.21.0] - 2026-12-25
+
+### Added
+- Find an older clip by typing: open the panel with your keyboard shortcut and type a few letters of the text or the file's name. On Windows and Linux this also works in the panel you open from the tray icon, and Android has a search field above the earlier clips.
+- Shift+Return (Shift+Enter) in the panel copies a text without its formatting.
+
+### Changed
+- TailClip remembers your last 50 clips instead of 10. As before, they are only kept in memory: at most 4 MB of text, and nothing on disk.
+
+### Fixed
+- Windows and Linux: the panel shows the symbols next to **Settings** and **Quit TailClip** again. Not every system has these characters, so they are drawn now.
+
 ## [0.20.0] - 2026-12-25
 
 ### Added

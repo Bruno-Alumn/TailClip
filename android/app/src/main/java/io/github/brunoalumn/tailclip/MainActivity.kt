@@ -54,6 +54,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.automirrored.outlined.Notes
 import androidx.compose.material.icons.outlined.AttachFile
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.FileCopy
@@ -61,6 +62,7 @@ import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -94,6 +96,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -328,6 +331,7 @@ private fun HomeScreen(onSettings: () -> Unit, onPairAgain: () -> Unit) {
         },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { pad ->
+        var search by rememberSaveable { mutableStateOf("") }
         LazyColumn(
             Modifier.fillMaxSize().padding(pad).imePadding(),
             contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
@@ -369,9 +373,24 @@ private fun HomeScreen(onSettings: () -> Unit, onPairAgain: () -> Unit) {
                             )
                         }
                     }
-                    item {
+                    // A few can be seen at a glance.
+                    if (items.size > 6) item {
+                        OutlinedTextField(
+                            value = search, onValueChange = { search = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, shape = CircleShape,
+                            placeholder = { Text(stringResource(R.string.search_clips)) },
+                            leadingIcon = { Icon(Icons.Outlined.Search, null) },
+                            trailingIcon = { if (search.isNotEmpty()) IconButton(onClick = { search = "" }) { Icon(Icons.Outlined.Close, stringResource(R.string.clear_search)) } },
+                        )
+                    }
+                    val found = items.drop(1).filter { items.size <= 6 || it.has(search.trim()) }
+                    if (found.isEmpty()) item {
+                        Text(
+                            stringResource(R.string.nothing_found), Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        )
+                    } else item {
                         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest)) {
-                            items.drop(1).forEachIndexed { i, clip ->
+                            found.forEachIndexed { i, clip ->
                                 if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                                 ClipRow(clip, again = !prefs.hubPaired, ::say)
                             }

@@ -87,7 +87,7 @@ class Recent {
     fun forget() { entries = emptyList() }
 
     companion object {
-        const val MAX_CLIPS = 10
+        const val MAX_CLIPS = 50
         /** All texts together. The newest stays, however long it is. */
         const val MAX_TEXT_BYTES = 4_000_000
     }

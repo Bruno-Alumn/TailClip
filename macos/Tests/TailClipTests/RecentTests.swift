@@ -10,12 +10,12 @@ final class RecentTests: XCTestCase {
         Clip(id: name, origin: "o", originName: "Phone", stamp: 1, kind: "file", name: name, mime: "application/pdf", size: 500_000_000, sha256: name, createdAt: "")
     }
 
-    func testTheLastTenNewestFirstAndEachOnce() {
+    func testTheLastFiftyNewestFirstAndEachOnce() {
         var r = RecentClips()
-        for i in 0..<15 { r.add(clip("\(i)")) }
-        XCTAssertEqual(r.clips.compactMap(\.text), (5..<15).reversed().map(String.init))
+        for i in 0..<55 { r.add(clip("\(i)")) }
+        XCTAssertEqual(r.clips.compactMap(\.text), (5..<55).reversed().map(String.init))
         r.add(clip("8"))
-        XCTAssertEqual(r.clips.compactMap(\.text), ["8", "14", "13", "12", "11", "10", "9", "7", "6", "5"])
+        XCTAssertEqual(r.clips.compactMap(\.text), ["8"] + (5..<55).reversed().filter { $0 != 8 }.map(String.init))
         r.clear()
         XCTAssertEqual(r.clips.compactMap(\.text), ["8"])
     }
@@ -31,6 +31,16 @@ final class RecentTests: XCTestCase {
         XCTAssertEqual(r.clips.map { $0.text?.count ?? 0 }, [1, 999_997, 3_000_000, 0], "the oldest text goes first")
         r.add(clip(String(repeating: "w", count: 8_000_000)))
         XCTAssertEqual(r.clips.map { $0.text?.count ?? 0 }, [8_000_000, 0])
+    }
+
+    /// The same as in the Rust and Android tests.
+    func testAClipIsFoundByItsWords() {
+        let letter = clip("Dear Sam,\n\nthe second OPTION works for us."), pdf = file("Übersicht 2026.pdf")
+        XCTAssertTrue(letter.has("option sam"))
+        XCTAssertFalse(letter.has("option bob"))
+        XCTAssertTrue(pdf.has("ÜBERSICHT .pdf"))
+        XCTAssertTrue(letter.has(" "))
+        XCTAssertFalse(clip(String(repeating: "x", count: 10_000) + "needle").has("needle"), "too far into a long text")
     }
 
     func testOneLineOfAnyText() {

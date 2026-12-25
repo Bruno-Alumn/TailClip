@@ -1,11 +1,24 @@
 package io.github.brunoalumn.tailclip
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ClipTest {
     private fun clip(text: String?, kind: String = "text", name: String? = null) = Clip("1", kind, text, name, null, 0, "", "PC", "windows", "")
+
+    /** The same as in the Rust and Mac tests. */
+    @Test
+    fun `a clip is found by its words`() {
+        val letter = clip("Dear Sam,\n\nthe second OPTION works for us.")
+        assertTrue(letter.has("option sam"))
+        assertFalse(letter.has("option bob"))
+        assertTrue(clip(null, "file", "Übersicht 2026.pdf").has("ÜBERSICHT .pdf"))
+        assertTrue(letter.has(""))
+        assertFalse(clip("x".repeat(10_000) + "needle").has("needle"))
+    }
 
     /** The same lists as in the Rust and Mac tests. */
     @Test

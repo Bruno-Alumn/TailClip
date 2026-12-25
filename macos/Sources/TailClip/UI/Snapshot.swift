@@ -5,6 +5,12 @@ import SwiftUI
 /// For reviewing the design without clicking through the menu bar.
 @MainActor
 enum Snapshot {
+    /// Made when it is drawn, as the panel is when it opens: it is as tall as there are clips then.
+    private struct Quick: View {
+        @Environment(AppModel.self) private var model
+        var body: some View { QuickView(list: QuickList(model)) }
+    }
+
     static func run(to dir: String) {
         let model = AppModel.shared
         model.loadSampleForSnapshot()
@@ -19,7 +25,7 @@ enum Snapshot {
             ("menu-link", AnyView(MenuView().environment(model).background(.regularMaterial)), 320),
             ("menu-file", AnyView(MenuView().environment(model).background(.regularMaterial)), 320),
             ("menu-large", AnyView(MenuView().environment(model).background(.regularMaterial)), 320),
-            ("quick", AnyView(QuickView(list: QuickList(model)).environment(model)), 400),
+            ("quick", AnyView(Quick().environment(model)), 400),
             ("menu-recent", AnyView(MenuView().environment(model).background(.regularMaterial)), 320),
         ]
         for (name, view, width) in screens {

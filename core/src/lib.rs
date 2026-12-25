@@ -46,7 +46,7 @@ pub const MAX_BODY: usize = 16 * 1024 * 1024;
 /// How many images and files a device keeps for others to fetch.
 pub const KEEP_BLOBS: usize = 20;
 /// How many clips a device remembers, the newest included, so an older one can be copied again.
-pub const KEEP_RECENT: usize = 10;
+pub const KEEP_RECENT: usize = 50;
 /// The most text those clips hold together. The newest clip stays, whatever its size.
 pub const KEEP_RECENT_TEXT: usize = 4_000_000;
 /// The time between looks around unless a device went missing within the last hour. One that
@@ -150,6 +150,16 @@ impl Clip {
     pub fn title(&self) -> &str {
         let name = self.name.as_deref().unwrap_or_default();
         self.items.and_then(|_| name.strip_suffix(".zip")).unwrap_or(name)
+    }
+
+    /// Whether every one of these words is in the text or the file's name, whatever its case.
+    /// Only looks at the start of a long text.
+    pub fn has(&self, words: &str) -> bool {
+        let inside = match &self.text {
+            Some(text) => text.chars().take(10_000).collect::<String>().to_lowercase(),
+            None => self.title().to_lowercase(),
+        };
+        words.to_lowercase().split_whitespace().all(|w| inside.contains(w))
     }
 
     /// A file that is only fetched when someone asks for it.
@@ -668,6 +678,12 @@ impl Node {
     pub fn recent(&self) -> Vec<Recent> {
         let st = self.state.lock().unwrap();
         st.newest.iter().chain(&st.older).map(Recent::from).collect()
+    }
+
+    /// The recent clips with these words in them, see `Clip::has`.
+    pub fn find(&self, words: &str) -> Vec<Recent> {
+        let st = self.state.lock().unwrap();
+        st.newest.iter().chain(&st.older).filter(|c| c.has(words)).map(Recent::from).collect()
     }
 
     /// One of the recent clips, by its SHA-256.
@@ -2001,25 +2017,25 @@ mod tests {
     }
 
     #[test]
-    fn recent_clips_are_the_last_ten_each_once() {
+    fn recent_clips_are_the_last_fifty_each_once() {
         let (node, dir) = alone();
         let lines = || node.recent().into_iter().map(|c| c.line).collect::<Vec<_>>();
         assert!(node.recent().is_empty());
-        for i in 1..=12 {
+        for i in 1..=52 {
             node.new_text_clip(format!("copy {i}"));
         }
-        assert_eq!(lines(), (3..=12).rev().map(|i| format!("copy {i}")).collect::<Vec<_>>());
+        assert_eq!(lines(), (3..=52).rev().map(|i| format!("copy {i}")).collect::<Vec<_>>());
 
         // The same thing again moves to the top, from here or from another device.
         node.new_text_clip("copy 5".into());
-        assert_eq!(lines()[..3], ["copy 5", "copy 12", "copy 11"]);
+        assert_eq!(lines()[..3], ["copy 5", "copy 52", "copy 51"]);
         let theirs = Clip { stamp: u64::MAX / 2, text: Some("copy 11".into()), sha256: sha256_hex(b"copy 11"), ..clip(1, "b") };
         assert!(node.accept(theirs.clone(), "received"));
-        assert_eq!(lines()[..3], ["copy 11", "copy 5", "copy 12"]);
+        assert_eq!(lines()[..3], ["copy 11", "copy 5", "copy 52"]);
         assert_eq!(node.recent()[0].origin_name, "b");
         // An older clip that arrives late was turned down, so it isn't one of them.
         assert!(!node.accept(Clip { stamp: 1, text: Some("late".into()), sha256: sha256_hex(b"late"), ..theirs }, "received"));
-        assert_eq!(lines().len(), 10);
+        assert_eq!(lines().len(), KEEP_RECENT);
 
         // Copied again, it's the newest everywhere, and this device's.
         let again = node.new_clip_again(node.recent_clip(&sha256_hex(b"copy 7")).unwrap());
@@ -2027,7 +2043,7 @@ mod tests {
         assert!(again.stamp > u64::MAX / 2);
         assert_eq!(node.newest(), Some(again));
         assert_eq!(lines()[..2], ["copy 7", "copy 11"]);
-        assert_eq!(lines().len(), 10);
+        assert_eq!(lines().len(), KEEP_RECENT);
 
         // Never on disk, and down to the newest when cleared.
         let state = fs::read_to_string(dir.join("state.json")).unwrap();
@@ -2035,6 +2051,21 @@ mod tests {
         node.clear_recent();
         assert_eq!(lines(), ["copy 7"]);
         assert_eq!(node.recent_clip(&sha256_hex(b"copy 11")), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_clip_is_found_by_its_words() {
+        let (node, dir) = alone();
+        node.new_hashed_file_clip("file", &dir.join("f"), "Übersicht 2026.pdf".into(), String::new(), "ab".repeat(32), 1);
+        node.new_text_clip("Dear Sam,\n\nthe second OPTION works for us.".into());
+        node.new_text_clip(format!("{}needle", "x".repeat(10_000)));
+        let find = |words: &str| node.find(words).into_iter().map(|c| c.line).collect::<Vec<_>>();
+        assert_eq!(find("option sam"), ["Dear Sam, the second OPTION works for us."]);
+        assert_eq!(find("option bob"), [""; 0]);
+        assert_eq!(find("ÜBERSICHT .pdf"), ["Übersicht 2026.pdf"]);
+        assert_eq!(find("needle"), [""; 0], "too far into a long text");
+        assert_eq!(find(" ").len(), 3);
         let _ = fs::remove_dir_all(dir);
     }
 

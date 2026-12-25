@@ -344,7 +344,7 @@ class PeerNodeTest {
 
     private val TestDevice.recent get() = node.recent.clips.map { it.optString("text").ifEmpty { it.optString("name") } }
 
-    @Test fun `recent clips are the last ten, sent or received, each once`() {
+    @Test fun `recent clips are the last fifty, sent or received, each once`() {
         val (a, b) = pair()
         b.node.sendText("from B")
         a.node.sendFile("hello".byteInputStream(), "report.pdf", "application/pdf")
@@ -352,17 +352,17 @@ class PeerNodeTest {
         val all = listOf("first", "report.pdf", "from B")
         assertEquals(all, a.recent)
         assertEquals(all, b.recent)
-        repeat(12) { a.node.sendText("text $it") }
-        assertEquals((11 downTo 2).map { "text $it" }, b.recent)
+        repeat(52) { a.node.sendText("text $it") }
+        assertEquals((51 downTo 2).map { "text $it" }, b.recent)
         b.node.recent.clear()
-        assertEquals(listOf("text 11"), b.recent)
+        assertEquals(listOf("text 51"), b.recent)
 
         // A phone that starts again, or has just joined, begins with the newest.
         a.sleep(); a.wake()
-        assertEquals(listOf("text 11"), a.recent)
+        assertEquals(listOf("text 51"), a.recent)
         val c = device("C")
         c.node.greet(a.addr)
-        assertEquals(listOf("text 11"), c.recent)
+        assertEquals(listOf("text 51"), c.recent)
     }
 
     @Test fun `recent texts share four megabytes and the newest always stays`() {

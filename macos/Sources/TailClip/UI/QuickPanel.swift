@@ -3,7 +3,7 @@ import Carbon.HIToolbox
 import SwiftUI
 
 /// The latest clips in the middle of the screen, opened with a shortcut from any app: arrow keys
-/// and Return copy one again, and the app that was in use has the keyboard back. macOS has no
+/// or a few typed letters and Return copy one again, and the app that was in use has the keyboard back. macOS has no
 /// way to open the menu bar panel itself.
 @MainActor
 enum QuickPanel {
@@ -49,8 +49,12 @@ enum QuickPanel {
             QuickPanel.close()
         }
 
-        override func keyDown(with event: NSEvent) {
-            if list?.press(Int(event.keyCode)) != true { super.keyDown(with: event) }
+        /// Before the search field, which would move its cursor with the arrow keys. An input method
+        /// that is composing a character needs them itself.
+        override func sendEvent(_ event: NSEvent) {
+            if event.type == .keyDown, (firstResponder as? NSTextView)?.hasMarkedText() != true,
+               list?.press(Int(event.keyCode), shift: event.modifierFlags.contains(.shift)) == true { return }
+            super.sendEvent(event)
         }
 
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -67,41 +71,67 @@ enum QuickPanel {
 final class QuickList {
     private let model: AppModel
     private(set) var selected = 0
+    /// What was typed to find a clip.
+    var search = "" {
+        didSet {
+            guard search != oldValue else { return }
+            selected = 0
+            keysTookOver()
+        }
+    }
+    /// How many clips there were when the panel opened. It stays that tall while it is searched.
+    let atFirst: Int
+    /// Where the mouse was when a key was pressed last: the list moves under it then, and that
+    /// doesn't choose what comes to lie there.
+    @ObservationIgnored private var mouse = NSEvent.mouseLocation
     /// The panel's work is done.
     @ObservationIgnored var done: () -> Void = {}
 
-    init(_ model: AppModel) { self.model = model }
+    init(_ model: AppModel) {
+        self.model = model
+        atFirst = model.recent.count + 1
+    }
 
-    /// The latest clip and those before it.
-    var clips: [AppModel.Recent] { (model.newest.map { [AppModel.Recent($0)] } ?? []) + model.recent }
+    /// The latest clip and those before it, or the ones that were searched for.
+    var clips: [AppModel.Recent] {
+        let all = (model.newest.map { [AppModel.Recent($0)] } ?? []) + model.recent
+        return search.allSatisfy(\.isWhitespace) ? all : model.find(search)
+    }
 
     func select(_ i: Int) { selected = min(max(i, 0), max(clips.count - 1, 0)) }
 
-    /// Returns false for a key that means nothing here.
-    func press(_ key: Int) -> Bool {
+    /// The mouse is over this one now.
+    func point(at i: Int) { if NSEvent.mouseLocation != mouse { select(i) } }
+
+    private func keysTookOver() { mouse = NSEvent.mouseLocation }
+
+    /// Returns false for a key that means nothing here. With `shift`, Return copies a text
+    /// without its formatting.
+    func press(_ key: Int, shift: Bool = false) -> Bool {
+        keysTookOver()
         switch key {
         case kVK_DownArrow: select(selected + 1)
         case kVK_UpArrow: select(selected - 1)
-        case kVK_Return, kVK_ANSI_KeypadEnter: choose(selected)
-        case kVK_Escape: done()
+        case kVK_Return, kVK_ANSI_KeypadEnter: choose(selected, plain: shift)
+        case kVK_Escape: if search.isEmpty { done() } else { search = "" }
         default: return false
         }
         return true
     }
 
     @discardableResult
-    func choose(_ i: Int) -> Bool {
+    func choose(_ i: Int, plain: Bool = false) -> Bool {
         let clips = clips
         guard clips.indices.contains(i) else { return false }
         select(i)
-        if i == 0 {
+        if clips[i].id == model.newest?.id {
             if model.canDownload { model.download(); return true }
             // Its image or file is still on its way.
-            guard clips[0].kind == "text" || model.newestFile != nil else { return true }
-            model.copyNewest()
+            guard clips[i].kind == "text" || model.newestFile != nil else { return true }
+            model.copyNewest(plain: plain)
             done()
         } else {
-            model.copyAgain(clips[i].id)
+            model.copyAgain(clips[i].id, plain: plain)
             // An image or file may have to be fetched first: the row shows it.
             if clips[i].kind == "text" { done() }
         }
@@ -111,31 +141,49 @@ final class QuickList {
 
 struct QuickView: View {
     @Environment(AppModel.self) private var model
-    var list: QuickList
+    @Bindable var list: QuickList
+    @FocusState private var searching: Bool
+    /// How many rows are in view. Half a row more shows that there are others below.
+    private static let most = 9.5
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if list.clips.isEmpty {
-                Text("Nothing copied yet").font(.system(size: 12.5)).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.vertical, 18)
+            let clips = list.clips
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 16)
+                TextField("Type to find a clip", text: $list.search).textFieldStyle(.plain).font(.system(size: 13)).focused($searching)
             }
-            VStack(spacing: 0) {
-                ForEach(Array(list.clips.enumerated()), id: \.element.id) { i, clip in
-                    RecentRow(clip: clip, fetching: model.fetching == clip.id, arriving: i == 0 ? model.arriving : model.arrivingOlder[clip.id], selected: list.selected == i) { list.choose(i) }
-                        .onHover { if $0 { list.select(i) } }
-                        .help(i < 9 ? "Copy (⌘\(i + 1))" : "Copy")
+            .padding(.horizontal, 8).padding(.top, 3).padding(.bottom, 1)
+            Divider()
+            ScrollViewReader { view in
+                ScrollView {
+                    if clips.isEmpty {
+                        Text(list.search.isEmpty ? "Nothing copied yet" : "Nothing found").font(.system(size: 12.5)).foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: RecentRow.height)
+                    }
+                    VStack(spacing: 0) {
+                        ForEach(Array(clips.enumerated()), id: \.element.id) { i, clip in
+                            RecentRow(clip: clip, fetching: model.fetching == clip.id, arriving: clip.id == model.newest?.id ? model.arriving : model.arrivingOlder[clip.id], selected: list.selected == i) { list.choose(i) }
+                                .onHover { if $0 { list.point(at: i) } }
+                                .help(i < 9 ? "Copy (⌘\(i + 1))" : "Copy")
+                        }
+                    }
                 }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: RecentRow.height * min(CGFloat(list.atFirst), Self.most))
+                .onChange(of: list.selected) { _, i in if clips.indices.contains(i) { view.scrollTo(clips[i].id) } }
             }
             if let note = model.recentNote {
                 Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 8)
             }
             HStack(spacing: 12) {
-                Text("↑↓ choose"); Text("↩ copy"); Text("esc close")
+                Text("↑↓ choose"); Text("↩ copy"); Text("⇧↩ copy without formatting"); Text("esc close")
             }
             .font(.system(size: 10.5)).foregroundStyle(.secondary).padding(.horizontal, 8).padding(.bottom, 1).accessibilityHidden(true)
         }
         .padding(8)
         .frame(width: 400)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onAppear { searching = true }
         .onChange(of: model.fetching) { before, now in
             if before != nil, now == nil, model.recentNote == nil { list.done() }
         }

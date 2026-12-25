@@ -35,7 +35,9 @@ export global AppState {
     in-out property <bool> clip-has-thumb;
     in-out property <bool> clip-has-file;
     in-out property <bool> clip-can-download;
+    // The clips before the newest one, or all that match what was typed (`search`).
     in-out property <[RecentRow]> recent;
+    in-out property <string> search;
     // Goes up each time the panel opens.
     in-out property <int> openings;
     // Goes up when an arrow key asks for the list of recent clips.
@@ -65,9 +67,12 @@ export global AppState {
     in-out property <int> settings-tab;
     in-out property <string> tray-hint: "TailClip lives in the notification area, next to the clock. Click its icon to see the latest clip, or to add your phone and other computers.";
 
-    callback copy-clip();
+    // With true, a text goes on the clipboard without its formatting.
+    callback copy-clip(bool);
     callback download();
-    callback copy-recent(string);
+    callback copy-recent(string, bool);
+    // A key that may be part of a search. Returns whether it is.
+    callback type-key(string) -> bool;
     callback clear-recent();
     callback close-panel();
     callback show-file();
@@ -110,6 +115,9 @@ component Dot inherits Rectangle {
 component PanelRow inherits Rectangle {
     in property <string> label;
     callback clicked();
+    // Shift+Enter.
+    callback plain();
+    plain => { root.clicked(); }
     callback focused();
     // An arrow key was pressed: one row down (1) or up (-1).
     callback step(int);
@@ -117,7 +125,9 @@ component PanelRow inherits Rectangle {
     border-radius: 4px;
     border-width: keys.has-focus ? 2px : 0px;
     border-color: Palette.foreground.with-alpha(0.8);
-    background: area.has-hover ? Palette.foreground.with-alpha(0.07) : transparent;
+    // What Enter would choose, though the row doesn't have the keyboard.
+    in property <bool> next;
+    background: area.has-hover || root.next ? Palette.foreground.with-alpha(0.07) : transparent;
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
@@ -125,6 +135,7 @@ component PanelRow inherits Rectangle {
         focus-on-click: false;
         changed has-focus => { if (self.has-focus) { root.focused(); } }
         key-pressed(event) => {
+            if (event.text == Key.Return && event.modifiers.shift) { root.plain(); return accept; }
             if (event.text == Key.Return || event.text == " ") { root.clicked(); return accept; }
             if (event.text == Key.DownArrow) { root.step(1); return accept; }
             if (event.text == Key.UpArrow) { root.step(-1); return accept; }
@@ -139,7 +150,7 @@ component PanelRow inherits Rectangle {
 
 component MenuRow inherits PanelRow {
     in property <string> text;
-    in property <string> glyph;
+    in property <image> symbol;
     in property <string> shortcut;
     label: root.text;
     height: 32px;
@@ -147,7 +158,10 @@ component MenuRow inherits PanelRow {
         padding-left: 10px;
         padding-right: 10px;
         spacing: 10px;
-        Text { text: glyph; width: 16px; vertical-alignment: center; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.6); font-size: 13px; }
+        VerticalLayout {
+            alignment: center;
+            Image { source: symbol; width: 16px; height: 16px; colorize: Palette.foreground.with-alpha(0.7); }
+        }
         Text { text: root.text; vertical-alignment: center; font-size: 13px; color: Palette.foreground; }
         Rectangle { horizontal-stretch: 1; }
         Text { text: shortcut; vertical-alignment: center; font-size: 12px; color: Palette.foreground.with-alpha(0.5); }
@@ -164,13 +178,16 @@ component RecentClips inherits VerticalLayout {
     changed openings => { root.at = -1; view.content-y = 0; }
     property <int> asked: AppState.to-recent;
     changed asked => { root.at = 0; }
+    property <string> search: AppState.search;
+    changed search => { root.at = -1; view.content-y = 0; }
     private property <length> row-height: 42px;
     spacing: 2px;
     HorizontalLayout {
         padding-left: 12px;
-        Text { text: "Recent"; font-size: 11px; font-weight: 600; vertical-alignment: center; color: Palette.foreground.with-alpha(0.6); }
-        Rectangle { horizontal-stretch: 1; }
-        PanelRow {
+        Text { text: root.search == "" ? "Recent" : "Find: " + root.search; font-size: 11px; font-weight: 600; vertical-alignment: center; overflow: elide; color: Palette.foreground.with-alpha(root.search == "" ? 0.6 : 0.9); }
+        if root.search == "": Text { text: "  Type to find one"; font-size: 11px; vertical-alignment: center; color: Palette.foreground.with-alpha(0.45); }
+        Rectangle { horizontal-stretch: 1; height: 24px; }
+        if root.search == "": PanelRow {
             label: "Clear recent clips";
             width: clear.preferred-width + 24px;
             height: 24px;
@@ -178,6 +195,7 @@ component RecentClips inherits VerticalLayout {
             clear := Text { text: "Clear"; font-size: 11px; vertical-alignment: center; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.8); }
         }
     }
+    if AppState.recent.length == 0: Text { text: "Nothing found"; height: root.row-height; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; color: Palette.foreground.with-alpha(0.6); }
     view := ScrollView {
         // Half a row more when there are others below, so it shows that the list goes on.
         height: AppState.recent.length > root.rows-in-view ? (root.rows-in-view + 0.5) * root.row-height : AppState.recent.length * root.row-height;
@@ -189,7 +207,9 @@ component RecentClips inherits VerticalLayout {
                 changed wanted => { if (self.wanted) { self.take-focus(); } }
                 label: "Copy " + clip.line + ", " + clip.meta;
                 height: root.row-height;
-                clicked => { AppState.copy-recent(clip.sha); }
+                next: root.search != "" && root.at == -1 && i == 0;
+                clicked => { AppState.copy-recent(clip.sha, false); }
+                plain => { AppState.copy-recent(clip.sha, true); }
                 step(by) => { root.at = clamp(i + by, 0, AppState.recent.length - 1); }
                 focused => {
                     root.at = i;
@@ -241,14 +261,23 @@ export component Flyout inherits Window {
             changed download => { if (!self.download) { self.focus(); } }
             property <bool> notice: AppState.notice-action != "";
             changed notice => { if (!self.notice) { self.focus(); } }
-            property <bool> recent: AppState.recent.length > 0;
+            property <bool> recent: AppState.recent.length > 0 || AppState.search != "";
             changed recent => { if (!self.recent) { self.focus(); } }
             key-pressed(event) => {
-                if (event.text == Key.Escape) { AppState.close-panel(); return accept; }
+                if (event.text == Key.Escape && AppState.search == "") { AppState.close-panel(); return accept; }
                 // From the keyboard alone: the latest clip, or the ones before it.
-                if (event.text == Key.Return && (AppState.clip-is-text || AppState.clip-has-file)) { AppState.copy-clip(); return accept; }
+                if (event.text == Key.Return && AppState.search != "") {
+                    if (AppState.recent.length > 0) { AppState.copy-recent(AppState.recent[0].sha, event.modifiers.shift); }
+                    return accept;
+                }
+                if (event.text == Key.Return && (AppState.clip-is-text || AppState.clip-has-file)) { AppState.copy-clip(event.modifiers.shift); return accept; }
                 if (event.text == Key.DownArrow) { AppState.to-recent += 1; return accept; }
-                return reject;
+                // Anything else is typed to find a clip. AltGr, which some letters take, counts as Ctrl and Alt.
+                if (event.modifiers.meta || event.modifiers.control != event.modifiers.alt || event.text == Key.Tab || event.text == Key.Backtab) { return reject; }
+                if (!AppState.type-key(event.text)) { return reject; }
+                // From a row, which may be gone in a moment.
+                self.focus();
+                return accept;
             }
 
             content := VerticalLayout {
@@ -321,7 +350,7 @@ export component Flyout inherits Window {
                                     clip: true;
                                     background: Palette.foreground.with-alpha(0.06);
                                     if AppState.clip-has-thumb: Image { source: AppState.clip-thumb; image-fit: cover; width: 44px; height: 44px; }
-                                    if !AppState.clip-has-thumb: Text { text: "📄"; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                                    if !AppState.clip-has-thumb: Image { source: @image-url("../assets/ui/file.svg"); width: 20px; height: 20px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; colorize: Palette.foreground.with-alpha(0.7); }
                                 }
                                 Text { text: AppState.clip-name; vertical-alignment: center; overflow: elide; color: Palette.foreground; }
                             }
@@ -331,12 +360,12 @@ export component Flyout inherits Window {
                                 if AppState.clip-is-link: Button { text: "Open Link"; clicked => { AppState.open-link(); } }
                                 if !AppState.clip-is-text && AppState.clip-has-file: Button { text: "Show in Folder"; clicked => { AppState.show-file(); } }
                                 if AppState.clip-can-download: Button { text: "Download"; primary: true; clicked => { AppState.download(); } }
-                                if !AppState.clip-can-download: Button { text: AppState.clip-is-text ? "Copy" : AppState.clip-is-several ? "Copy Files" : "Copy File"; primary: true; enabled: AppState.clip-is-text || AppState.clip-has-file; clicked => { AppState.copy-clip(); } }
+                                if !AppState.clip-can-download: Button { text: AppState.clip-is-text ? "Copy" : AppState.clip-is-several ? "Copy Files" : "Copy File"; primary: true; enabled: AppState.clip-is-text || AppState.clip-has-file; clicked => { AppState.copy-clip(false); } }
                             }
                         }
                     }
 
-                    if AppState.recent.length > 0: RecentClips { rows-in-view: AppState.notice-title == "" ? 4 : 2; }
+                    if AppState.recent.length > 0 || AppState.search != "": RecentClips { rows-in-view: AppState.notice-title == "" ? 4 : 2; }
 
                     if !AppState.has-clip: VerticalLayout {
                         padding: 14px;
@@ -350,10 +379,10 @@ export component Flyout inherits Window {
 
                 VerticalLayout {
                     padding: 4px;
-                    MenuRow { text: AppState.paused ? "Resume syncing" : "Pause syncing"; glyph: AppState.paused ? "▶" : "Ⅱ"; clicked => { AppState.toggle-pause(); } }
-                    MenuRow { text: "Add a device…"; glyph: "+"; clicked => { AppState.open-settings(1); } }
-                    MenuRow { text: "Settings…"; glyph: "⚙"; clicked => { AppState.open-settings(0); } }
-                    MenuRow { text: "Quit TailClip"; glyph: "⏻"; clicked => { AppState.quit(); } }
+                    MenuRow { text: AppState.paused ? "Resume syncing" : "Pause syncing"; symbol: AppState.paused ? @image-url("../assets/ui/resume.svg") : @image-url("../assets/ui/pause.svg"); clicked => { AppState.toggle-pause(); } }
+                    MenuRow { text: "Add a device…"; symbol: @image-url("../assets/ui/add.svg"); clicked => { AppState.open-settings(1); } }
+                    MenuRow { text: "Settings…"; symbol: @image-url("../assets/ui/settings.svg"); clicked => { AppState.open-settings(0); } }
+                    MenuRow { text: "Quit TailClip"; symbol: @image-url("../assets/ui/quit.svg"); clicked => { AppState.quit(); } }
                 }
             }
         }
@@ -447,7 +476,7 @@ export component SettingsWindow inherits Window {
                         }
                         if AppState.shortcuts.length > 0: Row {
                             label: "Open TailClip with";
-                            hint: AppState.shortcut-taken ? "Another app uses these keys. Choose others." : "From any app: choose a clip with the arrow keys, press Enter, and paste.";
+                            hint: AppState.shortcut-taken ? "Another app uses these keys. Choose others." : "From any app: choose a clip with the arrow keys or type to find it, press Enter, and paste. Shift+Enter leaves out its formatting.";
                             ComboBox { model: AppState.shortcuts; current-index <=> AppState.shortcut; width: 170px; selected => { AppState.set-shortcut(self.current-index); } }
                         }
                         if AppState.can-auto-update: Row {

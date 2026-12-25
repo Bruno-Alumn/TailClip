@@ -41,6 +41,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(if cfg!(windows) { 60 } else { 
 /// `update_tray` is called when they change; `App::copy_recent` copies one again and
 /// `App::clear_recent` empties the list.
 static IN_MENU: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// More than that would run off the screen.
+const IN_MENU_AT_MOST: usize = 9;
 
 #[cfg_attr(windows, allow(dead_code))]
 pub fn recent_for_menu() -> Vec<(String, String)> {
@@ -82,6 +84,8 @@ struct App {
     files: RefCell<HashMap<String, Vec<PathBuf>>>,
     /// The clips before the newest one, as the panel shows them.
     recent: Rc<VecModel<RecentRow>>,
+    /// What was typed into the panel to find one of them.
+    search: RefCell<String>,
     /// What became of a recent clip that had to be fetched: (its SHA-256, what to show).
     recent_note: RefCell<Option<(String, &'static str)>>,
     /// Files that were left out of a clip made here because they can't be read: (the clip's
@@ -196,6 +200,7 @@ fn main() {
         copied,
         files: RefCell::default(),
         recent: Rc::default(),
+        search: RefCell::default(),
         recent_note: RefCell::new(None),
         left_out: RefCell::new(None),
         asked_for: RefCell::new(None),
@@ -277,9 +282,14 @@ impl App {
     }
 
     fn wire(&self, g: &AppState) {
-        g.on_copy_clip(|| with_app(|a| a.copy_clip()));
+        g.on_copy_clip(|plain| with_app(|a| a.copy_clip(plain)));
         g.on_download(|| with_app(|a| a.download()));
-        g.on_copy_recent(|sha| with_app(|a| a.copy_recent(&sha)));
+        g.on_copy_recent(|sha, plain| with_app(|a| a.copy_recent(&sha, plain)));
+        g.on_type_key(|key| {
+            let mut typed = false;
+            with_app(|a| typed = a.type_key(&key));
+            typed
+        });
         g.on_clear_recent(|| with_app(|a| a.clear_recent()));
         g.on_close_panel(|| with_app(|a| {
             let _ = a.flyout.hide();
@@ -426,10 +436,27 @@ impl App {
     /// Fills the windows, which aren't kept up to date while closed, and asks the other
     /// devices who is there now.
     fn before_showing(&self) {
+        self.search.borrow_mut().clear();
         self.show_state(true);
         if let Some(n) = self.node.borrow().as_ref() {
             n.look_now();
         }
+    }
+
+    /// Something was typed while the panel is open: it finds a recent clip.
+    fn type_key(&self, key: &str) -> bool {
+        {
+            let mut search = self.search.borrow_mut();
+            match key.chars().next() {
+                Some('\u{8}') if !search.is_empty() => drop(search.pop()),
+                Some('\u{1b}') => search.clear(),
+                // The arrows and function keys are private characters in Slint.
+                Some(c) if !c.is_control() && !('\u{e000}'..='\u{f8ff}').contains(&c) && !(c == ' ' && search.is_empty()) => search.push_str(key),
+                _ => return false,
+            }
+        }
+        self.show_state(true);
+        true
     }
 
     fn show_state(&self, windows: bool) {
@@ -488,7 +515,7 @@ impl App {
         };
         let mut recent = node.as_ref().map(|n| n.recent()).unwrap_or_default();
         recent.drain(..recent.len().min(1)); // The newest one is shown on its own.
-        let in_menu: Vec<(String, String)> = recent.iter().map(|c| (c.line.clone(), c.sha256.clone())).collect();
+        let in_menu: Vec<(String, String)> = recent.iter().take(IN_MENU_AT_MOST).map(|c| (c.line.clone(), c.sha256.clone())).collect();
         let menu_changed = {
             let mut shown = IN_MENU.lock().unwrap();
             *shown != in_menu && { *shown = in_menu; true }
@@ -501,6 +528,10 @@ impl App {
             return;
         }
 
+        let search = self.search.borrow().clone();
+        if let Some(n) = node.as_ref().filter(|_| !search.is_empty()) {
+            recent = n.find(&search);
+        }
         let note = self.recent_note.borrow().clone();
         show_rows(&self.recent, recent.into_iter().map(|c| RecentRow {
             meta: match &note {
@@ -546,6 +577,7 @@ impl App {
             g.set_status_ok(listening && online > 0);
             g.set_status_bad(node.is_some() && !listening);
             g.set_paused(settings.paused);
+            g.set_search(search.clone().into());
             g.set_has_clip(newest.is_some());
             if let Some(c) = &newest {
                 g.set_clip_is_text(c.kind == "text");
@@ -961,13 +993,14 @@ impl App {
 
     // ------------------------------------------------------------------ actions
 
-    fn copy_clip(&self) {
+    /// `plain` leaves out the formatting of a text.
+    fn copy_clip(&self, plain: bool) {
         let Some(node) = self.node.borrow().clone() else { return };
         let Some(c) = node.newest() else { return };
         let _ = self.flyout.hide();
         self.last_sha.lock().unwrap().clone_from(&c.sha256);
         if c.kind == "text" {
-            clip::write_text(&c.text.unwrap_or_default(), c.html.as_deref());
+            clip::write_text(&c.text.unwrap_or_default(), c.html.as_deref().filter(|_| !plain));
         } else if let Some(f) = self.files_of(&c) {
             let last_sha = Arc::clone(&self.last_sha);
             self.rt.spawn_blocking(move || put_files(&f, is_png(&c), &c.sha256, &last_sha));
@@ -994,9 +1027,10 @@ impl App {
 
     /// Copies one of the recent clips again: it goes on the clipboard here and becomes the
     /// newest clip everywhere. While paused, only on the clipboard, as with "Copy".
-    pub fn copy_recent(&self, sha: &str) {
+    pub fn copy_recent(&self, sha: &str, plain: bool) {
         let Some(node) = self.node.borrow().clone() else { return };
-        let Some(c) = node.recent_clip(sha) else { return };
+        let Some(mut c) = node.recent_clip(sha) else { return };
+        c.html.take_if(|_| plain);
         let newest = node.newest().map(|n| n.id);
         let to = CopiedHere { stamp: node.stamp_now(), node, hub: self.hub.borrow().clone(), sync_files: true, paused: self.settings.borrow().paused };
         let paused = to.paused;

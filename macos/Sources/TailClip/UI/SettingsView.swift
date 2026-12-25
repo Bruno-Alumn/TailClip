@@ -35,7 +35,7 @@ private struct GeneralTab: View {
                 Picker("Open recent clips with", selection: $model.shortcut) {
                     ForEach(Shortcut.allCases) { Text($0.label) }
                 }
-                Text(model.shortcutTaken ? "Another app uses these keys. Choose others." : "From any app: choose a clip with the arrow keys, press Return, and paste.")
+                Text(model.shortcutTaken ? "Another app uses these keys. Choose others." : "From any app: choose a clip with the arrow keys or type to find it, press Return, and paste. ⇧Return leaves out its formatting.")
                     .font(.callout).foregroundStyle(model.shortcutTaken ? .orange : .secondary)
                 Toggle("Install updates automatically", isOn: $model.autoUpdate)
                 Text("While you aren’t using this Mac. TailClip restarts by itself.").font(.callout).foregroundStyle(.secondary)

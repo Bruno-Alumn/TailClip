@@ -3,7 +3,7 @@ import Foundation
 /// The last clips this Mac sent or received, newest first, so an older one can be copied
 /// again. They are only kept in memory: they are gone when the app quits.
 struct RecentClips {
-    static let most = 10
+    static let most = 50
     /// What the text clips may take together, in UTF-8 bytes. The newest clip may be longer.
     static let mostText = 4_000_000
 
@@ -28,6 +28,13 @@ struct RecentClips {
 }
 
 extension Clip {
+    /// Whether every one of these words is in the text or the file's name, whatever its case.
+    /// Only looks at the start of a long text.
+    func has(_ words: String) -> Bool {
+        let inside = (isText ? Self.start(of: text ?? "", 10_000) : title ?? "").lowercased()
+        return words.lowercased().split(whereSeparator: \.isWhitespace).allSatisfy { inside.contains($0) }
+    }
+
     /// The clip in one line, for a list. Looks only at the start: a text can be megabytes long,
     /// and a single character of it too, so this counts Unicode scalars.
     var line: String {

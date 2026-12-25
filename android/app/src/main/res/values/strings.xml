@@ -58,6 +58,9 @@
     <string name="latest">Latest</string>
     <string name="earlier">Earlier</string>
     <string name="clear">Clear</string>
+    <string name="search_clips">Search earlier clips</string>
+    <string name="clear_search">Clear search</string>
+    <string name="nothing_found">Nothing found</string>
     <string name="composer_hint">Type or paste to send…</string>
     <string name="send">Send</string>
     <string name="send_clipboard">Clipboard</string>

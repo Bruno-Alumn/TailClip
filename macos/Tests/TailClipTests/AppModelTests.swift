@@ -214,6 +214,36 @@ final class AppModelTests: XCTestCase {
         XCTAssertFalse(list.choose(3), "there is no fourth")
     }
 
+    func testAnOlderClipIsFoundByTypingAndCopiedPlain() async {
+        for t in ["the budget", "two", "three"] {
+            phone.share(kind: "text", text: t, html: "<b>\(t)</b>")
+            await until { self.onClipboard == t }
+        }
+        let list = QuickList(app)
+        var closed = 0
+        list.done = { closed += 1 }
+        list.search = "t"
+        XCTAssertTrue(list.press(kVK_DownArrow))
+        list.search = "BUDG"
+        XCTAssertEqual(list.clips.map(\.line), ["the budget"])
+        XCTAssertEqual(list.selected, 0, "a new search starts at its first clip")
+        XCTAssertTrue(list.press(kVK_Return, shift: true))
+        XCTAssertEqual(onClipboard, "the budget")
+        XCTAssertNil(pb.string(forType: .html))
+        XCTAssertEqual(closed, 1)
+        await until { self.phone.newest?.text == "the budget" }
+        XCTAssertNil(phone.newest?.html)
+
+        list.search = "no such thing"
+        XCTAssertTrue(list.clips.isEmpty)
+        XCTAssertTrue(list.press(kVK_Return))
+        XCTAssertTrue(list.press(kVK_Escape))
+        XCTAssertEqual(list.search, "")
+        XCTAssertEqual(closed, 1, "Escape clears the search first")
+        XCTAssertTrue(list.press(kVK_Escape))
+        XCTAssertEqual(closed, 2)
+    }
+
     func testAnOlderFileIsCopiedAgainOrSaidToBeGone() async throws {
         let file = dir.appendingPathComponent("notes.txt")
         try Data("notes".utf8).write(to: file)

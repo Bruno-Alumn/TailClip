@@ -651,9 +651,10 @@ final class AppModel {
 
     // MARK: actions
 
-    func copyNewest() {
+    /// `plain` leaves out the formatting of a text.
+    func copyNewest(plain: Bool = false) {
         guard let c = newest else { return }
-        if c.isText, let t = c.text { write(text: t, html: c.html, sha: c.sha256) }
+        if c.isText, let t = c.text { write(text: t, html: plain ? nil : c.html, sha: c.sha256) }
         else if !newestFiles.isEmpty {
             let mine = expect(c.sha256), files = newestFiles
             Task { _ = await put(files, mine, asPicture: c.isPNG) }
@@ -662,13 +663,14 @@ final class AppModel {
 
     /// Puts an older clip on the clipboard and makes it the newest one everywhere, as if it had
     /// been copied again now. While syncing is paused, it stays on this Mac, like any copy.
-    func copyAgain(_ id: Recent.ID) {
+    func copyAgain(_ id: Recent.ID, plain: Bool = false) {
         guard let node, let c = node.recent.first(where: { $0.id == id }), askedFor != AskedFor(sha: c.sha256) else { return }
         recentNote = nil
         if c.isText, let t = c.text {
-            write(text: t, html: c.html, sha: c.sha256)
+            let html = plain ? nil : c.html
+            write(text: t, html: html, sha: c.sha256)
             guard !paused else { lastSha = ""; return }
-            node.share(kind: "text", text: t, html: c.html, contents: Node.Contents(c))
+            node.share(kind: "text", text: t, html: html, contents: Node.Contents(c))
             if let hub { Task { await hub.sendText(t) } }
             return
         }
@@ -691,6 +693,9 @@ final class AppModel {
             send(c.items == nil ? files[0] : held, Node.Contents(c), name: c.name ?? files[0].lastPathComponent, mime: c.mime ?? "application/octet-stream", kind: c.kind, node, items: c.items, files: files)
         }
     }
+
+    /// The latest clip and those before it with these words in them.
+    func find(_ words: String) -> [Recent] { node?.recent.filter { $0.has(words) }.map(Recent.init) ?? [] }
 
     func clearRecent() {
         recentNote = nil
