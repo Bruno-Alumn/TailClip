@@ -53,10 +53,19 @@ final class Node {
     /// IDs of the devices taken off the list, see `remove`.
     private var removed: Set<String> = []
     private var notTailClip: [String: Date] = [:]
-    /// IDs of the devices that can unpack what is sent packed, going by what came from them last.
-    private var unpackers: Set<String> = []
+    /// What each device can take, by its ID, going by what came from it last.
+    private var takes: [String: Accepts] = [:]
+    /// Whether an image or file is fetched here without anyone asking for it. A small one can then
+    /// come along with its clip.
+    var fetchesFiles: Bool {
+        get { q.sync { fetching } }
+        set { q.sync { fetching = newValue } }
+    }
+    private var fetching = true
     /// Images and files this Mac can hand out, newest last.
     private var blobs: [Storage.Blob] = []
+    /// The SHA-256 of those that were copied here and that no other device can have yet.
+    private var unsent: Set<String> = []
     /// Those of them that have other contents by now, as they were when that was noticed.
     private var edited: [String: Storage.Blob] = [:]
     /// The 0.x hub this Mac passes clips to and from, if it's paired with one.
@@ -109,6 +118,7 @@ final class Node {
         cfg.timeoutIntervalForResource = 86_400
         files = URLSession(configuration: cfg)
         server.allows = { [weak self] headers in self?.holdsKey(headers) ?? false }
+        server.accepts = { [weak self] in self?.accepts ?? Accepts() }
         server.handler = { [weak self] r in self?.handle(r) ?? .notFound }
         server.onFailure = { [weak self] in self?.changed() }
         Storage.pruneBlobs(in: blobDir, newest: newestClip?.sha256)
@@ -295,11 +305,15 @@ final class Node {
         case ("GET", "/v1/newest"): return .json(hello().newest)
         case ("POST", "/v1/clip"):
             guard let clip = try? JSONDecoder().decode(Clip.self, from: r.body) else { return HTTPServer.Response(status: 400) }
-            let accepted = accept(clip, how: "received")
+            let file = stage(clip, r.file)
+            defer { drop(file) }
+            let accepted = accept(clip, how: "received", file: file)
             return .json(PushReply(accepted: accepted, newest: accepted ? nil : hello().newest?.forOne(at: clip.place)))
         case ("POST", "/v1/give"):
             guard let clip = try? JSONDecoder().decode(Clip.self, from: r.body) else { return HTTPServer.Response(status: 400) }
-            acceptGiven(clip)
+            let file = stage(clip, r.file)
+            defer { drop(file) }
+            acceptGiven(clip, file: file)
             return .json(PushReply(accepted: true, newest: nil))
         case ("GET", _) where path.hasPrefix("/v1/blob/"):
             let sha = String(path.dropFirst("/v1/blob/".count))
@@ -316,12 +330,31 @@ final class Node {
         }
     }
 
-    /// Remembers whether a device can unpack, by the `X-TailClip-Accept` it sent last.
-    private func heard(from id: String, _ accept: String?) {
-        q.sync { if Packing.isAccepted(accept) { unpackers.insert(id) } else { unpackers.remove(id) } }
+    /// What this Mac can take.
+    private var accepts: Accepts { Accepts(deflate: true, file: fetchesFiles ? Accepts.mostAlong : 0) }
+
+    /// Remembers what a device can take, by the `X-TailClip-Accept` it sent last.
+    private func heard(from id: String, _ accept: String?) { q.sync { takes[id] = Accepts(accept) } }
+
+    /// What a device can take, as far as is known.
+    func taken(by id: String) -> Accepts { q.sync { takes[id] } ?? Accepts() }
+
+    /// Writes the file that came along with a clip next to where it belongs, if it is wanted and
+    /// the right one. `settle` puts it there once the clip is taken.
+    private func stage(_ clip: Clip, _ file: Data?) -> URL? {
+        guard let file, !clip.isText, file.count <= accepts.file, UInt64(file.count) == clip.size, file.sha256Hex == clip.sha256 else { return nil }
+        let part = blobDir.appendingPathComponent("\(clip.sha256).\(UUID().uuidString).part")
+        return (try? file.write(to: part)) == nil ? nil : part
     }
 
-    func canUnpack(_ id: String) -> Bool { q.sync { unpackers.contains(id) } }
+    /// To call on `q`.
+    private func settle(_ clip: Clip, _ part: URL?) {
+        let file = blobDir.appendingPathComponent(clip.sha256)
+        if let part, Darwin.rename(part.path, file.path) == 0 { hold(clip.sha256, file) }
+    }
+
+    /// Its clip wasn't taken, or it is in its place by now.
+    private func drop(_ part: URL?) { if let part { unlink(part.path) } }
 
     private func hello() -> Hello {
         q.sync { Hello(me: myself, clock: clock, newest: sharedClip, peers: peerMap.values.map(\.info)) }
@@ -333,13 +366,15 @@ final class Node {
     /// A device that has never held a clip (just joined) takes what it catches up on as
     /// its starting point instead of pasting it: it isn't news to anyone.
     @discardableResult
-    func accept(_ clip: Clip, how: String) -> Bool {
+    func accept(_ clip: Clip, how: String, file: URL? = nil) -> Bool {
         var clip = clip
         clip.to = nil
         let (isNew, firstEver, late): (Bool, Bool, Bool) = q.sync {
             guard !left else { return (false, false, false) }
             clock = max(clock, clip.stamp)
             guard clip.isWhole, clip.isNewer(than: sharedClip) else { return (false, false, false) }
+            // It has to be there once the app hears of the clip.
+            settle(clip, file)
             let first = sharedClip == nil
             recents.add(clip)
             // Something was given to this Mac since: that stays on the clipboard.
@@ -362,10 +397,11 @@ final class Node {
     }
 
     /// Takes a clip that another device gave to this Mac only.
-    func acceptGiven(_ clip: Clip) {
+    func acceptGiven(_ clip: Clip, file: URL? = nil) {
         let given: Clip? = q.sync {
             // The sender didn't hear that it had arrived, and tried again.
             guard !left, clip.isWhole, !recents.had(clip.id) else { return nil }
+            settle(clip, file)
             clock = max(clip.stamp, clock + 1)
             var c = clip
             (c.stamp, c.to) = (clock, myself.id)
@@ -451,7 +487,7 @@ final class Node {
         r.httpMethod = method
         r.setValue(token, forHTTPHeaderField: "X-TailClip-Key")
         r.setValue((try? jsonEncoder.encode(me))?.base64urlNoPad, forHTTPHeaderField: "X-TailClip-Peer")
-        r.setValue(Packing.name, forHTTPHeaderField: Packing.accept)
+        r.setValue(accepts.header, forHTTPHeaderField: Packing.accept)
         if let body { r.httpBody = body; r.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         return r
     }
@@ -482,7 +518,7 @@ final class Node {
         if let c = h.newest { accept(c, how: "caught up from \(info.name)") }
         // It was away when we sent our newest clip. A device without any clip has only just
         // joined: it takes its first one as a starting point, from its own hello.
-        if let theirs = h.newest, let mine = hello().newest, mine.isNewer(than: theirs), let body = Body(mine, pack: canUnpack(info.id)) { await push(body, to: info) }
+        if let theirs = h.newest, let mine = hello().newest, mine.isNewer(than: theirs), let body = Body(mine, for: [taken(by: info.id)]) { await push(body, to: info) }
         return true
     }
 
@@ -586,7 +622,7 @@ final class Node {
     func share(kind: String, text: String? = nil, html: String? = nil, file: URL? = nil, name: String? = nil, mime: String? = nil, contents: Contents? = nil, items: UInt32? = nil, copied: UInt64? = nil) -> Clip? {
         guard let contents = contents ?? text.map(Contents.init) ?? file.flatMap(Contents.init) else { return nil }
         let (sha, size) = (contents.sha, contents.size)
-        if let file { keepBlob(sha, file) }
+        if let file { keepBlob(sha, file, copied: true) }
         var unseen: Clip?
         let made: Clip? = q.sync {
             guard !left else { return nil }
@@ -610,22 +646,44 @@ final class Node {
         return made
     }
 
-    /// A clip on its way to several devices. It is packed once for all of them, aside: those that
-    /// can't unpack don't wait for it.
+    /// A clip on its way to several devices, in each form that one of them can take. It is packed
+    /// once for all of them, aside: those that can't unpack don't wait for it.
     private struct Body {
+        enum Form { case plain, packed(Data), withFile(Data) }
+
         let plain: Data
         let packed: Task<Data?, Never>?
+        let file: Data?
 
-        init?(_ clip: Clip, pack: Bool) {
+        init?(_ clip: Clip, for takers: [Accepts], file: Data? = nil) {
             guard let json = try? jsonEncoder.encode(clip) else { return nil }
             plain = json
-            packed = pack && json.count >= Packing.least ? Task { Packing.pack(json) } : nil
+            self.file = file
+            packed = json.count >= Packing.least && takers.contains(where: \.deflate) ? Task { Packing.pack(json) } : nil
         }
+
+        /// The form that serves a device best.
+        func best(for taker: Accepts) async -> Form {
+            if let file, file.count <= taker.file { return .withFile(file) }
+            if taker.deflate, let packed = await packed?.value { return .packed(packed) }
+            return .plain
+        }
+    }
+
+    /// The bytes of a clip's file, if they can go along with it: it is small, and no other device
+    /// has it yet. Only the first time; after that, they may.
+    private func along(_ clip: Clip) -> Data? {
+        guard let blob = q.sync(execute: { unsent.remove(clip.sha256) == nil ? nil : blobs.last { $0.sha == clip.sha256 } }),
+              !clip.isText, (1...UInt64(Accepts.mostAlong)).contains(clip.size),
+              // Changed since, it would be turned down.
+              blob == Storage.Blob(sha: blob.sha, path: blob.path),
+              let file = try? Data(contentsOf: URL(fileURLWithPath: blob.path)), UInt64(file.count) == clip.size else { return nil }
+        return file
     }
 
     private func push(_ clip: Clip) async {
         let targets = q.sync { peerMap.values.filter { !$0.info.addr.isEmpty }.map(\.info) }
-        guard !targets.isEmpty, let body = Body(clip, pack: targets.contains { canUnpack($0.id) }) else { return }
+        guard !targets.isEmpty, let body = Body(clip, for: targets.map { taken(by: $0.id) }, file: along(clip)) else { return }
         await withTaskGroup(of: Void.self) { g in
             for p in targets { g.addTask { await self.push(body, to: p) } }
         }
@@ -633,21 +691,31 @@ final class Node {
 
     private func push(_ clip: Body, to p: PeerInfo) async {
         let started = Date()
-        func send(_ body: Data, packed: Bool) async -> (Data, HTTPURLResponse)? {
+        func send(_ form: Body.Form) async throws -> (Data, HTTPURLResponse) {
+            var body = clip.plain, header: (String, String)?
+            switch form {
+            case .plain: break
+            case .packed(let packed): (body, header) = (packed, (Packing.encoding, Packing.name))
+            case .withFile(let file): (body, header) = (body + file, (Packing.file, "\(file.count)"))
+            }
             // A long text on a slow connection is still on its way after it has been handed over.
-            guard var r = try? request(p.addr, "/v1/clip", method: "POST", body: body, timeout: 3 + Double(body.count) / 100_000) else { return nil }
-            if packed { r.setValue(Packing.name, forHTTPHeaderField: Packing.encoding) }
-            guard let (data, resp) = try? await ask(r) else { return nil }
-            heard(from: p.id, resp.value(forHTTPHeaderField: Packing.accept))
-            return (data, resp)
+            var r = try request(p.addr, "/v1/clip", method: "POST", body: body, timeout: 3 + Double(body.count) / 100_000)
+            if let (name, value) = header { r.setValue(value, forHTTPHeaderField: name) }
+            let answer = try await ask(r)
+            heard(from: p.id, answer.1.value(forHTTPHeaderField: Packing.accept))
+            return answer
         }
         var answer: (Data, HTTPURLResponse)?
-        if canUnpack(p.id), let packed = await clip.packed?.value {
-            answer = await send(packed, packed: true)
-            // Another TailClip runs there by now, or something is wrong with the packing.
-            if let status = answer?.1.statusCode, (400..<500).contains(status), status != 401, status != 413 { answer = await send(clip.plain, packed: false) }
-        } else {
-            answer = await send(clip.plain, packed: false)
+        let best = await clip.best(for: taken(by: p.id))
+        do {
+            answer = try await send(best)
+            // Another TailClip runs there by now, or something is wrong with the packing or the file.
+            if let status = answer?.1.statusCode, (400..<500).contains(status), status != 401, status != 413 {
+                if case .plain = best {} else { answer = try await send(.plain) }
+            }
+        } catch {
+            // The connection broke off before there was an answer, which can be about the file.
+            if case .withFile = best, [.networkConnectionLost, .cannotParseResponse].contains((error as? URLError)?.code) { answer = try? await send(.plain) }
         }
         guard let (data, resp) = answer else {
             if !Task.isCancelled { markOffline(p.id) }
@@ -906,12 +974,17 @@ final class Node {
     }
 
     /// Makes an image or file available to other devices, in place of the oldest one.
-    private func keepBlob(_ sha: String, _ file: URL) {
-        q.sync {
-            blobs.removeAll { $0.sha == sha }
-            blobs.append(Storage.Blob(sha: sha, path: file.path))
-            blobs = blobs.suffix(Storage.keepBlobs)
-        }
+    private func keepBlob(_ sha: String, _ file: URL, copied: Bool = false) {
+        q.sync { hold(sha, file, copied: copied) }
+    }
+
+    /// The same, to call on `q`.
+    private func hold(_ sha: String, _ file: URL, copied: Bool = false) {
+        if copied, !blobs.contains(where: { $0.sha == sha }) { unsent.insert(sha) }
+        blobs.removeAll { $0.sha == sha }
+        blobs.append(Storage.Blob(sha: sha, path: file.path))
+        blobs = blobs.suffix(Storage.keepBlobs)
+        unsent.formIntersection(blobs.map(\.sha))
         disk.async { Storage.pruneBlobs(in: self.blobDir, newest: sha) }
     }
 }

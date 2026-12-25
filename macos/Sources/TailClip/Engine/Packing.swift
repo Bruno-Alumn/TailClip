@@ -2,20 +2,41 @@ import Compression
 import Foundation
 import zlib
 
+/// What a device can take, as it says in `X-TailClip-Accept`.
+struct Accepts: Equatable {
+    /// The largest file that goes along with its clip.
+    static let mostAlong = 1_000_000
+
+    /// Packed bodies.
+    var deflate = false
+    /// The largest file it takes along with a clip.
+    var file = 0
+
+    init(deflate: Bool = false, file: Int = 0) { (self.deflate, self.file) = (deflate, file) }
+
+    /// Words it doesn't know are for others.
+    init(_ header: String?) {
+        for word in (header ?? "").split(separator: ",") {
+            let word = word.trimmingCharacters(in: .whitespaces).lowercased()
+            if word == Packing.name { deflate = true }
+            if word.hasPrefix("file="), let most = Int(word.dropFirst(5)) { file = most }
+        }
+    }
+
+    var header: String { [deflate ? Packing.name : nil, file > 0 ? "file=\(file)" : nil].compactMap { $0 }.joined(separator: ", ") }
+}
+
 /// Packed bodies: raw DEFLATE (RFC 1951), docs/design/protocol.md, "Packed bodies".
 enum Packing {
     static let accept = "X-TailClip-Accept", encoding = "X-TailClip-Encoding"
+    /// How many bytes of a file follow the JSON in this body.
+    static let file = "X-TailClip-File"
     static let name = "deflate"
     /// JSON shorter than this goes as it is.
     static let least = 2_000
 
     struct TooMuch: Error {}
     struct Damaged: Error {}
-
-    /// Whether whoever sent this value of `X-TailClip-Accept` can unpack.
-    static func isAccepted(_ value: String?) -> Bool {
-        value?.split(separator: ",").contains { $0.trimmingCharacters(in: .whitespaces).lowercased() == name } == true
-    }
 
     /// Nil if it is short, or wouldn't get smaller.
     static func pack(_ json: Data) -> Data? {

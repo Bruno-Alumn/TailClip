@@ -78,9 +78,16 @@ final class AppModel {
             // What gets copied while paused isn't seen, so the last clip may be gone from the clipboard.
             if paused { (lastSha, awaited) = ("", nil) }
             watch()
+            node?.fetchesFiles = fetchesFiles
         }
     }
-    var syncFiles: Bool { didSet { UserDefaults.standard.set(syncFiles, forKey: "syncFiles") } }
+    var syncFiles: Bool {
+        didSet {
+            UserDefaults.standard.set(syncFiles, forKey: "syncFiles")
+            node?.fetchesFiles = fetchesFiles
+        }
+    }
+    private var fetchesFiles: Bool { syncFiles && !paused }
     /// Apps whose copies stay on this Mac.
     private(set) var silentApps: [PasteboardWatcher.Source] {
         didSet { UserDefaults.standard.set(try? JSONEncoder().encode(silentApps), forKey: "silentApps") }
@@ -378,6 +385,7 @@ final class AppModel {
     func connect(_ n: Node) {
         n.onChange = { [weak self] in self?.refresh() }
         n.onReceived = { [weak self] c in self?.received(c) }
+        n.fetchesFiles = fetchesFiles
         node = n
         watch()
     }

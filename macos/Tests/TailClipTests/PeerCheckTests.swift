@@ -107,10 +107,10 @@ final class PeerCheckTests: XCTestCase {
         // Packed bodies, and hellos without what this Mac has. A daemon from before 0.28 gets and
         // sends everything plain, so all the checks above have to do for it.
         let deflate = ["X-TailClip-Accept": "deflate"], encoding = "X-TailClip-Encoding"
-        let knows = Packing.isAccepted(try await raw("/v1/newest", deflate).0.value(forHTTPHeaderField: "X-TailClip-Accept"))
+        let knows = Accepts(try await raw("/v1/newest", deflate).0.value(forHTTPHeaderField: "X-TailClip-Accept")).deflate
         await node.greet(daemon)
         let rust = try XCTUnwrap(node.peers.first { $0.info.name == "Rust" }?.info)
-        XCTAssertEqual(node.canUnpack(rust.id), knows)
+        XCTAssertEqual(node.taken(by: rust.id).deflate, knows)
         print("the daemon \(knows ? "packs" : "is from before packed bodies")")
 
         // A long text, there and back.

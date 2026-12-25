@@ -68,8 +68,13 @@ final class ProtocolTests: XCTestCase {
     }
 
     func testWhatADeviceAcceptsIsAList() {
-        for yes in ["deflate", "br, deflate", "zstd,Deflate ,x;q=1"] { XCTAssertTrue(Packing.isAccepted(yes), yes) }
-        for no in [nil, "", "br", "deflated", "x-deflate, br"] { XCTAssertFalse(Packing.isAccepted(no), no ?? "nothing") }
+        for yes in ["deflate", "br, deflate", "zstd,Deflate ,x;q=1"] { XCTAssertTrue(Accepts(yes).deflate, yes) }
+        for no in [nil, "", "br", "deflated", "x-deflate, br"] { XCTAssertFalse(Accepts(no).deflate, no ?? "nothing") }
+        for (header, most) in [("deflate, file=1000000", 1_000_000), ("file=5,br", 5), ("deflate", 0), ("file", 0), ("file=", 0), ("file=x", 0), ("xfile=5", 0), ("file=99999999999999999999", 0)] {
+            XCTAssertEqual(Accepts(header).file, most, header)
+        }
+        XCTAssertEqual(Accepts(deflate: true, file: 1_000_000).header, "deflate, file=1000000")
+        XCTAssertEqual(Accepts(deflate: true).header, "deflate")
     }
 
     func testUnpackingStopsWhereItIsTold() throws {

@@ -118,6 +118,9 @@ final class AppModelTests: XCTestCase {
     func testAPictureThatComesAfterANewerCopyStaysOffTheClipboard() async throws {
         let file = dir.appendingPathComponent("photo.png")
         try Self.picture.write(to: file)
+        // Larger ones don't come with their clip.
+        mac.fetchesFiles = false
+        await mac.greet(phone.me.addr)
         let serve = phone.server.handler, served = expectation(description: "the picture was sent")
         phone.server.handler = { r in
             guard r.path.contains("/v1/blob/") else { return serve(r) }
@@ -133,6 +136,19 @@ final class AppModelTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(500))
         XCTAssertNil(pb.data(forType: .png), "an older picture landed on the clipboard")
         XCTAssertEqual(phone.newest?.text, "my own copy")
+    }
+
+    func testASmallFileComesAlongOnlyWhileTheAppWouldFetchIt() {
+        XCTAssertTrue(mac.fetchesFiles)
+        app.paused = true
+        XCTAssertFalse(mac.fetchesFiles)
+        app.syncFiles = false
+        app.paused = false
+        XCTAssertFalse(mac.fetchesFiles)
+        app.connect(phone)
+        XCTAssertFalse(phone.fetchesFiles)
+        app.syncFiles = true
+        XCTAssertTrue(phone.fetchesFiles)
     }
 
     func testAPictureThatWasAFileCanBePastedAsOne() async throws {
@@ -377,6 +393,9 @@ final class AppModelTests: XCTestCase {
     func testAnOlderFileIsCopiedAgainOrSaidToBeGone() async throws {
         let file = dir.appendingPathComponent("notes.txt")
         try Data("notes".utf8).write(to: file)
+        // It would get the file along with the clip, and still have it later.
+        phone.fetchesFiles = false
+        await phone.greet(mac.me.addr)
         pb.clearContents()
         pb.writeObjects([file as NSURL])
         await until { self.phone.newest?.name == "notes.txt" }
@@ -453,6 +472,8 @@ final class AppModelTests: XCTestCase {
         let file = dir.appendingPathComponent("notes.txt")
         try Data("notes".utf8).write(to: file)
         mac.onReceived = { _ in }  // The app ends before it can do anything about it.
+        mac.fetchesFiles = false
+        await mac.greet(phone.me.addr)
         phone.share(kind: "file", file: file, name: "notes.txt", mime: "text/plain")
         await until { self.mac.newest?.name == "notes.txt" }
         try await Task.sleep(for: .milliseconds(100))
