@@ -1614,6 +1614,22 @@ class PeerNodeTest {
         assertTrue(a.text!!.length > body)
     }
 
+    @Test fun `nobody is sent on to another address`() {
+        val (a, b) = pair()
+        a.node.sendFile("hello".byteInputStream(), "report.pdf", "application/pdf")
+        val clip = b.applied.last()
+        ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { elsewhere ->
+            elsewhere.soTimeout = 200
+            for (status in listOf("301 Moved Permanently", "302 Found", "303 See Other", "307 Temporary Redirect", "308 Permanent Redirect")) {
+                fun sentOn() = scripted(answer(status, ByteArray(0), "Location: http://127.0.0.1:${elsewhere.localPort}/")).first.also { via(b, "a", it) }
+                assertFalse(b.node.greet(sentOn()))
+                sentOn(); assertNull(b.node.fetchBlob(clip))
+                sentOn(); assertFalse(b.node.sendText("for A $status"))
+                assertTrue(status, runCatching { elsewhere.accept() }.isFailure)
+            }
+        }
+    }
+
     @Test fun `the bytes of a text are counted without making them`() {
         for (s in listOf("", "plain", "ünïcode ✓", "🙂 and 請求書", "\u007f\u0080\u07ff\u0800\uffff")) assertEquals(s, s.toByteArray().size, utf8Size(s))
     }

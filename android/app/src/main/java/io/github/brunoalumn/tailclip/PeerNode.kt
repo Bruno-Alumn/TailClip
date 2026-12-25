@@ -707,6 +707,8 @@ class PeerNode(
         // Straight to the device: a proxy set for the Wi-Fi network can't reach the tailnet.
         val c = URL("http://$addr$path").openConnection(Proxy.NO_PROXY) as HttpURLConnection
         c.requestMethod = method
+        // Wherever that leads, the group's key would go with it.
+        c.instanceFollowRedirects = false
         c.connectTimeout = 3_000
         c.readTimeout = 5_000
         // A kept connection can lead to a device that has gone since; 0.4.1 computers keep them.
