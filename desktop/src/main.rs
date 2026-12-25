@@ -128,7 +128,8 @@ struct App {
     /// When an update that installs itself last couldn't be downloaded.
     update_offline: Cell<Option<Instant>>,
     /// The newest image's thumbnail and the invite's QR code, by what they show: the panel
-    /// refreshes every 30 s, and decoding a screenshot that often is real work.
+    /// refreshes every 30 s, and decoding a screenshot that often is real work. The thumbnail is
+    /// None until it is made, or if it can't be.
     thumb: RefCell<Option<(PathBuf, Option<slint::Image>)>>,
     qr: RefCell<Option<(String, Option<slint::Image>)>>,
     flyout_hidden_at: Cell<Option<Instant>>,
@@ -699,7 +700,7 @@ impl App {
             .as_ref()
             .filter(|c| c.kind == "image")
             .and(newest_file.as_ref().and_then(|f| f.first()))
-            .and_then(|p| cached(&self.thumb, p, |p| thumbnail(p)));
+            .and_then(|p| self.thumb_of(p));
         let invite = node.as_ref().map(|n| core::invite_link(&n.key, &n.me().addr));
         let qr = invite.as_ref().and_then(|i| cached(&self.qr, i, |i| qr_image(i)));
         let hub_status = self
@@ -762,6 +763,27 @@ impl App {
             g.set_update_action(if self.updating.get() { "Updating…" } else if self.update_by_hand.get() { "Download update" } else { "Update and restart" }.into());
             g.set_updating(self.updating.get());
         });
+    }
+
+    /// The thumbnail of a picture. None the first time: decoding a large one takes a while, and
+    /// the panel opens without it.
+    fn thumb_of(&self, path: &PathBuf) -> Option<slint::Image> {
+        if let Some((_, made)) = self.thumb.borrow().as_ref().filter(|(of, _)| of == path) {
+            return made.clone();
+        }
+        *self.thumb.borrow_mut() = Some((path.clone(), None));
+        let path = path.clone();
+        self.rt.spawn_blocking(move || {
+            let Some(pixels) = thumbnail(&path) else { return };
+            on_ui(move |a| {
+                // Unless another picture was copied by now.
+                if let Some((_, made)) = a.thumb.borrow_mut().as_mut().filter(|(of, _)| *of == path) {
+                    *made = Some(slint::Image::from_rgba8(pixels));
+                }
+                a.refresh();
+            });
+        });
+        None
     }
 
     // ------------------------------------------------------------------ group
@@ -2014,12 +2036,11 @@ fn cached<K: PartialEq + Clone, V: Clone>(slot: &RefCell<Option<(K, V)>>, key: &
     v
 }
 
-fn thumbnail(path: &std::path::Path) -> Option<slint::Image> {
+fn thumbnail(path: &Path) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
     // Screenshots copied here are stored under their hash, so the name says nothing.
     let img = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?.thumbnail(88, 88).to_rgba8();
     let (w, h) = img.dimensions();
-    let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(img.as_raw(), w, h);
-    Some(slint::Image::from_rgba8(buf))
+    Some(slint::SharedPixelBuffer::clone_from_slice(img.as_raw(), w, h))
 }
 
 fn qr_image(text: &str) -> Option<slint::Image> {
