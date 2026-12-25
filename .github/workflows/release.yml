@@ -15,6 +15,12 @@ on:
 permissions:
   contents: read
 
+# For what only the tests here use, tailclipd above all: less to compile. What ships has no
+# debug information anyway.
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
   check:
     name: Versions agree
