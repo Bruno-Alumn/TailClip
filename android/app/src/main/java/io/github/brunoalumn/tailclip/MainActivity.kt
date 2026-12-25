@@ -160,8 +160,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (Prefs(this).paired) {
-            // Starting it again would only post its notification again.
-            if (!SyncService.alive) SyncService.start(this)
+            // Starting it again brings back its notification if that was swiped away, and does nothing else.
+            if (!SyncService.alive || !Notifications.statusShown(this)) SyncService.start(this)
             // Someone who opens the app wants to see what's there now, not as of the last time the screen came on.
             thread { P2P.catchUp("opened") }
         }

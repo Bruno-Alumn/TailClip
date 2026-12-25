@@ -86,6 +86,9 @@ object Notifications {
     fun canPost(ctx: Context) =
         ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
+    fun statusShown(ctx: Context) =
+        ctx.getSystemService(NotificationManager::class.java).activeNotifications.any { it.id == STATUS_ID }
+
     fun openApp(ctx: Context): PendingIntent = PendingIntent.getActivity(
         ctx, 0, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
         PendingIntent.FLAG_IMMUTABLE,
