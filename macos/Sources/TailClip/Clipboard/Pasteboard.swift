@@ -4,10 +4,9 @@ import UniformTypeIdentifiers
 /// Watches the general pasteboard and writes clips from other devices to it.
 ///
 /// macOS has no change notification for the pasteboard, so this reads `changeCount`,
-/// a plain integer, over and over: often while someone uses the Mac, more often still around
-/// a click or a key that can copy, and rarely while nobody does. That costs microseconds and doesn't
-/// count as reading the pasteboard for the privacy prompt; contents are read only after
-/// a change.
+/// a plain integer, over and over: often while someone uses the Mac, more often still while
+/// ⌘ or Control is down, and rarely while nobody does. That costs microseconds and doesn't count as
+/// reading the pasteboard for the privacy prompt; contents are read only after a change.
 @MainActor
 final class PasteboardWatcher {
     enum Copied {
@@ -66,7 +65,7 @@ final class PasteboardWatcher {
     private let pb: NSPasteboard
     /// Seconds since anyone last touched this Mac's keyboard, mouse or trackpad.
     private let idle: () -> TimeInterval
-    /// Whether a key is held or was clicked that things are copied with.
+    /// Whether a key is held that things are copied with.
     private let mayCopy: () -> Bool
     /// Until when to look most often: an app can take a moment to copy.
     private var alert = Date.distantPast
@@ -120,12 +119,10 @@ final class PasteboardWatcher {
         checkLater()
     }
 
-    /// ⌘ or Control is down, or the mouse was clicked just now: on Copy in a menu, for one. Asking
-    /// for this needs no permission, unlike asking which key was pressed.
+    /// ⌘ or Control is down. Asking for this needs no permission, unlike hearing of each key. A
+    /// click on Copy isn't worth asking for: the look that would find it finds the copy as well.
     nonisolated static func mayCopyNow() -> Bool {
-        let now = CGEventSourceStateID.combinedSessionState
-        return !CGEventSource.flagsState(now).isDisjoint(with: [.maskCommand, .maskControl])
-            || [.leftMouseUp, .rightMouseUp].contains { CGEventSource.secondsSinceLastEventType(now, eventType: $0) < 0.5 }
+        !CGEventSource.flagsState(.combinedSessionState).isDisjoint(with: [.maskCommand, .maskControl])
     }
 
     /// How long to wait before the next look.
