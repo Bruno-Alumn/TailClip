@@ -1109,4 +1109,86 @@ class PeerNodeTest {
         assertEquals("first", a.text)
         assertEquals(emptyList<JSONObject>(), a.applied)
     }
+
+    @Test fun `a long text that several devices have comes from one of them`() {
+        val phone = device("Phone")
+        phone.node.sendText("old")
+        val pcs = listOf("X", "Y", "Z").map(::device)
+        for (d in pcs.drop(1)) pcs[0].node.greet(d.addr)
+        // Long on its way, too: it hardly shrinks.
+        val text = Base64.getEncoder().encodeToString(ByteArray(4_000_000).also { java.util.Random(1).nextBytes(it) })
+        assertTrue(pcs[0].node.sendText(text))
+        until("all have it") { pcs.all { it.text == text } }
+        val wires = pcs.map { Relay(it.addr) }
+        try {
+            phone.node.peers.value = pcs.zip(wires).associate { (d, w) -> d.id to PeerNode.Peer(PeerNode.PeerInfo(d.id, d.name, "linux", w.addr), true) }
+            phone.node.catchUp("test")
+            fun hellos() = wires.flatMap { it.calls }.map { it.second }
+            until("the others were asked again, and left it out") { hellos().count { it.size < 5_000 && it.json.getJSONObject("newest").isNull("text") } == 2 }
+            assertEquals(text, phone.text)
+            assertEquals(1, phone.applied.size)
+            assertEquals(1, hellos().count { it.size > 1_000_000 })
+            assertTrue(phone.node.peers.value.values.all { it.online })
+        } finally {
+            wires.forEach { it.close() }
+        }
+
+        // One that has begun to answer and doesn't go on isn't waited for.
+        val late = device("Late")
+        val head = "HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\n\r\n".toByteArray()
+        ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { slow ->
+            val stuck = thread { late.node.greet("127.0.0.1:${slow.localPort}") }
+            slow.accept().use { s ->
+                s.getOutputStream().write(head)
+                Thread.sleep(200)
+                assertTrue(late.node.greet(pcs[0].addr))
+                assertEquals(text, late.text)
+                assertTrue(stuck.isAlive)
+            }
+            stuck.join(10_000)
+        }
+    }
+
+    @Test fun `a clip is on the clipboard before it is on the disk and the screen`() {
+        val saved = device("Saved")
+        val order = CopyOnWriteArrayList<String>()
+        val store = object : PeerStore by saved {
+            override var newest: String?
+                get() = saved.newest
+                set(v) { order += "disk"; saved.newest = v }
+        }
+        lateinit var node: PeerNode
+        var leave = false
+        node = PeerNode(store, 0, onClip = { order += "clipboard"; if (leave) { node.stop(); saved.newest = null } }, onChange = { order += "screen" })
+        node.listen()
+        val b = device("B")
+        try {
+            assertTrue(b.node.greet(node.me().addr))
+            b.node.sendText("first")
+            order.clear()
+            // The device is back, which is news for the screen as well.
+            node.peers.value = node.peers.value.mapValues { it.value.copy(online = false) }
+            b.node.sendText("second")
+            assertEquals(listOf("clipboard", "disk", "screen"), order.distinct())
+            assertEquals("second", JSONObject(saved.newest!!).getString("text"))
+            // Left the group at that very moment: nothing comes back.
+            leave = true
+            b.node.sendText("third")
+            assertNull(saved.newest)
+        } finally {
+            node.stop()
+        }
+    }
+
+    @Test fun `a clip for all is saved as one, whatever it says`() {
+        val (a, b) = pair()
+        val clip = JSONObject(b.newest!!).put("id", "x").put("stamp", b.node.newest!!.getLong("stamp") + 1).put("text", "for all").put("to", "someone")
+        assertEquals(200, ask(a, "POST /v1/clip", body = clip.toString().toByteArray()).status)
+        assertEquals("for all", JSONObject(a.newest!!).getString("text"))
+        assertFalse(JSONObject(a.newest!!).has("to"))
+    }
+
+    @Test fun `the bytes of a text are counted without making them`() {
+        for (s in listOf("", "plain", "ünïcode ✓", "🙂 and 請求書", "\u007f\u0080\u07ff\u0800\uffff")) assertEquals(s, s.toByteArray().size, utf8Size(s))
+    }
 }
