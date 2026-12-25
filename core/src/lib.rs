@@ -1385,8 +1385,8 @@ impl Node {
     /// Our newest clip as `X-TailClip-Have` names it: the other device needn't send what it says.
     fn have(&self) -> Option<String> {
         let st = self.state.lock().unwrap();
-        // The origin is another device's word, and not everything can be in a header.
-        st.shared().filter(|c| c.origin.bytes().all(|b| b.is_ascii_graphic())).map(|c| format!("{}-{}", c.stamp, c.origin))
+        // The origin is another device's word, and not everything can be in a header, or fits.
+        st.shared().filter(|c| c.origin.len() <= 200 && c.origin.bytes().all(|b| b.is_ascii_graphic())).map(|c| format!("{}-{}", c.stamp, c.origin))
     }
 
     /// Says hello to an address. On success, learns the peer and the peers it knows, and

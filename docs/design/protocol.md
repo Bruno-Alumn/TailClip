@@ -290,7 +290,7 @@ A `Hello` names the newest clip, and most of the time the caller has that alread
 
 - The caller of `/v1/hello` adds `X-TailClip-Have: <stamp>-<origin>`, for the clip it would name
   as `newest` in a `Hello` of its own. Without a clip, it leaves the header out, and also if
-  the origin isn't printable ASCII. The stamp ends at the first `-`; an origin may have more.
+  the origin isn't printable ASCII or is longer than 200 characters. The stamp ends at the first `-`; an origin may have more.
 - If the answering device's newest clip isn't newer than that, it leaves `text` and `html` out of
   `newest`, and nothing else. By the ordering, the caller doesn't take such a clip.
 - A `PushReply` leaves them out the same way if its `newest` isn't newer than the clip that was sent.

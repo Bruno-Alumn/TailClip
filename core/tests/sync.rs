@@ -694,6 +694,15 @@ async fn a_hello_leaves_out_the_text_that_the_other_has() {
     let n = Arc::clone(&b.node);
     let _ = tokio::task::spawn_blocking(move || n.greet(&addr)).await.unwrap();
     assert_eq!(header_of(&device.await.unwrap()[0].0, "x-tailclip-have"), Some(format!("{stamp}-{origin}")));
+
+    // An origin that doesn't fit in a header isn't named.
+    for (newer, origin) in ["ü".to_string(), "x".repeat(201)].into_iter().enumerate() {
+        let (addr, device) = fake(&b, vec![answer("200 OK", &[], b"")]).await;
+        assert!(b.node.accept(Clip { id: origin.clone(), stamp: stamp + 1 + newer as u64, origin, ..Clip::text("odd".into()) }, "test"));
+        let n = Arc::clone(&b.node);
+        let _ = tokio::task::spawn_blocking(move || n.greet(&addr)).await.unwrap();
+        assert_eq!(header_of(&device.await.unwrap()[0].0, "x-tailclip-have"), None);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
