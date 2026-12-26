@@ -28,6 +28,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,6 +44,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
@@ -353,13 +355,18 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
         snackbarHost = { SnackbarHost(snackbar) },
     ) { pad ->
         var search by rememberSaveable { mutableStateOf("") }
+        val list = rememberLazyListState()
+        // The keyboard leaves no room below the field, so what is found has to move up.
+        LaunchedEffect(search) {
+            if (search.isNotEmpty()) list.layoutInfo.visibleItemsInfo.find { it.key == "search" }?.let { list.animateScrollBy(it.offset.toFloat()) }
+        }
         LazyColumn(
-            Modifier.fillMaxSize().padding(pad).imePadding(),
+            Modifier.fillMaxSize().padding(pad).imePadding(), list,
             contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp - GAP),
         ) {
             // The earlier clips are items of their own, so that only those on screen are built. They
             // lie against each other, which is why the space between the others is not the list's.
-            fun part(content: @Composable () -> Unit) = item { Box(Modifier.padding(bottom = GAP)) { content() } }
+            fun part(key: String? = null, content: @Composable () -> Unit) = item(key) { Box(Modifier.padding(bottom = GAP)) { content() } }
             if (status.conn == Conn.Unauthorized) part {
                 Notice(stringResource(R.string.unauth_title), stringResource(R.string.unauth_body), stringResource(R.string.pair_again), onPairAgain)
             }
@@ -397,7 +404,7 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
                         }
                     }
                     // A few can be seen at a glance.
-                    if (items.size > 6) part {
+                    if (items.size > 6) part("search") {
                         OutlinedTextField(
                             value = search, onValueChange = { search = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, shape = CircleShape,
                             placeholder = { Text(stringResource(R.string.search_clips)) },
