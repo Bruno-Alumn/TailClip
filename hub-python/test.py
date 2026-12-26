@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import urllib.error
@@ -80,8 +81,10 @@ def check_hub(tmp: Path):
             events.recv(1)
             for i in range(120):
                 assert ask("POST", "/api/clip", {**own, **clip}, json.dumps({"text": f"{i} " + "x" * 200_000}).encode())[0] == 200
-            while events.recv(1 << 20):
-                pass
+            got = b""
+            while more := events.recv(1 << 20):
+                got = (got + more)[-300_000:]
+            assert b'"text": "119 ' in got, "the last thing it hears is the newest clip"
 
         assert (tmp / "data").stat().st_mode & 0o077 == 0, "others on this computer can read the clips"
     finally:
@@ -124,27 +127,54 @@ def check_linux_agent():
     copy(png=b"a picture")
     assert sent == ["hello", b"a picture"], sent
 
-    # Copied while the hub is away: it goes out once the hub is back.
+    # Copied while the hub is away: it goes out once the hub is back, and only what is left of it.
     def refuse(*_):
         raise urllib.error.URLError(ConnectionRefusedError())
-    agent.RETRY_AFTER = 0.2
+    def back():
+        agent.resend(TOKEN)
+        for t in threading.enumerate():
+            if t is not threading.current_thread():
+                t.join(20)
     push, agent.push_text = agent.push_text, refuse
     copy(text=b"meanwhile")
+    back()
     assert agent.waiting
-    assert agent.news("hello", {"latest": {"id": "b", "created_at": "2"}}, "1") == (None, "2"), "it would replace what was copied here"
     agent.push_text = push
-    end = time.monotonic() + 20
-    while sent[-1] != "meanwhile" and time.monotonic() < end:
-        time.sleep(0.05)
-    assert sent[2:] == ["meanwhile"], sent
-    agent.retry.join()
-    assert not agent.waiting
-    # But not what the hub turns down.
+    back()
+    back()
+    assert sent[2:] == ["meanwhile"] and not agent.waiting, sent
+    # But not what the hub turns down, nor once a password is there.
     def too_large(*_):
         raise urllib.error.HTTPError("", 413, "", {}, None)
-    agent.push_text, last = too_large, agent.retry
+    agent.push_text = too_large
     copy(text=b"too much")
-    assert agent.retry is last and not agent.waiting
+    assert not agent.waiting
+    agent.push_text = refuse
+    copy(text=b"soon gone")
+    copy(text=b"hunter2", hint=b"secret")
+    assert not agent.waiting
+
+    # One file can't be read, and the hub goes away after the first of the others.
+    with tempfile.TemporaryDirectory() as folder:
+        files = [Path(folder) / n for n in ("one", "two", "unreadable", "three")]
+        for f in files:
+            f.write_text(f.name)
+        files[2].chmod(0)
+        def one_only(token, data, *_):
+            if data != b"one":
+                refuse()
+            sent.append(data)
+        push, agent.push_binary = agent.push_binary, one_only
+        sent.clear()
+        board.clear()
+        board["text/uri-list"] = "\r\n".join(f.as_uri() for f in files).encode()
+        agent.check_local_clipboard(TOKEN)
+        assert agent.waiting
+        agent.push_binary = push
+        back()
+        back()
+        expected = [b"one", b"two", b"three"] if os.getuid() else [b"one", b"two", b"unreadable", b"three"]
+        assert sent == expected and not agent.waiting, sent
 
 
 def check_what_an_agent_missed():
@@ -154,6 +184,18 @@ def check_what_an_agent_missed():
         agent = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(agent)
         a, b, c = ({"id": i, "created_at": i} for i in "abc")
+        now = "Sat, 26 Dec 2026 12:00:00 GMT"
+        assert agent.when_copied(now) == ""
+        agent.copied_at = time.time() - 60
+        assert agent.when_copied(now) in ("2026-12-26T11:59:00", "2026-12-26T11:58:59")
+        # Something was copied here meanwhile, a password for one: the newer of the two counts.
+        assert agent.news("hello", {"latest": b}, "a", "c") == (None, "b")
+        assert agent.news("hello", {"latest": c}, "a", "b") == (c, "c")
+        # Also right after the start, if what was copied here waits for the hub.
+        agent.waiting = True
+        assert agent.news("hello", {"latest": b}, None, "c") == (None, "b")
+        assert agent.news("hello", {"latest": c}, None, "b") == (c, "c")
+        agent.waiting = False
         assert agent.news("hello", {"latest": a}, None) == (None, "a")
         assert agent.news("clip", b, "a") == (b, "b")
         assert agent.news("hello", {"latest": b}, "b") == (None, "b")
@@ -174,34 +216,52 @@ def check_mac_agent():
     class Over(BaseException):
         pass
 
-    def sleep(seconds):
-        now[0] += seconds
-        if now[0] > 30:
-            raise Over
-
     def urlopen(req, timeout):
         req.full_url.encode("ascii")
         for v in req.headers.values():
             v.encode("latin-1")
         asked.append(now[0])
-        if now[0] < 12:
+        # The second one gets through while the hub is going away.
+        if back > now[0] and len(asked) != get_through:
             raise urllib.error.URLError(ConnectionRefusedError())
         return open(os.devnull, "rb")
 
-    agent.time = types.SimpleNamespace(sleep=sleep, monotonic=lambda: now[0])
+    def sleep(seconds):
+        now[0] += seconds
+        if now[0] > 30:
+            raise Over
+        if now[0] - seconds < back <= now[0]:
+            agent.resend()
+
+    agent.time = types.SimpleNamespace(sleep=sleep, time=lambda: now[0])
     agent.urllib = types.SimpleNamespace(error=urllib.error, request=types.SimpleNamespace(Request=urllib.request.Request, urlopen=urlopen))
     agent.log = lambda *_: None
     agent.change_count = lambda: 7
     agent.osascript_jxa = lambda *_: json.dumps(board)
-    for board in ({"kind": "text", "text": "hello", "changeCount": "7"},
-                  {"kind": "image", "b64": "aGVsbG8=", "changeCount": "7"}):
+
+    def look():
         asked.clear()
-        now[0], agent.last_change_count, agent.last_sha = 0.0, 6, ""
+        now[0], agent.last_change_count, agent.copied_count, agent.last_sha = 0.0, 6, 6, ""
         try:
             agent.poll_loop("http://hub", TOKEN)
         except Over:
             pass
-        assert len(asked) == 4 and asked[-1] >= 12, asked
+
+    get_through = 0
+    for back in (0, 12):
+        for board in ({"kind": "text", "text": "hello", "changeCount": "7"}, {"kind": "image", "b64": "aGVsbG8=", "changeCount": "7"}):
+            look()
+            assert len(asked) == (2 if back else 1) and asked[-1] >= back and not agent.waiting, asked
+            assert agent.copied_at < 1, "it was copied before the hub was back"
+    with tempfile.TemporaryDirectory() as folder:
+        files = [Path(folder) / n for n in ("one", "two", "unreadable", "three")]
+        for f in files:
+            f.write_text(f.name)
+        files[2].chmod(0)
+        board, get_through = {"kind": "files", "paths": [str(f) for f in files], "changeCount": "7"}, 1
+        look()
+        # One, then two in vain, then two and three. As root, nothing is unreadable.
+        assert len(asked) == (4 if os.getuid() else 5) and not agent.waiting, asked
 
 
 def check_folder_of_someone_else(tmp: Path):

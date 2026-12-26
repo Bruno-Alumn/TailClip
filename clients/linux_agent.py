@@ -6,6 +6,7 @@ text/uri-list files) and syncs bidirectionally in real time over Tailscale SSE.
 Zero third-party Python packages required.
 """
 from pathlib import Path
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote, unquote, urlparse
 import hashlib
 import json
@@ -33,12 +34,12 @@ WL_COPY = os.environ.get("TAILCLIP_WL_COPY") or shutil.which("wl-copy") or "wl-c
 NOTIFY = os.environ.get("TAILCLIP_NOTIFY") or shutil.which("notify-send")
 
 state_lock = threading.Lock()
-# Seconds until what couldn't be sent is tried again.
-RETRY_AFTER = 5
 last_sha = ""
-# Something that was copied here couldn't be sent yet.
+# When something was copied here last, also what stays here, and what of it has been sent.
+copied_at = 0.0
+sent = set()
+# That couldn't be sent yet: the hub is away.
 waiting = False
-retry = None
 suppress_until = 0.0
 active_copy_proc = None
 
@@ -98,28 +99,28 @@ def wl_set(mime: str, data: bytes):
 
 
 def offer(sha: str, push):
-    """Sends what was copied, unless it is what was sent or received last. If that fails, it isn't
-    the last: the next look at the clipboard tries again."""
+    """Sends what was copied, unless it is what was sent or received last. If the hub can't be
+    reached, it waits: `resend` is called once the hub is back."""
     global last_sha, waiting
     with state_lock:
-        if sha == last_sha:
+        if sha == last_sha or sha in sent:
             return
         before, last_sha = last_sha, sha
-        waiting = True
     try:
         push()
-        waiting = False
+        with state_lock:
+            sent.add(sha)
     except Exception as e:
         with state_lock:
-            waiting = waiting and can_wait(e)
+            # Unless another device's clip has come since.
             if last_sha == sha:
-                last_sha = before
+                last_sha, waiting = before, is_away(e)
         raise
 
 
-def can_wait(e: Exception) -> bool:
-    """Whether it was the hub that couldn't be reached, not one that turned the clip down."""
-    return isinstance(e, OSError) and not (isinstance(e, urllib.error.HTTPError) and e.code < 500)
+def is_away(e: Exception) -> bool:
+    """Whether the hub couldn't be reached. One that answers has turned the clip down."""
+    return isinstance(e, OSError) and not isinstance(e, urllib.error.HTTPError)
 
 
 def push_text(token: str, text: str):
@@ -161,7 +162,11 @@ def upload_file_path(token: str, fpath: Path):
     size = fpath.stat().st_size
     if size <= 0 or size > MAX_AUTO_FILE_BYTES:
         return
-    data = fpath.read_bytes()
+    try:
+        data = fpath.read_bytes()
+    except OSError as e:
+        print(f"[TailClip-Linux] can't read a file that was copied: {e}", file=sys.stderr, flush=True)
+        return
     sha = hashlib.sha256(data).hexdigest()
     mime = mimetypes.guess_type(fpath.name)[0] or "application/octet-stream"
     kind = "image" if mime.startswith("image/") else "file"
@@ -176,23 +181,32 @@ def is_secret() -> bool:
     return hint is None or hint.startswith(b"secret")
 
 
-def not_sent(token: str, what: str, e: Exception):
-    global retry
+def not_sent(what: str, e: Exception):
     print(f"[TailClip-Linux] {what} push err: {e}", file=sys.stderr, flush=True)
-    # One look at a time: it takes what is on the clipboard by then.
-    if can_wait(e) and (retry is None or retry is threading.current_thread() or not retry.is_alive()):
-        retry = threading.Timer(RETRY_AFTER, check_local_clipboard, [token])
-        retry.daemon = True
-        retry.start()
 
 
-def check_local_clipboard(token: str):
+def resend(token: str):
+    """The hub is there again: sends what couldn't be sent, if it is still on the clipboard."""
+    if waiting:
+        threading.Thread(target=check_local_clipboard, args=(token, True), daemon=True).start()
+
+
+def check_local_clipboard(token: str, again: bool = False):
+    """`again` if nothing was copied since the last look."""
+    global copied_at, waiting
     with state_lock:
         if time.monotonic() < suppress_until:
             return
 
     types = wl_list_types()
-    if not types or is_secret():
+    if not types:
+        return
+    with state_lock:
+        waiting = False
+        if not again:
+            copied_at = time.time()
+            sent.clear()
+    if is_secret():
         return
 
     # 1. Copied file(s) from Finder / file manager (text/uri-list)
@@ -208,8 +222,9 @@ def check_local_clipboard(token: str):
                         try:
                             upload_file_path(token, p)
                         except Exception as e:
-                            not_sent(token, "file", e)
-                            break
+                            not_sent("file", e)
+                            if is_away(e):
+                                break
             return
 
     # 2. Copied image (screenshots / browser image copy)
@@ -221,7 +236,7 @@ def check_local_clipboard(token: str):
             try:
                 offer(sha, lambda: push_binary(token, raw, "screenshot.png", "image/png", "image"))
             except Exception as e:
-                not_sent(token, "image", e)
+                not_sent("image", e)
             return
 
     # 3. Copied plain text
@@ -236,7 +251,7 @@ def check_local_clipboard(token: str):
                 try:
                     offer(sha, lambda: push_text(token, text))
                 except Exception as e:
-                    not_sent(token, "text", e)
+                    not_sent("text", e)
             return
 
 
@@ -285,13 +300,24 @@ def apply_remote_item(token: str, item: dict):
         notify("TailClip · File Ready", f"{fname} from {src} — press Cmd+V or check ~/Downloads/TailClip")
 
 
-def news(event: str, data: dict, seen):
+def when_copied(hub_says: str) -> str:
+    """When something was last copied here, to the second and by the hub's clock, which `hub_says`
+    in its answer. Empty if nothing was."""
+    try:
+        now = parsedate_to_datetime(hub_says).timestamp()
+    except (TypeError, ValueError):
+        now = time.time()
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now - (time.time() - copied_at))) if copied_at else ""
+
+
+def news(event: str, data: dict, seen, copied: str = ""):
     """The clip to take from an event, and when the newest one so far was made. After a while
-    without the hub, that is the newest of what was missed. Not when this agent has only just
-    started, nor in place of something copied here that waits for the hub."""
+    without the hub, that is the newest of what was missed, unless something was `copied` here
+    after it. Not when this agent has only just started and nothing here waits for the hub."""
     clip = (data if event == "clip" else data.get("latest")) or {}
     made = clip.get("created_at") or ""
-    missed = seen is not None and made > seen and not waiting
+    since = copied if seen is None and waiting else seen
+    missed = since is not None and made > since and made >= copied
     return clip if event == "clip" or missed else None, max(seen or "", made)
 
 
@@ -316,10 +342,12 @@ def sse_loop(token: str):
                     elif line.startswith("data:") and event_name in ("clip", "hello"):
                         data = json.loads(line[5:].strip())
                         try:
-                            item, seen = news(event_name, data, seen)
+                            item, seen = news(event_name, data, seen, when_copied(resp.headers["Date"]) if event_name == "hello" else "")
                             apply_remote_item(token, item)
                         except Exception as e:
                             print(f"[TailClip-Linux] apply err: {e}", file=sys.stderr, flush=True)
+                        if event_name == "hello":
+                            resend(token)
             raise ConnectionError("the hub hung up")
         except Exception as e:
             print(f"[TailClip-Linux] SSE reconnect in {backoff:.0f}s: {e}", file=sys.stderr, flush=True)

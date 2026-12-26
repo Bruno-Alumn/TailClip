@@ -7,6 +7,7 @@ it, checks it, replaces itself and restarts. Set "auto_update": false in
 ~/.config/tailclip/config.json to turn that off.
 """
 from pathlib import Path
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 from datetime import datetime
 import base64
@@ -107,8 +108,13 @@ function run(argv) {
 
 state_lock = threading.Lock()
 last_sha = ""
+# When something was copied here last, also what stays here, and what of it has been sent.
+copied_at = 0.0
+sent = set()
 last_change_count = -1
-# Something that was copied here couldn't be sent yet.
+# What the counter said when something was copied here last.
+copied_count = -1
+# That couldn't be sent yet: the hub is away.
 waiting = False
 
 
@@ -231,28 +237,28 @@ def notify(title: str, body: str):
 
 
 def offer(sha: str, push):
-    """Sends what was copied, unless it is what was sent or received last. If that fails, it isn't
-    the last: the next look at the clipboard tries again."""
+    """Sends what was copied, unless it is what was sent or received last. If the hub can't be
+    reached, it waits: `resend` is called once the hub is back."""
     global last_sha, waiting
     with state_lock:
-        if sha == last_sha:
+        if sha == last_sha or sha in sent:
             return
         before, last_sha = last_sha, sha
-        waiting = True
     try:
         push()
-        waiting = False
+        with state_lock:
+            sent.add(sha)
     except Exception as e:
         with state_lock:
-            waiting = waiting and can_wait(e)
+            # Unless another device's clip has come since.
             if last_sha == sha:
-                last_sha = before
+                last_sha, waiting = before, is_away(e)
         raise
 
 
-def can_wait(e: Exception) -> bool:
-    """Whether it was the hub that couldn't be reached, not one that turned the clip down."""
-    return isinstance(e, OSError) and not (isinstance(e, urllib.error.HTTPError) and e.code < 500)
+def is_away(e: Exception) -> bool:
+    """Whether the hub couldn't be reached. One that answers has turned the clip down."""
+    return isinstance(e, OSError) and not isinstance(e, urllib.error.HTTPError)
 
 
 def push_text(hub: str, token: str, text: str):
@@ -325,14 +331,33 @@ def apply_remote(hub: str, token: str, item: dict):
             pass
 
 
-def news(event: str, data: dict, seen):
+def when_copied(hub_says: str) -> str:
+    """When something was last copied here, to the second and by the hub's clock, which `hub_says`
+    in its answer. Empty if nothing was."""
+    try:
+        now = parsedate_to_datetime(hub_says).timestamp()
+    except (TypeError, ValueError):
+        now = time.time()
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now - (time.time() - copied_at))) if copied_at else ""
+
+
+def news(event: str, data: dict, seen, copied: str = ""):
     """The clip to take from an event, and when the newest one so far was made. After a while
-    without the hub, that is the newest of what was missed. Not when this agent has only just
-    started, nor in place of something copied here that waits for the hub."""
+    without the hub, that is the newest of what was missed, unless something was `copied` here
+    after it. Not when this agent has only just started and nothing here waits for the hub."""
     clip = (data if event == "clip" else data.get("latest")) or {}
     made = clip.get("created_at") or ""
-    missed = seen is not None and made > seen and not waiting
+    since = copied if seen is None and waiting else seen
+    missed = since is not None and made > since and made >= copied
     return clip if event == "clip" or missed else None, max(seen or "", made)
+
+
+def resend():
+    """The hub is there again: the next look at the clipboard takes what couldn't be sent."""
+    global last_change_count
+    with state_lock:
+        if waiting and last_change_count == copied_count:
+            last_change_count = -2
 
 
 def sse_loop(hub: str, token: str, auto_update: bool):
@@ -356,10 +381,12 @@ def sse_loop(hub: str, token: str, auto_update: bool):
                     elif line.startswith("data:") and ev in ("clip", "hello"):
                         data = json.loads(line[5:].strip())
                         try:
-                            item, seen = news(ev, data, seen)
+                            item, seen = news(ev, data, seen, when_copied(resp.headers["Date"]) if ev == "hello" else "")
                             apply_remote(hub, token, item)
                         except Exception as e:
                             log(f"apply err: {e}")
+                        if ev == "hello":
+                            resend()
                         try:
                             if ev == "hello" and auto_update:
                                 maybe_update(hub, token, (data.get("agents") or {}).get(PLATFORM, ""))
@@ -373,14 +400,12 @@ def sse_loop(hub: str, token: str, auto_update: bool):
 
 
 def poll_loop(hub: str, token: str):
-    global last_change_count
-    retry_at = 0.0
+    global last_change_count, copied_at, copied_count, waiting
     while True:
-        cc = -1
         try:
             cc = change_count()
             with state_lock:
-                changed = (cc != -1 and cc != last_change_count) and time.monotonic() >= retry_at
+                changed = cc != -1 and cc != last_change_count
             if changed:
                 # Apps often write a copy in several steps; read once it settles.
                 for _ in range(3):
@@ -394,15 +419,28 @@ def poll_loop(hub: str, token: str):
                 with state_lock:
                     # JXA hands the counter back as a string; compare it as a number.
                     cc = last_change_count = int(data.get("changeCount", cc))
+                    waiting = False
+                    # Not if it is only looked at again, because it couldn't be sent.
+                    if cc != copied_count:
+                        copied_at, copied_count = time.time(), cc
+                        sent.clear()
                 kind = data.get("kind")
                 if kind == "files":
                     for p_str in data.get("paths", []):
                         p = Path(p_str)
-                        if p.is_file() and 0 < p.stat().st_size <= MAX_AUTO_FILE_BYTES:
+                        try:
+                            if not (p.is_file() and 0 < p.stat().st_size <= MAX_AUTO_FILE_BYTES):
+                                continue
                             b = p.read_bytes()
-                            sha = hashlib.sha256(b).hexdigest()
-                            mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+                        except OSError as e:
+                            log(f"can't read a file that was copied: {e}")
+                            continue
+                        sha = hashlib.sha256(b).hexdigest()
+                        mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+                        try:
                             offer(sha, lambda: push_binary(hub, token, b, p.name, mime, "image" if mime.startswith("image/") else "file"))
+                        except urllib.error.HTTPError as e:
+                            log(f"the hub didn't take {p.name}: {e}")
                 elif kind == "image" and data.get("b64"):
                     b = base64.b64decode(data["b64"])
                     if len(b) <= MAX_AUTO_FILE_BYTES:
@@ -414,10 +452,6 @@ def poll_loop(hub: str, token: str):
                     offer(sha, lambda: push_text(hub, token, txt))
         except Exception as e:
             log(f"poll err: {e}")
-            with state_lock:
-                # Still on the clipboard, and nothing has come since: once more, a bit later.
-                if can_wait(e) and cc != -1 and last_change_count == cc:
-                    last_change_count, retry_at = -2, time.monotonic() + 5
         time.sleep(0.55)
 
 
