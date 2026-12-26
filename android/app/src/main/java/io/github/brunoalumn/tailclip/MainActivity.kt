@@ -778,15 +778,17 @@ private fun MetaLine(clip: Clip) {
             while (true) { value = relativeTime(ctx, clip.createdAt); delay(20_000) }
         }
     }
+    val from = if (Incoming.isMine(me, clip)) stringResource(R.string.this_phone) else clip.device
     val parts = buildList {
-        add(if (Incoming.isMine(me, clip)) stringResource(R.string.this_phone) else clip.device)
         if (!clip.isText) add(arriving?.takeIf { it.first == clip.sha256 }?.let { stringResource(R.string.arriving, it.second, fmtSize(clip.size)) } ?: fmtSize(clip.size))
         add(time)
     }
-    Text(
-        parts.joinToString(" · "), style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-    )
+    // A long name is shortened, not what comes after it.
+    Row(Modifier.semantics(mergeDescendants = true) {}) {
+        val (style, color) = MaterialTheme.typography.bodySmall to MaterialTheme.colorScheme.onSurfaceVariant
+        Text(from, Modifier.weight(1f, fill = false), style = style, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(parts.joinToString("") { " · $it" }, style = style, color = color, maxLines = 1)
+    }
 }
 
 @Composable
@@ -803,10 +805,10 @@ private fun LatestCard(clip: Clip, canPin: Boolean, say: (String) -> Unit) {
                 Spacer(Modifier.width(14.dp))
                 Text(clip.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
-            Spacer(Modifier.height(14.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f)) { MetaLine(clip) }
-                Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.height(10.dp))
+            MetaLine(clip)
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
                 if (clip.isText) {
                     if (canPin) {
                         FilledTonalIconButton(onClick = { scope.launch { pin(ctx, clip, say) } }) {
