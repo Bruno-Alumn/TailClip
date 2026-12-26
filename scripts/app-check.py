@@ -16,6 +16,7 @@ import json
 import os
 import pathlib
 import platform
+import queue
 import re
 import shutil
 import signal
@@ -23,14 +24,18 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import uuid
 import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 WINDOWS = os.name == "nt"
 DAEMON = "http://127.0.0.1:8788"
 APP = "http://127.0.0.2:8788"
+# What a password manager puts next to a password on Linux.
+SECRET = "x-kde-passwordManagerHint"
 
 
 def png(width, height, rgb):
@@ -248,6 +253,51 @@ class X11Clipboard:
             subprocess.run(["import", "-window", "root", path], timeout=20)
 
 
+class Hub:
+    """As much of a 0.x hub as the app needs."""
+    def __init__(self):
+        self.listeners = listeners = []
+
+        class Answers(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                self.send_response(200 if self.path.startswith("/api/events") else 404)
+                self.end_headers()
+                if not self.path.startswith("/api/events"):
+                    return
+                events = queue.Queue()
+                listeners.append(events)
+                try:
+                    while (event := events.get()) is not None:
+                        self.wfile.write(event)
+                        self.wfile.flush()
+                except OSError:
+                    pass  # The app has gone.
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Answers)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def says(self, text, device="Old PC"):
+        item = {"id": uuid.uuid4().hex, "kind": "text", "text": text, "sha256": hashlib.sha256(text.encode()).hexdigest(), "device": device}
+        for events in self.listeners:
+            events.put(f"event: clip\ndata: {json.dumps(item)}\n\n".encode())
+
+    def stop(self):
+        for events in self.listeners:
+            events.put(None)
+        self.server.shutdown()
+
+
 # ------------------------------------------------------------------ the two devices
 
 class Check:
@@ -445,16 +495,97 @@ class Check:
 
         # A password stays here, and on the clipboard. The clip is in the list.
         before = self.now()
-        hint = "x-kde-passwordManagerHint"
-        app = self.copied_in_an_app_that_hangs(hint, b"secret")
+        app = self.copied_in_an_app_that_hangs(SECRET, b"secret")
         self.older_clip("older than the password", before)
         time.sleep(0.5)
         os.kill(app, signal.SIGCONT)
-        self.stays("the password is on the clipboard", lambda: self.clip.get(hint) == b"secret")
+        self.stays("the password is on the clipboard", lambda: self.clip.get(SECRET) == b"secret")
         if self.call(APP, "/v1/newest")["text"] != "older than the password":
             raise Failed("the clip isn't the newest in the app")
         self.send(text="newer than the password")
         self.stays("the next clip is on the clipboard", lambda: self.clip.text() == "newer than the password")
+
+    def clip_arrives_right_after_a_password(self):
+        """TailClip hasn't looked at the password yet when the clip is there."""
+        for i in range(5):
+            self.clip.put(SECRET, b"secret")
+            self.send(text=f"copied after password {i}")
+            until("the clip is on the clipboard", lambda: self.clip.text() == f"copied after password {i}", 3)
+
+    def file_arrives_while_a_copy_fails(self):
+        """A large file that was copied here first goes away while it is read. That has nothing to do
+        with the newer file that is on its way by then."""
+        slow, wanted = self.path("goes away.mov"), self.path("wanted.bin")
+        with open(slow, "wb") as f:
+            f.write(b"goes away")
+            f.truncate(1_900_000_000)
+        with open(wanted, "wb") as f:
+            f.write(os.urandom(100_000_000))
+        fds = f"/proc/{self.app.pid}/fd"
+        reads = lambda: any(os.path.realpath(os.path.join(fds, n)) == slow for n in os.listdir(fds))
+        self.clip.set_file(slow)
+        until("the app reads the large file", reads, 5)
+        sending = threading.Thread(target=self.send, kwargs={"path": wanted})
+        sending.start()
+        until("the app knows of the newer one", lambda: (self.call(APP, "/v1/newest") or {}).get("name") == "wanted.bin", 5)
+        self.other.send_signal(signal.SIGSTOP)
+        try:
+            if not reads():
+                print("   this computer is too quick for it")
+            os.truncate(slow, 10)
+            until("the copy has failed", lambda: not reads(), 40)
+            time.sleep(0.3)
+        finally:
+            self.other.send_signal(signal.SIGCONT)
+        sending.join()
+        until("the file is on the clipboard", lambda: [os.path.basename(f)[:6] for f in self.clip.files()] == ["wanted"], 30)
+        os.remove(slow)
+
+    def clips_from_a_hub(self):
+        """A 0.x hub says what others copied, but not when."""
+        hub, file = Hub(), next(f for n in ("tailclip", "TailClip") if os.path.exists(f := self.path("config", n, "app.json")))
+        self.restart_with(file, hub_url=hub.url, hub_token="a" * 32)
+        until("the app listens to the hub", lambda: hub.listeners)
+
+        for i in range(3):  # Both arrive before the app has read what was copied before them.
+            app = self.copied_in_an_app_that_hangs("UTF8_STRING", b"copied before")
+            hub.says(f"first {i}")
+            time.sleep(0.2)
+            hub.says(f"second {i}")
+            time.sleep(0.2)
+            os.kill(app, signal.SIGCONT)
+            self.stays("the later one is on the clipboard", lambda: self.clip.text() == f"second {i}")
+
+        app = self.copied_in_an_app_that_hangs("UTF8_STRING", b"copied first")
+        hub.says("arrives second")
+        time.sleep(0.5)
+        self.clip.set_text("copied last")
+        os.kill(app, signal.SIGCONT)
+        self.stays("what was copied last is on the clipboard", lambda: self.clip.text() == "copied last")
+
+        before = self.now()
+        app = self.copied_in_an_app_that_hangs(SECRET, b"secret")
+        self.older_clip("older than the password", before)
+        time.sleep(0.1)
+        hub.says("older than the password", device="Daemon")  # It had it from the daemon as well.
+        time.sleep(0.2)
+        os.kill(app, signal.SIGCONT)
+        self.stays("the password is on the clipboard", lambda: self.clip.get(SECRET) == b"secret")
+        hub.says("the next one")
+        until("the next one is on the clipboard", lambda: self.clip.text() == "the next one")
+        self.restart_with(file, hub_url=None, hub_token=None)
+        hub.stop()
+
+    def restart_with(self, file, **settings):
+        self.app.kill()
+        self.app.wait()
+        with open(file, encoding="utf-8") as f:
+            before = json.load(f)
+        with open(file, "w", encoding="utf-8") as f:
+            json.dump({**before, **settings}, f)
+        self.start_app()
+        until("the app answers", lambda: self.call(APP, "/v1/hello"))
+        until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
 
     def clip_arrives_while_a_file_is_hashed(self):
         """A large file isn't the newest clip until then."""
@@ -977,7 +1108,8 @@ class Check:
         if not WINDOWS and shutil.which("gdbus"):
             checks += [self.quits_during_a_download]
         if not WINDOWS:  # An app can be stopped there at any point.
-            checks[3:3] = [self.clip_arrives_before_a_copy_is_read, self.clip_arrives_while_a_file_is_hashed, self.file_arrives_before_a_copy_is_read]
+            checks[3:3] = [self.clip_arrives_before_a_copy_is_read, self.clip_arrives_right_after_a_password, self.file_arrives_while_a_copy_fails, self.clips_from_a_hub,
+                           self.clip_arrives_while_a_file_is_hashed, self.file_arrives_before_a_copy_is_read]
         if os.environ.get("TAILCLIP_CHECKS"):
             checks = [getattr(self, name) for name in os.environ["TAILCLIP_CHECKS"].split()]
         bad = 0

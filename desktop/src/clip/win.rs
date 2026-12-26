@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
 };
 
-static ON_CHANGE: OnceLock<fn()> = OnceLock::new();
+static ON_CHANGE: OnceLock<fn(bool)> = OnceLock::new();
 static ON_KEYS: OnceLock<fn()> = OnceLock::new();
 /// The window that hears of both.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -39,32 +39,37 @@ const READ_TRIES: usize = 400;
 
 /// Windows counts the changes. This is what it said when the last one was looked at.
 static SEEN: AtomicU32 = AtomicU32::new(0);
+/// The same for the last change that `catch_up` told of.
+static LATE: AtomicU32 = AtomicU32::new(0);
 
-fn changed() {
+fn changed(late: bool) {
     // Several changes can arrive as one message, so what counts is what is there now.
     let ours = format_present(OURS) && UNTOUCHED.load(Ordering::SeqCst);
     if !ours {
         UNTOUCHED.store(false, Ordering::SeqCst);
         if let Some(f) = ON_CHANGE.get() {
-            f();
+            f(late);
         }
     }
 }
 
-/// Tells of a change right away whose message is still on its way.
+/// Tells of a change right away whose message is still on its way. Or of none: the number also
+/// goes up when an app writes out what it had only announced, because someone pastes it.
 pub fn catch_up() {
     // SAFETY: takes nothing.
     let now = unsafe { GetClipboardSequenceNumber() };
     if SEEN.swap(now, Ordering::SeqCst) != now {
-        changed();
+        LATE.store(now, Ordering::SeqCst);
+        changed(true);
     }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_CLIPBOARDUPDATE {
         // SAFETY: takes nothing.
-        SEEN.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
-        changed();
+        let now = unsafe { GetClipboardSequenceNumber() };
+        SEEN.store(now, Ordering::SeqCst);
+        changed(LATE.load(Ordering::SeqCst) == now);
         return 0;
     }
     if msg == WM_HOTKEY {
@@ -229,9 +234,9 @@ pub fn paste_into(window: isize) {
 }
 
 /// Calls `on_change` whenever another app changes the clipboard: on this (the UI) thread, or on
-/// the one that calls `catch_up`.
+/// the one that calls `catch_up`. It is told whether that was it.
 /// Must be called on the thread that runs the event loop.
-pub fn watch(on_change: fn()) {
+pub fn watch(on_change: fn(bool)) {
     let _ = ON_CHANGE.set(on_change);
     let class: Vec<u16> = "TailClipClipboardListener\0".encode_utf16().collect();
     unsafe {
@@ -287,7 +292,8 @@ pub fn may_be_private() -> bool {
 pub fn read() -> Option<Copied> {
     // Open from the check to the last read, so what is read is what was checked: `get` leaves
     // it open, where clipboard-win's `get_clipboard` would close it.
-    let open = Clipboard::new_attempts(READ_TRIES).ok()?;
+    // If its app never lets go of it, there is something all the same.
+    let Ok(open) = Clipboard::new_attempts(READ_TRIES) else { return Some(Copied::Other) };
     if is_private() {
         return Some(Copied::Other);
     }

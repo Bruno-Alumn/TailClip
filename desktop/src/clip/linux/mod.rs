@@ -41,12 +41,13 @@ enum Via {
 static VIA: Mutex<Via> = Mutex::new(Via::Nothing(None));
 
 /// Calls `on_change` on a thread of its own whenever another app changes the clipboard.
-pub fn watch(on_change: fn()) {
+/// It is told whether that was heard of only when a clip arrived, which never happens here.
+pub fn watch(on_change: fn(bool)) {
     std::thread::spawn(move || {
         let mut said = String::new();
         loop {
             let began = Instant::now();
-            if let Err(e) = follow(on_change) {
+            if let Err(e) = follow(|| on_change(false)) {
                 // Said once while it keeps failing the same way. On a desktop that offers
                 // neither way that is every try, for as long as TailClip runs.
                 if e != said || began.elapsed() > Duration::from_secs(10) {
