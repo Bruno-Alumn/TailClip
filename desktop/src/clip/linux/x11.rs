@@ -88,7 +88,15 @@ pub struct Clipboard {
     /// The SHA-256 of the text the last file or picture came with: its path or web address.
     /// GNOME keeps only that when the app quits, and it isn't what was copied.
     beside: Mutex<Option<String>>,
+    /// Those who asked an app and gave up on it, the last one first. The app may answer yet. Were
+    /// they gone, the X server would give their window's number to the next one, who would take
+    /// the answer for its own, and many apps quit, and what they copied with them, if the one who
+    /// asked is gone.
+    unanswered: Mutex<Vec<Reader>>,
 }
+
+/// So many are kept.
+const UNANSWERED: usize = 16;
 
 /// A connection with a window nobody sees, which hears of changes to the clipboard.
 fn connect() -> Result<(RustConnection, Window, Atoms), Box<dyn std::error::Error>> {
@@ -111,7 +119,7 @@ impl Clipboard {
         // usual, but GNOME (seen in 51) stops halfway when it has to wait for the next one.
         // More than 4 MB and xsel cuts off the rest.
         let piece = (conn.maximum_request_bytes() - 1024).min(4_000_000);
-        Ok(Clipboard { conn, window, atoms, next: Mutex::new(None), behind: Mutex::default(), piece, secret: Mutex::new(None), beside: Mutex::new(None) })
+        Ok(Clipboard { conn, window, atoms, next: Mutex::new(None), behind: Mutex::default(), piece, secret: Mutex::new(None), beside: Mutex::new(None), unanswered: Mutex::default() })
     }
 
     // ------------------------------------------------------------------ writing
@@ -186,11 +194,20 @@ impl Clipboard {
 
     fn serve(&self, on_change: impl Fn()) -> Result<(), ReplyError> {
         let mut ours: Option<Ours> = None;
+        // Who had the clipboard as far as was heard.
+        let mut heard = self.owner()?;
         let mut transfers: Vec<Transfer> = vec![];
         loop {
             self.conn.flush()?;
             match self.conn.wait_for_event()? {
-                Event::XfixesSelectionNotify(e) if e.owner != NONE && e.owner != self.window => on_change(),
+                Event::XfixesSelectionNotify(e) => {
+                    heard = e.owner;
+                    if e.owner != NONE && e.owner != self.window {
+                        // What was about to be written is older than this.
+                        self.next.lock().unwrap().take();
+                        on_change();
+                    }
+                }
                 Event::PropertyNotify(e) if e.window == self.window && e.atom == self.atoms.TAILCLIP_HEARD => {
                     if let Some(waits) = self.behind.lock().unwrap().pop_front() {
                         let _ = waits.send(());
@@ -198,7 +215,10 @@ impl Clipboard {
                 }
                 Event::PropertyNotify(e) if e.window == self.window => {
                     if e.atom == self.atoms.TAILCLIP_NOW && e.state == Property::NEW_VALUE {
-                        if let Some(formats) = self.next.lock().unwrap().take() {
+                        // Nor if the news of another copy is still on its way.
+                        let owner = self.owner()?;
+                        let unheard = owner != NONE && owner != self.window && owner != heard;
+                        if let Some(formats) = self.next.lock().unwrap().take().filter(|_| !unheard) {
                             self.conn.set_selection_owner(self.window, self.atoms.CLIPBOARD, e.time)?;
                             ours = self.is_mine()?.then_some(Ours { since: e.time, formats });
                         }
@@ -229,7 +249,11 @@ impl Clipboard {
     }
 
     fn is_mine(&self) -> Result<bool, ReplyError> {
-        Ok(self.conn.get_selection_owner(self.atoms.CLIPBOARD)?.reply()?.owner == self.window)
+        Ok(self.owner()? == self.window)
+    }
+
+    fn owner(&self) -> Result<Window, ReplyError> {
+        Ok(self.conn.get_selection_owner(self.atoms.CLIPBOARD)?.reply()?.owner)
     }
 
     fn listen_to(&self, window: Window, events: EventMask) -> Result<(), ConnectionError> {
@@ -312,25 +336,35 @@ impl Clipboard {
 
     // ------------------------------------------------------------------ reading
 
-    /// For what another app has on the clipboard. None if TailClip has taken it back meanwhile.
-    fn reader(&self) -> Option<Reader> {
+    /// Reads what another app has on the clipboard. None if TailClip has taken it back meanwhile.
+    fn reading<T>(&self, read: impl FnOnce(&Reader) -> Option<T>) -> Option<T> {
         // Its own connection, so what comes in for `run` isn't mixed up with this.
         let (conn, window, atoms) = connect().ok()?;
-        let from = Reader { conn, window, atoms, over: Cell::new(false) };
-        (from.owner()? != self.window).then_some(from)
+        let from = Reader { conn, window, atoms, over: Cell::new(false), waits: Cell::new(false) };
+        let found = if from.owner()? == self.window { None } else { read(&from) };
+        let mut unanswered = self.unanswered.lock().unwrap();
+        unanswered.retain(Reader::still_waits);
+        if from.waits.get() {
+            unanswered.truncate(UNANSWERED - 1);
+            unanswered.insert(0, from);
+        }
+        found
     }
 
     /// Whether it may be a password: marked as one, or perhaps brought back by GNOME, without its
     /// mark. Only asks for the kinds, not for what it is.
     pub fn may_be_private(&self) -> bool {
-        self.reader().and_then(|from| from.types()).is_none_or(|types| types.iter().any(|t| t == SECRET_HINT) || brought_back(&types))
+        self.reading(Reader::types).is_none_or(|types| types.iter().any(|t| t == SECRET_HINT) || brought_back(&types))
     }
 
     /// What another app has on the clipboard. Waits for that app. Also to be called for a
     /// copy that isn't sent: what GNOME brings back of it later is recognised by the hashes
     /// kept here, and nothing else is kept.
     pub fn read(&self) -> Option<Copied> {
-        let from = self.reader()?;
+        self.reading(|from| self.read_from(from))
+    }
+
+    fn read_from(&self, from: &Reader) -> Option<Copied> {
         let types = from.types()?;
         let mut get = |kind: &str| from.get(from.atom(kind)?);
         let hash = |text: &str| tailclip_core::sha256_hex(text.as_bytes());
@@ -368,11 +402,24 @@ struct Reader {
     atoms: Atoms,
     /// Nothing more can be read: the app hangs, or another one has taken the clipboard.
     over: Cell<bool>,
+    /// An app was asked and hasn't answered.
+    waits: Cell<bool>,
 }
 
 impl Reader {
     fn owner(&self) -> Option<Window> {
         Some(self.conn.get_selection_owner(self.atoms.CLIPBOARD).ok()?.reply().ok()?.owner)
+    }
+
+    /// False once the answer has come, or the X server is gone.
+    fn still_waits(&self) -> bool {
+        loop {
+            match self.conn.poll_for_event() {
+                Ok(Some(Event::SelectionNotify(_))) | Err(_) => return false,
+                Ok(Some(_)) => {}
+                Ok(None) => return true,
+            }
+        }
     }
 
     fn atom(&self, name: &str) -> Option<Atom> {
@@ -390,12 +437,21 @@ impl Reader {
     }
 
     fn get(&self, target: Atom) -> Option<Vec<u8>> {
+        if self.over.get() {
+            return None;
+        }
         let data = self.atoms.TAILCLIP_DATA;
+        self.waits.set(true);
         self.conn.convert_selection(self.window, self.atoms.CLIPBOARD, target, data, x11rb::CURRENT_TIME).ok()?;
         loop {
             match self.next_event()? {
-                Event::SelectionNotify(e) if e.target == target && e.property == NONE => return None,
-                Event::SelectionNotify(e) if e.target == target => break,
+                Event::SelectionNotify(e) if e.target == target => {
+                    self.waits.set(false);
+                    if e.property == NONE {
+                        return None;
+                    }
+                    break;
+                }
                 _ => {}
             }
         }
@@ -540,6 +596,59 @@ mod tests {
         assert!(changes.try_recv().is_ok(), "it was copied before");
         late.catch_up();
         assert!(changes.try_recv().is_err(), "nothing was copied since");
+    }
+
+    /// Something else is copied after TailClip has caught up, right before it writes.
+    #[test]
+    fn a_copy_made_at_the_last_moment_stays() {
+        let Some((_one, a, b)) = two_apps() else { return };
+        let late = Arc::new(Clipboard::open().unwrap());
+        a.clipboard.write(Content::Text("copied".into(), None));
+        assert!(b.hears_of_a_copy());
+        late.write(Content::Text("arrived before".into(), None));
+        let (changed, changes) = channel();
+        let runs = Arc::clone(&late);
+        std::thread::spawn(move || runs.run(|| changed.send(()).unwrap_or_default()));
+        late.catch_up();
+        assert!(changes.try_recv().is_ok());
+        assert_eq!(b.text().as_deref(), Some("copied"));
+        // The next one is written as ever.
+        late.write(Content::Text("arrived after".into(), None));
+        assert!(b.hears_of_a_copy());
+        assert_eq!(b.text().as_deref(), Some("arrived after"));
+    }
+
+    #[test]
+    fn an_app_that_answers_late_finds_who_asked() {
+        let Some((_one, a, b)) = two_apps() else { return };
+        let hangs = Clipboard::open().unwrap();
+        hangs.conn.set_selection_owner(hangs.window, hangs.atoms.CLIPBOARD, x11rb::CURRENT_TIME).unwrap();
+        hangs.conn.flush().unwrap();
+        assert!(b.hears_of_a_copy());
+        let asked = std::thread::scope(|s| {
+            let read = s.spawn(|| b.clipboard.read().is_some());
+            let asked = loop {
+                if let Event::SelectionRequest(e) = hangs.conn.wait_for_event().unwrap() {
+                    break e;
+                }
+            };
+            a.clipboard.write(Content::Text("copied next".into(), None));
+            assert!(!read.join().unwrap());
+            asked
+        });
+        let is_there = || hangs.conn.get_window_attributes(asked.requestor).unwrap().reply().is_ok();
+        assert!(is_there());
+        assert!(b.hears_of_a_copy());
+        assert_eq!(b.text().as_deref(), Some("copied next"));
+        assert!(is_there());
+        hangs.answer(&asked, None, &mut vec![]).unwrap();
+        // Which is over with the next copy after that.
+        hangs.owner().unwrap();
+        assert_eq!(b.text().as_deref(), Some("copied next"));
+        assert!((0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            !is_there()
+        }));
     }
 
     #[test]

@@ -509,6 +509,7 @@ class Check:
         """TailClip hasn't looked at the password yet when the clip is there."""
         for i in range(5):
             self.clip.put(SECRET, b"secret")
+            until("the password is there", lambda: self.clip.get(SECRET) == b"secret")  # xclip returns before that.
             self.send(text=f"copied after password {i}")
             until("the clip is on the clipboard", lambda: self.clip.text() == f"copied after password {i}", 3)
 
