@@ -1573,3 +1573,18 @@ async fn a_clock_at_its_end_stays_there() {
     assert_eq!(a.text().as_deref(), Some("for A"));
     assert_eq!(a.node.state.lock().unwrap().clock, u64::MAX);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_handed_on_whatever_its_type_says() {
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let data = b"a file".to_vec();
+    let sha = a.file("file", &data).sha256;
+    for (mime, said) in [("image/png", "image/png"), ("image/png\r\nX-More: 1", "image/pngx-more: 1"), ("\n", "application/octet-stream")] {
+        let clip = Clip::file("file", "file".into(), mime.into(), sha.clone(), data.len() as u64);
+        assert!(a.node.accept(clip_with(|c| *c = Clip { stamp: a.node.stamp_now() + 1, origin: "zz".into(), ..clip }), "received"));
+        let (head, body) = ask(&a, &format!("GET /v1/blob/{sha}"), &[], b"").await;
+        assert!(head.starts_with("http/1.1 200 ") && body == data, "{mime:?}: {head}");
+        assert_eq!(header_of(&head, "content-type").as_deref(), Some(said));
+        assert_eq!(header_of(&head, "x-more"), None);
+    }
+}

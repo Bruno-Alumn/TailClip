@@ -2338,7 +2338,9 @@ pub mod server {
         let Some(path) = node.offered(&sha) else { return StatusCode::NOT_FOUND.into_response() };
         let Ok(mut file) = tokio::fs::File::open(&path).await else { return StatusCode::NOT_FOUND.into_response() };
         let Ok(meta) = file.metadata().await else { return StatusCode::NOT_FOUND.into_response() };
-        let mime = node.state.lock().unwrap().newest.as_ref().filter(|c| c.sha256 == sha).and_then(|c| c.mime.clone()).unwrap_or_else(|| "application/octet-stream".into());
+        // The type is another device's word, and not everything can be in a header.
+        let mime = node.state.lock().unwrap().newest.as_ref().filter(|c| c.sha256 == sha).and_then(|c| c.mime.as_deref()).map(|m| m.chars().filter(|c| !c.is_control()).collect());
+        let mime = mime.filter(|m: &String| !m.is_empty()).unwrap_or_else(|| "application/octet-stream".into());
         // "bytes=1000-": the device has the first 1000 from an earlier try.
         let (size, from) = (meta.len(), h.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("bytes=")?.strip_suffix('-')?.parse::<u64>().ok()).unwrap_or(0));
         if from > 0 && (from >= size || file.seek(std::io::SeekFrom::Start(from)).await.is_err()) {
