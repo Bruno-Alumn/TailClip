@@ -234,6 +234,33 @@ assert.deepEqual([1500, 1_840_000_000].map((n) => page.world.fmtSize(n).replace(
   assert.equal(redraw(null, [make("cancel", "3")]), null, "the focus was somewhere else");
 }
 
+// News about an update: the keyboard stays on its button, and what was said isn't said again.
+{
+  const doc = page.world.document;
+  let drawn = 0, focused = null, inside = [];
+  const make = (tag) => ({ matches: (s) => s === tag, focus() { focused = tag; } });
+  const card = page.elements["#updateCard"] = {
+    dataset: {}, contains: (x) => inside.includes(x), focus() { focused = "card"; },
+    set innerHTML(html) { drawn++; inside = ["a", "button"].filter((tag) => html.includes(`<${tag} `)).map(make); },
+    querySelector: (s) => inside.find((x) => x.matches(s)) ?? null,
+  };
+  const news = { available: true, can_install: true, latest: "2.0.0", current: "1.0.0", state: "idle", url: "https://example.com" };
+  const say = (more, on) => { focused = null; doc.activeElement = inside.find((x) => x.matches(on)); page.world.setUpdate({ ...news, ...more }); return focused; };
+  say({});
+  assert.equal(say({}, "button"), null);
+  assert.equal(drawn, 1, "read out again without anything new");
+  assert.equal(say({ latest: "2.0.1" }, "a"), "a", "the link lost the focus");
+  assert.equal(say({ state: "installing" }, "button"), "card", "nothing has the focus while it updates");
+  doc.activeElement = card; inside.push(card);
+  focused = null; card.matches = () => false;
+  page.world.setUpdate({ ...news, error: "No space" });
+  assert.equal(focused, "button", "it failed: from the card to Try again");
+  // A button that is disabled loses the focus.
+  page.world.setUpdate({ available: false, state: "checking" });
+  assert.equal(page.elements["#checkUpdate"].disabled, false);
+  doc.activeElement = null;
+}
+
 // A name that no header can hold: that would throw, and the file would be gone without a word.
 let asked;
 page.world.XMLHttpRequest = class {
@@ -261,8 +288,11 @@ await page.send();
 assert.equal(page.draft.value, "not sent yet");
 page.world.fetch = (path) => (path === "/api/login" ? Promise.resolve({ ok: true }) : answers(path));
 const before = page.sources.length;
+let typing = 0;
+page.draft.focus = () => typing++;
 await page.world.signedIn();
 assert.deepEqual([page.reloads, page.draft.value, page.sources.length], [0, "not sent yet", before + 1]);
+assert.equal(typing, 1, "the keyboard is nowhere after signing in");
 page.draft.value = "";
 await page.world.signedIn();
 assert.equal(page.reloads, 1);

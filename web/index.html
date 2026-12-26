@@ -361,6 +361,15 @@ details.more-info p { margin-top: 8px; }
   border: 2px dashed color-mix(in srgb, var(--brand), transparent 30%);
 }
 
+/* High contrast in Windows takes away backgrounds and shadows. What only they show gets a line. */
+@media (forced-colors: active) {
+  .btn:not(.quiet), .bar { border: 1px solid; }
+  .bar { height: 6px; }
+  .bar span, .devices-btn .dot { forced-color-adjust: none; background: Highlight; }
+  .seg button[aria-selected="true"] { border: 2px solid Highlight; }
+  .composer textarea:focus, .field:focus { outline: 2px solid Highlight; outline-offset: -2px; border-radius: var(--radius-sm); }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
@@ -445,7 +454,7 @@ details.more-info p { margin-top: 8px; }
     <form method="dialog"><button class="btn quiet icon" aria-label="Close"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></form>
   </div>
   <div class="sheet-body">
-    <div class="update" id="updateCard" aria-live="polite" hidden></div>
+    <div class="update" id="updateCard" aria-live="polite" tabindex="-1" hidden></div>
     <h2>Online now</h2>
     <div id="peerList"></div>
     <p class="note" id="outdatedNote" hidden>Computers marked out of date update themselves the next time they connect; if one stays that way, run its command under <b>Add a device</b> again. The Android app offers its update in the app.</p>
@@ -844,6 +853,16 @@ function setUpdate(u) {
   state.update = u;
   renderUpdate(); renderPeers();
 }
+// Drawn only if it says something new, or a screen reader would read it out again. The button that
+// had the focus is gone then: it goes to the one in its place, or to the card.
+function drawCard(html) {
+  const card = $("#updateCard"), had = document.activeElement;
+  if (card.dataset.html === html) return;
+  card.dataset.html = html;
+  const inside = card.contains(had);
+  card.innerHTML = html;
+  if (inside) ($(had.matches("a") ? "a" : "button", card) || card).focus({ preventScroll: true });
+}
 function renderUpdate() {
   const u = state.update || {}, card = $("#updateCard");
   const busy = u.state === "installing" || u.state === "restarting";
@@ -851,7 +870,7 @@ function renderUpdate() {
   $("#versionText").textContent = `TailClip ${state.info?.version || u.current || ""}`;
   const check = $("#checkUpdate");
   check.hidden = !state.info?.version; // the reference Python hub doesn't update itself
-  check.disabled = u.state === "checking" || busy;
+  check.disabled = busy; // not while it checks: a disabled button can't keep the focus
   check.textContent = u.state === "checking" ? "Checking…" : "Check for updates";
   const note = $("#checkNote");
   if (!u.available && u.state === "error") { note.className = "err"; note.textContent = u.error || "Couldn’t check for updates."; }
@@ -861,20 +880,21 @@ function renderUpdate() {
   card.hidden = !u.available;
   if (!u.available) return;
   if (busy) {
-    card.innerHTML = `<div class="busy"><progress class="spinner" aria-label="Updating"></progress><h2>Updating to ${esc(u.latest)}…</h2></div><p style="margin:6px 0 0">The hub restarts by itself and this page reloads when it’s back. Your devices update their agents when they reconnect.</p>`;
+    drawCard(`<div class="busy"><progress class="spinner" aria-label="Updating"></progress><h2>Updating to ${esc(u.latest)}…</h2></div><p style="margin:6px 0 0">The hub restarts by itself and this page reloads when it’s back. Your devices update their agents when they reconnect.</p>`);
     return;
   }
   const date = u.published_at ? new Date(u.published_at).toLocaleDateString([], { month: "long", day: "numeric" }) : "";
   const install = u.can_install ? `<button class="btn primary" type="button" data-act="install-update">${u.error ? "Try again" : "Update hub"}</button>` : "";
   const link = u.url ? `<a href="${esc(u.url)}" target="_blank" rel="noopener">What’s new</a>` : "";
-  card.innerHTML = `<h2>TailClip ${esc(u.latest)} is available</h2>
+  drawCard(`<h2>TailClip ${esc(u.latest)} is available</h2>
     <p>You have ${esc(u.current)}.${date ? ` Released ${esc(date)}.` : ""}</p>
     ${notesHtml(u.notes)}
     ${u.error ? `<p class="err">${esc(u.error)}</p>` : ""}
     <div class="btns">${install}${link}</div>
-    ${u.can_install ? "" : `<p class="note" style="margin:10px 0 0">This hub can’t update itself. On the hub, pull the source and run <code>deploy/install-hub.sh</code>.</p>`}`;
+    ${u.can_install ? "" : `<p class="note" style="margin:10px 0 0">This hub can’t update itself. On the hub, pull the source and run <code>deploy/install-hub.sh</code>.</p>`}`);
 }
 async function checkForUpdate() {
+  if (state.update?.state === "checking") return;
   state.checkedByUser = true;
   setUpdate({ ...(state.update || {}), state: "checking" });
   try { setUpdate(await (await api("/api/update/check", { method: "POST" })).json()); }
@@ -1303,6 +1323,7 @@ async function signedIn() {
   state.info = await (await api("/api/info")).json(); // has the new token for other devices
   $("#login").hidden = true; $("#app").hidden = false;
   updateSend();
+  if (finePointer) $("#draft").focus();
   connect();
 }
 $("#loginForm").addEventListener("submit", async (e) => {
