@@ -126,6 +126,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.google.mlkit.vision.barcode.common.Barcode
@@ -904,6 +905,9 @@ fun relativeTime(ctx: Context, iso: String): String {
 
 // ---------------------------------------------------------------------------- settings
 
+/** The name to save for this phone, or null if there is nothing new to save. */
+fun newName(typed: String, now: String): String? = typed.trim().takeIf { it.isNotEmpty() && it != now }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
@@ -922,11 +926,13 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
     var tick by remember { mutableIntStateOf(0) }
     LifecycleResumed { tick++ }
 
-    fun saveName() {
-        val v = name.trim()
-        if (v.isEmpty()) { name = prefs.deviceName; return }
-        if (v != prefs.deviceName) { prefs.deviceName = v; SyncService.start(ctx, reconnect = true) }
+    fun saveName(leaving: Boolean = false) {
+        newName(name, prefs.deviceName)?.let { prefs.deviceName = it; SyncService.start(ctx, reconnect = true) }
+        // Emptied, it waits: the new name may be copied from another app.
+        if (!leaving) name = prefs.deviceName
     }
+    // Android can end the app from here on, and a change to dark mode starts the screen over.
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { saveName(leaving = true) }
     BackHandler { saveName(); onBack() }
 
     Scaffold(
