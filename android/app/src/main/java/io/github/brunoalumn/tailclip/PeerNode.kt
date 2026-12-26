@@ -1241,8 +1241,9 @@ class PeerNode(
         // an album being shared right now.
         val album = System.currentTimeMillis() - KEEP_ALL_MS
         store.blobDir.listFiles { f -> f.name.endsWith(".part") && f.lastModified() < System.currentTimeMillis() - KEEP_PART_MS }?.forEach { it.delete() }
-        store.blobDir.listFiles { f -> f != file && !f.name.endsWith(".part") }.orEmpty()
-            .sortedByDescending { it.lastModified() }.filterIndexed { i, f -> (i >= KEEP_BLOBS - 1 || f.length() > MAX_UNASKED) && f.lastModified() < album }.forEach { it.delete() }
+        // The newest clip's stays too: a device that was away until now asks for it.
+        store.blobDir.listFiles { f -> f != file && !f.name.endsWith(".part") }.orEmpty().map { Triple(it, isLatest(it.name), it.lastModified()) }
+            .sortedWith(compareBy({ !it.second }, { -it.third })).filterIndexed { i, (f, latest, day) -> !latest && (i >= KEEP_BLOBS - 1 || f.length() > MAX_UNASKED) && day < album }.forEach { it.first.delete() }
     }
 
     /** Fetches an announced image or file: from its origin first, then from anyone who has it. */

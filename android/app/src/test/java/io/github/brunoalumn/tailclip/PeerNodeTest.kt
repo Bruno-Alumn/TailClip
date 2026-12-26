@@ -649,6 +649,19 @@ class PeerNodeTest {
         a.blobDir.listFiles()!!.forEach { it.setLastModified(System.currentTimeMillis() - 3_600_000) }
         a.node.sendFile("another".byteInputStream(), "x.jpg", "image/jpeg")
         assertEquals(5, kept())
+
+        // What a device that was away until now asks for is still here, whatever was fetched since.
+        val newest = a.node.newest!!.getString("sha256")
+        a.blobDir.listFiles()!!.forEach { it.setLastModified(System.currentTimeMillis() - 7_200_000) }
+        repeat(6) { i -> File(a.blobDir, "$i".repeat(64)).apply { writeText("x"); setLastModified(System.currentTimeMillis() - 3_600_000) } }
+        val c = clipOf("older".toByteArray())
+        Held(a).use { held ->
+            val fetching = thread { a.node.fetchBlob(c) }
+            held.next().second.use { it.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nolder".toByteArray()) }
+            fetching.join(20_000)
+        }
+        assertNotNull(a.node.blob(c.getString("sha256")))
+        assertNotNull(a.node.blob(newest))
     }
 
     private val TestDevice.recent get() = node.recent.clips.map { it.optString("text").ifEmpty { it.optString("name") } }
