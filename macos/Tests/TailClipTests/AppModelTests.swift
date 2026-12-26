@@ -308,6 +308,58 @@ final class AppModelTests: XCTestCase {
         }
     }
 
+    /// A clip from the phone that was copied there at `stamp`, and gets here now.
+    private func comes(_ text: String, _ stamp: UInt64) {
+        mac.accept(Clip(id: UUID().uuidString, origin: phone.me.id, originName: "Phone", stamp: stamp, kind: "text", text: text, size: UInt64(text.utf8.count),
+                        sha256: Data(text.utf8).sha256Hex, createdAt: ISO8601DateFormatter.now()), how: "received")
+    }
+
+    func testAnOlderClipDoesNotReplaceAFileThatTakesLongToRead() async throws {
+        let before = mac.stampNow(), film = try sparse("film.mov", 1_900_000_000)
+        pb.clearContents()
+        pb.writeObjects([film as NSURL])
+        await until { self.app.copiesUnderWay > 0 }
+        app.readFirst = 0.05
+        comes("older", before)
+        await until { self.mac.newest?.text == "older" }
+        XCTAssertGreaterThan(app.copiesUnderWay, 0, "or this shows nothing")
+        await until(60) { self.app.copiesUnderWay == 0 }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(mac.newest?.name, "film.mov")
+        XCTAssertEqual(filesOnClipboard, [film.standardizedFileURL], "the file was copied after it")
+    }
+
+    func testAPasswordStaysUnlessTheClipIsNewer() async throws {
+        let before = mac.stampNow()
+        pb.clearContents()
+        pb.setString("secret", forType: .string)
+        pb.setString("", forType: .init("org.nspasteboard.ConcealedType"))
+        comes("older", before)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(onClipboard, "secret")
+        XCTAssertEqual(mac.newest?.text, "older", "it is in the list")
+        phone.share(kind: "text", text: "newer")
+        await until { self.onClipboard == "newer" }
+        XCTAssertEqual(onClipboard, "newer")
+
+        // Something only its own app knows.
+        let earlier = mac.stampNow(), layers = NSPasteboard.PasteboardType("test.layers")
+        pb.clearContents()
+        pb.setString("two layers", forType: layers)
+        comes("older than the layers", earlier)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(pb.string(forType: layers), "two layers")
+        XCTAssertEqual(mac.newest?.text, "older than the layers")
+
+        // Emptied right away: that is no copy, and the clip goes there.
+        let then = mac.stampNow()
+        copy("gone")
+        pb.clearContents()
+        comes("instead of nothing", then)
+        await until { self.onClipboard == "instead of nothing" }
+        XCTAssertEqual(onClipboard, "instead of nothing")
+    }
+
     func testAnOlderClipIsCopiedAgainEverywhere() async throws {
         phone.share(kind: "text", text: "from the phone")
         await until { self.onClipboard == "from the phone" }

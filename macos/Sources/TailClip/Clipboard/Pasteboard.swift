@@ -88,6 +88,9 @@ final class PasteboardWatcher {
         }
     }
     var onCopy: (Copied) -> Void = { _ in }
+    /// Something was copied that isn't sent: its app marks it as a password, or TailClip doesn't
+    /// know its kind.
+    var onOther: () -> Void = {}
     /// Something was copied in this app, or in one that isn't known, and is about to be read.
     /// `isText` is false if there is a file or picture with it. Not called if it can be told
     /// already that it stays here.
@@ -215,10 +218,10 @@ final class PasteboardWatcher {
                     return
                 }
                 self.reading = nil
-                if self.isPrivate { return }
+                if self.isPrivate { return self.onOther() }
                 if let app = self.source(front), !self.mayRead(app) { return }
                 // Looked at again after reading, for an app that adds its mark last.
-                if let copied = self.contents(), !self.isPrivate { self.onCopy(copied) }
+                if let copied = self.contents(), !self.isPrivate { self.onCopy(copied) } else { self.onOther() }
             }
         }
     }

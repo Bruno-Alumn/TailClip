@@ -113,6 +113,7 @@ final class AppModel {
     private func copied(in app: PasteboardWatcher.Source) -> Bool {
         guard let app = silentApps.first(where: { $0.id == app.id }) else { used(app); return true }
         copies += 1
+        keptHere()
         notSent = "What you copied last stays on this Mac: you turned off sending from \(app.name)."
         return false
     }
@@ -178,6 +179,11 @@ final class AppModel {
     private(set) var notSent: String?
     /// Counts what is copied here: reading one can take longer than the next.
     @ObservationIgnored private var copies = 0
+    /// What was copied here last, on the clipboard: when, as a clip's stamp, and how the clipboard
+    /// was then. Also what stays on this Mac, like a password. Nil if it's nothing new.
+    @ObservationIgnored private var copy: (stamp: UInt64, changes: Int)?
+    /// How long a clip from another device waits at most for what was copied here to be read.
+    @ObservationIgnored var readFirst: TimeInterval = 3
     /// The image or file that goes on the clipboard once it is here, and how the clipboard was
     /// when we heard of it.
     private var awaited: Awaited?
@@ -204,6 +210,7 @@ final class AppModel {
             guard let self, isText || syncFiles, app.map(isSilent) != true else { return }
             node?.getReady()
         }
+        watcher.onOther = { [weak self] in self?.keptHere() }
         watcher.mayRead = { [weak self] app in self?.copied(in: app) ?? false }
     }
 
@@ -496,12 +503,23 @@ final class AppModel {
         guard let node, !paused else { return }
         // A text copied while a large file is still read doesn't wait for it: the stamps say what came last.
         let copied = node.stampNow()
+        copy = (copied, watcher.changes)
         copiesUnderWay += 1
         let which = copies
         Task {
             await share(c, copied) { [self] in if copies == which { notSent = $0 } }
             copiesUnderWay -= 1
         }
+    }
+
+    /// Something was copied that stays on this Mac.
+    private func keptHere() { copy = node.map { ($0.stampNow(), watcher.changes) } }
+
+    /// Whether something with this SHA-256, copied here at `copied`, is news.
+    private func isNews(_ sha: String, _ copied: UInt64) -> Bool {
+        guard sha == lastSha else { return true }
+        if copy?.stamp == copied { copy = nil }
+        return false
     }
 
     /// Whether something copied here is still being read or shared. A clip from another device
@@ -513,7 +531,7 @@ final class AppModel {
         guard isCopying else { return work() }
         Task {
             // Not for long: a file copied from a slow disk can take minutes to read.
-            let end = Date().addingTimeInterval(3)
+            let end = Date().addingTimeInterval(readFirst)
             while isCopying, Date() < end { try? await Task.sleep(for: .milliseconds(20)) }
             work()
         }
@@ -541,7 +559,7 @@ final class AppModel {
                 return
             }
             let (contents, html) = await aside { (Node.Contents(s), rich?.html) }
-            guard let node, contents.sha != lastSha, node.share(kind: "text", text: s, html: html, contents: contents, copied: copied) != nil else { return }
+            guard let node, isNews(contents.sha, copied), node.share(kind: "text", text: s, html: html, contents: contents, copied: copied) != nil else { return }
             (lastSha, awaited) = (contents.sha, nil)
             if let hub { work { await hub.sendText(s) } }
         case .image(let data, let isPNG):
@@ -552,7 +570,7 @@ final class AppModel {
                 let url = Storage.blobDir.appendingPathComponent(contents.sha)
                 return (try? png.write(to: url)).map { (url, contents) }
             }
-            guard let node, let (url, contents) = made, contents.sha != lastSha else { return }
+            guard let node, let (url, contents) = made, isNews(contents.sha, copied) else { return }
             send(url, contents, name: Self.screenshotName(), mime: "image/png", kind: "image", node, copied: copied)
         case .files(let urls):
             guard syncFiles else { return }
@@ -560,7 +578,7 @@ final class AppModel {
             // still goes, as from versions that never sent more.
             if urls.count > 1 || urls.first.map(Self.isFolder) == true,
                let b = await aside({ FileBundle.pack(urls, into: Storage.blobDir) }) {
-                guard let node, b.contents.sha != lastSha else { return }
+                guard let node, isNews(b.contents.sha, copied) else { return }
                 bundled = bundled.filter { sha, _ in node.recent.contains { $0.sha256 == sha } }
                 bundled[b.contents.sha] = urls
                 guard send(b.file, b.contents, name: b.name, mime: "application/zip", kind: "file", node, items: b.items, files: urls, copied: copied), b.unreadable > 0 else { return }
@@ -580,7 +598,7 @@ final class AppModel {
             }
             // Once it is there, now or since before.
             defer { if tooMuch, contents.sha == lastSha { wasNotSent("Only “\(url.lastPathComponent)” was sent: \(Self.together)") } }
-            guard let node, contents.sha != lastSha else { return }
+            guard let node, isNews(contents.sha, copied) else { return }
             let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
             send(url, contents, name: url.lastPathComponent, mime: mime, kind: mime.hasPrefix("image/") ? "image" : "file", node, copied: copied)
         }
@@ -630,20 +648,28 @@ final class AppModel {
 
     // MARK: everywhere → here
 
-    private func received(_ c: Clip) { afterCopying { self.apply(c) } }
+    private func received(_ c: Clip) {
+        let waits = isCopying
+        afterCopying { [self] in
+            // What was copied before the clip arrived may be newer. It stays on the clipboard, also
+            // if it isn't sent, or is still being read.
+            apply(c, stays: waits && copy.map { $0.stamp > c.stamp && $0.changes == watcher.changes } == true)
+        }
+    }
 
-    private func apply(_ c: Clip) {
+    /// If a newer copy `stays` on the clipboard, the clip is in the list, and its file is fetched.
+    private func apply(_ c: Clip, stays: Bool) {
         notSent = nil
         // Not if it was overtaken by something copied here since.
         guard let node, c.origin != node.me.id, c.sha256 != lastSha || watcher.changes != lastChanges, !paused, node.newest?.id == c.id else { return }
         // Pass it on to hub-only devices too (the hub drops it if it already has it), unless it
         // was given to this Mac alone.
         if c.isText, let t = c.text {
-            write(text: t, html: c.html, sha: c.sha256, hereOnly: isFromAMac(c))
+            if !stays { write(text: t, html: c.html, sha: c.sha256, hereOnly: isFromAMac(c)) }
             if let hub, c.to == nil { work { await hub.sendText(t) } }
             return
         }
-        let mine = expect(c.sha256)
+        let mine = expect(c.sha256, stays: stays)
         // Nothing to say if images and files are turned off: that isn't a file too large.
         guard syncFiles else { return giveUp(mine) }
         if c.isLarge, newestFile == nil || newestFileSha != c.sha256 {
@@ -747,9 +773,10 @@ final class AppModel {
     }
 
     /// An image or file is on its way to the clipboard. Until it is there, a copy of anything
-    /// here is news, and so is the same file copied again on the other device.
-    private func expect(_ sha: String) -> Awaited {
-        let a = Awaited(sha: sha, changes: watcher.changes)
+    /// here is news, and so is the same file copied again on the other device. If a newer copy
+    /// `stays` on the clipboard, it doesn't get there.
+    private func expect(_ sha: String, stays: Bool = false) -> Awaited {
+        let a = Awaited(sha: sha, changes: stays ? -1 : watcher.changes)
         (lastSha, awaited) = ("", a)
         return a
     }
