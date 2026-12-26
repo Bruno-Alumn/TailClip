@@ -50,6 +50,7 @@ final class Node {
     private var recents = RecentClips()
     /// This Mac left the group. An answer still on its way must not bring any of it back.
     private var left = false
+    private var hasLeft: Bool { q.sync { left } }
     private var peerMap: [String: PeerState] = [:]
     /// IDs of the devices taken off the list, see `remove`.
     private var removed: Set<String> = []
@@ -534,6 +535,8 @@ final class Node {
     func forgetAll() {
         q.sync { left = true; peerMap = [:]; removed = []; newestClip = nil; behind = nil; recents = RecentClips(); clock = 0; blobs = []; stir() }
         early.closeAll()
+        // URLSession itself asks once more for what broke off.
+        files.getAllTasks { $0.forEach { $0.cancel() } }
         // The group's images and files, and copies of this Mac's own.
         for file in (try? FileManager.default.contentsOfDirectory(at: blobDir, includingPropertiesForKeys: nil)) ?? [] { try? FileManager.default.removeItem(at: file) }
         save()
@@ -545,7 +548,7 @@ final class Node {
     private func request(_ addr: String, _ path: String, method: String = "GET", body: Data? = nil, timeout: TimeInterval = 5) throws -> URLRequest {
         // Addresses come from other devices; one that isn't an address must not take the app down.
         guard let url = URL(string: "http://\(addr)\(path)") else { throw URLError(.badURL) }
-        guard Tailnet.staysInside(addr) else { throw URLError(.cannotConnectToHost) }
+        guard !hasLeft, Tailnet.staysInside(addr) else { throw URLError(.cannotConnectToHost) }
         var r = URLRequest(url: url, timeoutInterval: timeout)
         r.httpMethod = method
         r.setValue(token, forHTTPHeaderField: "X-TailClip-Key")
@@ -616,13 +619,14 @@ final class Node {
         private let lock = NSLock()
         private var askAt = Date() + Node.quiet
         private var over = false
-        /// It was offline until something came from it.
-        private var cameBack = false
-        private let back: (_ heard: Bool) -> Bool, isThereAgain: () -> Void
+        /// Whoever waits for a file is told once this is over: the device was offline until something
+        /// came from it, or a file has arrived from it.
+        private var tells = false
+        private let lost: (_ asked: DispatchTime) -> Void, back: (_ heard: Bool) -> Bool, isThereAgain: () -> Void
 
-        /// `isThere` asks it, `lost` and `back` show it as offline and online. `isThereAgain` tells those who wait for it.
+        /// `isThere` asks it, `lost` and `back` show it as offline and online. `isThereAgain` tells who waits for a file.
         init(isThere: @escaping (_ within: TimeInterval) async -> Bool, lost: @escaping (_ asked: DispatchTime) -> Void, back: @escaping (_ heard: Bool) -> Bool, isThereAgain: @escaping () -> Void) {
-            (self.back, self.isThereAgain) = (back, isThereAgain)
+            (self.lost, self.back, self.isThereAgain) = (lost, back, isThereAgain)
             Task { [weak self] in
                 var patience = Node.aside
                 while let at = self?.next() {
@@ -654,27 +658,33 @@ final class Node {
         func heard() {
             lock.withLock {
                 askAt = Date() + Node.quiet
-                if back(true) { cameBack = true }
+                if back(true) { tells = true }
             }
         }
 
-        /// Whoever waits for a file hears only now that it is back, if it is still there: a file that
-        /// always breaks off would be asked for without a pause otherwise.
-        func end() {
-            let tells = lock.withLock { () -> Bool in
-                over = true
-                defer { cameBack = false }
-                return cameBack
+        /// Whether the file is here that was fetched. Any other can be asked for then, also one that timed
+        /// out while this one came. Without it, the device has to say hello first, as if it were still
+        /// away: two files that never get here would call for each other without a pause otherwise.
+        func fetched(_ all: Bool) {
+            lock.withLock {
+                if tells, !all { lost(.now()) }
+                tells = all
             }
-            if tells { isThereAgain() }
+        }
+
+        /// Tells whoever waits for a file. Not before: one that always breaks off would be asked for without a pause.
+        func end() {
+            lock.withLock {
+                if tells { isThereAgain() }
+                (over, tells) = (true, false)
+            }
         }
     }
 
     /// Call `end` on it as soon as nothing is waited for any more.
     private func awaiting(_ p: PeerInfo) -> Awaited {
         Awaited(isThere: { [weak self] limit in
-            // After leaving the group, the others must not hear of this Mac.
-            guard let self, !self.q.sync(execute: { self.left }), var r = try? self.request(p.addr, "/v1/hello", timeout: limit) else { return false }
+            guard let self, var r = try? self.request(p.addr, "/v1/hello", timeout: limit) else { return false }
             // The answer is read to its end. A long text in it would be in front of what is on its way.
             r.setValue(Clip.Place(stamp: UInt64(Int64.max), origin: self.me.id).header, forHTTPHeaderField: "X-TailClip-Have")
             guard let (_, answer) = try? await self.ask(r) else { return false }
@@ -931,6 +941,8 @@ final class Node {
             var connection = early
             // For a time limit of its own: a device that is asleep needn't be waited for as long.
             if early == nil, readable { connection = try await Connection(to: p.addr, limit: patience + before) }
+            // While it was made.
+            guard !hasLeft else { throw URLError(.cannotConnectToHost) }
             if awaited == nil { awaited = awaiting(p) }
             let answer = try await ask(r, on: connection, within: form.hasFile ? Self.withFile : .infinity)
             heard(from: p.id, answer.1.value(forHTTPHeaderField: Packing.accept))
@@ -973,11 +985,11 @@ final class Node {
                 form = clip.plain
             }
         }
-        awaited?.end()
         guard let (data, resp) = answer else {
             return !Task.isCancelled && markOffline(p.id, asked: called)
         }
         if resp.statusCode != 401 { awaited?.heard() }
+        awaited?.end()
         switch resp.statusCode {
         case 200:
             learn(PeerInfo(id: p.id, name: p.name, platform: p.platform, addr: p.addr), seen: true)
@@ -1036,7 +1048,8 @@ final class Node {
         if let here = held(clip.sha256) {
             let file = URL(fileURLWithPath: here.path)
             keepBlob(clip.sha256, file, here)
-            return file
+            // Reading a large one takes a while, and the list may have been cleared since.
+            if FileManager.default.fileExists(atPath: file.path) { return file }
         }
         let dest = blobDir.appendingPathComponent(clip.sha256)
         let sources = q.sync { () -> [PeerInfo] in
@@ -1102,16 +1115,16 @@ final class Node {
             // So that its next hello counts as coming back.
             if [.cannotConnectToHost, .timedOut, .networkConnectionLost, .notConnectedToInternet].contains(e?.code) { markOffline(p.id, asked: arrival.answer == nil ? asked : .now()) }
         } else if arrival.answer?.statusCode != 401 { awaited.heard() }
-        awaited.end()
         if let answer = arrival.answer { heard(from: p.id, answer.value(forHTTPHeaderField: Packing.accept)) }
+        var all = false
+        if case .complete = end { all = Contents(part)?.sha == clip.sha256 }
+        awaited.fetched(all)
+        awaited.end()
         switch end {
-        case .broken, .refused: return false
-        case .useless: break
-        case .complete:
-            if Contents(part)?.sha == clip.sha256 { return true }
+        case .broken, .refused: break
+        case .useless, .complete: if !all { try? FileManager.default.removeItem(at: part) }
         }
-        try? FileManager.default.removeItem(at: part)
-        return false
+        return all
     }
 
     /// Smaller files are here before anyone could read how far they are.

@@ -2385,46 +2385,61 @@ async fn a_file_that_arrives_says_nothing_new_about_its_device() {
     }
 }
 
-/// A disk that can't be read any more cuts its file off at the same place each time.
+/// A disk that can't be read any more cuts its file off at the same place each time, and a file that
+/// was changed since is wrong each time. Neither calls for the other.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_that_keeps_breaking_off_isnt_asked_for_without_a_pause() {
+async fn files_that_never_get_here_arent_asked_for_without_a_pause() {
     use tokio::io::AsyncWriteExt;
     let a = Device::start(&GroupKey::generate(), "A").await;
     let listener = known(&a).await;
-    let (data, other) = ([7; 2_000], [8; 500]);
-    let [bad, good] = [&data[..], &other[..]].map(|d| clip_with(|c| (c.kind, c.text, c.name, c.size, c.sha256) = ("file".into(), None, Some("x".into()), d.len() as u64, sha256_hex(d))));
-    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (counts, sha) = (Arc::clone(&asked), bad.sha256.clone());
+    let [cut, wrong, missing, good] = [1u8, 2, 3, 4].map(|n| clip_with(|c| (c.kind, c.text, c.name, c.size, c.sha256, c.stamp) = ("file".into(), None, Some("x".into()), 2_000, sha256_hex(&[n; 2_000]), n.into())));
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (counts, shas) = (Arc::clone(&asked), [&cut, &wrong, &missing, &good].map(|c| c.sha256.clone()));
     let serving = tokio::spawn(async move {
         loop {
             let (mut s, head, _) = next_request(&listener).await;
-            let is_bad = head.contains(&sha);
-            let all = answer("200 OK", &[], if is_bad { &data } else { &other });
-            let _ = s.write_all(if is_bad { &all[..1_000] } else { &all }).await;
-            counts.fetch_add(is_bad as usize, std::sync::atomic::Ordering::SeqCst);
+            let n = shas.iter().position(|sha| head.contains(sha)).expect("one of the files");
+            counts.lock().unwrap().push(n);
+            let _ = s.write_all(&match n {
+                0 => answer("200 OK", &[], &[1; 2_000])[..1_000].to_vec(),
+                1 => answer("200 OK", &[], &[9; 2_000]),
+                2 => answer("404 Not Found", &[], b""),
+                _ => answer("200 OK", &[], &[4; 2_000]),
+            }).await;
         }
     });
-    let times = || asked.load(std::sync::atomic::Ordering::SeqCst);
-    a.node.accept(bad.clone(), "test");
-    let (n, dir) = (Arc::clone(&a.node), a.dir.join("blobs"));
-    let pause = Duration::from_millis(400);
-    let tries = async { n.fetch_blob_retrying(&bad, &dir, &[pause; 3]).await };
-    assert_eq!(tokio::time::timeout(Duration::from_secs(20), tries).await, Ok(None), "asked {} times", times());
-    assert_eq!(times(), 4);
-    assert!(!shown(&a));
+    let times = |n: usize| asked.lock().unwrap().iter().filter(|m| **m == n).count();
+    let waiting = |clip: &Clip| {
+        let (n, clip, dir) = (Arc::clone(&a.node), clip.clone(), a.dir.join("blobs"));
+        tokio::spawn(async move { n.fetch_blob_asked_for(&clip, &dir).await })
+    };
+    let others = [waiting(&wrong), waiting(&missing)];
+    a.node.accept(cut.clone(), "test");
+    let (dir, pause) = (a.dir.join("blobs"), Duration::from_millis(400));
+    let tries = async { a.node.fetch_blob_retrying(&cut, &dir, &[pause; 3]).await };
+    assert_eq!(tokio::time::timeout(Duration::from_secs(20), tries).await, Ok(None), "asked {:?}", asked.lock().unwrap());
+    assert_eq!(times(0), 4);
+    assert!(times(1) <= 2 && times(2) <= 2, "{:?}", asked.lock().unwrap());
+    others.iter().for_each(|o| o.abort());
 
-    // Another file that arrives from the device shows that it is back, for this one too.
-    let waits = tokio::spawn(async move { n.fetch_blob_retrying(&bad, &dir, &[Duration::from_secs(60)]).await });
-    while times() < 5 || a.node.is_fetching() {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    // A file that does get here shows that the device is there, whether it counted as online or not.
+    for online in [true, false] {
+        a.node.accept(missing.clone(), "test");
+        let (node, clip, blobs, before) = (Arc::clone(&a.node), missing.clone(), dir.clone(), times(2));
+        let waits = tokio::spawn(async move { node.fetch_blob_retrying(&clip, &blobs, &[Duration::from_secs(60)]).await });
+        while times(2) == before || a.node.is_fetching() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        a.node.state.lock().unwrap().peers.get_mut("fake").unwrap().online = online;
+        let _ = std::fs::remove_file(dir.join(&good.sha256));
+        assert!(a.fetch(&good).await.is_some());
+        let since = std::time::Instant::now();
+        while times(2) < before + 2 {
+            assert!(since.elapsed() < Duration::from_secs(20), "nobody told the one that waits");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        waits.abort();
     }
-    assert!(a.fetch(&good).await.is_some());
-    let since = std::time::Instant::now();
-    while times() < 6 {
-        assert!(since.elapsed() < Duration::from_secs(20), "nobody told it");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    waits.abort();
     serving.abort();
 }
 

@@ -1116,6 +1116,9 @@ final class SyncTests: XCTestCase {
         var hello = Hello.counts
         var says = "{}"
         private var stuck: NWConnection?
+        /// What it answers to who asks for one of these files, by SHA-256.
+        var files: [String: Answer] = [:]
+        func hangUpStuck() { queue.sync { stuck?.cancel(); stuck = nil } }
 
         init(_ answers: [Answer]) {
             self.answers = answers
@@ -1171,7 +1174,7 @@ final class SyncTests: XCTestCase {
                 }
             }
             got.append(r)
-            switch answers.count > 1 ? answers.removeFirst() : answers[0] {
+            switch files.first(where: { r.head.contains($0.key) })?.value ?? (answers.count > 1 ? answers.removeFirst() : answers[0]) {
             case .status(let status, let body):
                 let text = "HTTP/1.1 \(status) Whatever\r\nX-TailClip-Accept: \(accepts)\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
                 c.send(content: Data(text.utf8), completion: .contentProcessed { _ in c.cancel() })
@@ -1918,23 +1921,71 @@ final class SyncTests: XCTestCase {
         XCTAssertNil(hello.newest?.text)
     }
 
-    /// A disk that can't be read any more cuts its file off at the same place each time.
-    func testAFileThatKeepsBreakingOffIsntAskedForWithoutAPause() async throws {
-        let data = try file(200_000).data
-        let a = await device(.generate(), "A"), o = try await other(of: a, .stuck(Data("HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n".utf8) + data.prefix(100_000)))
+    /// A disk that can't be read any more cuts its file off at the same place each time, and a file that
+    /// was changed since is wrong each time. Neither calls for the other.
+    func testFilesThatNeverGetHereArentAskedForWithoutAPause() async throws {
+        let data = try (0..<4).map { try file(200_000, UInt8($0)).data }
+        let a = await device(.generate(), "A"), o = try await other(of: a, .silence)
         defer { o.stop() }
+        func answer(_ d: Data) -> Data { Data("HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n".utf8) + d }
+        let clips = data.enumerated().map { Clip(id: "\($0)", origin: "other", originName: "Other", stamp: UInt64($0 + 1), kind: "file", text: nil, name: "x", size: 200_000, sha256: $1.sha256Hex, createdAt: "") }
+        o.files = [clips[0].sha256: .stuck(answer(data[0].prefix(100_000))), clips[1].sha256: .bytes(answer(Data(count: 200_000))),
+                   clips[2].sha256: .status(404), clips[3].sha256: .bytes(answer(data[3]))]
+        func times(_ n: Int) -> Int { o.requests.count { $0.head.contains(clips[n].sha256) } }
         // What comes together with the end can get lost.
-        let ends = Task { while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(100)); o.hangUp() } }
-        let clip = Clip(id: "1", origin: "other", originName: "Other", stamp: 5, kind: "file", text: nil, name: "x", size: 200_000, sha256: data.sha256Hex, createdAt: "")
-        let tries = Task { await a.fetchBlob(clip, retryingAfter: [0.6, 0.6, 0.6], askedFor: true) }
-        await until(15) { o.requests.count > 4 }
+        let ends = Task { while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(100)); o.hangUpStuck() } }
+        defer { ends.cancel() }
+        let others = [1, 2].map { n in Task { await a.fetchBlob(clips[n], retryingAfter: [60], askedFor: true) } }
+        let done = expectation(description: "gives up")
+        let tries = Task { () -> URL? in
+            defer { done.fulfill() }
+            return await a.fetchBlob(clips[0], retryingAfter: [0.6, 0.6, 0.6], askedFor: true)
+        }
+        await fulfillment(of: [done], timeout: 20)
         // Without a pause, it never ends.
-        guard o.requests.count == 4 else { return XCTFail("asked \(o.requests.count) times") }
+        guard times(0) == 4, times(1) <= 2, times(2) <= 2 else { return XCTFail("asked \(times(0)), \(times(1)) and \(times(2)) times") }
         let got = await tries.value
-        ends.cancel()
         XCTAssertNil(got)
-        XCTAssertEqual(o.requests.count, 4)
-        XCTAssertEqual(a.peers.map(\.online), [false])
+
+        // A file that does get here shows that the device is there, also if it counted as online.
+        a.learn(PeerInfo(id: "other", name: "Other", platform: "linux", addr: "127.0.0.1:\(o.port)"), seen: true)
+        try await Task.sleep(for: .seconds(1))
+        let before = times(2)
+        let good = await a.fetchBlob(clips[3])
+        XCTAssertNotNil(good)
+        await until(20) { times(2) > before }
+        XCTAssertGreaterThan(times(2), before)
+        others.forEach { $0.cancel() }
+    }
+
+    /// Neither the clip whose file took too long, once more without it, nor a file from the next device.
+    func testNothingIsSentAfterLeaving() async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .silence)
+        defer { o.stop() }
+        o.hello = .ignored
+        let f = try file(5_000)
+        a.share(kind: "file", file: f.url, name: "x", mime: "x/y")
+        await until(30) { o.requests.count == 1 }
+        XCTAssertNotNil(o.requests.first?.file, "with its file")
+        a.stop()
+        a.forgetAll()
+        try await Task.sleep(for: .seconds(7))
+        XCTAssertEqual(o.requests.count, 1)
+
+        let b = await device(.generate(), "B"), first = try await other(of: b, .stuck(Data())), next = Other([.silence])
+        defer { first.stop(); next.stop() }
+        await until { next.port != 0 }
+        b.learn(PeerInfo(id: "next", name: "Next", platform: "linux", addr: "127.0.0.1:\(next.port)"), seen: true)
+        let fetched = Task { await b.fetchBlob(Clip(id: "1", origin: "other", originName: "Other", stamp: 5, kind: "file", text: nil, name: "x", size: 5, sha256: Data("x".utf8).sha256Hex, createdAt: "")) }
+        await until(30) { first.requests.count == 1 }
+        b.forgetAll()
+        first.hangUp()
+        let got = await fetched.value
+        XCTAssertNil(got)
+        XCTAssertEqual(next.requests.count, 0)
+        let greeted = await b.greet("127.0.0.1:\(next.port)")
+        XCTAssertFalse(greeted)
+        XCTAssertEqual(next.connections, 0)
     }
 
     func testADeviceThatTurnsDownTheKeyIsNotOnline() async throws {

@@ -290,8 +290,10 @@ and unpacks bundles; phones send files, but no folders.
     clip arrives, unless someone asked for this one. The same file sent again is a new clip,
     but not a reason to stop: whoever waits for these bytes gets them. A device that can't be reached for the file counts as
     offline, so that its next hello is noticed as its return.
-  - A device that is back only because some of a file came from it is no reason to try again before that transfer has
-    ended, nor after it if that broke off: a file that breaks off at the same place each time would be asked for without a pause.
+  - A file that has arrived is a reason to ask that device for any other one that is waited for: that may have timed out
+    beside it. A device that is back only because an answer to such a request came from it is no reason before that. If
+    the file didn't get here whole, count the device as offline again, so that its next hello is the reason: files
+    that break off at the same place each time, or are wrong, would be asked for without a pause otherwise.
   - What arrived before a connection broke is kept for a day. The next try, from
     whichever device, asks for the rest with `Range`. A device older than 0.16 answers
     200 with the whole file: start over. A broken connection also makes the other device

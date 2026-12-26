@@ -782,14 +782,15 @@ struct Silence {
     /// How long it has to answer.
     patience: Duration,
     asking: bool,
-    /// It was offline until something came from it.
-    came_back: bool,
+    /// Whoever waits for a file is told once this is over: the device was offline until something
+    /// came from it, or a file has arrived from it.
+    tells: bool,
     over: bool,
 }
 
 impl Awaited {
     fn new(node: Arc<Node>, device: PeerInfo) -> Self {
-        let silence = Arc::new(Mutex::new(Silence { node: Arc::clone(&node), device, ask_at: Instant::now() + QUIET, patience: ASIDE, asking: false, came_back: false, over: false }));
+        let silence = Arc::new(Mutex::new(Silence { node: Arc::clone(&node), device, ask_at: Instant::now() + QUIET, patience: ASIDE, asking: false, tells: false, over: false }));
         let mut all = node.awaited.lock().unwrap();
         all.push(Arc::downgrade(&silence));
         // One thread looks after all of them: most have their answer long before anyone is asked.
@@ -857,7 +858,18 @@ impl Awaited {
     fn heard(&self) {
         let mut now = self.0.lock().unwrap();
         now.ask_at = Instant::now() + QUIET;
-        now.came_back |= now.node.is_back(&now.device.id, true);
+        now.tells |= now.node.is_back(&now.device.id, true);
+    }
+
+    /// Whether the file is here that was fetched. Any other can be asked for then, also one that timed
+    /// out while this one came. Without it, the device has to say hello first, as if it were still
+    /// away: two files that never get here would call for each other without a pause otherwise.
+    fn fetched(&self, all: bool) {
+        let mut now = self.0.lock().unwrap();
+        if now.tells && !all {
+            now.node.mark_offline(&now.device.id, Instant::now());
+        }
+        now.tells = all;
     }
 }
 
@@ -865,9 +877,8 @@ impl Drop for Awaited {
     fn drop(&mut self) {
         let mut now = self.0.lock().unwrap();
         now.over = true;
-        // Whoever waits for a file hears of it only now, if it didn't break off again. A file that always
-        // does would be asked for without a pause otherwise.
-        if now.came_back && now.node.is_online(&now.device.id) {
+        // Not before: a file that always breaks off would be asked for without a pause.
+        if now.tells && now.node.is_online(&now.device.id) {
             now.node.stir();
         }
     }
@@ -1521,6 +1532,10 @@ impl Node {
             let was_early = early.is_some();
             let made = early.take().or_else(|| connect(addr, &self.me().addr, limit + before));
             let made = made.ok_or_else(|| CallError::Gone("it can't be reached".into()))?;
+            // While it was made.
+            if self.has_left() {
+                return Err(CallError::Gone(HAS_LEFT.into()));
+            }
             if awaited.is_none() {
                 *awaited = self.this.upgrade().map(|node| Awaited::new(node, p.clone()));
             }
@@ -1857,8 +1872,13 @@ impl Node {
         if self.has_left() {
             return false;
         }
-        let PeerInfo { id, addr, .. } = from;
         let Some(awaited) = self.this.upgrade().map(|node| Awaited::new(node, from.clone())) else { return false };
+        let all = self.fetch_awaited(from, clip, part, &awaited);
+        awaited.fetched(all);
+        all
+    }
+
+    fn fetch_awaited(&self, PeerInfo { id, addr, .. }: &PeerInfo, clip: &Clip, part: &Path, awaited: &Awaited) -> bool {
         let mut here = part.metadata().map_or(0, |m| m.len());
         if here >= clip.size {
             here = 0;

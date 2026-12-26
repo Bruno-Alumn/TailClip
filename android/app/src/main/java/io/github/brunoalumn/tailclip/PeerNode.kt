@@ -820,8 +820,11 @@ class PeerNode(
     private inner class Awaited(private val p: PeerInfo, private val lost: () -> Unit = {}) : AutoCloseable {
         private var last = System.nanoTime()
         private var over = false
-        /** It was offline until something came from it. */
-        private var cameBack = false
+        /**
+         * Whoever waits for a file is told once this is over: the device was offline until something
+         * came from it, or a file has arrived from it.
+         */
+        private var tells = false
         private var patience = ASIDE_MS
         private var next = askIn(QUIET_MS)
 
@@ -849,17 +852,24 @@ class PeerNode(
         /** Something came from it. */
         @Synchronized fun heard() {
             last = System.nanoTime()
-            if (isBack(p.id, heard = true)) cameBack = true
+            if (isBack(p.id, heard = true)) tells = true
         }
 
         /**
-         * Whoever waits for a file hears only now that the device is back, if it is still there: a file
-         * that always breaks off would be asked for without a pause otherwise.
+         * Whether the file is here that was fetched. Any other can be asked for then, also one that timed
+         * out while this one came. Without it, the device has to say hello first, as if it were still
+         * away: two files that never get here would call for each other without a pause otherwise.
          */
+        @Synchronized fun fetched(all: Boolean) {
+            if (tells && !all) markOffline(p.id)
+            tells = all
+        }
+
+        /** Tells whoever waits for a file. Not before: one that always breaks off would be asked for without a pause. */
         @Synchronized override fun close() {
             over = true
             next.cancel(false)
-            if (cameBack && peers.value[p.id]?.online == true) stir()
+            if (tells && peers.value[p.id]?.online == true) stir()
         }
     }
 
@@ -1044,6 +1054,8 @@ class PeerNode(
         // A long text on a slow connection is still on its way after it has been handed over.
         c.readTimeout = REPLY_MS + time
         c.connect()
+        // While it was made.
+        if (hasLeft) { c.disconnect(); throw IOException("this phone has left the group") }
         connected()
         val started = System.nanoTime()
         fun send(): Int {
@@ -1269,14 +1281,17 @@ class PeerNode(
     val arriving = MutableStateFlow<Pair<String, Int>?>(null)
 
     /** Fetches what is missing of a clip's file into `part`. Returns whether it is all there, and the right one. */
-    private fun fetch(clip: JSONObject, sha: String, p: PeerInfo, part: File): Boolean {
+    private fun fetch(clip: JSONObject, sha: String, p: PeerInfo, part: File): Boolean =
+        Awaited(p).use { awaited -> fetch(clip, sha, p, part, awaited).also { awaited.fetched(it) } }
+
+    private fun fetch(clip: JSONObject, sha: String, p: PeerInfo, part: File, awaited: Awaited): Boolean {
         val size = clip.optLong("size")
         var here = part.length().takeIf { it < size } ?: 0
         // Read once, on its way to the disk, unless an earlier try left some of it there.
         var digest: MessageDigest? = null
         val asked = System.nanoTime()
         var answered = false
-        Awaited(p).use { awaited -> try {
+        try {
             val c = open(p.addr, "/v1/blob/$sha")
             c.readTimeout = 30_000
             if (here > 0) c.setRequestProperty("Range", "bytes=$here-")
@@ -1321,7 +1336,7 @@ class PeerNode(
             markOffline(p.id, if (answered) System.nanoTime() else asked)
             Log.i(TAG, "couldn't get the file from ${p.name}: ${e.javaClass.simpleName}")
             return false
-        } }
+        }
         val right = (digest?.let { hex(it.digest()) } ?: hash(part)) == sha
         if (!right) part.delete()
         return right
@@ -1689,11 +1704,14 @@ class PeerNode(
 
         /**
          * Whether a clip has all that one has to have: other devices can't read a hello with one that
-         * hasn't. A text that comes without its text is only there to be compared.
+         * hasn't, or with something else in its place. A text that comes without its text is only there to be compared.
          */
         private fun isWhole(c: JSONObject) = listOf("id", "origin", "origin_name", "kind", "sha256", "created_at").all { c.opt(it) is String } &&
-            listOf("stamp", "size").all { (c.opt(it) as? Number)?.toDouble()?.let { n -> n >= 0 } == true } &&
+            listOf("text", "html", "name", "mime", "to").all { c.isNull(it) || c.opt(it) is String } &&
+            listOf("stamp", "size").all { isCount(c.opt(it)) } && (c.isNull("items") || isCount(c.opt("items")) && c.optLong("items") <= 0xFFFFFFFF) &&
             (c.optString("kind") != "text" || !c.isNull("text"))
+
+        private fun isCount(n: Any?) = (n is Int || n is Long) && (n as Number).toLong() >= 0
 
         /** Newer means a later stamp; ties go to the higher origin ID. */
         fun isNewer(c: JSONObject, than: JSONObject?): Boolean {

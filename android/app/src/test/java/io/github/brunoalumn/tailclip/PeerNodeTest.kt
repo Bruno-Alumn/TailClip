@@ -1431,9 +1431,11 @@ class PeerNodeTest {
         for (without in listOf("id", "origin", "origin_name", "stamp", "kind", "size", "sha256", "created_at")) {
             for (path in listOf("clip", "give")) assertEquals(without, 400, ask(a, "POST /v1/$path", body = clip().apply { remove(without) }.toString().toByteArray()).status)
         }
-        for (path in listOf("clip", "give")) assertEquals(400, ask(a, "POST /v1/$path", body = clip().put("size", -1).toString().toByteArray()).status)
+        for (path in listOf("clip", "give")) for ((what, wrong) in listOf("size" to -1, "size" to 5.5, "stamp" to 5.5, "stamp" to "5", "name" to 7, "html" to JSONObject(), "items" to -1, "items" to 5_000_000_000)) {
+            assertEquals("$what $wrong", 400, ask(a, "POST /v1/$path", body = clip().put(what, wrong).toString().toByteArray()).status)
+        }
         assertEquals("first", a.text)
-        assertEquals(200, ask(a, "POST /v1/clip", body = clip().toString().toByteArray()).status)
+        assertEquals(200, ask(a, "POST /v1/clip", body = clip().put("items", 2).put("html", JSONObject.NULL).toString().toByteArray()).status)
         assertEquals("f", a.node.newest!!.optString("name"))
     }
 
@@ -2275,41 +2277,51 @@ class PeerNodeTest {
         assertEquals(2, clips.get())
     }
 
-    @Test fun `a file that keeps breaking off isn't asked for without a pause`() {
+    /**
+     * A disk that can't be read any more cuts its file off at the same place each time, and a file that
+     * was changed since is wrong each time. Neither calls for the other.
+     */
+    @Test fun `files that never get here aren't asked for without a pause`() {
         val b = device("B")
-        val data = some(2_000, 1); val other = some(500, 2)
-        val bad = clipOf(data); val good = clipOf(other).put("stamp", 0)
+        val data = List(4) { some(2_000, it + 1L) }
+        val (cut, wrong, missing, good) = data.mapIndexed { i, d -> clipOf(d).put("stamp", i + 1) }
         Held(b).use { held ->
-            val asked = AtomicInteger()
-            // A disk that can't be read any more cuts its file off at the same place each time.
+            val asked = CopyOnWriteArrayList<Int>()
             thread(isDaemon = true) {
                 runCatching {
                     while (true) {
                         val (head, s) = held.next()
-                        val isBad = bad.getString("sha256") in head
-                        s.use { it.getOutputStream().write(if (isBad) answer("200 OK", data).let { a -> a.copyOf(a.size - 1_000) } else answer("200 OK", other)) }
-                        if (isBad) asked.incrementAndGet()
+                        val n = data.indexOfFirst { PeerNode.sha256Hex(it) in head }
+                        asked += n
+                        s.use { it.getOutputStream().write(when (n) {
+                            0 -> answer("200 OK", data[0]).let { a -> a.copyOf(a.size - 1_000) }
+                            1 -> answer("200 OK", some(2_000, 9))
+                            2 -> answer("404 Not Found", ByteArray(0))
+                            else -> answer("200 OK", data[3])
+                        }) }
                     }
                 }
             }
-            b.node.accept(bad, "test")
+            fun times(n: Int) = asked.count { it == n }
+            val others = listOf(wrong, missing).map { thread(isDaemon = true) { b.node.fetchBlob(it, listOf(60_000L), asked = true) } }
+            b.node.accept(cut, "test")
             var got: File? = null
-            val tries = thread(isDaemon = true) { got = b.node.fetchBlob(bad, listOf(400L, 400L, 400L)) }
+            val tries = thread(isDaemon = true) { got = b.node.fetchBlob(cut, listOf(400L, 400L, 400L)) }
             tries.join(20_000)
-            assertFalse("asked $asked times", tries.isAlive)
+            assertFalse("asked $asked", tries.isAlive)
             assertNull(got)
             // Java itself may ask once more.
-            assertTrue("asked $asked times", asked.get() in 4..8)
-            assertFalse(b.node.peers.value["held"]!!.online)
+            assertTrue("asked $asked", times(0) in 4..8 && times(1) <= 2 && times(2) <= 2)
 
-            // Another file that arrives from the device shows that it is back, for this one too.
-            val before = asked.get()
-            thread(isDaemon = true) { b.node.fetchBlob(bad, listOf(60_000L)) }
-            until("it was asked again") { asked.get() > before }
-            Thread.sleep(500)
-            val then = asked.get()
-            assertNotNull(b.node.fetchBlob(good))
-            until("the one that waits heard of it") { asked.get() > then }
+            // A file that does get here shows that the device is there, whether it counted as online or not.
+            for (online in listOf(true, false)) {
+                b.node.peers.value = mapOf("held" to PeerNode.Peer(held.info, online))
+                b.node.drop(good.getString("sha256"))
+                val before = times(2)
+                assertNotNull(b.node.fetchBlob(good))
+                until("the one that waits was told") { times(2) > before }
+            }
+            assertTrue(others.all { it.isAlive })
         }
     }
 
