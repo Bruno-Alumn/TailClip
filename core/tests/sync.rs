@@ -1588,3 +1588,20 @@ async fn a_file_is_handed_on_whatever_its_type_says() {
         assert_eq!(header_of(&head, "x-more"), None);
     }
 }
+
+/// B has moved, and C is where it was. D hasn't heard of that, and names B's old address.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_news_doesnt_put_two_devices_at_one_address() {
+    let key = GroupKey::generate();
+    let (a, b) = pair(&key).await;
+    let (c, d) = (Device::start(&key, "C").await, Device::start(&key, "D").await);
+    a.greet(&c).await;
+    let info = PeerInfo { addr: c.addr.to_string(), ..b.node.me() };
+    d.node.state.lock().unwrap().peers.insert(info.id.clone(), Peer { info, online: false, lost: None });
+    a.greet(&d).await;
+    assert_eq!(a.copy("for everyone").await, [Ok(true), Ok(true), Ok(true)]);
+    for other in [&b, &c, &d] {
+        assert_eq!(other.text().as_deref(), Some("for everyone"), "{}", other.node.me().name);
+        assert!(a.sees_online(other));
+    }
+}

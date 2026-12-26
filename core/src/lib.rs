@@ -1212,12 +1212,13 @@ impl Node {
             return;
         }
         // One address is one device: a device seen at an address replaces older identities
-        // there, and gossip about a different identity at a known address is ignored.
+        // there, and gossip that puts another identity at a known address is ignored: old
+        // news, from before one of them moved.
         let known = st.peers.len();
         if !info.addr.is_empty() {
             if seen {
                 st.peers.retain(|id, p| *id == info.id || p.info.addr != info.addr);
-            } else if !st.peers.contains_key(&info.id) && st.peers.values().any(|p| p.info.addr == info.addr) {
+            } else if st.peers.values().any(|p| p.info.id != info.id && p.info.addr == info.addr) {
                 return;
             }
         }
