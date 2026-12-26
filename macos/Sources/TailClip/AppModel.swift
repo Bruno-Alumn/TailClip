@@ -690,6 +690,16 @@ final class AppModel {
         return c.origin != node?.me.id && (askedFor?.sha != c.sha256 || askedFor?.noRoom == true)
     }
 
+    /// Why the latest clip's image or file can't be copied, or nil if it can, or can be downloaded.
+    var whyNotHere: String? {
+        guard let c = newest, !c.isText, newestFile == nil, arriving == nil else { return nil }
+        if askedFor?.sha == c.sha256, askedFor?.noRoom == true { return "Not enough space on this Mac" }
+        if canDownload { return nil }
+        if awaited?.sha == c.sha256 || askedFor?.sha == c.sha256 { return "Waiting for the device that has it" }
+        if paused { return "Syncing is paused" }
+        return syncFiles ? "Not on this Mac" : "Images and files are turned off in Settings"
+    }
+
     /// Fetches the latest clip's file, which is too large to come unasked. It goes on the
     /// clipboard, unless something else is copied before it is here.
     func download() {

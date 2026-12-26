@@ -28,6 +28,7 @@ struct MenuView: View {
         }
         .frame(width: 320)
         .onAppear { model.node?.lookNow() }
+        .onChange(of: model.recentNote) { announce($1) }
     }
 
     // MARK: header
@@ -145,7 +146,7 @@ struct MenuView: View {
                         thumb(c).frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         VStack(alignment: .leading, spacing: 2) {
                             Text(c.title ?? "File").font(.system(size: 12.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                            Text(size(of: c)).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                            Text(size(of: c)).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             if let percent = model.arriving {
                                 ProgressView(value: Double(percent), total: 100).controlSize(.small).accessibilityLabel("Receiving")
                             }
@@ -190,8 +191,7 @@ struct MenuView: View {
     private func size(of c: Clip) -> String {
         let size = fileSize(c.size)
         if let percent = model.arriving { return "\(percent)% of \(size)" }
-        guard c.isLarge, model.newestFile == nil, let asked = model.askedFor, asked.sha == c.sha256 else { return size }
-        return "\(size) · \(asked.noRoom ? "Not enough space on this Mac" : "Waiting for the device that has it")"
+        return model.whyNotHere.map { "\(size) · \($0)" } ?? size
     }
 
     private var recentList: some View {

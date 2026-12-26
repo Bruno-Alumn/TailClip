@@ -677,6 +677,38 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(app.askedFor)
     }
 
+    func testTellsWhyAnImageOrFileIsNotHere() async {
+        func comes(_ id: String, size: UInt64 = 5, stamp: UInt64) async {
+            mac.accept(Clip(id: id, origin: "z", originName: "Z", stamp: mac.stampNow() + stamp, kind: "file", text: nil, name: id, mime: "x/y", size: size, sha256: String(repeating: id, count: 64), createdAt: ISO8601DateFormatter.now()), how: "received")
+            await until { self.app.newest?.id == id }
+        }
+        XCTAssertNil(app.whyNotHere, "a text is always here")
+        await comes("a", stamp: 1)
+        await until { self.app.whyNotHere == "Waiting for the device that has it" }
+        XCTAssertEqual(app.whyNotHere, "Waiting for the device that has it")
+
+        // Return on it says so, instead of doing nothing.
+        let list = QuickList(app)
+        var closed = false
+        list.done = { closed = true }
+        XCTAssertNil(list.note, "nobody has asked yet")
+        XCTAssertTrue(list.press(kVK_Return))
+        XCTAssertEqual(list.note, "Waiting for the device that has it")
+        XCTAssertFalse(closed)
+
+        app.syncFiles = false
+        await comes("b", stamp: 2)
+        await until { self.app.whyNotHere == "Images and files are turned off in Settings" }
+        XCTAssertEqual(app.whyNotHere, "Images and files are turned off in Settings")
+        XCTAssertNil(list.note, "that was about the one before")
+        app.paused = true
+        XCTAssertEqual(app.whyNotHere, "Syncing is paused")
+        (app.paused, app.syncFiles) = (false, true)
+        XCTAssertEqual(app.whyNotHere, "Not on this Mac")
+        await comes("c", size: maxUnasked + 1, stamp: 3)
+        XCTAssertNil(app.whyNotHere, "there is a button for it")
+    }
+
     func testASizeThatCantBeIsHarmless() async {
         mac.accept(Clip(id: "c", origin: "z", originName: "Z", stamp: mac.stampNow() + 1, kind: "file", text: nil, name: "f", mime: "x/y", size: .max, sha256: String(repeating: "0", count: 64), createdAt: ""), how: "received")
         await until { self.app.canDownload }

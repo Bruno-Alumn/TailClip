@@ -99,6 +99,10 @@ final class QuickList {
     @ObservationIgnored var pastes = false
     /// Someone who closed it while a file was fetched is doing something else by now.
     @ObservationIgnored var isOpen = true
+    /// The latest clip's ID, if it was chosen before its image or file was here.
+    private var early: String?
+    /// Why nothing happened then.
+    var note: String? { early != nil && early == model.newest?.id ? model.whyNotHere : nil }
 
     /// The chosen clip is on the clipboard.
     private func copied() {
@@ -166,9 +170,11 @@ final class QuickList {
         guard clips.indices.contains(i) else { return false }
         select(i)
         if clips[i].id == model.newest?.id {
-            if model.canDownload { model.download(); return true }
-            // Its image or file is still on its way.
-            guard clips[i].kind == "text" || model.newestFile != nil else { return true }
+            guard clips[i].kind == "text" || model.newestFile != nil else {
+                early = clips[i].id
+                model.download()
+                return true
+            }
             model.copyNewest(plain: plain) { [weak self] in self?.copied() }
         } else {
             // An image or file may have to be fetched first: the row shows it.
@@ -227,7 +233,7 @@ struct QuickView: View {
                 }
                 .onChange(of: list.search) { say(clips.isEmpty ? nil : clips[0]) }
             }
-            if let note = model.recentNote {
+            if let note = model.recentNote ?? list.note {
                 Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 8)
             }
             HStack(spacing: 12) {
@@ -242,6 +248,7 @@ struct QuickView: View {
             searching = true
             if let first = list.clips.first { say(first) }
         }
+        .onChange(of: model.recentNote ?? list.note) { announce($1) }
         .onChange(of: model.fetching) { before, now in
             if before != nil, now == nil, model.recentNote == nil { list.done() }
         }
