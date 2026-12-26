@@ -1903,6 +1903,12 @@ fn wl_get_text(wl_paste: &str, types: &[String]) -> Option<String> {
     Some(String::from_utf8_lossy(&raw).into_owned()).filter(|t| !t.is_empty())
 }
 
+/// Password managers (KeePassXC, KDE apps) mark secrets so clipboard tools skip them.
+fn is_secret(wl_paste: &str, types: &[String]) -> bool {
+    types.iter().any(|t| t == "x-kde-passwordManagerHint")
+        && wl_get(wl_paste, "x-kde-passwordManagerHint").is_none_or(|v| v.starts_with(b"secret"))
+}
+
 fn ingest_local_clipboard(
     state: &AppState,
     sync: &Mutex<AgentSyncState>,
@@ -1917,14 +1923,8 @@ fn ingest_local_clipboard(
     if types.is_empty() {
         return;
     }
-    // Password managers (KeePassXC, KDE apps) mark secrets so clipboard tools skip them.
-    if types.iter().any(|t| t == "x-kde-passwordManagerHint") {
-        let secret = wl_get(wl_paste, "x-kde-passwordManagerHint")
-            .map(|v| v.starts_with(b"secret"))
-            .unwrap_or(true);
-        if secret {
-            return;
-        }
+    if is_secret(wl_paste, &types) {
+        return;
     }
 
     // 1. Copied file(s) (text/uri-list)
@@ -2008,7 +2008,8 @@ fn ingest_local_clipboard(
     let text = wl_get_text(wl_paste, &types);
     if types.iter().any(|t| t == "image/png") && !text.as_deref().is_some_and(text_or_picture::text_wins) {
         if let Some(raw) = wl_get(wl_paste, "image/png") {
-            if (raw.len() as u64) <= max_auto {
+            // Asked again once it is read: it may have been copied since the first look.
+            if (raw.len() as u64) <= max_auto && !is_secret(wl_paste, &wl_list_types(wl_paste)) {
                 let sha = hex::encode(Sha256::digest(&raw));
                 let mut g = sync.lock().unwrap();
                 if g.writes != seen || g.last_sha == sha {
@@ -2045,6 +2046,9 @@ fn ingest_local_clipboard(
     let Some(text) = text else {
         return;
     };
+    if is_secret(wl_paste, &wl_list_types(wl_paste)) {
+        return;
+    }
     let sha = hex::encode(Sha256::digest(text.as_bytes()));
     let mut g = sync.lock().unwrap();
     if g.writes != seen || g.last_sha == sha {
@@ -2763,9 +2767,9 @@ mod tests {
         run_check("node", &["../web/test.mjs"]);
     }
 
-    /// The older hub in Python.
+    /// The older hub in Python, and the agent that goes with it.
     #[test]
-    fn test_python_hub() {
+    fn test_python_hub_and_linux_agent() {
         run_check("python3", &["../hub-python/test.py"]);
     }
 
@@ -3115,6 +3119,23 @@ esac
             fs::remove_file(board.join("slow")).unwrap();
             tokio::time::sleep(Duration::from_millis(500)).await;
             assert_eq!(newest().unwrap().id, "meanwhile", "what it replaced went out");
+
+            // Neither does a password: copied while the agent was already reading and thought
+            // it was something else, or marked from the start.
+            let _ = fs::remove_file(board.join("reading"));
+            fs::write(board.join("slow"), "").unwrap();
+            copy(&[("text/plain", "hunter2")]);
+            let reading = board.join("reading");
+            until("the password is being read", Box::new(move || reading.exists())).await;
+            fs::write(board.join("types"), "x-kde-passwordManagerHint\ntext/plain").unwrap();
+            fs::remove_file(board.join("slow")).unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            copy(&[("x-kde-passwordManagerHint", "secret"), ("text/plain", "hunter2")]);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            copy(&[("text/plain", "after the password")]);
+            until("the next copy goes out", sent("after the password")).await;
+            let texts: Vec<_> = hub.state.inner.lock().unwrap().items.iter().filter_map(|i| i.text.clone()).collect();
+            assert!(!texts.iter().any(|t| t == "hunter2"), "a password went out: {texts:?}");
 
             // A received clip whose turn comes after something newer was copied here stays off.
             let sync = Mutex::new(AgentSyncState { last_sha: String::new(), writes: 0 });

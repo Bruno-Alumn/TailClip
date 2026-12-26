@@ -145,6 +145,14 @@ def upload_file_path(token: str, fpath: Path):
     push_binary(token, data, fpath.name, mime, kind)
 
 
+def is_secret() -> bool:
+    """Password managers (KeePassXC, KDE apps) mark secrets so clipboard tools skip them."""
+    if "x-kde-passwordManagerHint" not in wl_list_types():
+        return False
+    hint = wl_get("x-kde-passwordManagerHint")
+    return hint is None or hint.startswith(b"secret")
+
+
 def check_local_clipboard(token: str):
     global last_sha
     with state_lock:
@@ -152,7 +160,7 @@ def check_local_clipboard(token: str):
             return
 
     types = wl_list_types()
-    if not types:
+    if not types or is_secret():
         return
 
     # 1. Copied file(s) from Finder / file manager (text/uri-list)
@@ -174,7 +182,8 @@ def check_local_clipboard(token: str):
     # 2. Copied image (screenshots / browser image copy)
     if "image/png" in types:
         raw = wl_get("image/png")
-        if raw and len(raw) <= MAX_AUTO_FILE_BYTES:
+        # Asked again once it is read: it may have been copied since the first look.
+        if raw and len(raw) <= MAX_AUTO_FILE_BYTES and not is_secret():
             sha = hashlib.sha256(raw).hexdigest()
             with state_lock:
                 if sha == last_sha:
@@ -190,7 +199,7 @@ def check_local_clipboard(token: str):
     for t in ("text/plain;charset=utf-8", "text/plain", "UTF8_STRING"):
         if t in types:
             raw = wl_get(t)
-            if raw:
+            if raw and not is_secret():
                 text = raw.decode("utf-8", "ignore")
                 if not text:
                     return

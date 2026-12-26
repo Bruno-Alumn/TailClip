@@ -1,5 +1,6 @@
-"""Checks of the Python hub. Run by the hub's `cargo test`."""
+"""Checks of the Python hub and the Linux agent that goes with it. Run by the hub's `cargo test`."""
 from pathlib import Path
+import importlib.util
 import json
 import os
 import socket
@@ -65,5 +66,42 @@ def check_hub(tmp: Path):
         hub.wait()
 
 
+def check_linux_agent():
+    spec = importlib.util.spec_from_file_location("agent", HERE.parent / "clients" / "linux_agent.py")
+    agent = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(agent)
+    board, sent = {}, []
+    agent.wl_list_types = lambda: list(board)
+    agent.wl_get = lambda mime: board.get(mime)
+    agent.push_text = lambda token, text: sent.append(text)
+    agent.push_binary = lambda token, data, *_: sent.append(data)
+    hint = "x-kde-passwordManagerHint"
+
+    def copy(**parts):
+        board.clear()
+        board.update({{"hint": hint, "text": "text/plain", "png": "image/png"}[k]: v for k, v in parts.items()})
+        agent.check_local_clipboard(TOKEN)
+
+    copy(text=b"hunter2", hint=b"secret")
+    copy(text=b"hunter2", hint=None)
+    copy(png=b"a code", hint=b"secret")
+    assert not sent, f"a password went out: {sent}"
+
+    # Copied after the look at the types, before the contents were read.
+    def read(mime):
+        if mime == "text/plain":
+            board[hint] = b"secret"
+        return board.get(mime)
+    agent.wl_get = read
+    copy(text=b"hunter2")
+    assert not sent, f"a password went out: {sent}"
+    agent.wl_get = lambda mime: board.get(mime)
+
+    copy(text=b"hello", hint=b"public")
+    copy(png=b"a picture")
+    assert sent == ["hello", b"a picture"], sent
+
+
 with tempfile.TemporaryDirectory() as folder:
+    check_linux_agent()
     check_hub(Path(folder))
