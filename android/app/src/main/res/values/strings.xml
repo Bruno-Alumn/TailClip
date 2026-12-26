@@ -177,6 +177,7 @@
     <string name="set_autostart_help">If this phone has an autostart setting, allow it for TailClip and Tailscale.</string>
     <string name="set_tile">Quick Settings tile</string>
     <string name="set_tile_help">Send what you copied with one tap from the notification shade.</string>
+    <string name="set_tile_ok">The tile is there. Open the notification shade all the way to see it.</string>
     <string name="add">Add</string>
     <string name="set_p2p">Your devices</string>
     <string name="p2p_title">Device group</string>

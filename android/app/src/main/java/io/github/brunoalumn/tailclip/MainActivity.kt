@@ -117,7 +117,9 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -297,7 +299,7 @@ private fun PairScreen(onPaired: () -> Unit) {
                 Spacer(Modifier.width(10.dp))
                 Text(stringResource(R.string.pair_checking), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
+            error?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Assertive }, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
             Spacer(Modifier.height(40.dp))
         }
     }
@@ -923,6 +925,8 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
     val update by Updates.available.collectAsStateWithLifecycle()
     val installing by Updates.installing.collectAsStateWithLifecycle()
     val byHand by Updates.byHand.collectAsStateWithLifecycle()
+    // Android only tells when it is asked to add it.
+    var tileAdded by remember { mutableStateOf(false) }
     var tick by remember { mutableIntStateOf(0) }
     LifecycleResumed { tick++ }
 
@@ -971,11 +975,14 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
                 ) { requestBatteryExemption(ctx) }
                 if (Build.VERSION.SDK_INT >= 33) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    ActionRow(stringResource(R.string.set_tile), stringResource(R.string.set_tile_help), stringResource(R.string.add)) {
+                    ActionRow(
+                        stringResource(R.string.set_tile), stringResource(if (tileAdded) R.string.set_tile_ok else R.string.set_tile_help),
+                        if (tileAdded) null else stringResource(R.string.add), live = tileAdded,
+                    ) {
                         ctx.getSystemService(StatusBarManager::class.java).requestAddTileService(
                             ComponentName(ctx, SendTileService::class.java), res.getString(R.string.tile_label),
                             Icon.createWithResource(ctx, R.drawable.ic_notification), ContextCompat.getMainExecutor(ctx),
-                        ) {}
+                        ) { if (it == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED || it == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) tileAdded = true }
                     }
                 }
             }
@@ -1001,6 +1008,7 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
                         else -> result ?: stringResource(R.string.set_about_help)
                     },
                     if (update != null) updateAction(installing, byHand) else stringResource(R.string.check),
+                    live = checking || result != null,
                 ) { if (update != null) Updates.install(ctx) else Updates.check(ctx, force = true) }
                 if (Updates.CAN_BE_ALONE) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -1027,7 +1035,7 @@ private fun HubPairRow() {
     val res = LocalResources.current
     val scope = rememberCoroutineScope()
     var note by remember { mutableStateOf<String?>(null) }
-    ActionRow(stringResource(R.string.set_no_hub), note ?: stringResource(R.string.set_no_hub_help), stringResource(R.string.pair_scan_short)) {
+    ActionRow(stringResource(R.string.set_no_hub), note ?: stringResource(R.string.set_no_hub_help), stringResource(R.string.pair_scan_short), live = note != null) {
         val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
         GmsBarcodeScanning.getClient(ctx, options).startScan().addOnSuccessListener { code ->
             val parsed = code.rawValue?.let { Hub.parsePairing(it) }
@@ -1059,7 +1067,7 @@ private fun P2PSettings(onUnpaired: () -> Unit) {
     val node = P2P.node
     val peers by (node?.peers ?: kotlinx.coroutines.flow.MutableStateFlow(emptyMap())).collectAsStateWithLifecycle()
     if (!joined) {
-        ActionRow(stringResource(R.string.p2p_title), note ?: stringResource(R.string.p2p_help), stringResource(R.string.p2p_join)) {
+        ActionRow(stringResource(R.string.p2p_title), note ?: stringResource(R.string.p2p_help), stringResource(R.string.p2p_join), live = note != null) {
             val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
             GmsBarcodeScanning.getClient(ctx, options).startScan().addOnSuccessListener { code ->
                 val invite = code.rawValue?.let { PeerNode.parseInvite(it) }
@@ -1170,11 +1178,12 @@ private fun SwitchRow(title: String, help: String, checked: Boolean, onChange: (
 }
 
 @Composable
-private fun ActionRow(title: String, help: String, action: String?, onAction: () -> Unit) {
+private fun ActionRow(title: String, help: String, action: String?, live: Boolean = false, onAction: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(help, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // `live`: it says what became of a tap, and TalkBack reads it out.
+            Text(help, if (live) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (action != null) {
             Spacer(Modifier.width(12.dp))
