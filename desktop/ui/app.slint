@@ -40,6 +40,8 @@ export global AppState {
     in-out property <string> clip-text;
     in-out property <string> clip-name;
     in-out property <string> clip-meta;
+    // An image's or file's size, and what keeps it from being here.
+    in-out property <string> clip-detail;
     in-out property <image> clip-thumb;
     in-out property <bool> clip-has-thumb;
     in-out property <bool> clip-has-file;
@@ -426,7 +428,12 @@ export component Flyout inherits Window {
                                     if AppState.clip-has-thumb: Image { source: AppState.clip-thumb; image-fit: cover; width: 44px; height: 44px; }
                                     if !AppState.clip-has-thumb: Image { source: @image-url("../assets/ui/file.svg"); width: 20px; height: 20px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; colorize: Palette.foreground.with-alpha(0.7); }
                                 }
-                                Text { text: AppState.clip-name; vertical-alignment: center; overflow: elide; color: Palette.foreground; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text { text: AppState.clip-name; overflow: elide; color: Palette.foreground; }
+                                    Text { text: AppState.clip-detail; font-size: 11px; wrap: word-wrap; color: Palette.foreground.with-alpha(0.6); accessible-live-region: polite; }
+                                }
                             }
                             HorizontalLayout {
                                 alignment: end;

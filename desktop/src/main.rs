@@ -30,9 +30,9 @@ pub const VERSION: &str = env!("TAILCLIP_VERSION");
 pub const PLATFORM: &str = if cfg!(windows) { "windows" } else { "linux" };
 /// What a recent clip says while its file is on its way.
 const FETCHING: &str = "Fetching…";
-/// The same for a large file that was asked for.
-const COMING: &str = "waiting for the device that has it";
-const NO_ROOM: &str = "not enough space on the disk";
+/// The same for the latest one.
+const COMING: &str = "Waiting for the device that has it";
+const NO_ROOM: &str = "Not enough space on this computer";
 pub const REPO: &str = "Bruno-Alumn/TailClip";
 /// Apps can write one copy in several steps. It's read once nothing has changed for this long.
 const SETTLE: Duration = Duration::from_millis(50);
@@ -269,6 +269,10 @@ impl OnItsWay {
         // One that was asked for in a group this computer has left doesn't count.
         let what = format!("{:p} {sha}", Arc::as_ptr(node));
         ON_THEIR_WAY.lock().unwrap().insert(what.clone()).then(|| Self(what))
+    }
+
+    fn has(node: &Arc<Node>, sha: &str) -> bool {
+        ON_THEIR_WAY.lock().unwrap().contains(&format!("{:p} {sha}", Arc::as_ptr(node)))
     }
 }
 
@@ -780,6 +784,9 @@ impl App {
                 online: p.online,
             })
             .collect();
+        let asked_for = self.asked_for.borrow().as_ref().filter(|(sha, _)| newest.as_ref().is_some_and(|c| *sha == c.sha256)).map(|(_, note)| *note);
+        let coming = node.as_ref().zip(newest.as_ref()).is_some_and(|(n, c)| OnItsWay::has(n, &c.sha256));
+        let not_here = if newest_file.is_some() { None } else { why_not_here(asked_for, waiting, coming, &settings) };
         let picture = newest.as_ref().filter(|c| c.kind == "image").zip(newest_file.as_ref().and_then(|f| f.first()));
         let thumb = picture.and_then(|(c, p)| self.thumb_of(&c.sha256, p));
         let invite = node.as_ref().map(|n| core::invite_link(&n.key, &n.me().addr));
@@ -811,10 +818,9 @@ impl App {
                 g.set_clip_name(c.title().into());
                 g.set_clip_is_several(c.items.is_some_and(|n| n > 1));
                 let left_out = self.left_out.borrow().as_ref().filter(|(sha, _)| *sha == c.sha256).map(|(_, n)| format!(" · {n} couldn’t be read"));
-                let note = self.asked_for.borrow().as_ref().filter(|(sha, _)| *sha == c.sha256 && newest_file.is_none()).map(|(_, note)| format!(" · {note}"));
-                let more = arriving.map(|percent| format!(" · {percent}% received")).or(note).or(left_out);
-                let more = more.or_else(|| waiting.then(|| format!(" · {}", file_size(c.size)))).unwrap_or_default();
-                g.set_clip_meta(format!("{} · {}{more}", c.origin_name, relative_time(&c.created_at)).into());
+                g.set_clip_meta(format!("{} · {}{}", c.origin_name, relative_time(&c.created_at), left_out.unwrap_or_default()).into());
+                // Under the name, where a long name of a device doesn't push it out.
+                g.set_clip_detail(if c.kind == "text" { String::new() } else { detail(file_size(c.size), arriving, not_here) }.into());
                 g.set_clip_has_file(newest_file.is_some());
                 g.set_clip_can_download(waiting);
             }
@@ -1184,7 +1190,10 @@ impl App {
                     a.refresh();
                 })
             };
-            let Some(blob) = blob else { return failed() };
+            let Some(blob) = blob else {
+                drop(on_its_way);
+                return failed();
+            };
             if !asked_for && NO_FILES.load(Ordering::SeqCst) {
                 return;
             }
@@ -2195,12 +2204,37 @@ fn platform_label(p: &str) -> &'static str {
 
 fn relative_time(iso: &str) -> String {
     let Ok(t) = chrono::DateTime::parse_from_rfc3339(iso) else { return String::new() };
-    let secs = (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds();
-    match secs {
-        s if s < 45 => "just now".into(),
-        s if s < 3600 => format!("{} min ago", (s / 60).max(1)),
-        s if s < 86_400 => t.with_timezone(&chrono::Local).format("%H:%M").to_string(),
-        _ => t.with_timezone(&chrono::Local).format("%b %-d").to_string(),
+    time_ago(t.with_timezone(&chrono::Local).naive_local(), chrono::Local::now().naive_local())
+}
+
+fn time_ago(t: chrono::NaiveDateTime, now: chrono::NaiveDateTime) -> String {
+    match ((now - t).num_seconds(), (now.date() - t.date()).num_days()) {
+        (s, _) if s < 45 => "just now".into(),
+        (s, _) if s < 3600 => format!("{} min ago", (s / 60).max(1)),
+        (_, 0) => t.format("%H:%M").to_string(),
+        (_, 1) => t.format("yesterday, %H:%M").to_string(),
+        _ => t.format("%b %-d").to_string(),
+    }
+}
+
+/// Why the latest clip's image or file, which isn't here, can't be copied. None if it can be downloaded.
+fn why_not_here(asked_for: Option<&'static str>, can_download: bool, coming: bool, settings: &Settings) -> Option<&'static str> {
+    match asked_for {
+        Some(note) => Some(note),
+        None if can_download => None,
+        None if coming => Some(COMING),
+        None if settings.paused => Some("Syncing is paused"),
+        None if !settings.sync_files => Some("Images and files are turned off in Settings"),
+        None => Some("Not on this computer"),
+    }
+}
+
+/// A file's size, how much of it is here, and what keeps it from being here.
+fn detail(size: String, arriving: Option<u8>, not_here: Option<&str>) -> String {
+    match (arriving, not_here) {
+        (Some(percent), _) => format!("{percent}% of {size}"),
+        (None, Some(why)) => format!("{size} · {why}"),
+        _ => size,
     }
 }
 
@@ -2744,6 +2778,32 @@ mod tests {
     fn files_come_along_only_where_they_are_fetched() {
         let most = |sync_files, paused| most_along(&Settings { sync_files, paused, ..Default::default() });
         assert_eq!([most(true, false), most(true, true), most(false, false), most(false, true)], [1_000_000, 0, 0, 0]);
+    }
+
+    #[test]
+    fn says_why_an_image_or_file_is_not_here() {
+        let (on, off) = (Settings { sync_files: true, ..Default::default() }, Settings { sync_files: false, ..Default::default() });
+        let paused = Settings { sync_files: true, paused: true, ..Default::default() };
+        assert_eq!(why_not_here(None, false, true, &on), Some("Waiting for the device that has it"));
+        assert_eq!(why_not_here(None, false, false, &off), Some("Images and files are turned off in Settings"));
+        assert_eq!(why_not_here(None, false, false, &paused), Some("Syncing is paused"));
+        assert_eq!(why_not_here(None, false, false, &on), Some("Not on this computer"));
+        assert_eq!(why_not_here(None, true, false, &on), None, "there is a button for it");
+        assert_eq!(why_not_here(Some(NO_ROOM), true, false, &on), Some(NO_ROOM));
+        assert_eq!(detail("2 MB".into(), None, None), "2 MB");
+        assert_eq!(detail("2 MB".into(), None, Some(COMING)), "2 MB · Waiting for the device that has it");
+        assert_eq!(detail("200 MB".into(), Some(45), Some(COMING)), "45% of 200 MB");
+    }
+
+    #[test]
+    fn tells_yesterday_from_today() {
+        let at = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap();
+        let now = at("2026-12-26 09:00");
+        assert_eq!(time_ago(at("2026-12-26 09:01"), now), "just now");
+        assert_eq!(time_ago(at("2026-12-26 08:20"), now), "40 min ago");
+        assert_eq!(time_ago(at("2026-12-26 00:05"), now), "00:05");
+        assert_eq!(time_ago(at("2026-12-25 18:00"), now), "yesterday, 18:00", "less than a day, but not today");
+        assert_eq!(time_ago(at("2026-12-24 18:00"), now), "Dec 24");
     }
 
     #[test]
