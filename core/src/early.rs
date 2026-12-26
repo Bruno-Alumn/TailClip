@@ -24,6 +24,8 @@ struct Call {
     id: u64,
     /// The connection, once it is made.
     made: Option<TcpStream>,
+    /// How many are being made. The first that is there counts.
+    tries: u8,
     /// A clip waits for it.
     wanted: bool,
 }
@@ -38,13 +40,24 @@ impl Early {
             if all.contains_key(&addr) {
                 return;
             }
-            all.insert(addr.clone(), Call { id: mine, made: None, wanted: false });
+            all.insert(addr.clone(), Call { id: mine, made: None, tries: 1, wanted: false });
         }
+        self.make(addr, mine, connect);
+    }
+
+    /// Makes a connection for a call that counts it as one of its tries.
+    fn make(self: &Arc<Self>, addr: String, mine: u64, connect: impl FnOnce(&str) -> Option<TcpStream> + Send + 'static) {
         let (early, to) = (Arc::clone(self), addr.clone());
         let started = std::thread::Builder::new().spawn(move || {
             let made = connect(&to);
             let mut all = early.all.lock().unwrap();
-            if let Some(call) = all.get_mut(&to).filter(|_| made.is_some()) {
+            // Another try may have been faster, and the clip gone with it.
+            let Some(call) = all.get_mut(&to).filter(|c| c.id == mine && c.made.is_none()) else { return };
+            call.tries -= 1;
+            if made.is_none() && call.tries > 0 {
+                return;
+            }
+            if made.is_some() {
                 call.made = made;
                 early.changed.notify_all();
                 let still = |all: &mut HashMap<String, Call>| all.get(&to).is_some_and(|c| c.id == mine);
@@ -63,12 +76,22 @@ impl Early {
         }
     }
 
-    /// The connection to `addr`, for one request. Waits for one that is being made: it has a head
-    /// start on any that would be made now. Not if another clip does already, which gets it.
-    pub fn take(&self, addr: &str) -> Option<TcpStream> {
+    /// The connection to `addr`, for one request. One that is still being made has a head start,
+    /// but its first packets may have been lost, and are only repeated after a second or two: so
+    /// another try is made with `connect`, and the first that is there is it. None if another clip
+    /// waits already, which gets it.
+    pub fn take(self: &Arc<Self>, addr: &str, connect: impl FnOnce(&str) -> Option<TcpStream> + Send + 'static) -> Option<TcpStream> {
         let mut all = self.all.lock().unwrap();
-        if std::mem::replace(&mut all.get_mut(addr)?.wanted, true) {
+        let call = all.get_mut(addr)?;
+        if std::mem::replace(&mut call.wanted, true) {
             return None;
+        }
+        if call.made.is_none() {
+            call.tries += 1;
+            let mine = call.id;
+            drop(all);
+            self.make(addr.into(), mine, connect);
+            all = self.all.lock().unwrap();
         }
         let mut all = self.changed.wait_while(all, |all| all.get(addr).is_some_and(|c| c.made.is_none())).unwrap();
         let made = all.remove(addr)?.made;
@@ -180,7 +203,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let to = listener.local_addr().unwrap();
         let early = Arc::new(Early::default());
-        assert!(early.take("a").is_none(), "none was asked for");
+        assert!(early.take("a", |_| None).is_none(), "none was asked for");
         let slow = Duration::from_millis(300);
         for made in [true, false] {
             let start = Instant::now();
@@ -190,11 +213,41 @@ mod tests {
             });
             early.open("a".into(), |_| unreachable!("one is on its way"));
             assert!(start.elapsed() < slow, "it doesn't hold up who asked");
-            assert_eq!(early.take("a").is_some(), made);
+            assert_eq!(early.take("a", |_| None).is_some(), made);
             assert!(start.elapsed() >= slow && start.elapsed() < HOLD);
-            assert!(early.take("a").is_none(), "it is for one request");
+            assert!(early.take("a", |_| unreachable!()).is_none(), "it is for one request");
             assert!(early.all.lock().unwrap().is_empty());
         }
+    }
+
+    /// The early connection's first packets got lost, or it is on its way for much too long.
+    #[test]
+    fn a_clip_tries_again_while_the_early_connection_hangs() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = listener.local_addr().unwrap();
+        let early = Arc::new(Early::default());
+        for late in [true, false] {
+            let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            early.open("a".into(), {
+                let gone = Arc::clone(&gone);
+                move |_| {
+                    std::thread::sleep(Duration::from_secs(2));
+                    gone.store(true, std::sync::atomic::Ordering::Relaxed);
+                    TcpStream::connect(to).ok().filter(|_| late)
+                }
+            });
+            assert!(early.take("a", move |_| TcpStream::connect(to).ok()).is_some());
+            assert!(!gone.load(std::sync::atomic::Ordering::Relaxed), "it didn't wait for the early one");
+            // Which is of no use to anyone by the time that it is there.
+            std::thread::sleep(Duration::from_millis(2_500));
+            assert!(early.all.lock().unwrap().is_empty());
+        }
+        // The other way round, a try that fails doesn't end the wait for the early one.
+        early.open("a".into(), move |_| {
+            std::thread::sleep(Duration::from_millis(500));
+            TcpStream::connect(to).ok()
+        });
+        assert!(early.take("a", |_| None).is_some());
     }
 
     #[test]
@@ -208,12 +261,12 @@ mod tests {
         });
         let first = std::thread::spawn({
             let early = Arc::clone(&early);
-            move || early.take("a").is_some()
+            move || early.take("a", |_| None).is_some()
         });
         std::thread::sleep(Duration::from_millis(100));
         // Waiting would only take away from the time that it has to make one.
         let start = Instant::now();
-        assert!(early.take("a").is_none());
+        assert!(early.take("a", |_| unreachable!()).is_none());
         assert!(start.elapsed() < Duration::from_millis(200), "{:?}", start.elapsed());
         assert!(first.join().unwrap(), "the first still gets it");
     }

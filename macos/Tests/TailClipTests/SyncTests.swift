@@ -1666,7 +1666,7 @@ final class SyncTests: XCTestCase {
                 return works ? try? await Connection(to: addr) : nil
             }
             early.open(addr) { _ in XCTFail("one is on its way"); return nil }
-            let before = Date(), got = await early.take(addr)
+            let before = Date(), got = await early.take(addr) { _ in nil }
             XCTAssertEqual(got != nil, works)
             XCTAssertGreaterThan(Date().timeIntervalSince(before), 0.15)
             let again = await early.take(addr)
@@ -1678,6 +1678,20 @@ final class SyncTests: XCTestCase {
             let made = try? await Connection(to: bad)
             XCTAssertNil(made, bad)
         }
+    }
+
+    func testAClipTriesAgainWhileTheEarlyConnectionHangs() async {
+        let early = Early(), l = Other([.status(200)])
+        defer { l.stop() }
+        await until { l.port != 0 }
+        let addr = "127.0.0.1:\(l.port)", started = Date()
+        early.open(addr) { _ in
+            try? await Task.sleep(for: .seconds(8))
+            return nil
+        }
+        let got = await early.take(addr)
+        XCTAssertNotNil(got)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 6, "it didn't wait for the early one")
     }
 
     /// Until `n` shows the other device as offline. That is more than a slow connection takes, and

@@ -39,7 +39,8 @@ all three.
     connection. If it fails before an answer came, for whatever reason, send the request again on a new
     one: a clip that arrives twice changes nothing. If there is nothing to send after all, close it.
   - One for each peer is enough, however often something is copied. If it isn't up yet when the clip
-    is ready, go on waiting for it, within the usual time limit: a new one would have to start over. The
+    is ready, make another one beside it, and use whichever is there first: the first packets of the early one
+    may have been lost, and TCP repeats them only after a second or more. Close the other one. The
     next clip doesn't wait for one that another gets, but makes its own at once.
   - One that can't be made says nothing about the peer by itself: a clip still tries to connect again. But the
     time it waited for the early one counts, so that a peer that is gone is found out in 3 s, not in 6. Leave
@@ -251,7 +252,6 @@ and unpacks bundles; phones send files, but no folders.
   a pause that it would outlast plain.
 - **Offline:** a peer is offline when it doesn't answer, or answers 401. One
   that answers but turns a clip down is still online.
-- **Catching up:** `GET /v1/hello` to every known peer on start, after sleep,
   - A hello has 3 s to connect and 5 s for its answer.
   - Something long has more time than that: a clip with its file, JSON of 100 kB or more, and any blob that is
     fetched. If nothing has come from the peer for 2 s meanwhile, ask it `GET /v1/hello` on a connection of its
@@ -261,6 +261,7 @@ and unpacks bundles; phones send files, but no folders.
   - If it doesn't answer, it counts as offline at once, about 10 s after it went silent, but what is on its way
     keeps its time. Whatever comes from it, or a transfer that ends well after all, makes it online again.
     Bytes that were handed over to the system are no sign of the peer.
+- **Catching up:** `GET /v1/hello` to every known peer on start, after sleep,
   when the network or the Tailscale address changes, when the user opens the
   app, and when the screen turns on (phones).
   - When only its screen turned on, a phone asks the computers first, and the other phones only if no

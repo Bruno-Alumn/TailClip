@@ -8,7 +8,7 @@ final class Early {
     private static let hold: Duration = .seconds(4)
 
     private let lock = NSLock()
-    private var all: [String: (id: UUID, made: Task<Connection?, Never>)] = [:]
+    private var all: [String: (id: UUID, made: Task<Connection?, Never>, isUp: Bool)] = [:]
 
     /// Has `connect` make a connection to `addr`, unless there is one or one is being made. It is
     /// closed if nobody takes it in time.
@@ -18,18 +18,32 @@ final class Early {
             guard all[addr] == nil else { return }
             all[addr] = (id, Task {
                 let made = await connect(addr), wait = made == nil ? .zero : Self.hold
+                lock.withLock { if all[addr]?.id == id { all[addr]?.isUp = true } }
                 Task { [weak self] in
                     try? await Task.sleep(for: wait)
                     self?.close(addr, id)
                 }
                 return made
-            })
+            }, false)
         }
     }
 
-    /// The connection to `addr`, for one request. Waits for one that is being made: it has a head
-    /// start on any that would be made now.
-    func take(_ addr: String) async -> Connection? { await lock.withLock { all.removeValue(forKey: addr) }?.made.value }
+    /// The connection to `addr`, for one request. One that is still being made has a head start, but
+    /// its first packets may have been lost, and are only repeated after a second or two: so another
+    /// try is made with `connect`, and the first that is there is it.
+    func take(_ addr: String, connect: @escaping @Sendable (String) async -> Connection? = { try? await Connection(to: $0) }) async -> Connection? {
+        guard let first = lock.withLock({ all.removeValue(forKey: addr) }) else { return nil }
+        if first.isUp { return await first.made.value }
+        let (tries, one) = AsyncStream.makeStream(of: Connection?.self)
+        for t in [first.made, Task { await connect(addr) }] { Task { one.yield(await t.value) } }
+        var failed = 0
+        for await made in tries {
+            if made != nil { return made }
+            failed += 1
+            if failed == 2 { break }
+        }
+        return nil
+    }
 
     private func close(_ addr: String, _ id: UUID) { lock.withLock { if all[addr]?.id == id { all[addr] = nil } } }
 

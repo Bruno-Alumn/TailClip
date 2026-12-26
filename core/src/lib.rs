@@ -1914,7 +1914,8 @@ impl Node {
                 let clip = Arc::clone(&clip);
                 std::thread::spawn(move || {
                     let t = Instant::now();
-                    let early = node.early.take(&p.addr);
+                    let me = node.me().addr;
+                    let early = node.early.take(&p.addr, move |addr| connect(addr, &me, CONNECT));
                     // However long a device was waited for in vain by then, a clip gets the same time for
                     // it. Always a little: one that is back since then answers a new call at once.
                     let left = CONNECT.saturating_sub(t.elapsed()).max(Duration::from_millis(300));
