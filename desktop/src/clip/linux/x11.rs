@@ -340,7 +340,7 @@ impl Clipboard {
     fn reading<T>(&self, read: impl FnOnce(&Reader) -> Option<T>) -> Option<T> {
         // Its own connection, so what comes in for `run` isn't mixed up with this.
         let (conn, window, atoms) = connect().ok()?;
-        let from = Reader { conn, window, atoms, over: Cell::new(false), waits: Cell::new(false) };
+        let from = Reader { conn, window, atoms, over: Cell::new(false), waits: Cell::new(false), in_pieces: Cell::new(false) };
         let found = if from.owner()? == self.window { None } else { read(&from) };
         let mut unanswered = self.unanswered.lock().unwrap();
         unanswered.retain(Reader::still_waits);
@@ -402,8 +402,10 @@ struct Reader {
     atoms: Atoms,
     /// Nothing more can be read: the app hangs, or another one has taken the clipboard.
     over: Cell<bool>,
-    /// An app was asked and hasn't answered.
+    /// An app was asked, and hasn't answered, or not sent all of it.
     waits: Cell<bool>,
+    /// It sends its answer in pieces.
+    in_pieces: Cell<bool>,
 }
 
 impl Reader {
@@ -411,13 +413,23 @@ impl Reader {
         Some(self.conn.get_selection_owner(self.atoms.CLIPBOARD).ok()?.reply().ok()?.owner)
     }
 
-    /// False once the answer has come, or the X server is gone.
+    /// False once the whole answer has come, or the X server is gone. Asks for the next piece.
     fn still_waits(&self) -> bool {
+        let data = self.atoms.TAILCLIP_DATA;
         loop {
             match self.conn.poll_for_event() {
-                Ok(Some(Event::SelectionNotify(_))) | Err(_) => return false,
+                Ok(Some(Event::SelectionNotify(e))) if e.property == NONE => return false,
+                Ok(Some(Event::PropertyNotify(e))) if e.atom == data && e.state == Property::NEW_VALUE => {
+                    let Some(piece) = self.take(data) else { return false };
+                    if piece.type_ == self.atoms.INCR {
+                        self.in_pieces.set(true);
+                    } else if piece.type_ != NONE && (!self.in_pieces.get() || piece.value.is_empty()) {
+                        return false;
+                    }
+                }
                 Ok(Some(_)) => {}
                 Ok(None) => return true,
+                Err(_) => return false,
             }
         }
     }
@@ -442,12 +454,13 @@ impl Reader {
         }
         let data = self.atoms.TAILCLIP_DATA;
         self.waits.set(true);
+        self.in_pieces.set(false);
         self.conn.convert_selection(self.window, self.atoms.CLIPBOARD, target, data, x11rb::CURRENT_TIME).ok()?;
         loop {
             match self.next_event()? {
                 Event::SelectionNotify(e) if e.target == target => {
-                    self.waits.set(false);
                     if e.property == NONE {
+                        self.waits.set(false);
                         return None;
                     }
                     break;
@@ -456,7 +469,9 @@ impl Reader {
             }
         }
         let first = self.take(data)?;
-        if first.type_ != self.atoms.INCR {
+        self.in_pieces.set(first.type_ == self.atoms.INCR);
+        self.waits.set(self.in_pieces.get());
+        if !self.in_pieces.get() {
             return Some(first.value);
         }
         let mut all = Vec::new();
@@ -465,6 +480,7 @@ impl Reader {
                 Event::PropertyNotify(e) if e.atom == data && e.state == Property::NEW_VALUE => {
                     let piece = self.take(data)?;
                     if piece.type_ != NONE && piece.value.is_empty() {
+                        self.waits.set(false);
                         return Some(all);
                     }
                     all.extend(piece.value);
@@ -644,6 +660,59 @@ mod tests {
         hangs.answer(&asked, None, &mut vec![]).unwrap();
         // Which is over with the next copy after that.
         hangs.owner().unwrap();
+        assert_eq!(b.text().as_deref(), Some("copied next"));
+        assert!((0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            !is_there()
+        }));
+    }
+
+    #[test]
+    fn an_app_that_stops_halfway_finds_who_asked() {
+        let Some((_one, a, b)) = two_apps() else { return };
+        let hangs = Clipboard::open().unwrap();
+        hangs.conn.set_selection_owner(hangs.window, hangs.atoms.CLIPBOARD, x11rb::CURRENT_TIME).unwrap();
+        hangs.conn.flush().unwrap();
+        assert!(b.hears_of_a_copy());
+        let is_asked = || loop {
+            if let Event::SelectionRequest(e) = hangs.conn.wait_for_event().unwrap() {
+                break e;
+            }
+        };
+        let answers = |e: &SelectionRequestEvent| {
+            let reply = SelectionNotifyEvent { response_type: SELECTION_NOTIFY_EVENT, sequence: 0, time: e.time, requestor: e.requestor, selection: e.selection, target: e.target, property: e.property };
+            hangs.conn.send_event(false, e.requestor, EventMask::NO_EVENT, reply).unwrap();
+            hangs.owner().unwrap();
+        };
+        let sends = |e: &SelectionRequestEvent, piece: &[u8]| {
+            hangs.conn.change_property8(PropMode::REPLACE, e.requestor, e.property, hangs.atoms.UTF8_STRING, piece).unwrap();
+            hangs.owner().unwrap();
+        };
+        let asked = std::thread::scope(|s| {
+            let read = s.spawn(|| b.clipboard.read().is_some());
+            let e = is_asked();
+            hangs.conn.change_property32(PropMode::REPLACE, e.requestor, e.property, AtomEnum::ATOM, &[hangs.atoms.UTF8_STRING]).unwrap();
+            answers(&e);
+            let e = is_asked();
+            hangs.conn.change_property32(PropMode::REPLACE, e.requestor, e.property, hangs.atoms.INCR, &[1_000_000]).unwrap();
+            answers(&e);
+            // It is taken, so the first piece can come.
+            while !hangs.conn.get_property(false, e.requestor, e.property, AtomEnum::ANY, 0, 0).unwrap().reply().is_ok_and(|p| p.type_ == NONE) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            a.clipboard.write(Content::Text("copied next".into(), None));
+            assert!(!read.join().unwrap());
+            e
+        });
+        let is_there = || hangs.conn.get_window_attributes(asked.requestor).unwrap().reply().is_ok();
+        assert!(b.hears_of_a_copy());
+        for piece in [&b"one"[..], b"two"] {
+            assert!(is_there());
+            sends(&asked, piece);
+            assert_eq!(b.text().as_deref(), Some("copied next"));
+        }
+        assert!(is_there());
+        sends(&asked, b"");
         assert_eq!(b.text().as_deref(), Some("copied next"));
         assert!((0..50).any(|_| {
             std::thread::sleep(Duration::from_millis(20));
