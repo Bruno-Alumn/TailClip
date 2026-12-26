@@ -382,7 +382,7 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
                 if (items.size > 1) {
                     part {
                         Row(verticalAlignment = Alignment.Bottom) {
-                            Box(Modifier.weight(1f)) { SectionTitle(stringResource(R.string.earlier)) }
+                            Box(Modifier.weight(1f)) { SectionTitle(stringResource(R.string.recent)) }
                             // A hub keeps its own history. Not a TextButton: its height would push the list down.
                             if (!prefs.hubPaired) Text(
                                 stringResource(R.string.clear), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary,
