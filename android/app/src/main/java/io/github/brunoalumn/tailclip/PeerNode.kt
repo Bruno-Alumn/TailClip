@@ -112,6 +112,10 @@ class Recent {
     @Synchronized
     fun had(id: String) = entries.any { it.clip.optString("id") == id }
 
+    /** Whether this is the last clip that goes on the clipboard. A file that isn't a picture doesn't. */
+    @Synchronized
+    fun isLastToPaste(id: String) = entries.firstOrNull { it.clip.optString("kind") != "file" }?.clip?.optString("id") == id
+
     /** Whether something with this content is or was here. */
     @Synchronized
     fun has(sha: String) = isPinned(sha) || entries.any { it.clip.optString("sha256") == sha }

@@ -49,6 +49,20 @@ class SendingTest {
     private val latest = Latest(this::saved, this::given) { clock }
 
     @Test
+    fun `a file that isn't a picture doesn't take the clipboard from a text`() {
+        val recent = Recent()
+        fun comes(id: String, kind: String) = recent.add(org.json.JSONObject().put("id", id).put("kind", kind).put("sha256", id))
+        assertFalse(recent.isLastToPaste("a"))
+        comes("a", "text"); comes("b", "text"); comes("c", "file"); comes("d", "file")
+        assertFalse(recent.isLastToPaste("a"))
+        assertTrue(recent.isLastToPaste("b"))
+        assertFalse(recent.isLastToPaste("d"))
+        comes("e", "image")
+        assertFalse(recent.isLastToPaste("b"))
+        assertTrue(recent.isLastToPaste("e"))
+    }
+
+    @Test
     fun `of two clips that arrive together the newer one ends up on the clipboard`() {
         var newest = "A"
         val mainThread = mutableListOf<Runnable>()

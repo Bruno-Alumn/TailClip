@@ -14,6 +14,7 @@ class StatusTest {
         assertEquals(Conn.Connected, state(online = 1, looking = true))
         assertEquals("there is nobody to be online", Conn.Alone, state(known = 0))
         assertEquals("just joined, and the first device hasn't answered yet", Conn.Connecting, state(known = 0, looking = true))
+        assertEquals("nor did it ever", Conn.NoneOnline, groupState(0, 0, onTailscale = true, looking = false, invited = true))
         assertEquals(Conn.Offline, state(onTailscale = false))
         assertEquals(Conn.Offline, state(onTailscale = false, looking = true))
     }

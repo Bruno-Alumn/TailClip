@@ -25,12 +25,15 @@ fun JSONObject.toClip(myId: String) = Clip(
     items = optInt("items"), html = optStringOrNull("html"),
 )
 
-/** What to say about the group. `looking` until every device has had the time to answer once. */
-fun groupState(online: Int, known: Int, onTailscale: Boolean, looking: Boolean) = when {
+/**
+ * What to say about the group. `looking` until every device has had the time to answer once,
+ * `invited` if there is one that is only known from its invite so far.
+ */
+fun groupState(online: Int, known: Int, onTailscale: Boolean, looking: Boolean, invited: Boolean = false) = when {
     online > 0 -> Conn.Connected
     !onTailscale -> Conn.Offline
     looking -> Conn.Connecting
-    known == 0 -> Conn.Alone
+    known == 0 && !invited -> Conn.Alone
     else -> Conn.NoneOnline
 }
 
@@ -132,9 +135,10 @@ object P2P {
         val onItsWay = onItsWay
         kotlin.concurrent.thread(name = "tailclip-incoming") {
             // Of two clips at once, only the newer one belongs on the clipboard.
-            if (node?.newest?.optString("id") != id) return@thread
+            if (node == null) return@thread
             // Asked again before each step. A node that has stopped since doesn't know of a newer one.
-            val isNewest = { node?.newest.let { it == null || it.optString("id") == id } }
+            val isNewest = { node?.newest.let { it == null || it.optString("id") == id } || recent.isLastToPaste(id) }
+            if (!isNewest()) return@thread
             val sha = c.optString("sha256")
             if (!again) prefs.latest.comes(sha, given = c.has("to"))
             if (c.optString("kind") != "text") {
@@ -268,7 +272,7 @@ object P2P {
             // Back on it, they are asked anew.
             if (!onTailscale) { stopWaiting(); looking = true }
             SyncState.status.value = SyncState.status.value.copy(
-                conn = groupState(online.size, peers.size, onTailscale, looking),
+                conn = groupState(online.size, peers.size, onTailscale, looking, invited = prefs.p2pSeed != null && prefs.p2pRemoved.isEmpty()),
                 peers = online.map { Peer(it.info.name, it.info.platform, it.info.version) } +
                     Peer(prefs.deviceName, PLATFORM, BuildConfig.VERSION_NAME),
                 items = prefs.p2pId.let { me -> recent.clips.map { it.toClip(me).copy(pinned = recent.isPinned(it.optString("sha256"))) } },
