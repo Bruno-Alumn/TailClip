@@ -734,6 +734,11 @@ const PACKING: usize = 8;
 /// How long a device has to take a call.
 const CONNECT: Duration = Duration::from_secs(3);
 
+/// How much longer so many bytes may take on a slow connection.
+fn on_its_way(bytes: usize) -> Duration {
+    Duration::from_secs(bytes as u64 / 100_000)
+}
+
 /// How long a file is worth waiting for when no device that is on has it.
 const WORTH_WAITING: Duration = Duration::from_secs(24 * 3600);
 
@@ -1035,7 +1040,7 @@ impl Node {
         let online: Vec<String> = self.state.lock().unwrap().peers.values().filter(|p| p.online && !p.info.addr.is_empty()).map(|p| p.info.addr.clone()).collect();
         for addr in online {
             let me = me.clone();
-            self.early.open(addr, move |addr| connect(addr, &me));
+            self.early.open(addr, move |addr| connect(addr, &me, CONNECT));
         }
     }
 
@@ -1287,9 +1292,10 @@ impl Node {
     }
 
     /// Blocking HTTP call to another node: a POST with a clip, first on the connection that was
-    /// made `early`, if any, or a GET that says which clip we have.
-    fn call(&self, addr: &str, path: &str, clip: Option<&packed::Outgoing>, mut early: Option<std::net::TcpStream>) -> Result<ureq::http::Response<ureq::Body>, CallError> {
-        let Some(clip) = clip else { return self.call_once(addr, path, None, None, 0) };
+    /// made `early`, if any, or a GET that says which clip we have. Without an early one, the
+    /// device has the time `limit` to take the first call.
+    fn call(&self, addr: &str, path: &str, clip: Option<&packed::Outgoing>, mut early: Option<std::net::TcpStream>, mut limit: Duration) -> Result<ureq::http::Response<ureq::Body>, CallError> {
+        let Some(clip) = clip else { return self.call_once(addr, path, None, None, limit) };
         let mut can = self.others.lock().unwrap().get(addr).copied().unwrap_or_default();
         if self.slow.lock().unwrap().get(addr).is_some_and(|since| since.elapsed() < SLOW_FOR) {
             can.file = 0;
@@ -1300,9 +1306,10 @@ impl Node {
             let was_early = early.is_some();
             // Only on a connection of its own can the file be given up in time.
             if form.file > 0 && !was_early {
-                early = Some(connect(addr, &self.me().addr).ok_or_else(|| CallError::Gone("it can't be reached".into()))?);
+                early = Some(connect(addr, &self.me().addr, limit).ok_or_else(|| CallError::Gone("it can't be reached".into()))?);
             }
-            let done = self.call_once(addr, path, Some(form), early.take(), before);
+            let done = self.call_once(addr, path, Some((form, before)), early.take(), limit + on_its_way(before));
+            limit = CONNECT;
             match &done {
                 // An older version is there now, or it can't read this after all.
                 Err(CallError::Refused(status)) if (form.packed || form.file > 0) && status.is_client_error() && *status != 413 => form = clip.plain(),
@@ -1320,15 +1327,16 @@ impl Node {
         }
     }
 
-    /// `early` is a connection to use, and `before` how much an earlier try has left on the way.
-    fn call_once(&self, addr: &str, path: &str, clip: Option<packed::Form>, early: Option<std::net::TcpStream>, before: usize) -> Result<ureq::http::Response<ureq::Body>, CallError> {
+    /// `early` is a connection to use; without one, making it may take `limit`. With a clip comes how
+    /// much an earlier try has left on the way.
+    fn call_once(&self, addr: &str, path: &str, clip: Option<(packed::Form, usize)>, early: Option<std::net::TcpStream>, limit: Duration) -> Result<ureq::http::Response<ureq::Body>, CallError> {
         use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
         if !stays_inside(addr, &self.me().addr, sent_from) {
             return Err(CallError::Gone("Tailscale isn't carrying calls to it".into()));
         }
         let url = format!("http://{addr}{path}");
         let res = match clip {
-            Some(packed::Form { body, packed, file }) => {
+            Some((packed::Form { body, packed, file }, before)) => {
                 // A file that takes long is better fetched: the clip waits for all of it here.
                 let by = (file > 0).then(|| Instant::now() + WITH_FILE);
                 let mut req = early.map_or_else(|| self.agent.clone(), |s| early::on(s, &self.agent, by))
@@ -1343,10 +1351,9 @@ impl Node {
                 if file > 0 {
                     req = req.header(packed::FILE, file.to_string());
                 }
-                let on_its_way = |bytes: usize| Duration::from_secs(bytes as u64 / 100_000);
                 let body_is = if file > 0 { 0 } else { body.len() };
                 req.config()
-                    .timeout_connect(Some(CONNECT + on_its_way(before)))
+                    .timeout_connect(Some(limit))
                     // A long text on a slow connection is still on its way after it has been handed over.
                     .timeout_send_body(Some(Duration::from_secs(60) + on_its_way(before + body_is)))
                     .timeout_recv_response(Some(Duration::from_secs(5) + on_its_way(before + body_is)))
@@ -1393,7 +1400,7 @@ impl Node {
     /// Says hello to an address. On success, learns the peer and the peers it knows, and
     /// whichever of the two has the older clip gets the newer one.
     pub fn greet(&self, addr: &str) -> Result<PeerInfo, String> {
-        let mut res = self.call(addr, "/v1/hello", None, None).map_err(CallError::text)?;
+        let mut res = self.call(addr, "/v1/hello", None, None, CONNECT).map_err(CallError::text)?;
         let h: Hello = read_reply(&mut res)?;
         let mut info = h.me.clone();
         if info.addr.is_empty() {
@@ -1417,16 +1424,16 @@ impl Node {
         // joined: it takes its first one as a starting point, from its own hello.
         if let (Some(mine), Some(theirs)) = (mine, h.newest) {
             if mine.is_newer_than(Some(&theirs)) {
-                let _ = self.push(&info, &packed::Outgoing::new(clip_json(&mine), None), None);
+                let _ = self.push(&info, &packed::Outgoing::new(clip_json(&mine), None), None, CONNECT);
             }
         }
         Ok(info)
     }
 
-    /// Sends a clip to one peer. Returns whether it was news there.
-    fn push(&self, p: &PeerInfo, clip: &packed::Outgoing, early: Option<std::net::TcpStream>) -> Result<bool, String> {
+    /// Sends a clip to one peer, see `call`. Returns whether it was news there.
+    fn push(&self, p: &PeerInfo, clip: &packed::Outgoing, early: Option<std::net::TcpStream>, connect: Duration) -> Result<bool, String> {
         let reply = self
-            .call(&p.addr, "/v1/clip", Some(clip), early)
+            .call(&p.addr, "/v1/clip", Some(clip), early, connect)
             .and_then(|mut res| read_reply::<PushReply>(&mut res).map_err(CallError::Broken));
         match reply {
             Ok(reply) => {
@@ -1449,7 +1456,7 @@ impl Node {
     pub fn give(&self, to: &str, clip: Clip) -> Result<(), String> {
         let peer = self.state.lock().unwrap().peers.get(to).map(|p| p.info.clone()).ok_or("not in this group")?;
         let clip = Clip { stamp: self.stamp_now(), to: Some(peer.id.clone()), ..self.signed(clip) };
-        self.call(&peer.addr, "/v1/give", Some(&self.outgoing(&clip)), None).map(drop).map_err(|e| {
+        self.call(&peer.addr, "/v1/give", Some(&self.outgoing(&clip)), None, CONNECT).map(drop).map_err(|e| {
             if e.is_offline() {
                 self.mark_offline(&peer.id);
             }
@@ -1789,7 +1796,11 @@ impl Node {
                 let clip = Arc::clone(&clip);
                 std::thread::spawn(move || {
                     let t = Instant::now();
-                    let r = node.push(&p, &clip, node.early.take(&p.addr));
+                    let early = node.early.take(&p.addr);
+                    // However long a device was waited for in vain by then, a clip gets the same time for
+                    // it. Always a little: one that is back since then answers a new call at once.
+                    let left = CONNECT.saturating_sub(t.elapsed()).max(Duration::from_millis(300));
+                    let r = node.push(&p, &clip, early, left);
                     (p.name, r, t.elapsed().as_millis())
                 })
             })
@@ -1950,10 +1961,10 @@ pub fn link(c: &Clip) -> Option<&str> {
     ((scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) && host && !rest.contains(odd)).then_some(text)
 }
 
-/// A connection to another device, whose own address is `me`.
-fn connect(addr: &str, me: &str) -> Option<std::net::TcpStream> {
+/// A connection to another device, made within `limit`. `me` is the address of this one.
+fn connect(addr: &str, me: &str, limit: Duration) -> Option<std::net::TcpStream> {
     let to = addr.parse().ok().filter(|_| stays_inside(addr, me, sent_from))?;
-    let s = std::net::TcpStream::connect_timeout(&to, CONNECT).ok()?;
+    let s = std::net::TcpStream::connect_timeout(&to, limit).ok()?;
     s.set_nodelay(true).ok()?;
     Some(s)
 }

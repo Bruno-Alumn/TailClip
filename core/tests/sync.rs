@@ -1045,6 +1045,48 @@ async fn getting_ready_for_a_device_that_is_gone_changes_nothing() {
     assert!(!a.sees_online(&b));
 }
 
+/// An address where nothing answers, not even with a no, and what keeps it like that.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn silence() -> (String, Vec<Box<dyn std::any::Any + Send>>) {
+    // A Mac has only one of the addresses that lead back to it. Linux has them all, but doesn't
+    // answer where too many wait already.
+    if cfg!(target_os = "macos") {
+        return ("127.0.0.2:9".into(), vec![]);
+    }
+    let s = tokio::net::TcpSocket::new_v4().unwrap();
+    s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let full = s.listen(1).unwrap();
+    let addr = full.local_addr().unwrap();
+    let mut keep: Vec<Box<dyn std::any::Any + Send>> = vec![Box::new(full)];
+    while let Ok(s) = tokio::time::timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(addr)).await {
+        keep.push(Box::new(s.unwrap()));
+    }
+    (addr.to_string(), keep)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_is_gone_is_found_out_as_fast_with_an_early_connection() {
+    let key = GroupKey::generate();
+    let (addr, _keep) = silence().await;
+    // How long the clip takes to be ready: next to nothing, and as long as the early connection.
+    for ready in [50, 2_800] {
+        let (a, b) = pair(&key).await;
+        a.node.state.lock().unwrap().peers.values_mut().for_each(|p| p.info.addr = addr.clone());
+        a.node.get_ready();
+        tokio::time::sleep(Duration::from_millis(ready)).await;
+        let start = std::time::Instant::now();
+        assert!(a.copy("for later").await[0].is_err());
+        let took = start.elapsed().as_secs_f64();
+        assert!((2.9..5.0).contains(&took), "{took} s");
+        assert!(!a.sees_online(&b));
+        // It gets the clip as soon as it is back.
+        b.greet(&a).await;
+        assert_eq!(b.text().as_deref(), Some("for later"));
+        assert!(a.sees_online(&b));
+    }
+}
+
 const FILES: &str = "X-TailClip-Accept: deflate, file=1000";
 
 #[tokio::test(flavor = "multi_thread")]

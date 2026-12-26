@@ -39,7 +39,9 @@ all three.
     one: a clip that arrives twice changes nothing. If there is nothing to send after all, close it.
   - One for each peer is enough, however often something is copied. If it isn't up yet when the clip
     is ready, go on waiting for it, within the usual time limit: a new one would have to start over.
-  - One that can't be made says nothing about the peer. The request itself decides whether it is offline.
+  - One that can't be made says nothing about the peer by itself: a clip still tries to connect again. But the
+    time it waited for the early one counts, so that a peer that is gone is found out in 3 s, not in 6. Leave
+    that last try 0.3 s at least: a peer that is back meanwhile answers a new call at once.
 - **Packed bodies:** a device that can read them says `X-TailClip-Accept: deflate` on every
   request and every answer. To such a device, a body may be sent packed, with
   `X-TailClip-Encoding: deflate`: raw DEFLATE (RFC 1951, no zlib or gzip wrapper). The
@@ -237,7 +239,7 @@ and unpacks bundles; phones send files, but no folders.
     the ID, doesn't take the peer back from gossip, and forgets the ID once it hears
     from the peer itself. The other devices aren't told.
 - **Sending:** after a local copy, `POST /v1/clip` to every known peer in
-  parallel, with 3 s to connect. Wait for the answer a second longer for every 100 kB:
+  parallel, with 3 s to connect, whatever the length of the clip. Wait for the answer a second longer for every 100 kB:
   a long text on a slow connection is still on its way after it has been handed over.
 - **Offline:** a peer is offline when it doesn't answer, or answers 401. One
   that answers but turns a clip down is still online.
