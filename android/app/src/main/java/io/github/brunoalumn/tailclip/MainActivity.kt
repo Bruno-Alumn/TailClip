@@ -119,6 +119,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -289,6 +290,7 @@ private fun PairScreen(onPaired: () -> Unit) {
                     if (link.isBlank()) IconButton(onClick = {
                         val clip = ctx.getSystemService(ClipboardManager::class.java).primaryClip
                         link = clip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim().orEmpty()
+                        if (link.isEmpty()) error = res.getString(R.string.clipboard_empty)
                     }) { Icon(Icons.Outlined.ContentPaste, stringResource(R.string.pair_paste)) }
                     else TextButton(onClick = { pairWith(link) }, enabled = !busy) { Text(stringResource(R.string.pair_connect)) }
                 },
@@ -331,7 +333,11 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
     val scope = rememberCoroutineScope()
     val prefs = remember { Prefs(ctx) }
 
-    fun say(msg: String) = scope.launch { snackbar.showSnackbar(msg) }
+    // What was said before is over. Otherwise each would wait for its turn, 4 seconds long.
+    fun say(msg: String) = scope.launch {
+        snackbar.currentSnackbarData?.dismiss()
+        snackbar.showSnackbar(msg)
+    }
 
     Scaffold(
         topBar = {
@@ -402,7 +408,7 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
                     val found = items.drop(1).filter { items.size <= 6 || it.has(search.trim()) }
                     if (found.isEmpty()) part {
                         Text(
-                            stringResource(R.string.nothing_found), Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                            stringResource(R.string.nothing_found), Modifier.fillMaxWidth().padding(vertical = 24.dp).semantics { liveRegion = LiveRegionMode.Polite },
                             color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                         )
                     } else items(found.size, contentType = { "clip" }) { i ->
@@ -452,7 +458,7 @@ private fun StatusChip(s: SyncStatus, me: String) {
 private fun SectionTitle(text: String) {
     Text(
         text, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(start = 4.dp, top = 8.dp),
+        modifier = Modifier.padding(start = 4.dp, top = 8.dp).semantics { heading() },
     )
 }
 
@@ -773,8 +779,9 @@ private fun extOf(clip: Clip): String =
 
 private val NOTHING = MutableStateFlow<Map<String, Int>>(emptyMap())
 
+/** With `alone`, TalkBack stops here once. In a row that is one stop already, it is read with the rest. */
 @Composable
-private fun MetaLine(clip: Clip) {
+private fun MetaLine(clip: Clip, alone: Boolean = true) {
     val ctx = LocalContext.current
     val arriving by (P2P.node?.arriving ?: NOTHING).collectAsStateWithLifecycle()
     val me = remember { Prefs(ctx) }
@@ -791,7 +798,7 @@ private fun MetaLine(clip: Clip) {
         add(time)
     }
     // A long name is shortened, not what comes after it.
-    Row(Modifier.semantics(mergeDescendants = true) {}) {
+    Row(if (alone) Modifier.semantics(mergeDescendants = true) {} else Modifier) {
         val (style, color) = MaterialTheme.typography.bodySmall to MaterialTheme.colorScheme.onSurfaceVariant
         Text(from, Modifier.weight(1f, fill = false), style = style, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(parts.joinToString("") { " · $it" }, style = style, color = color, maxLines = 1)
@@ -856,7 +863,7 @@ private fun ClipRow(clip: Clip, again: Boolean, scope: CoroutineScope, say: (Str
     }
     Row(
         Modifier.fillMaxWidth().combinedClickable(
-            onClick = act,
+            onClick = act, onClickLabel = stringResource(if (clip.isText) R.string.copy else R.string.save),
             onLongClickLabel = if (again && clip.isText) stringResource(if (clip.pinned) R.string.unpin else R.string.pin) else null,
             onLongClick = if (again && clip.isText) { { scope.launch { pin(ctx, clip, say) } } } else null,
         ).padding(horizontal = 14.dp, vertical = 10.dp).heightIn(min = 52.dp),
@@ -869,7 +876,7 @@ private fun ClipRow(clip: Clip, again: Boolean, scope: CoroutineScope, say: (Str
                 if (clip.isText) clip.text.orEmpty().take(500).trim().replace('\n', ' ') else clip.title,
                 style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
-            MetaLine(clip)
+            MetaLine(clip, alone = false)
         }
         clip.link?.let { link ->
             IconButton(onClick = { openLink(ctx, link, say) }) {
@@ -883,8 +890,7 @@ private fun ClipRow(clip: Clip, again: Boolean, scope: CoroutineScope, say: (Str
             Icon(Icons.Outlined.ContentCopy, stringResource(R.string.copy), tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
         }
         Icon(
-            if (clip.isText) Icons.Outlined.ContentCopy else Icons.Outlined.FileDownload,
-            stringResource(if (clip.isText) R.string.copy else R.string.save),
+            if (clip.isText) Icons.Outlined.ContentCopy else Icons.Outlined.FileDownload, null,
             tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 8.dp).size(20.dp),
         )
     }
@@ -1091,8 +1097,11 @@ private fun P2PSettings(onUnpaired: () -> Unit) {
         val online = peers.values.count { it.online }
         ActionRow(
             stringResource(R.string.p2p_title),
-            pluralStringResource(R.plurals.p2p_peers, peers.size, online, peers.size) +
-                if (P2P.tailscaleIp() == null) " " + stringResource(R.string.p2p_no_tailscale) else "",
+            when {
+                tailscaleOff(prefs) -> stringResource(R.string.p2p_no_tailscale)
+                peers.isEmpty() -> stringResource(R.string.none_online)
+                else -> pluralStringResource(R.plurals.p2p_peers, peers.size, online, peers.size)
+            },
             stringResource(R.string.p2p_leave),
         ) { leaving = true }
         for (p in peers.values.sortedBy { it.info.name.lowercase() }) {
@@ -1128,7 +1137,7 @@ private fun DeviceRow(p: PeerNode.Peer, onRemove: () -> Unit) {
     val state = stringResource(if (p.online) R.string.p2p_online else R.string.chip_offline)
     val remove = stringResource(R.string.p2p_remove_named, p.info.name)
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
+        Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}) {
             Text(p.info.name, style = MaterialTheme.typography.bodyLarge)
             Text(
                 listOf(state, kind, p.info.version).filter { it.isNotEmpty() }.joinToString(" · "),
