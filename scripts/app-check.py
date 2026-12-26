@@ -14,9 +14,11 @@ import hashlib
 import hmac
 import json
 import os
+import pathlib
 import platform
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -797,6 +799,25 @@ class Check:
         until("it is on the list again", lambda: known() == ["Daemon"])
         until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
 
+    def quits_during_a_download(self):
+        """What is being fetched can take minutes: the app doesn't stay for it, unseen."""
+        path = self.path("endless.mov")
+        with open(path, "wb") as f:
+            f.write(b"endless")
+            f.truncate(1_900_000_000)
+        clip = self.send(path=path)
+        self.click_in_the_tray_menu("Download “endless.mov, 1.9 GB”")
+        parts = lambda: [p for p in pathlib.Path(self.path("cache", "tailclip", "blobs")).glob(clip["sha256"] + ".*part") if p.stat().st_size]
+        until("some of it is here", parts)
+        self.other.send_signal(signal.SIGSTOP)  # Nothing more comes, and the connection stays.
+        time.sleep(1)
+        self.click_in_the_tray_menu("Quit TailClip")
+        until("the app has ended", lambda: self.app.poll() is not None, 10)
+        if self.app.returncode:
+            raise Failed(f"it ended with {self.app.returncode}")
+        self.start_app()
+        until("it answers again", lambda: self.call(APP, "/v1/hello"))
+
     def rests(self):
         """Nothing is copied: the app should cost next to nothing. Reported, and a limit far
         above what is normal, for a loop that never ends."""
@@ -846,6 +867,8 @@ class Check:
         if WINDOWS:
             checks += [self.removed_device_comes_back_by_itself]
         checks += [self.rests]
+        if not WINDOWS and shutil.which("gdbus"):
+            checks += [self.quits_during_a_download]
         bad = 0
         try:
             print("== connects", flush=True)
