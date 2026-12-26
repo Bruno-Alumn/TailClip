@@ -169,6 +169,9 @@ enum Tailnet {
         var selfName: String?
         /// Online devices of the same Tailscale user: (IPv4, host name).
         var online: [(String, String)]
+        /// Online devices of other users, and tagged ones, by IPv4 address. Nobody looks for
+        /// TailClip there, but one that joined with an invite isn't offline either.
+        var others: [String]
     }
 
     /// The Tailscale CLI, wherever it's installed. A Finder-launched app has a minimal PATH.
@@ -225,12 +228,12 @@ enum Tailnet {
               let me = v["Self"] as? [String: Any] else { return nil }
         func v4(_ n: [String: Any]) -> String? { (n["TailscaleIPs"] as? [String])?.first { $0.contains(".") } }
         let user = me["UserID"] as? Int
-        var online: [(String, String)] = []
+        var online: [(String, String)] = [], others: [String] = []
         for case let peer as [String: Any] in (v["Peer"] as? [String: Any] ?? [:]).values {
-            guard peer["Online"] as? Bool == true, user != nil, peer["UserID"] as? Int == user, let ip = v4(peer) else { continue }
-            online.append((ip, peer["HostName"] as? String ?? ""))
+            guard peer["Online"] as? Bool == true, let ip = v4(peer) else { continue }
+            if user != nil, peer["UserID"] as? Int == user { online.append((ip, peer["HostName"] as? String ?? "")) } else { others.append(ip) }
         }
-        return Status(selfIP: v4(me), selfName: me["HostName"] as? String, online: online)
+        return Status(selfIP: v4(me), selfName: me["HostName"] as? String, online: online, others: others)
     }
 
     /// Whether a call to `addr` stays inside Tailscale, given this Mac's own address there and

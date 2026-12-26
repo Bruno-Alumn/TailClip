@@ -722,10 +722,25 @@ final class Node {
         q.sync { lastScan = Date() }
         let asked = DispatchTime.now()
         guard let net = Tailnet.status() else { await catchUp(onlyMissing: true); return }
-        let online = Set(net.online.map(\.0))
-        let (candidates, gone): ([String], [String]) = q.sync {
+        let (candidates, gone) = round(net)
+        // Not one that was heard from while Tailscale was asked.
+        for id in gone { markOffline(id, asked: asked) }
+        await withTaskGroup(of: Void.self) { g in
+            for addr in candidates {
+                g.addTask {
+                    if !(await self.greet(addr)), !Task.isCancelled { self.q.sync { self.notTailClip[addr] = Date() } }
+                }
+            }
+        }
+    }
+
+    /// Going by who Tailscale says is there: the addresses to say hello to, and the IDs of the devices that are gone.
+    func round(_ net: Tailnet.Status) -> (candidates: [String], gone: [String]) {
+        let online = Set(net.online.map(\.0)), others = Set(net.others)
+        return q.sync {
             var c: [String] = []
-            for ip in online {
+            // Of what belongs to others, only a device that joined with an invite.
+            for ip in online.union(others.filter { ip in peerMap.values.contains { $0.info.addr == "\(ip):\(peerPort)" } }) {
                 let addr = "\(ip):\(peerPort)"
                 // A device of ours that was away is tried every round; others only now and then.
                 if let p = peerMap.values.first(where: { $0.info.addr == addr }) {
@@ -735,18 +750,9 @@ final class Node {
             }
             // Phones don't show as online to `tailscale status` reliably; they're only dropped when a push fails.
             let g = peerMap.values.filter { p in
-                p.online && p.info.platform != "android" && !online.contains(where: { ip in p.info.addr.hasPrefix("\(ip):") })
+                p.online && p.info.platform != "android" && !online.union(others).contains(where: { ip in p.info.addr.hasPrefix("\(ip):") })
             }.map(\.info.id)
             return (c, g)
-        }
-        // Not one that was heard from while Tailscale was asked.
-        for id in gone { markOffline(id, asked: asked) }
-        await withTaskGroup(of: Void.self) { g in
-            for addr in candidates {
-                g.addTask {
-                    if !(await self.greet(addr)), !Task.isCancelled { self.q.sync { self.notTailClip[addr] = Date() } }
-                }
-            }
         }
     }
 

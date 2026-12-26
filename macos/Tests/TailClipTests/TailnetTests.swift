@@ -26,6 +26,7 @@ final class TailnetTests: XCTestCase {
         let status = Tailnet.parse(Data(json.utf8))
         XCTAssertEqual(status?.selfIP, "100.64.0.1")
         XCTAssertEqual(status?.online.map(\.0), ["100.64.0.2"])
+        XCTAssertEqual(status?.others, ["100.64.0.4"])
         XCTAssertNil(Tailnet.parse(Data("Tailscale is stopped.".utf8)))
         XCTAssertNil(Tailnet.parse(Data("{}".utf8)))
     }

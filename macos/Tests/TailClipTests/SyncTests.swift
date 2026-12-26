@@ -636,6 +636,32 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(Set(a.peers.map(\.info.addr)), ["100.64.0.2:8788", "100.64.0.4:8788"])
     }
 
+    /// Nobody is greeted here.
+    func testOnlyADeviceTailscaleCallsOfflineIsTakenForOffline() throws {
+        let net = try XCTUnwrap(Tailnet.parse(Data("""
+        {"Self":{"UserID":1,"HostName":"here","TailscaleIPs":["100.64.0.1"]},"Peer":{
+            "a":{"UserID":1,"HostName":"mine","TailscaleIPs":["100.64.0.2"],"Online":true},
+            "b":{"UserID":1,"HostName":"mine, off","TailscaleIPs":["100.64.0.3"],"Online":false},
+            "c":{"UserID":2,"HostName":"tagged server","TailscaleIPs":["100.64.0.4"],"Online":true},
+            "e":{"UserID":2,"HostName":"another","TailscaleIPs":["100.64.0.7"],"Online":true},
+            "d":{"UserID":2,"HostName":"tagged, off","TailscaleIPs":["100.64.0.5"],"Online":false}}}
+        """.utf8)))
+        let node = Node(key: .generate(), name: "A", dir: tempDir())
+        let all = [("a", 2), ("b", 3), ("c", 4), ("d", 5), ("gone from the tailnet", 6)]
+        func info(_ id: String, _ last: Int) -> PeerInfo { PeerInfo(id: id, name: id, platform: "linux", addr: "100.64.0.\(last):8788") }
+        for (id, last) in all { node.learn(info(id, last), seen: true) }
+        var round = node.round(net)
+        XCTAssertEqual(round.gone.sorted(), ["b", "d", "gone from the tailnet"], "c belongs to someone else on the tailnet, and is there")
+        XCTAssertEqual(round.candidates, [])
+
+        // Known, but not heard from yet: of those of others, only that one is asked.
+        let started = Node(key: .generate(), name: "A", dir: tempDir())
+        for (id, last) in all { started.learn(info(id, last), seen: false) }
+        round = started.round(net)
+        XCTAssertEqual(round.candidates.sorted(), ["100.64.0.2:8788", "100.64.0.4:8788"])
+        XCTAssertEqual(round.gone, [])
+    }
+
     func testAClockAtItsEndStaysThere() {
         let node = Node(key: .generate(), name: "A", dir: tempDir())
         func text(_ id: String, _ stamp: UInt64) -> Clip {
