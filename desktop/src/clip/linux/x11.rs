@@ -533,7 +533,7 @@ mod tests {
         assert!(b.hears_of_a_copy());
         let runs = Arc::clone(&late);
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(50));
             runs.run(|| changed.send(()).unwrap_or_default())
         });
         late.catch_up();
