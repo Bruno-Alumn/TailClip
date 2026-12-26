@@ -1248,9 +1248,12 @@ class PeerNode(
         private const val KEEP_PART_MS = 24 * 3_600_000L
         /** Smaller files are here before anyone could read how far they are. */
         private const val LARGE = 5_000_000L
-        /** An answer has so long to come, and a millisecond more for so many bytes: 10 kB/s. Its head has twice that, with the connection. */
+        /**
+         * An answer has so long to come, and a millisecond more for so many bytes: 1 kB/s. Several devices
+         * may be sending the same long text over one slow connection. Its head has twice that, with the connection.
+         */
         private const val ANSWER_MS = 5_000L
-        private const val SLOWEST = 10L
+        private const val SLOWEST = 1L
         /** An answer to a hello with a long text in it, in bytes as it travels. */
         private const val LONG_ANSWER = 64 * 1024L
         /** How many seconds it may take before others are asked for the same. */

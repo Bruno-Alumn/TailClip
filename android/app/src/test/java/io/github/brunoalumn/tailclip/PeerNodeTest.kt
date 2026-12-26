@@ -1848,6 +1848,27 @@ class PeerNodeTest {
         node.stop()
     }
 
+    @Test fun `a text that comes slowly is taken all the same`() {
+        val (a, b) = pair()
+        val text = Base64.getEncoder().encodeToString(some(22_000, 1))
+        val clip = JSONObject(b.newest!!).put("id", "x").put("stamp", b.node.newest!!.getLong("stamp") + 1).put("text", text)
+        val body = JSONObject().put("me", PeerNode.PeerInfo("slow", "Slow", "linux", "").json()).put("clock", 0).put("newest", clip).put("peers", JSONArray()).toString().toByteArray()
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            // 3 kB/s: what is left of a slow connection when several devices answer at once.
+            thread(isDaemon = true) {
+                runCatching {
+                    server.accept().use { s ->
+                        s.getInputStream().read(ByteArray(8_192))
+                        s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\n\r\n".toByteArray())
+                        for (i in body.indices step 1_000) { Thread.sleep(333); s.getOutputStream().write(body, i, minOf(1_000, body.size - i)) }
+                    }
+                }
+            }
+            assertTrue(a.node.greet("127.0.0.1:${server.localPort}"))
+            assertEquals(text, a.text)
+        }
+    }
+
     @Test fun `an origin that is too long for a header stays out of it`() {
         val (a, b) = pair()
         Relay(b.addr).use { wire ->
@@ -1864,7 +1885,7 @@ class PeerNodeTest {
     @Test fun `a device that answers byte by byte isn't listened to for ever`() {
         val (a, _) = pair()
         fun watching() = Thread.getAllStackTraces().values.any { all -> all.any { "ScheduledThreadPoolExecutor" in it.className } }
-        val starts = listOf("HTTP/1.1 200 OK\r\nX: ", "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n{", "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n$isPacked\r\n\r\n")
+        val starts = listOf("HTTP/1.1 200 OK\r\nX: ", "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{", "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n$isPacked\r\n\r\n")
         val calls = starts.map { start ->
             val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
             thread(isDaemon = true) {
