@@ -189,6 +189,9 @@ img.tile { object-fit: cover; }
 .from .who { color: var(--text-2); font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .from > :not(.who) { flex: none; white-space: nowrap; }
 
+/* Every paragraph runs the way its own script does: Arabic and Hebrew from the right. */
+textarea, .text, .line, .link, .name, .who { unicode-bidi: plaintext; text-align: start; }
+
 /* latest */
 .latest { padding: 16px 16px 12px; }
 .latest .text {
@@ -205,7 +208,7 @@ img.tile { object-fit: cover; }
 .latest .file .size { color: var(--text-3); font-size: 13px; }
 .latest footer { display: flex; align-items: center; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
 .latest footer .actions { display: flex; gap: 6px; margin-left: auto; }
-.more { margin-top: 6px; padding: 0; border: 0; background: none; color: var(--link); font-size: 14px; font-weight: 550; cursor: pointer; }
+.more { margin: 0 0 -6px; padding: 6px 0; border: 0; background: none; color: var(--link); font-size: 14px; font-weight: 550; cursor: pointer; }
 
 /* earlier */
 .day { margin: 0; padding: 12px 16px 4px; font-size: 12px; font-weight: 600; color: var(--text-3); }
@@ -682,9 +685,14 @@ function renderLatest(it) {
   }
   el.dataset.id = it.id;
   el.innerHTML = `${body}<footer>${fromLine(it, { size: false })}<div class="actions">${delButton(it, false)}${actionButtons(it).join("")}</div></footer>`;
-  const t = $("#latestText");
-  if (t) requestAnimationFrame(() => { el.querySelector(".more").hidden = it.text.length <= LATEST_CHARS && t.scrollHeight <= t.clientHeight + 2; });
+  requestAnimationFrame(fitLatest);
 }
+// Offers "Show all" when text is cut off, which also depends on the width and the zoom.
+function fitLatest() {
+  const t = $("#latestText"), it = t && state.items.find((x) => x.id === $("#latest").dataset.id);
+  if (it && !t.classList.contains("open")) $("#latest .more").hidden = it.text.length <= LATEST_CHARS && t.scrollHeight <= t.clientHeight + 2;
+}
+addEventListener("resize", fitLatest);
 
 const expanded = new Set();
 const deleting = new Map(); // id -> timer; shown as "Deleted · Undo" until the timer fires
@@ -722,7 +730,21 @@ function rowHtml(it) {
   return `<li class="item${open ? " open" : ""}"><div class="row">${lead}<button class="row-main" type="button" data-act="toggle" data-id="${id}" aria-expanded="${open}"${open ? ` aria-controls="more-${id}"` : ""}>${line}${fromLine(it)}</button><div class="actions">${open ? "" : quickAction(it)}</div></div>${panel}</li>`;
 }
 
-function renderItems() {
+// Drawing the list again removes the button that has the focus. Gives the focus back to the
+// same button, or to one of the same clip, or to the row that took its place.
+function keepFocus(draw) {
+  const had = document.activeElement?.closest("#latestSection, #earlierSection") && document.activeElement.closest("button, a");
+  const rows = () => [...document.querySelectorAll('[data-act="toggle"], [data-act="undo"]')];
+  const at = rows().indexOf(had);
+  draw();
+  if (!had || had.isConnected) return;
+  const { act, id } = had.dataset, own = id ? `[data-id="${CSS.escape(id)}"]` : "";
+  const next = $(act ? `[data-act="${act}"]${own}` : `a[href="${CSS.escape(had.getAttribute("href"))}"]`)
+    || (own && $(`button${own}`)) || rows()[Math.min(Math.max(at, 0), rows().length - 1)] || (finePointer && $("#draft"));
+  if (next) next.focus({ preventScroll: true });
+}
+function renderItems() { keepFocus(drawItems); }
+function drawItems() {
   const li = state.items.findIndex((x) => !deleting.has(x.id));
   const latest = li >= 0 ? state.items[li] : null;
   const above = state.items.slice(0, li >= 0 ? li : state.items.length); // deleted while they were the latest
@@ -1124,6 +1146,16 @@ document.addEventListener("click", async (e) => {
   else if (act === "cancel") state.sending.find((s) => s.key === key)?.xhr.abort();
   else if (act === "retry") { const s = state.sending.find((x) => x.key === key); if (s) upload(s); }
   else if (act === "dismiss") { state.sending = state.sending.filter((s) => s.key !== key); renderSending(); }
+});
+
+// Safari has no way to scroll an open row's long text with the keyboard.
+document.addEventListener("keydown", (e) => {
+  const line = e.target.closest?.(".item.open .row-main") && $(".line", e.target.closest(".row-main"));
+  const by = line && { ArrowDown: 40, ArrowUp: -40, PageDown: line.clientHeight - 40, PageUp: 40 - line.clientHeight }[e.key];
+  if (!by) return;
+  const before = line.scrollTop;
+  line.scrollTop += by;
+  if (line.scrollTop !== before) e.preventDefault(); // at its end, the page scrolls
 });
 
 // Devices sheet
