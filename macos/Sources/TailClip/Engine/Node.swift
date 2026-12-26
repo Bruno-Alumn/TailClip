@@ -766,7 +766,7 @@ final class Node {
         var before = 0
         func send(_ form: Body.Form, on early: Connection?) async throws -> (Data, HTTPURLResponse) {
             // A long text on a slow connection is still on its way after it has been handed over.
-            var r = try request(p.addr, "/v1/clip", method: "POST", body: form.body, timeout: form.hasFile ? Self.withFile : 3 + Double(before + form.body.count) / 100_000)
+            var r = try request(p.addr, "/v1/clip", method: "POST", body: form.body, timeout: form.hasFile ? Self.withFile : 5 + Double(before + form.body.count) / 100_000)
             if let (name, value) = form.header { r.setValue(value, forHTTPHeaderField: name) }
             var connection = early
             // For a time limit of its own: a device that is asleep needn't be waited for as long.
@@ -1010,7 +1010,7 @@ final class Node {
             if out == nil, end == nil { end = .refused }
             if end == nil, let packed = r?.value(forHTTPHeaderField: Packing.encoding) {
                 unpacker = packed.lowercased() == Packing.name ? try? Unpacker() : nil
-                packedLeft = size + size / 8 + 64 * 1024
+                packedLeft = size - here + (size - here) / 8 + 64 * 1024
                 if unpacker == nil { end = .refused }
             }
             completionHandler(end == nil ? .allow : .cancel)

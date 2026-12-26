@@ -1140,6 +1140,16 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(a.peers.map(\.online), [true])
     }
 
+    func testAShortTextHas5SecondsForItsAnswerToo() async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .late(3.5, 200))
+        defer { o.stop() }
+        a.share(kind: "text", text: "hi")
+        await until { o.requests.count == 1 }
+        try await Task.sleep(for: .seconds(4.5))
+        XCTAssertEqual(o.requests.count, 1)
+        XCTAssertEqual(a.peers.map(\.online), [true])
+    }
+
     func testAFileThatMovesSlowlyHasNoMoreTime() async throws {
         let a = await device(.generate(), "A"), o = try await other(of: a, .status(200))
         defer { o.stop() }
@@ -1162,7 +1172,7 @@ final class SyncTests: XCTestCase {
         await until(10) { a.taken(by: "other").file == 0 }
         XCTAssertEqual(a.taken(by: "other").file, 0, "whatever comes of the second try")
         await until { o.requests.count == 2 }
-        // 3 s would be the limit for so short a request, and 5 more are for what is in front of it.
+        // 5 s would be the limit for so short a request, and 5 more are for what is in front of it.
         try await Task.sleep(for: .seconds(5.5))
         XCTAssertEqual(a.peers.map(\.online), [true])
         XCTAssertEqual(o.requests.count, 2)
@@ -1244,6 +1254,24 @@ final class SyncTests: XCTestCase {
         Task { _ = await a.fetchBlob(clip); ended = true }
         await until { ended }
         XCTAssertTrue(ended)
+    }
+
+    /// Not of the whole file, if some of it is here.
+    func testPackedNothingIsLimitedByWhatIsMissing() async throws {
+        let a = await device(.generate(), "A"), blobs = dirs.last!.appendingPathComponent("blobs")
+        let data = try file(1_000_000).data, sha = data.sha256Hex, here = 990_000, left = blobs.appendingPathComponent("\(sha).part")
+        var rest = Data()
+        try Packer().feed(data[here...], last: true) { rest.append(contentsOf: $0) }
+        let nothing = Data((0..<20_000).flatMap { _ in [0, 0, 0, 0xFF, 0xFF] as [UInt8] })
+        for (body, right) in [(nothing + rest, false), (rest, true)] {
+            try data.prefix(here).write(to: left)
+            let head = "HTTP/1.1 206 Partial Content\r\nX-TailClip-Encoding: deflate\r\nContent-Range: bytes \(here)-\(data.count - 1)/\(data.count)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+            let o = try await other(of: a, .bytes(Data(head.utf8) + body))
+            defer { o.stop() }
+            let got = await a.fetchBlob(Clip(id: "c", origin: "other", originName: "O", stamp: 1, kind: "file", text: nil, name: "f", mime: "x/y", size: UInt64(data.count), sha256: sha, createdAt: ""))
+            XCTAssertEqual(got != nil, right)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: left.path), "what came of it is thrown away")
+        }
     }
 
     func testAnAnswerThatGoesOnForEverComesToAnEnd() async throws {
