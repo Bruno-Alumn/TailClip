@@ -18,7 +18,7 @@ final class Node {
     private var blobDir: URL { dir.appendingPathComponent("blobs", isDirectory: true) }
     private let q = DispatchQueue(label: "tailclip.node")
     /// Writes what was copied here to disk, while the clip is on its way already.
-    private let disk = DispatchQueue(label: "tailclip.disk", qos: .utility)
+    private let disk = DispatchQueue(label: "tailclip.disk", qos: .utility, autoreleaseFrequency: .workItem)
     /// Held while writing state.json, so an older state never lands on top of a newer one.
     private let saving = NSLock()
     let server = HTTPServer()
