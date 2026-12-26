@@ -364,9 +364,20 @@ fn install_binary(asset_url: &str, sums_url: &str, version: &str) -> Result<Path
         "{}.prev",
         exe.file_name().and_then(|n| n.to_str()).unwrap_or("tailclip-rs")
     ));
-    fs::copy(&exe, &prev).map_err(|e| cleanup(format!("couldn't keep the old version: {e}")))?;
+    keep_previous(&exe, &prev).map_err(|e| cleanup(format!("couldn't keep the old version: {e}")))?;
     fs::rename(&tmp, &exe).map_err(|e| cleanup(format!("couldn't replace the hub: {e}")))?;
     Ok(exe)
+}
+
+/// Copies the hub to `prev` for `--rollback`: all of it, or `prev` stays as it was. A copy cut
+/// short by a full disk would be what a rollback puts in the hub's place.
+fn keep_previous(exe: &Path, prev: &Path) -> std::io::Result<()> {
+    let part = prev.with_file_name(".tailclip-rs.prev");
+    let done = fs::copy(exe, &part).and_then(|_| fs::rename(&part, prev));
+    if done.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    done
 }
 
 /// Replaces this process with the binary at `exe`, keeping its arguments. Systemd sees
@@ -431,6 +442,24 @@ mod tests {
         assert_eq!(err, "The update is already installed.");
         assert_eq!(u.status().state, "restarting");
         assert!(!u.busy.load(Ordering::SeqCst), "the next check must not be blocked");
+    }
+
+    /// Reading /proc/self/mem fails after the copy has begun, as writing to a full disk does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_that_breaks_off_leaves_the_previous_version_alone() {
+        let dir = env::temp_dir().join(format!("tailclip-prev-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let (exe, prev) = (dir.join("tailclip-rs"), dir.join("tailclip-rs.prev"));
+        fs::write(&exe, "running").unwrap();
+        keep_previous(&exe, &prev).unwrap();
+        assert!(keep_previous(Path::new("/proc/self/mem"), &prev).is_err());
+        assert_eq!(fs::read(&prev).unwrap(), b"running");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "nothing half copied stays");
+        fs::remove_file(&prev).unwrap();
+        assert!(keep_previous(Path::new("/proc/self/mem"), &prev).is_err());
+        assert!(!prev.exists(), "nothing for --rollback to take");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
