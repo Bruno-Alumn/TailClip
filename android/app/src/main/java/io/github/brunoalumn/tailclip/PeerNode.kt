@@ -1252,7 +1252,8 @@ class PeerNode(
     private fun fetch(clip: JSONObject): File? {
         val sha = clip.optString("sha256")
         if (!SHA256.matches(sha)) return null
-        blob(sha)?.let { return it }
+        // After a power cut, a file can be there without all that was written to it.
+        blob(sha)?.takeIf { it.length() == clip.optLong("size") }?.let { return it }
         val sources = peers.value.values.filter { it.info.addr.isNotEmpty() }
             .sortedWith(compareBy({ it.info.id != clip.optString("origin") }, { !it.online }))
         store.blobDir.mkdirs()

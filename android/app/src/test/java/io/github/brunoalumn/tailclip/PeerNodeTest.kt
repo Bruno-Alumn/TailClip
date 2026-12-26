@@ -458,6 +458,15 @@ class PeerNodeTest {
         }
     }
 
+    @Test fun `a file that lost its end in a power cut is fetched again`() {
+        val (a, b) = pair()
+        a.node.sendFile("the whole file".byteInputStream(), "a.pdf", "application/pdf")
+        val clip = b.applied.last()
+        val file = b.node.fetchBlob(clip)!!
+        file.writeText("")
+        assertEquals("the whole file", b.node.fetchBlob(clip)?.readText())
+    }
+
     /** A device `on` knows. The next request it gets is held until `then`, which gets what was asked and the connection. */
     private inner class Held(on: TestDevice) : AutoCloseable {
         private val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
