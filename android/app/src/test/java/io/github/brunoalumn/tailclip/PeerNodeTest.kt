@@ -14,6 +14,7 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
@@ -872,6 +873,34 @@ class PeerNodeTest {
             s.getInputStream().read()
             assertTrue(Busy.now)
             until("let go") { !Busy.now }
+        }
+    }
+
+    @Test fun `a device that stops taking a long text isn't waited for for ever`() {
+        val text = "a long text ".repeat(600_000)
+        // It is there, but whatever took its calls is frozen.
+        ServerSocket().use { frozen ->
+            frozen.receiveBufferSize = 16 * 1024
+            frozen.bind(InetSocketAddress("127.0.0.1", 0))
+            val a = device("A")
+            via(a, "b", "127.0.0.1:${frozen.localPort}")
+            val sending = thread(isDaemon = true) { assertFalse(a.node.sendText(text)) }
+            sending.join(20_000)
+            assertFalse(sending.isAlive)
+            assertFalse(a.node.peers.value["b"]!!.online)
+        }
+        // Nor if it asked for the text.
+        val b = device("B")
+        b.node.sendText(text)
+        Socket().use { s ->
+            s.receiveBufferSize = 16 * 1024
+            s.connect(InetSocketAddress("127.0.0.1", b.addr.substringAfter(':').toInt()))
+            s.getOutputStream().write("GET /v1/newest HTTP/1.1\r\nX-TailClip-Key: ${PeerNode.requestToken(Base64.getUrlDecoder().decode(key))}\r\n\r\n".toByteArray())
+            s.getInputStream().read()
+            Thread.sleep(6_000)
+            var got = 0
+            runCatching { val buf = ByteArray(64 * 1024); while (true) got += s.getInputStream().read(buf).also { if (it < 0) return@runCatching } }
+            assertTrue("$got bytes", got < text.length)
         }
     }
 

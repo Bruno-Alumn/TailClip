@@ -525,7 +525,7 @@ class PeerNode(
         // In two parts, or without this, the second would wait for the other side to confirm the first.
         s.tcpNoDelay = true
         out.write(head.toByteArray())
-        if (r.file != null) Busy.during { store.awake { closingIfStuck(s) { moved ->
+        if (r.file != null) Busy.during { store.awake { closingIfStuck(s::close) { moved ->
             r.file.inputStream().use { from ->
                 from.channel.position(r.from)
                 if (packing) Chunks(out).let { packFile(from, it, moved = moved); it.end() } else {
@@ -534,21 +534,30 @@ class PeerNode(
                 }
             }
             out.flush()
-        } } } else out.write(json)
+        } } } else write(json, out, s::close)
         out.flush()
     }
 
+    /** Writes a request or an answer. A long one doesn't get away at once, if the other device takes it at all. */
+    private fun write(json: ByteArray, out: OutputStream, hangUp: () -> Unit) {
+        if (json.size <= LONG_ANSWER) return out.write(json)
+        closingIfStuck(hangUp) { moved ->
+            for (i in json.indices step PIECE) { out.write(json, i, minOf(PIECE, json.size - i)); moved() }
+            out.flush()
+        }
+    }
+
     /**
-     * Hangs up on a device that stops taking the file: writing to it would wait for as long as it
-     * likes, and keep the phone awake. It can go on from there later. `work` calls `moved` with each piece.
+     * Hangs up on a device that stops taking what it gets: writing to it would wait for as long as it
+     * likes, and with a file keep the phone awake. `work` calls `moved` with each piece.
      */
-    private fun closingIfStuck(s: Socket, work: (moved: () -> Unit) -> Unit) {
+    private fun closingIfStuck(hangUp: () -> Unit, work: (moved: () -> Unit) -> Unit) {
         val patience = TimeUnit.MILLISECONDS.toNanos(6L * requestTimeoutMs)
         val last = AtomicLong(System.nanoTime())
         val done = CountDownLatch(1)
         pool.execute {
             while (!done.await(requestTimeoutMs.toLong(), TimeUnit.MILLISECONDS)) {
-                if (System.nanoTime() - last.get() > patience) { Log.i(TAG, "a device stopped taking a file"); s.close(); break }
+                if (System.nanoTime() - last.get() > patience) { Log.i(TAG, "a device stopped taking what it gets"); hangUp(); break }
             }
         }
         try { work { last.set(System.nanoTime()) } } finally { done.countDown() }
@@ -922,7 +931,7 @@ class PeerNode(
         c.connect()
         val started = System.nanoTime()
         fun send(): Int {
-            c.outputStream.use { out -> out.write(body); file?.inputStream()?.use { it.copyTo(out, 64 * 1024) } }
+            c.outputStream.use { out -> write(body, out, c::disconnect); file?.inputStream()?.use { it.copyTo(out, 64 * 1024) } }
             return c.responseCode
         }
         try {
