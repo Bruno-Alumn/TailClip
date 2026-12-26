@@ -255,6 +255,8 @@ class PeerNode(
     private val shared get() = if (newestClip?.has("to") == true) behind else newestClip
     /** The clip that the store has. To use with `saving` held. */
     private var onDisk = newestClip
+    /** Held while the last text that was applied is noted. */
+    private val noting = Any()
 
     init {
         val saved = runCatching { JSONArray(store.peers ?: "[]") }.getOrDefault(JSONArray())
@@ -617,7 +619,8 @@ class PeerNode(
         if (clip.optString("kind", "text") == "text") {
             val id = clip.optString("id")
             if (id.isNotEmpty() && store.lastApplied == id) return
-            store.lastApplied = id
+            // Of two at once, the older one can be the last to get here.
+            synchronized(noting) { if (newest === clip) store.lastApplied = id }
         }
         onClip(clip)
     }

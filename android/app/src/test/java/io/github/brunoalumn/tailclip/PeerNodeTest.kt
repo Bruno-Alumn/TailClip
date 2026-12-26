@@ -1809,6 +1809,45 @@ class PeerNodeTest {
         node.stop()
     }
 
+    @Test fun `of two texts at once, the newer one counts as applied`() {
+        val saved = device("Saved"); val b = device("B")
+        b.node.greet(saved.addr)
+        b.node.sendText("first")
+        saved.sleep()
+        val older = JSONObject(saved.newest!!).put("id", "older").put("stamp", b.node.newest!!.getLong("stamp") + 1).put("text", "older")
+        val newer = JSONObject(older.toString()).put("id", "newer").put("stamp", older.getLong("stamp") + 1).put("text", "newer")
+        val store = object : PeerStore by saved {
+            // Android ends the app before one of them is on the disk.
+            override var newest: String?
+                get() = saved.newest
+                set(_) = Unit
+        }
+        val applied = CopyOnWriteArrayList<String>()
+        lateinit var node: PeerNode
+        var meanwhile: Thread? = null
+        val slow = object : PeerStore by store {
+            override var lastApplied: String?
+                get() {
+                    // The newer one comes while the older one is looked into.
+                    if (meanwhile == null) meanwhile = thread { node.accept(JSONObject(newer.toString()), "test") }.also { it.join(5_000) }
+                    return saved.lastApplied
+                }
+                set(v) { saved.lastApplied = v }
+        }
+        node = PeerNode(slow, 0, onClip = { applied += it.getString("text") })
+        node.listen()
+        node.accept(older, "test")
+        assertEquals("newer", node.newest!!.getString("text"))
+        node.stop()
+
+        node = PeerNode(store, 0, onClip = { applied += it.getString("text") })
+        node.listen()
+        assertEquals("first", node.newest!!.getString("text"))
+        assertTrue(node.accept(newer, "test"))
+        assertEquals(1, applied.count { it == "newer" })
+        node.stop()
+    }
+
     @Test fun `an origin that is too long for a header stays out of it`() {
         val (a, b) = pair()
         Relay(b.addr).use { wire ->
