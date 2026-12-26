@@ -20,8 +20,8 @@ function anything() {
 }
 
 // Opens the page. `history` holds the answers still to be given to /api/history, in order.
-async function open({ pageVersion = "1.0.0", hubVersion = "1.0.0", items = [] } = {}) {
-  const page = { reloads: 0, history: [], sources: [] };
+async function open({ pageVersion = "1.0.0", hubVersion = "1.0.0", items = [], storage = () => ({ getItem: () => null, setItem() {} }) } = {}) {
+  const page = { reloads: 0, history: [], sources: [], draft: { value: "", addEventListener() {}, focus() {} }, later: 0 };
   class EventSource {
     static CLOSED = 2;
     constructor() { this.on = {}; page.sources.push(this); }
@@ -30,18 +30,20 @@ async function open({ pageVersion = "1.0.0", hubVersion = "1.0.0", items = [] } 
     say(name, data) { this.on[name]({ data: JSON.stringify(data) }); }
   }
   const reply = (body) => ({ status: 200, ok: true, json: async () => body });
-  const elements = {};
+  const elements = { "#draft": page.draft };
   const world = {
-    console, setTimeout, clearTimeout, setInterval() {}, URL, Intl, EventSource,
+    console, setTimeout, clearTimeout, setInterval(f) { page.tick = f; }, URL, Intl, EventSource,
     requestAnimationFrame() {}, addEventListener() {},
     matchMedia: () => ({ matches: true }),
-    localStorage: { getItem: () => null, setItem() {} },
+    Date: class extends Date { static now() { return Date.now() + page.later; } },
+    get localStorage() { return storage(); },
     location: { reload() { page.reloads++; } },
     navigator: { userAgent: "Linux", maxTouchPoints: 0 },
     HTMLDialogElement: { prototype: { closedBy: "" } },
-    document: { querySelector: (s) => (elements[s] ??= anything()), querySelectorAll: () => [], addEventListener() {} },
+    document: { querySelector: (s) => (elements[s] ??= anything()), querySelectorAll: () => [], addEventListener() {}, createElement: () => anything(), execCommand: () => true },
     fetch: (path) => path === "/api/info"
       ? Promise.resolve(reply({ url: "", pair_url: "http://x/?token=t", peers: [], version: hubVersion }))
+      : path === "/api/clip" ? Promise.resolve(reply({}))
       : new Promise((give) => page.history.push((list) => give(reply({ items: list })))),
   };
   world.window = world;
@@ -49,6 +51,7 @@ async function open({ pageVersion = "1.0.0", hubVersion = "1.0.0", items = [] } 
   page.history.shift()(items);
   await settle();
   page.hub = page.sources[0];
+  Object.assign(page, { elements, send: () => world.send(), copy: (text) => world.copyText(text) });
   page.shown = () => [...world.shown()];
   return page;
 }
@@ -61,6 +64,43 @@ assert.equal(page.reloads, 1, "an old page stayed");
 page = await open();
 page.hub.say("hello", { version: "1.0.0", ids: [] });
 assert.equal(page.reloads, 0, "the right page was loaded again");
+// An older hub leaves the page's version open: then what counts is the hub it started with.
+page = await open({ pageVersion: "__HUB_VERSION__" });
+page.hub.say("hello", { version: "1.0.0", ids: [] });
+assert.equal(page.reloads, 0, "an older hub's page is loaded over and over");
+page.hub.say("hello", { version: "1.1.0", ids: [] });
+assert.equal(page.reloads, 1);
+// What someone was typing isn't thrown away: the new page comes once it is sent.
+page = await open();
+page.draft.value = "half a sentence";
+page.hub.say("hello", { version: "1.1.0", ids: [] });
+assert.deepEqual([page.reloads, page.draft.value], [0, "half a sentence"], "a draft was lost in an update");
+await page.send();
+assert.equal(page.reloads, 1);
+
+// The computer slept: the old connection may be dead without a word. Otherwise it stays.
+page = await open();
+page.later = 30_000;
+page.tick();
+assert.equal(page.sources.length, 1);
+page.later += 3_600_000;
+page.tick();
+assert.equal(page.sources.length, 2, "no new connection after sleep");
+
+// Storage can be off or refused.
+for (const storage of [() => null, () => { throw new Error("denied"); }]) {
+  page = await open({ storage, items: [clip("a")] });
+  assert.deepEqual(page.shown(), ["a"]);
+}
+
+// On plain HTTP a copy is made from a field, and with a dialog open only one inside it works.
+let inDialog = 0;
+page.elements["dialog[open]"] = { append() { inDialog++; } };
+assert.equal(await page.copy("curl"), true);
+assert.equal(inDialog, 1, "copied from behind the dialog");
+
+// Safari 16 and Firefox 115 don't know it, and would show the page without any colours.
+assert.ok(!/light-dark\([^)]/.test(html));
 
 // Back after a while: a list it has isn't asked for again, one with something new is.
 page = await open({ items: [clip("c"), clip("b"), clip("a")] });

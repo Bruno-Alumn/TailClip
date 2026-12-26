@@ -551,7 +551,9 @@ function defaultName() {
   if (/Windows/.test(ua)) return "Windows browser";
   return "Linux browser";
 }
-let myName = localStorage.getItem("tailclip.name") || defaultName();
+let myName = defaultName();
+// Without storage (turned off, or cookies are blocked) a name lasts until the page is closed.
+try { myName = localStorage.getItem("tailclip.name") || myName; } catch {}
 const finePointer = matchMedia("(pointer: fine)").matches;
 const canCopyImage = window.isSecureContext && !!navigator.clipboard?.write && typeof ClipboardItem !== "undefined";
 
@@ -953,6 +955,18 @@ function setOnline(ok) {
   }, 4000);
 }
 
+let hubVersion;
+// Whether this page is from another version of the hub, and is being loaded again. Not while
+// there is something in it that hasn't been sent: that would be gone. It goes on working.
+function reloadIfOld() {
+  // An older hub that serves this file leaves the placeholder in.
+  const mine = PAGE_VERSION.startsWith("__") ? state.info?.version : PAGE_VERSION;
+  if (!hubVersion || !mine || hubVersion === mine) return false;
+  if ($("#draft").value.trim() || state.staged.length || state.sending.length) return false;
+  location.reload();
+  return true;
+}
+
 let retryTimer = null;
 function connect() {
   clearTimeout(retryTimer);
@@ -974,7 +988,8 @@ function connect() {
     const h = JSON.parse(e.data || "{}");
     // The hub was updated while this page was open, or the browser kept the page from
     // before that: load the new web app.
-    if (h.version && h.version !== PAGE_VERSION) { location.reload(); return; }
+    hubVersion = h.version;
+    if (reloadIfOld()) return;
     setUpdate(h.update);
     setOnline(true);
     const have = new Map(state.items.map((x) => [x.id, x]));
@@ -1080,6 +1095,7 @@ async function send() {
     }
   }
   updateSend();
+  reloadIfOld();
 }
 
 // ---------- events ----------
@@ -1166,7 +1182,8 @@ $("#updateCard").addEventListener("click", (e) => { if (e.target.closest('[data-
 $("#myName").addEventListener("change", (e) => {
   const v = e.target.value.trim().slice(0, 60);
   if (!v) { e.target.value = myName; return; }
-  myName = v; localStorage.setItem("tailclip.name", v);
+  myName = v;
+  try { localStorage.setItem("tailclip.name", v); } catch {}
   $("#latest").dataset.id = "";
   connect(); renderItems();
 });
@@ -1268,7 +1285,14 @@ async function boot() {
   renderPeers();
   await loadHistory(history).catch(() => {});
   connect();
-  setInterval(refreshTimes, 30000); // keeps "2 min ago" honest
+  let ticked = Date.now();
+  setInterval(() => {
+    // Much later than it should be: the computer slept. The connection can look open and be
+    // dead then, and no more clips would come.
+    if (Date.now() - ticked > 90000 && es) connect();
+    ticked = Date.now();
+    refreshTimes(); // keeps "2 min ago" honest
+  }, 30000);
 }
 // The page arrived but the hub stopped answering: say so and keep trying.
 function start() { boot().catch(() => { $("#app").hidden = false; setOnline(false); setTimeout(start, 5000); }); }
