@@ -507,16 +507,19 @@ final class AppModel {
         let copied = node.stampNow()
         copy = (copied, watcher.changes)
         copiesUnderWay += 1
-        let which = copies
+        let which = copies, after = watcher.copiedAfter
         Task {
             await share(c, copied) { [self] in if copies == which { notSent = $0 } }
+            // It wasn't sent, or something newer has come.
+            if let c = copy, c.stamp == copied, node.newest?.stamp != copied { keep(c.changes, after) }
             copiesUnderWay -= 1
         }
     }
 
     /// Something was copied that stays on this Mac. When isn't known exactly: a clip that may have
     /// been copied after it goes on the clipboard.
-    private func keptHere() { copy = (UInt64(max(0, watcher.copiedAfter.timeIntervalSince1970) * 1000), watcher.changes) }
+    private func keptHere() { keep(watcher.changes, watcher.copiedAfter) }
+    private func keep(_ changes: Int, _ after: Date) { copy = (UInt64(max(0, after.timeIntervalSince1970) * 1000), changes) }
 
     /// Whether something with this SHA-256, copied here at `copied`, is news.
     private func isNews(_ sha: String, _ copied: UInt64) -> Bool {
@@ -795,7 +798,7 @@ final class AppModel {
     }
 
     /// It isn't coming. Copied again on its device, it is news.
-    private func giveUp(_ mine: Awaited) {
+    private func giveUp(_ mine: Awaited?) {
         if awaited == mine { awaited = nil }
     }
 
@@ -826,15 +829,18 @@ final class AppModel {
         guard let node else { return }
         // A hub doesn't say when something was copied, so it counts as copied when it arrives.
         var stamp = node.stampNow()
-        // A peer's clip already went to the whole group directly. Its hub copy is there in case that
-        // didn't get through: not a text that did, nor what something newer has replaced.
-        if let c = node.recent.first(where: { $0.sha256 == item.sha256 && $0.originName == item.device && $0.to == nil }), stamp < c.stamp || stamp - c.stamp < 60_000 {
-            guard !c.isText, node.newest?.id == c.id else { return }
+        // A peer's clip already went to the whole group directly. Its hub copy, which any of the
+        // peers may have passed on, is there in case that didn't get through: not a text that did,
+        // nor what was copied here, nor what something newer has replaced.
+        if isFromPeer(item), let c = node.recent.first(where: { $0.sha256 == item.sha256 && $0.to == nil }), stamp < c.stamp || stamp - c.stamp < 60_000 {
+            guard !c.isText, c.origin != node.me.id, node.newest?.id == c.id else { return }
             stamp = c.stamp
         }
         let waits = isCopying
         afterCopying { [self] in apply(item, stamp, stays: waits && isCopyNewer(than: stamp)) }
     }
+
+    private func isFromPeer(_ item: HubBridge.Item) -> Bool { node?.peers.contains { $0.info.name == item.device } == true }
 
     /// `stamp` is when it was copied. If a newer copy `stays` on the clipboard, it goes to the group only.
     private func apply(_ item: HubBridge.Item, _ stamp: UInt64, stays: Bool) {
@@ -843,14 +849,15 @@ final class AppModel {
         let stays = stays || fromHub > stamp || (node.newest?.stamp ?? 0) > stamp
         if !stays { fromHub = stamp }
         // A peer's clip isn't sent on again.
-        let fromPeer = node.peers.contains(where: { $0.info.name == item.device })
+        let fromPeer = isFromPeer(item)
         // Carry it into the peer group too, so phones and new apps get what hub-only devices copy.
         if item.kind == "text", let t = item.text {
             if !stays { write(text: t, sha: item.sha256) }
             if !fromPeer { Task.detached { node.share(kind: "text", text: t, copied: stamp) } }
             return
         }
-        let mine = expect(item.sha256, stays: stays)
+        // Nothing else that is on its way makes room for one that doesn't go on the clipboard.
+        let mine = stays ? nil : expect(item.sha256)
         guard syncFiles else { return giveUp(mine) }
         work { [self] in
             guard let hub, let tmp = await hub.download(item) else { return giveUp(mine) }
@@ -876,7 +883,7 @@ final class AppModel {
                 notifyUnsaved(name, from: item.device)
                 return giveUp(mine)
             }
-            let outcome = await put(files, mine, asPicture: item.kind == "image" && item.mime == "image/png")
+            let outcome = mine == nil ? .clipboardInUse : await put(files, mine!, asPicture: item.kind == "image" && item.mime == "image/png")
             if outcome == .done {
                 notify("\(item.kind == "image" ? "Image" : items != nil && name.hasSuffix(".zip") ? String(name.dropLast(4)) : name) from \(item.device)", item.kind == "image" ? "It’s on your clipboard." : "Saved to Downloads/TailClip.", files: files)
             }

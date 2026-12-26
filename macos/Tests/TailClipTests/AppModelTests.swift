@@ -377,6 +377,66 @@ final class AppModelTests: XCTestCase {
         }
     }
 
+    /// Neither is sent: images are turned off, and the file is empty.
+    func testAClipCopiedRightAfterSomethingThatIsNotSentReplacesIt() async throws {
+        let empty = dir.appendingPathComponent("empty.txt")
+        try Data().write(to: empty)
+        for i in 1...4 {
+            app.syncFiles = i % 2 == 0
+            _ = await earlier()
+            pb.clearContents()
+            if i % 2 == 0 { pb.writeObjects([empty as NSURL]) } else { pb.setData(Self.picture, forType: .png) }
+            phone.share(kind: "text", text: "newer \(i)")
+            await until(2) { self.onClipboard == "newer \(i)" }
+            XCTAssertEqual(onClipboard, "newer \(i)")
+        }
+    }
+
+    private func fromHub(_ data: Data, _ kind: String, _ device: String) -> HubBridge.Item {
+        .init(id: "\(data.count)", kind: kind, text: kind == "text" ? String(decoding: data, as: UTF8.self) : nil, filename: "photo \(data.count).png", mime: "image/png",
+              size: UInt64(data.count), sha256: data.sha256Hex, device: device, platform: "windows")
+    }
+
+    /// A hub names the computer that passed a clip on to it, not the one it was copied on.
+    func testAHubsCopyThatAnotherComputerPassedOnReplacesNothing() async throws {
+        await startHub(times: 0) { .notFound }
+        mac.learn(PeerInfo(id: "laptop", name: "Laptop", platform: "linux", addr: "127.0.0.1:9"), seen: true)
+        phone.share(kind: "text", text: "older")
+        await until { self.onClipboard == "older" }
+        copyAPassword()
+        try await Task.sleep(for: .milliseconds(400))
+        app.hub?.onItem(fromHub(Data("older".utf8), "text", "Laptop"))
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(onClipboard, "secret")
+        copy("copied here")
+        await until { self.phone.newest?.text == "copied here" }
+        app.hub?.onItem(fromHub(Data("older".utf8), "text", "Laptop"))
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(onClipboard, "copied here")
+    }
+
+    /// Both wait for a password to be read, and either can be the first to go on.
+    func testOfTwoPicturesFromAHubTheLaterOneIsOnTheClipboard() async throws {
+        // The size tells them apart.
+        func picture(_ n: Int) -> Data { Self.picture + Data(count: n) }
+        await startHub(times: 0) { .notFound }
+        hub?.handler = { r in
+            guard r.path.hasPrefix("/api/files/") else { return .json(["ok": true]) }
+            return .init(status: 200, contentType: "image/png", body: Self.picture + Data(count: Int(r.path.split(separator: "/").last ?? "")! - Self.picture.count))
+        }
+        for i in 1...12 {
+            _ = await earlier()
+            copyAPassword("secret \(i)")
+            app.hub?.onItem(fromHub(picture(i), "image", "Old PC"))
+            try await Task.sleep(for: .milliseconds(5 + i % 4 * 5))
+            let later = picture(100 + i)
+            app.hub?.onItem(fromHub(later, "image", "Old PC"))
+            await until(2) { self.pb.data(forType: .png) == later && self.mac.newest?.sha256 == later.sha256Hex }
+            XCTAssertEqual(pb.data(forType: .png), later, "\(i)")
+            XCTAssertEqual(mac.newest?.sha256, later.sha256Hex, "\(i)")
+        }
+    }
+
     /// The hub's copy of another app's clip comes a moment later, and that one was dealt with.
     func testTheHubsCopyOfAPeersClipDoesNotReplaceAPassword() async throws {
         let says = await startHub(), before = await earlier()
