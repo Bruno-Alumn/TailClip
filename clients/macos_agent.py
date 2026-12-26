@@ -116,6 +116,8 @@ last_change_count = -1
 copied_count = -1
 # That couldn't be sent yet: the hub is away.
 waiting = False
+# Whether the hub is telling what others copy. Without that, it may have something newer.
+connected = False
 
 
 def log(msg: str):
@@ -238,7 +240,8 @@ def notify(title: str, body: str):
 
 def offer(sha: str, push):
     """Sends what was copied, unless it is what was sent or received last. If the hub can't be
-    reached, it waits: `resend` is called once the hub is back."""
+    reached, it waits: `resend` is called once the hub is back, and a few times meanwhile if only
+    the sending fails."""
     global last_sha, waiting
     with state_lock:
         if sha == last_sha or sha in sent:
@@ -257,8 +260,8 @@ def offer(sha: str, push):
 
 
 def is_away(e: Exception) -> bool:
-    """Whether the hub couldn't be reached. One that answers has turned the clip down."""
-    return isinstance(e, OSError) and not isinstance(e, urllib.error.HTTPError)
+    """Whether the hub couldn't be reached, or isn't well. Another answer turns the clip down."""
+    return isinstance(e, OSError) and not (isinstance(e, urllib.error.HTTPError) and e.code < 500)
 
 
 def push_text(hub: str, token: str, text: str):
@@ -353,7 +356,7 @@ def news(event: str, data: dict, seen, copied: str = ""):
 
 
 def resend():
-    """The hub is there again: the next look at the clipboard takes what couldn't be sent."""
+    """The next look at the clipboard takes what couldn't be sent."""
     global last_change_count
     with state_lock:
         if waiting and last_change_count == copied_count:
@@ -361,6 +364,7 @@ def resend():
 
 
 def sse_loop(hub: str, token: str, auto_update: bool):
+    global connected
     backoff, seen = 1.0, None
     while True:
         try:
@@ -386,14 +390,17 @@ def sse_loop(hub: str, token: str, auto_update: bool):
                         except Exception as e:
                             log(f"apply err: {e}")
                         if ev == "hello":
+                            connected = True
                             resend()
                         try:
-                            if ev == "hello" and auto_update:
+                            # Not before what waits has been sent: the restart would forget it.
+                            if ev == "hello" and auto_update and not waiting:
                                 maybe_update(hub, token, (data.get("agents") or {}).get(PLATFORM, ""))
                         except Exception as e:
                             log(f"update failed: {e}")
             raise ConnectionError("the hub hung up")
         except Exception as e:
+            connected = False
             log(f"SSE reconnect in {backoff:.0f}s: {e}")
             time.sleep(backoff)
             backoff = min(backoff * 1.8, 15.0)
@@ -401,8 +408,11 @@ def sse_loop(hub: str, token: str, auto_update: bool):
 
 def poll_loop(hub: str, token: str):
     global last_change_count, copied_at, copied_count, waiting
+    tries = retry_at = 0
     while True:
         try:
+            if waiting and connected and tries < 7 and time.time() >= retry_at:
+                resend()
             cc = change_count()
             with state_lock:
                 changed = cc != -1 and cc != last_change_count
@@ -422,7 +432,7 @@ def poll_loop(hub: str, token: str):
                     waiting = False
                     # Not if it is only looked at again, because it couldn't be sent.
                     if cc != copied_count:
-                        copied_at, copied_count = time.time(), cc
+                        copied_at, copied_count, tries = time.time(), cc, 0
                         sent.clear()
                 kind = data.get("kind")
                 if kind == "files":
@@ -452,6 +462,8 @@ def poll_loop(hub: str, token: str):
                     offer(sha, lambda: push_text(hub, token, txt))
         except Exception as e:
             log(f"poll err: {e}")
+            if waiting:
+                tries, retry_at = tries + 1, time.time() + 5 * 2 ** tries
         time.sleep(0.55)
 
 

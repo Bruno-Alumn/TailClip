@@ -131,10 +131,12 @@ def check_linux_agent():
     def refuse(*_):
         raise urllib.error.URLError(ConnectionRefusedError())
     def back():
+        agent.connected = True
         agent.resend(TOKEN)
         for t in threading.enumerate():
-            if t is not threading.current_thread():
+            if t is not threading.current_thread() and not isinstance(t, threading.Timer):
                 t.join(20)
+    agent.RETRY_AFTER = 1000
     push, agent.push_text = agent.push_text, refuse
     copy(text=b"meanwhile")
     back()
@@ -143,6 +145,36 @@ def check_linux_agent():
     back()
     back()
     assert sent[2:] == ["meanwhile"] and not agent.waiting, sent
+    # Also if nobody says that it is back: only the sending failed.
+    def unwell(*_):
+        raise urllib.error.HTTPError("", 502, "", {}, None)
+    agent.push_text, agent.RETRY_AFTER = unwell, 0.2
+    copy(text=b"by itself")
+    agent.push_text = push
+    end = time.monotonic() + 20
+    while sent[-1] != "by itself" and time.monotonic() < end:
+        time.sleep(0.05)
+    assert sent.pop() == "by itself", sent
+    agent.RETRY_AFTER = 1000
+
+    # A text that is copied while something older is on its way gets there after it.
+    started, go_on, order = threading.Event(), threading.Event(), []
+    def slow(token, data, *_):
+        started.set()
+        go_on.wait(20)
+        order.append(data)
+    picture, agent.push_binary = agent.push_binary, slow
+    agent.push_text = lambda token, text: order.append(text)
+    threads = [threading.Thread(target=copy, kwargs=k) for k in ({"png": b"large"}, {"text": b"after it"})]
+    threads[0].start()
+    assert started.wait(20)
+    threads[1].start()
+    time.sleep(0.3)
+    go_on.set()
+    for t in threads:
+        t.join(20)
+    assert order == [b"large", "after it"], order
+    agent.push_text, agent.push_binary = push, picture
     # But not what the hub turns down, nor once a password is there.
     def too_large(*_):
         raise urllib.error.HTTPError("", 413, "", {}, None)
@@ -161,7 +193,7 @@ def check_linux_agent():
             f.write_text(f.name)
         files[2].chmod(0)
         def one_only(token, data, *_):
-            if data != b"one":
+            if data not in (b"one", b"two"):
                 refuse()
             sent.append(data)
         push, agent.push_binary = agent.push_binary, one_only
@@ -221,8 +253,8 @@ def check_mac_agent():
         for v in req.headers.values():
             v.encode("latin-1")
         asked.append(now[0])
-        # The second one gets through while the hub is going away.
-        if back > now[0] and len(asked) != get_through:
+        # The first ones get through while the hub is going away.
+        if back > now[0] and len(asked) > get_through:
             raise urllib.error.URLError(ConnectionRefusedError())
         return open(os.devnull, "rb")
 
@@ -230,7 +262,7 @@ def check_mac_agent():
         now[0] += seconds
         if now[0] > 30:
             raise Over
-        if now[0] - seconds < back <= now[0]:
+        if says_so and now[0] - seconds < back <= now[0]:
             agent.resend()
 
     agent.time = types.SimpleNamespace(sleep=sleep, time=lambda: now[0])
@@ -247,7 +279,12 @@ def check_mac_agent():
         except Over:
             pass
 
-    get_through = 0
+    # Nobody says that the hub is back: only the sending failed. It is tried again, but not all the time.
+    get_through, back, says_so, agent.connected = 0, 12, False, True
+    board = {"kind": "text", "text": "hello", "changeCount": "7"}
+    look()
+    assert 2 < len(asked) < 5 and asked[-1] >= back and not agent.waiting, asked
+    says_so, agent.connected = True, False
     for back in (0, 12):
         for board in ({"kind": "text", "text": "hello", "changeCount": "7"}, {"kind": "image", "b64": "aGVsbG8=", "changeCount": "7"}):
             look()
@@ -258,9 +295,9 @@ def check_mac_agent():
         for f in files:
             f.write_text(f.name)
         files[2].chmod(0)
-        board, get_through = {"kind": "files", "paths": [str(f) for f in files], "changeCount": "7"}, 1
+        board, get_through = {"kind": "files", "paths": [str(f) for f in files], "changeCount": "7"}, 2
         look()
-        # One, then two in vain, then two and three. As root, nothing is unreadable.
+        # One and two, then three in vain, and three again. As root, nothing is unreadable.
         assert len(asked) == (4 if os.getuid() else 5) and not agent.waiting, asked
 
 
