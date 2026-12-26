@@ -126,16 +126,34 @@ enum Storage {
         decoder.userInfo[Gaps.key] = gaps
         let state = (try? Data(contentsOf: file)).flatMap { try? decoder.decode(Saved.self, from: $0) }
         guard state == nil || gaps.found else { return (state, nil) }
-        try? fm.removeItem(at: kept)
-        // One that nobody may read can still be moved.
-        do { try fm.copyItem(at: file, to: kept) } catch { try? fm.moveItem(at: file, to: kept) }
-        Log.info("couldn't read all of \(file.path)")
-        return (state, kept)
+        return (state, keep(file, as: kept) ? kept : file)
+    }
+
+    /// Files that couldn't be kept yet. Nothing is saved over those.
+    private static var notKept: Set<URL> = []
+    private static let keeping = NSLock()
+
+    /// Keeps a file that can't be read, or not all of it, under another name.
+    private static func keep(_ file: URL, as kept: URL) -> Bool {
+        func size(_ f: URL) -> Int { (try? FileManager.default.attributesOfItem(atPath: f.path))?[.size] as? Int ?? 0 }
+        // One that nobody may read can still be moved. What little there is after a second accident
+        // isn't worth the one from the first.
+        let isKept = !FileManager.default.fileExists(atPath: file.path) || size(file) < size(kept) / 2 || copy(file, to: kept) || rename(file.path, kept.path) == 0
+        Log.info("couldn't read all of \(file.path)" + (isKept ? ", see \(kept.lastPathComponent)" : ", nor keep it"))
+        keeping.withLock { if isKept { notKept.remove(file) } else { notKept.insert(file) } }
+        return isKept
+    }
+
+    private static func copy(_ file: URL, to kept: URL) -> Bool {
+        guard let d = try? Data(contentsOf: file), (try? d.write(to: kept, options: [.atomic])) != nil else { return false }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: kept.path)
+        return true
     }
 
     static func saveState(_ s: Saved, to dir: URL) {
         guard let d = try? jsonEncoder.encode(s) else { return }
         let file = dir.appendingPathComponent("state.json")
+        if keeping.withLock({ notKept.contains(file) }), !keep(file, as: dir.appendingPathComponent("state.unreadable.json")) { return }
         try? d.write(to: file, options: [.atomic])
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }

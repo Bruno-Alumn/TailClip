@@ -180,7 +180,7 @@ final class SyncTests: XCTestCase {
     }
 
     /// One thing in state.json that can't be read, as from a newer version or a damaged disk, costs that thing alone.
-    func testWhatCanBeReadOfTheSavedStateIsKept() throws {
+    func testWhatCanBeReadOfTheSavedStateIsKept() async throws {
         let dir = tempDir(), file = dir.appendingPathComponent("state.json")
         let clips = try ["one", "two"].map { try XCTUnwrap(Node(key: GroupKey.generate(), name: "X", dir: tempDir()).share(kind: "text", text: $0)) }
         Storage.saveState(.init(id: "me", clock: 7, newest: clips[1], peers: ["b", "c"].map { PeerInfo(id: $0, name: $0, platform: "linux", addr: "127.0.0.1:1", version: "") },
@@ -227,6 +227,26 @@ final class SyncTests: XCTestCase {
             // Told once.
             XCTAssertNil(Node(key: GroupKey.generate(), name: "A", dir: dir).unreadable)
         }
+        // It is out of reach for a while. Until it is kept, nothing is saved over it.
+        func allow(_ fileMode: Int, _ dirMode: Int) throws {
+            for (path, mode) in [(dir.path, 0o700), (file.path, fileMode), (dir.path, dirMode)] { try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: path) }
+        }
+        let old = Data("all that was saved, for a moment out of reach".utf8), kept = dir.appendingPathComponent("state.unreadable.json")
+        try? FileManager.default.removeItem(at: kept)
+        try old.write(to: file)
+        try allow(0, 0o500)
+        let again = Node(key: GroupKey.generate(), name: "A", dir: dir)
+        XCTAssertNotNil(again.unreadable)
+        try allow(0o600, 0o700)
+        again.rename("B")
+        await until { (try? Data(contentsOf: kept)) == old }
+        XCTAssertEqual(try Data(contentsOf: kept), old)
+        await until { Storage.loadState(from: dir).state?.id == again.me.id }
+        XCTAssertEqual(Storage.loadState(from: dir).state?.id, again.me.id)
+        // A second accident doesn't cost that one.
+        try Data("{".utf8).write(to: file)
+        XCTAssertNotNil(Storage.loadState(from: dir).unreadable)
+        XCTAssertEqual(try Data(contentsOf: kept), old)
     }
 
     func testAFileIsFetchedAlsoAfterTheFolderWasDeleted() async throws {

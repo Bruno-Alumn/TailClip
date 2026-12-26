@@ -377,13 +377,39 @@ pub fn unreadable(path: &Path) -> PathBuf {
     path.with_extension("unreadable.json")
 }
 
-/// Keeps a file that can't be read, or not all of it, under that name.
+/// Files that couldn't be kept yet, as another program holds on to them. Nothing is saved over those.
+static NOT_KEPT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Keeps a file that can't be read, or not all of it, under that name. Returns where it is.
 pub fn keep_unreadable(path: &Path) -> PathBuf {
     let kept = unreadable(path);
-    // One that nobody may read can still be moved.
-    let done = fs::read(path).and_then(|b| private_write(&kept, &b)).or_else(|_| fs::rename(path, &kept));
-    log(format!("couldn't read all of {}: {}", path.display(), done.map_or_else(|e| e.to_string(), |_| format!("it is in {} now", kept.display()))));
-    kept
+    let size = |p: &Path| p.metadata().map_or(0, |m| m.len());
+    // One that nobody may read can still be moved. What little there is after a second accident isn't
+    // worth the one from the first.
+    let is_nothing = matches!(path.try_exists(), Ok(false)) || size(path) < size(&kept) / 2;
+    let done = if is_nothing { Ok(()) } else { fs::read(path).and_then(|b| private_write(&kept, &b)).or_else(|_| fs::rename(path, &kept)) };
+    let mut not_kept = NOT_KEPT.lock().unwrap();
+    not_kept.retain(|p| p != path);
+    match done {
+        Ok(()) => {
+            log(format!("couldn't read all of {}, see {}", path.display(), kept.display()));
+            kept
+        }
+        Err(e) => {
+            log(format!("couldn't read {}, nor keep it: {e}", path.display()));
+            not_kept.push(path.into());
+            path.into()
+        }
+    }
+}
+
+/// As `private_write`, for a file that `read_saved` reads.
+pub fn save_over(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let not_kept = NOT_KEPT.lock().unwrap().iter().any(|p| p == path);
+    if not_kept && keep_unreadable(path) == path {
+        return Err(std::io::Error::other("the old one is still in use"));
+    }
+    private_write(path, data)
 }
 
 /// Replaces a file in one step, readable only by this user from the moment it exists.
@@ -1225,7 +1251,7 @@ impl Node {
         };
         drop(st);
         if let Ok(b) = serde_json::to_vec(&saved) {
-            let _ = private_write(&self.dir.join("state.json"), &b);
+            let _ = save_over(&self.dir.join("state.json"), &b);
         }
     }
 
@@ -2991,6 +3017,7 @@ pub mod server {
                 // It is still where it was, as far as anyone knows, and the others can reach it there.
                 Err(NoAnswer) => bound.clone(),
             };
+            let no_answer = answer.is_err();
             let net = answer.ok().flatten();
             let moved = ip != bound;
             if moved {
@@ -3021,6 +3048,8 @@ pub mod server {
             .await;
             let soon = waits.next().filter(|_| node.is_alone());
             again = soon.is_some();
+            // Nobody can reach this computer until Tailscale's tool has named its address.
+            let soon = soon.or((no_answer && bound.is_none()).then_some(every));
             ask_all = rest(&node, every, soon, seen).await;
         }
     }
@@ -3704,6 +3733,24 @@ mod tests {
         OFF.store(true, Ordering::SeqCst);
         until(&|| node.me().addr.is_empty()).await;
         running.abort();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Nobody can reach a computer whose address isn't known yet.
+    #[tokio::test(start_paused = true)]
+    async fn a_tailscale_that_has_not_said_anything_yet_is_asked_again_soon() {
+        use std::sync::atomic::AtomicUsize;
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("tailclip-test-{}", uuid::Uuid::new_v4()));
+        let node = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
+        node.learn(PeerInfo { id: "b".into(), name: "B".into(), platform: "linux".into(), addr: "127.0.0.1:1".into(), version: String::new() }, false);
+        let running = tokio::spawn(server::run_asking(Arc::clone(&node), Duration::from_secs(60), false, || {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            Err(NoAnswer)
+        }));
+        tokio::time::sleep(Duration::from_secs(290)).await;
+        running.abort();
+        assert!(ASKED.load(Ordering::SeqCst) > 5, "at 0, 5 and 15 s, and then every minute");
         let _ = fs::remove_dir_all(dir);
     }
 

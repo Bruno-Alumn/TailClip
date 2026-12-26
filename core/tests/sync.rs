@@ -1153,6 +1153,26 @@ fn what_can_be_read_of_the_saved_state_is_kept() {
         assert_eq!(Node::open_in(dir.clone(), key.clone(), "A".into()).unreadable, None);
         std::fs::remove_file(unreadable(&file)).unwrap();
     }
+    // Another program holds on to it for a while. Until it is kept, nothing is saved over it.
+    std::fs::write(&file, "all that was saved, for a moment out of reach").unwrap();
+    let allow = |_file: u32, _dir: u32| {
+        #[cfg(unix)]
+        for (path, mode) in [(&dir, 0o700), (&file, _file), (&dir, _dir)] {
+            std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        }
+    };
+    allow(0, 0o500);
+    let again = Node::open_in(dir.clone(), key.clone(), "A".into());
+    assert!(again.unreadable.is_some());
+    allow(0o600, 0o700);
+    again.new_text_clip("copied after that".into());
+    again.flush();
+    assert_eq!(std::fs::read_to_string(unreadable(&file)).unwrap(), "all that was saved, for a moment out of reach");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("copied after that"));
+    // A second accident doesn't cost that one.
+    std::fs::write(&file, "{").unwrap();
+    assert!(Node::open_in(dir.clone(), key.clone(), "A".into()).unreadable.is_some());
+    assert_eq!(std::fs::read_to_string(unreadable(&file)).unwrap(), "all that was saved, for a moment out of reach");
     let _ = std::fs::remove_dir_all(dir);
 }
 

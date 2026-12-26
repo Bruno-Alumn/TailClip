@@ -364,6 +364,9 @@ fn main() {
         }
     });
     let (settings, unreadable) = Settings::load();
+    if unreadable.is_some() {
+        settings.save();
+    }
     let app = Rc::new(App {
         rt,
         flyout: Flyout::new().expect("flyout"),
@@ -1459,6 +1462,7 @@ impl App {
             s.hub_url = None;
             s.hub_token = None;
             s.save();
+            Settings::forget_unreadable();
         }
         // Nothing more is sent to the hub or taken from it.
         if let Some(h) = self.hub.borrow_mut().take() {

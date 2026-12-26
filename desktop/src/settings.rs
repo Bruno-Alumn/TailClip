@@ -201,10 +201,15 @@ impl Settings {
         }
     }
 
+    /// The old file can hold the token of a hub that this computer has left.
+    pub fn forget_unreadable() {
+        let _ = std::fs::remove_file(tailclip_core::unreadable(&Self::file()));
+    }
+
     pub fn save(&self) {
         if let Ok(b) = serde_json::to_vec_pretty(self) {
             // Can hold the hub's token, so not for other users to read.
-            let _ = tailclip_core::private_write(&Self::file(), &b);
+            let _ = tailclip_core::save_over(&Self::file(), &b);
         }
     }
 }
