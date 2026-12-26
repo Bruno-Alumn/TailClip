@@ -42,6 +42,8 @@ export global AppState {
     in-out property <string> clip-meta;
     // An image's or file's size, and what keeps it from being here.
     in-out property <string> clip-detail;
+    /// The detail is a percentage that goes up: a screen reader would read out every step.
+    in-out property <bool> clip-is-arriving;
     in-out property <image> clip-thumb;
     in-out property <bool> clip-has-thumb;
     in-out property <bool> clip-has-file;
@@ -466,7 +468,7 @@ export component Flyout inherits Window {
                                     alignment: center;
                                     spacing: 2px;
                                     Text { text: AppState.clip-name; overflow: elide; color: Palette.foreground; }
-                                    Text { text: AppState.clip-detail; font-size: 11px; wrap: word-wrap; color: Palette.foreground.with-alpha(0.6); accessible-live-region: polite; }
+                                    Text { text: AppState.clip-detail; font-size: 11px; wrap: word-wrap; color: Palette.foreground.with-alpha(0.6); accessible-live-region: AppState.clip-is-arriving ? off : polite; }
                                 }
                             }
                             HorizontalLayout {

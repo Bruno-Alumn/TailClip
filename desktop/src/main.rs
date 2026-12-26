@@ -830,6 +830,7 @@ impl App {
                 g.set_clip_is_several(c.items.is_some_and(|n| n > 1));
                 let left_out = self.left_out.borrow().as_ref().filter(|(sha, _)| *sha == c.sha256).map(|(_, n)| format!(" · {n} couldn’t be read"));
                 g.set_clip_meta(format!("{} · {}{}", c.origin_name, relative_time(&c.created_at), left_out.unwrap_or_default()).into());
+                g.set_clip_is_arriving(arriving.is_some());
                 // Under the name, where a long name of a device doesn't push it out.
                 g.set_clip_detail(if c.kind == "text" { String::new() } else { detail(file_size(c.size), arriving, not_here) }.into());
                 g.set_clip_has_file(newest_file.is_some());
@@ -921,8 +922,8 @@ impl App {
                 });
             }
         });
-        *self.node.borrow_mut() = Some(node);
         *CLOCK.lock().unwrap() = Some(Arc::clone(&node));
+        *self.node.borrow_mut() = Some(node);
         self.rt.spawn_blocking(|| {
             let blocked = firewall_blocked();
             on_ui(move |a| {
@@ -1275,9 +1276,9 @@ impl App {
         // A peer's clip isn't sent on again.
         let from_peer = node.state.lock().unwrap().peers.values().any(|p| p.info.name == item.device);
         let text = (item.kind == "text").then(|| item.text.clone().unwrap_or_default());
-        {
         // Of several that waited, the last one ends up on the clipboard, whichever is first here.
         let not_here = not_here || self.from_hub.get() > stamp || node.newest().is_some_and(|n| n.stamp > stamp);
+        {
             let mut last = self.last_sha.lock().unwrap();
             if *last == item.sha256 {
                 return;
@@ -1868,11 +1869,11 @@ impl App {
 fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
     let (changes, mut stamp, late) = (to.changes, to.stamp, to.late.then(|| Arc::clone(&to.node)));
     if let Some(stays) = share_if_wanted(to, last_sha) {
-        Copies::are_settled(changes, stamp, stays);
         // One that isn't sent and may be the older one doesn't keep a clip off the clipboard.
         if late.is_some_and(|n| n.newest().is_none_or(|c| c.stamp != stamp)) {
             stamp = 0;
         }
+        Copies::are_settled(changes, stamp, stays);
     }
 }
 
@@ -1897,9 +1898,9 @@ fn share_if_wanted(to: CopiedHere, last_sha: &Mutex<String>) -> Option<bool> {
     }
     // Not something to send, but the last clip isn't on the clipboard any more: it counts as
     // news again, and a file still on its way must not replace what was copied.
-    let not_ours_to_send = || {
     // Unless a newer clip is there by now: it doesn't wait for a large file to be read.
     let before = last_sha.lock().unwrap().clone();
+    let not_ours_to_send = || {
         let mut last = last_sha.lock().unwrap();
         if *last == before {
             last.clear();
@@ -2164,7 +2165,6 @@ fn has_to_wait(stamp: u64, end: Instant) -> bool {
     COPIES.lock().unwrap().keep_waiting(stamp) && Instant::now() < end
 }
 
-/// Puts files from another device on the clipboard, unless something newer was copied
 /// What became of files that were to go on the clipboard.
 #[derive(PartialEq)]
 enum Outcome {
@@ -2176,6 +2176,7 @@ enum Outcome {
     Overtaken,
 }
 
+/// Puts files from another device on the clipboard, unless something newer was copied
 /// while it was on its way.
 fn put_files(paths: &[PathBuf], as_picture: bool, sha: &str, stamp: u64, last_sha: &Arc<Mutex<String>>) -> Outcome {
     let picture = as_picture.then(|| clip::picture(&paths[0])).flatten();
@@ -2215,8 +2216,8 @@ fn put_picture_or_files(picture: Option<clip::Picture>, files: &[PathBuf], sha: 
 /// caller holds. Once it says something else, or another app has copied something, this is no
 /// longer what belongs there. Returns whether it is there already.
 fn put(sha: &str, last_sha: &Arc<Mutex<String>>, write: impl Fn() -> bool + Send + 'static) -> bool {
-    if write() {
     let changes = CHANGES.load(Ordering::SeqCst);
+    if write() {
         return true;
     }
     let (sha, last_sha) = (sha.to_string(), Arc::clone(last_sha));
@@ -2252,11 +2253,13 @@ fn platform_label(p: &str) -> &'static str {
 
 fn relative_time(iso: &str) -> String {
     let Ok(t) = chrono::DateTime::parse_from_rfc3339(iso) else { return String::new() };
-    time_ago(t.with_timezone(&chrono::Local).naive_local(), chrono::Local::now().naive_local())
+    let (t, now) = (t.with_timezone(&chrono::Local), chrono::Local::now());
+    time_ago((now - t).num_seconds(), t.naive_local(), now.naive_local())
 }
 
-fn time_ago(t: chrono::NaiveDateTime, now: chrono::NaiveDateTime) -> String {
-    match ((now - t).num_seconds(), (now.date() - t.date()).num_days()) {
+/// `seconds` is apart: in the night when the clocks go back, they show the same hour twice.
+fn time_ago(seconds: i64, t: chrono::NaiveDateTime, now: chrono::NaiveDateTime) -> String {
+    match (seconds, (now.date() - t.date()).num_days()) {
         (s, _) if s < 45 => "just now".into(),
         (s, _) if s < 3600 => format!("{} min ago", (s / 60).max(1)),
         (_, 0) => t.format("%H:%M").to_string(),
@@ -2846,12 +2849,13 @@ mod tests {
     #[test]
     fn tells_yesterday_from_today() {
         let at = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap();
-        let now = at("2026-12-26 09:00");
-        assert_eq!(time_ago(at("2026-12-26 09:01"), now), "just now");
-        assert_eq!(time_ago(at("2026-12-26 08:20"), now), "40 min ago");
-        assert_eq!(time_ago(at("2026-12-26 00:05"), now), "00:05");
-        assert_eq!(time_ago(at("2026-12-25 18:00"), now), "yesterday, 18:00", "less than a day, but not today");
-        assert_eq!(time_ago(at("2026-12-24 18:00"), now), "Dec 24");
+        let ago = |s, now| time_ago((at(now) - at(s)).num_seconds(), at(s), at(now));
+        assert_eq!(ago("2026-12-26 09:01", "2026-12-26 09:00"), "just now");
+        assert_eq!(ago("2026-12-26 08:20", "2026-12-26 09:00"), "40 min ago");
+        assert_eq!(ago("2026-12-26 00:05", "2026-12-26 09:00"), "00:05");
+        assert_eq!(ago("2026-12-25 18:00", "2026-12-26 09:00"), "yesterday, 18:00", "less than a day, but not today");
+        assert_eq!(ago("2026-12-24 18:00", "2026-12-26 09:00"), "Dec 24");
+        assert_eq!(time_ago(600, at("2026-10-25 02:55"), at("2026-10-25 02:05")), "10 min ago", "the clocks went back");
     }
 
     #[test]
