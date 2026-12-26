@@ -1563,19 +1563,13 @@ impl Node {
 
     /// Sends a clip to one peer, see `send`. Returns whether it was news there.
     fn push(&self, p: &PeerInfo, clip: &packed::Outgoing, early: Option<std::net::TcpStream>, connect: Duration) -> Result<bool, CallError> {
-        let reply = self
-            .send(p, "/v1/clip", clip, early, connect)
-            .and_then(|mut res| read_reply::<PushReply>(&mut res).map_err(CallError::Broken));
-        match reply {
-            Ok(reply) => {
-                self.learn(PeerInfo { version: String::new(), ..p.clone() }, true);
-                if let Some(newer) = reply.newest {
-                    self.accept(newer, &format!("{} had newer", p.name));
-                }
-                Ok(reply.accepted)
-            }
-            Err(e) => Err(e),
+        let mut res = self.send(p, "/v1/clip", clip, early, connect)?;
+        let reply = read_reply::<PushReply>(&mut res).map_err(CallError::Broken)?;
+        self.learn(PeerInfo { version: String::new(), ..p.clone() }, true);
+        if let Some(newer) = reply.newest {
+            self.accept(newer, &format!("{} had newer", p.name));
         }
+        Ok(reply.accepted)
     }
 
     /// Asks a device that couldn't be reached with a clip, but was heard from meanwhile. It counts as
