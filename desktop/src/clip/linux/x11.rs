@@ -6,6 +6,8 @@
 use super::{as_files, is_secret, pick, plain_text, Content, Copied, PATIENCE, SECRET_HINT};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use std::cell::Cell;
+use std::collections::VecDeque;
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use x11rb::connection::{Connection, RequestConnection};
@@ -41,6 +43,7 @@ x11rb::atom_manager! {
         SECRET: b"x-kde-passwordManagerHint",
         // Properties on TailClip's own windows.
         TAILCLIP_NOW,
+        TAILCLIP_HEARD,
         TAILCLIP_DATA,
     }
 }
@@ -75,6 +78,8 @@ pub struct Clipboard {
     atoms: Atoms,
     /// Written, but not on the clipboard yet.
     next: Mutex<Option<Vec<Format>>>,
+    /// Who waits for `run` to have heard of everything until now, see `catch_up`.
+    behind: Mutex<VecDeque<Sender<()>>>,
     /// The most sent in one piece.
     piece: usize,
     /// The SHA-256 of the last password. GNOME keeps the text of a copy when the app it came
@@ -93,7 +98,9 @@ fn connect() -> Result<(RustConnection, Window, Atoms), Box<dyn std::error::Erro
     let hears = CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE);
     conn.create_window(0, window, conn.setup().roots[screen].root, 0, 0, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &hears)?;
     conn.xfixes_query_version(5, 0)?.reply()?;
-    conn.xfixes_select_selection_input(window, atoms.CLIPBOARD, xfixes::SelectionEventMask::SET_SELECTION_OWNER)?.check()?;
+    // Also if the app that copied is gone: nobody has to wait for its answer then.
+    let changes = xfixes::SelectionEventMask::SET_SELECTION_OWNER | xfixes::SelectionEventMask::SELECTION_WINDOW_DESTROY | xfixes::SelectionEventMask::SELECTION_CLIENT_CLOSE;
+    conn.xfixes_select_selection_input(window, atoms.CLIPBOARD, changes)?.check()?;
     Ok((conn, window, atoms))
 }
 
@@ -104,7 +111,7 @@ impl Clipboard {
         // usual, but GNOME (seen in 51) stops halfway when it has to wait for the next one.
         // More than 4 MB and xsel cuts off the rest.
         let piece = (conn.maximum_request_bytes() - 1024).min(4_000_000);
-        Ok(Clipboard { conn, window, atoms, next: Mutex::new(None), piece, secret: Mutex::new(None), beside: Mutex::new(None) })
+        Ok(Clipboard { conn, window, atoms, next: Mutex::new(None), behind: Mutex::default(), piece, secret: Mutex::new(None), beside: Mutex::new(None) })
     }
 
     // ------------------------------------------------------------------ writing
@@ -158,6 +165,19 @@ impl Clipboard {
         }
     }
 
+    /// Waits until `run` has told of every change so far, which it can be behind with. The X server
+    /// sends the news in order, so this change (to nothing) comes after them. Not for long, as the
+    /// X server may be gone.
+    pub fn catch_up(&self) {
+        let (tell, told) = channel();
+        {
+            let mut behind = self.behind.lock().unwrap();
+            behind.push_back(tell);
+            let _ = self.conn.change_property8(PropMode::APPEND, self.window, self.atoms.TAILCLIP_HEARD, AtomEnum::STRING, &[]).and_then(|_| self.conn.flush());
+        }
+        let _ = told.recv_timeout(Duration::from_secs(1));
+    }
+
     /// Follows the clipboard, calls `on_change` whenever another app changes it, and
     /// answers the apps that paste what TailClip put there.
     pub fn run(&self, on_change: impl Fn()) -> Result<(), String> {
@@ -171,6 +191,11 @@ impl Clipboard {
             self.conn.flush()?;
             match self.conn.wait_for_event()? {
                 Event::XfixesSelectionNotify(e) if e.owner != NONE && e.owner != self.window => on_change(),
+                Event::PropertyNotify(e) if e.window == self.window && e.atom == self.atoms.TAILCLIP_HEARD => {
+                    if let Some(waits) = self.behind.lock().unwrap().pop_front() {
+                        let _ = waits.send(());
+                    }
+                }
                 Event::PropertyNotify(e) if e.window == self.window => {
                     if e.atom == self.atoms.TAILCLIP_NOW && e.state == Property::NEW_VALUE {
                         if let Some(formats) = self.next.lock().unwrap().take() {
@@ -313,7 +338,7 @@ impl Clipboard {
         if is_secret(&types, &mut get) {
             *secret = plain_text(&types, &mut get).as_deref().map(hash);
             *self.beside.lock().unwrap() = None;
-            return None;
+            return Some(Copied::Other);
         }
         let found = pick(&types, get);
         if let Some((Copied::Text(text, _), _)) = &found {
@@ -399,7 +424,7 @@ impl Reader {
     }
 
     /// The next event, or None once nothing has come for too long. Also None when another
-    /// app has taken the clipboard: what comes after that is from that app, and its types,
+    /// app has taken the clipboard, or its app is gone: what comes after that is from that app, and its types,
     /// and so its password mark, haven't been looked at. `run` hears of the new copy too.
     fn next_event(&self) -> Option<Event> {
         let event = (!self.over.get()).then(|| self.wait()).flatten();
@@ -429,7 +454,7 @@ impl Reader {
 mod tests {
     //! These need an X server and are passed over without one: `xvfb-run cargo test`.
     use super::*;
-    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::mpsc::Receiver;
     use std::sync::MutexGuard;
 
     const PIECE: usize = 100_000;
@@ -499,6 +524,25 @@ mod tests {
     }
 
     #[test]
+    fn a_change_that_is_still_unheard_is_caught_up_on() {
+        let Some((_one, a, b)) = two_apps() else { return };
+        // An app that gets to its events late, as on a busy computer.
+        let late = Arc::new(Clipboard::open().unwrap());
+        let (changed, changes) = channel();
+        a.clipboard.write(Content::Text("copied".into(), None));
+        assert!(b.hears_of_a_copy());
+        let runs = Arc::clone(&late);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            runs.run(|| changed.send(()).unwrap_or_default())
+        });
+        late.catch_up();
+        assert!(changes.try_recv().is_ok(), "it was copied before");
+        late.catch_up();
+        assert!(changes.try_recv().is_err(), "nothing was copied since");
+    }
+
+    #[test]
     fn formatted_text_is_read_as_it_was_written() {
         let Some((_one, a, b)) = two_apps() else { return };
         let html = "<b>Müller</b>".repeat(30_000);
@@ -538,13 +582,13 @@ mod tests {
         let Some((_one, a, b)) = two_apps() else { return };
         a.copy(&[("UTF8_STRING", b"hunter2"), (SECRET_HINT, b"secret")]);
         assert!(b.hears_of_a_copy());
-        assert!(b.clipboard.read().is_none());
+        assert!(matches!(b.clipboard.read(), Some(Copied::Other)));
         a.clipboard.write(Content::Secret("invite".into()));
         assert!(b.hears_of_a_copy());
-        assert!(b.clipboard.read().is_none());
+        assert!(matches!(b.clipboard.read(), Some(Copied::Other)));
         a.copy(&[("UTF8_STRING", b"hunter2"), (SECRET_HINT, b"secret")]);
         assert!(b.hears_of_a_copy());
-        assert!(b.clipboard.read().is_none());
+        assert!(matches!(b.clipboard.read(), Some(Copied::Other)));
         // What GNOME leaves of it once the password manager has quit.
         a.copy(&[("text/plain;charset=utf-8", b"hunter2")]);
         assert!(b.hears_of_a_copy());

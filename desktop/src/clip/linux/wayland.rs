@@ -144,7 +144,7 @@ pub fn read() -> Option<Copied> {
     let ClipboardEvent::Changed { mime_types, mut offer, .. } = clipboard.next_event().ok()?? else { return None };
     let mut get = |mime: &str| read_all(offer.receive(mime).ok()?, PATIENCE);
     if is_secret(&mime_types, &mut get) {
-        return None;
+        return Some(Copied::Other);
     }
     pick(&mime_types, get).map(|(copied, _)| copied)
 }

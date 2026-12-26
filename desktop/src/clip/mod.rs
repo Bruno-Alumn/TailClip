@@ -13,6 +13,8 @@ pub enum Copied {
     /// PNG bytes.
     Image(Vec<u8>),
     Files(Vec<PathBuf>),
+    /// Something that isn't sent: its app marks it as a password, or TailClip doesn't know its kind.
+    Other,
 }
 
 /// Whether a copy that carries both text and a picture is sent as text. Spreadsheet cells

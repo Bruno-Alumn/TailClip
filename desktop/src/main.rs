@@ -20,7 +20,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tailclip_core::{self as core, bundle, Clip, Event, GroupKey, Node};
 
@@ -36,6 +36,9 @@ const NO_ROOM: &str = "not enough space on the disk";
 pub const REPO: &str = "Bruno-Alumn/TailClip";
 /// Apps can write one copy in several steps. It's read once nothing has changed for this long.
 const SETTLE: Duration = Duration::from_millis(50);
+/// How long a clip from another device waits at most for a copy made here to be read, see
+/// `Copies`. An app that hangs is given up on after 10 seconds.
+const READ_FIRST: Duration = Duration::from_secs(15);
 /// How often to look for devices that are away. Asking Tailscale starts a program on Windows.
 const LOOK_EVERY: Duration = Duration::from_secs(if cfg!(windows) { 60 } else { 30 });
 
@@ -82,6 +85,8 @@ struct App {
     last_sha: Arc<Mutex<String>>,
     /// To the thread that reads what was copied here.
     copied: mpsc::Sender<CopiedHere>,
+    /// What `CHANGES` said at the last change the UI thread has heard of.
+    heard: Cell<u64>,
     /// Where the recent clips' files are on this computer, by the clips' SHA-256.
     files: RefCell<HashMap<String, Vec<PathBuf>>>,
     /// The clips before the newest one, as the panel shows them.
@@ -180,6 +185,57 @@ static SOURCE: Mutex<Option<Source>> = Mutex::new(None);
 /// Goes up at once when another app changes the clipboard, also while syncing is paused.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 
+/// What is known of the last copy made here. It is on the clipboard as soon as someone makes it,
+/// and takes a moment to be read and to become the newest clip. A clip from another device that
+/// arrives in between waits, or it would replace a copy that nobody has seen.
+struct Copies {
+    /// What `CHANGES` said when the last copy that could be read was made.
+    read: u64,
+    /// The same for the last one that is dealt with: it is the newest clip, or never will be.
+    settled: u64,
+    /// When that was, as a clip's stamp.
+    stamp: u64,
+    /// Whether it belongs on the clipboard: not if it was nothing, or what was there before.
+    stays: bool,
+}
+
+static COPIES: Mutex<Copies> = Mutex::new(Copies { read: 0, settled: 0, stamp: 0, stays: false });
+/// Something in `COPIES` has changed.
+static LOOKED_AT: Condvar = Condvar::new();
+
+impl Copies {
+    /// Whether a clip with this stamp has to wait. One that is newer than the copy only waits
+    /// until that has been read, not for a large file to be hashed.
+    fn keep_waiting(&self, stamp: u64) -> bool {
+        let changes = CHANGES.load(Ordering::SeqCst);
+        self.settled != changes && (self.read != changes || stamp <= self.stamp)
+    }
+
+    fn were_read(changes: u64, stamp: u64) {
+        let mut c = COPIES.lock().unwrap();
+        (c.read, c.stamp) = (changes, stamp);
+        LOOKED_AT.notify_all();
+    }
+
+    fn are_settled(changes: u64, stamp: u64, stays: bool) {
+        *COPIES.lock().unwrap() = Copies { read: changes, settled: changes, stamp, stays };
+        LOOKED_AT.notify_all();
+    }
+
+    /// Waits for as long as a clip with this stamp has to, but not after `end`. Returns whether a
+    /// newer copy belongs on the clipboard, or may do so. Not for the UI thread.
+    fn wait(stamp: u64, end: Instant) -> bool {
+        let mut c = COPIES.lock().unwrap();
+        while c.keep_waiting(stamp) {
+            let Some(left) = end.checked_duration_since(Instant::now()).filter(|l| !l.is_zero()) else {
+                return c.read == CHANGES.load(Ordering::SeqCst) && stamp < c.stamp;
+            };
+            c = LOOKED_AT.wait_timeout(c, left).unwrap().0;
+        }
+        c.stays && stamp < c.stamp
+    }
+}
+
 /// Files that were waited for aren't wanted any more: syncing was paused, or files turned off.
 static NO_FILES: AtomicBool = AtomicBool::new(false);
 
@@ -262,6 +318,7 @@ fn main() {
         settings: RefCell::new(Settings::load()),
         last_sha,
         copied,
+        heard: Cell::new(0),
         files: RefCell::default(),
         recent: Rc::default(),
         used_apps: RefCell::default(),
@@ -323,14 +380,17 @@ fn main() {
     });
     app.make_tray();
     clip::watch(|| {
-        CHANGES.fetch_add(1, Ordering::SeqCst);
+        let change = CHANGES.fetch_add(1, Ordering::SeqCst) + 1;
         // Now: the app may close, or another one come to the front.
         #[cfg(windows)]
         {
             *SOURCE.lock().unwrap() = clip::source();
         }
-        SETTLING.with(|t| t.start(slint::TimerMode::SingleShot, SETTLE, || with_app(|a| a.on_local_copy())));
-        on_ui(|a| a.get_ready());
+        on_ui(move |a| {
+            a.heard.set(a.heard.get().max(change));
+            SETTLING.with(|t| t.start(slint::TimerMode::SingleShot, SETTLE, || with_app(|a| a.on_local_copy())));
+            a.get_ready();
+        });
     });
 
     app.hear_shortcut();
@@ -964,7 +1024,8 @@ impl App {
     }
 
     fn on_local_copy(&self) {
-        let Some(node) = self.node.borrow().clone() else { return };
+        let changes = self.heard.get();
+        let Some(node) = self.node.borrow().clone() else { return Copies::are_settled(changes, 0, false) };
         let settings = self.settings.borrow();
         if settings.paused {
             // The last clip isn't on the clipboard any more, so it counts as news again.
@@ -972,7 +1033,7 @@ impl App {
         }
         let source = SOURCE.lock().unwrap().clone();
         let silent = source.clone().filter(|s| self.is_silent(Some(s))).map(|s| s.name);
-        let _ = self.copied.send(CopiedHere { stamp: node.stamp_now(), node, hub: self.hub.borrow().clone(), sync_files: settings.sync_files, paused: settings.paused, silent, changes: CHANGES.load(Ordering::SeqCst) });
+        let _ = self.copied.send(CopiedHere { stamp: node.stamp_now(), node, hub: self.hub.borrow().clone(), sync_files: settings.sync_files, paused: settings.paused, silent, changes });
         drop(settings);
         if let Some(app) = source {
             self.used(app);
@@ -1020,6 +1081,13 @@ impl App {
     }
 
     fn apply(&self, c: Clip) {
+        self.apply_until(c, Instant::now() + READ_FIRST, false);
+    }
+
+    /// Puts a clip on the clipboard, after what was copied here before it arrived has been read,
+    /// or at `end`. `not_here` if that was newer and stays on the clipboard: if it is the newest
+    /// clip by then, this one is only listed, but nobody hears of a password.
+    fn apply_until(&self, c: Clip, end: Instant, not_here: bool) {
         let Some(node) = self.node.borrow().clone() else { return };
         let settings = self.settings.borrow().clone();
         if c.origin == node.me().id || settings.paused {
@@ -1033,10 +1101,22 @@ impl App {
             if *last == c.sha256 || node.state.lock().unwrap().newest.as_ref().is_some_and(|n| n.id != c.id) {
                 return;
             }
-            last.clone_from(&c.sha256);
-            if c.kind == "text" {
-                let (text, html) = (c.text.clone().unwrap_or_default(), c.html.clone());
-                put(&last, &self.last_sha, move || clip::write_text(&text, html.as_deref(), false));
+            if has_to_wait(c.stamp, end) {
+                std::thread::spawn(move || {
+                    let stays = Copies::wait(c.stamp, end);
+                    on_ui(move |a| {
+                        a.apply_until(c, end, not_here || stays);
+                        a.refresh();
+                    });
+                });
+                return;
+            }
+            if !not_here {
+                last.clone_from(&c.sha256);
+                if c.kind == "text" {
+                    let (text, html) = (c.text.clone().unwrap_or_default(), c.html.clone());
+                    put(&last, &self.last_sha, move || clip::write_text(&text, html.as_deref(), false));
+                }
             }
         }
         if c.kind == "text" {
@@ -1115,7 +1195,7 @@ impl App {
                     return failed();
                 };
                 // Not for the hub either once something newer was copied.
-                if !put_files(&dest, is_png(&c), &c.sha256, &last_sha) {
+                if !put_files(&dest, is_png(&c), &c.sha256, c.stamp, &last_sha) {
                     if asked_for {
                         on_ui(move |a| {
                             notify_saved(&c, &dest[0]);
@@ -1138,9 +1218,22 @@ impl App {
     }
 
     fn on_hub_item(&self, item: hub::Item) {
+        self.apply_hub_item(item, Instant::now() + READ_FIRST);
+    }
+
+    /// As `apply_until`. A hub doesn't say when something was copied, so it counts as copied when
+    /// it arrives.
+    fn apply_hub_item(&self, item: hub::Item, end: Instant) {
         let Some(node) = self.node.borrow().clone() else { return };
         let settings = self.settings.borrow().clone();
         if item.device == node.me().name || settings.paused {
+            return;
+        }
+        if has_to_wait(u64::MAX, end) {
+            std::thread::spawn(move || {
+                Copies::wait(u64::MAX, end);
+                on_ui(move |a| a.apply_hub_item(item, end));
+            });
             return;
         }
         self.not_sent.take();
@@ -1209,7 +1302,7 @@ impl App {
                 Some(files) => (files, blob),
                 None => (vec![dest.clone()], dest),
             };
-            if !put_files(&files, kind == "image" && mime == "image/png", &item.sha256, &last_sha) {
+            if !put_files(&files, kind == "image" && mime == "image/png", &item.sha256, stamp, &last_sha) {
                 return;
             }
             let size = dest.metadata().map(|m| m.len()).unwrap_or_default();
@@ -1734,6 +1827,15 @@ impl App {
 
 /// Reads what was copied on this computer and sends it everywhere.
 fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
+    let (changes, stamp) = (to.changes, to.stamp);
+    if let Some(stays) = share_if_wanted(to, last_sha) {
+        Copies::are_settled(changes, stamp, stays);
+    }
+}
+
+/// Returns whether what was copied belongs on the clipboard, also if it isn't sent: not if it was
+/// nothing, or nothing new. None if something else has been copied since.
+fn share_if_wanted(to: CopiedHere, last_sha: &Mutex<String>) -> Option<bool> {
     // Tells the panel why it isn't sent, or not all of it.
     let not_sent = |why: Option<String>| {
         on_ui(move |a| {
@@ -1748,11 +1850,14 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
         // The clipboard code only knows it again if it has seen it, so it is read, and dropped.
         #[cfg(not(windows))]
         drop(clip::read());
-        return;
+        return Some(true);
     }
     // Not something to send, but the last clip isn't on the clipboard any more: it counts as
     // news again, and a file still on its way must not replace what was copied.
-    let not_ours_to_send = || last_sha.lock().unwrap().clear();
+    let not_ours_to_send = || {
+        last_sha.lock().unwrap().clear();
+        Some(true)
+    };
     // None if it's nothing new: what we put there ourselves, the same thing copied again, or
     // something that took so long to read that another device's clip is newer by now.
     let share = |clip: Clip, file: Option<&Path>| {
@@ -1777,14 +1882,15 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
     let copied = clip::read();
     // Something else is there by now, perhaps from an app that doesn't send. Its turn is next.
     if CHANGES.load(Ordering::SeqCst) != changes {
-        return;
+        return None;
     }
+    Copies::were_read(changes, to.stamp);
     // Several files, or a folder, go together. If they are too much for that, the first file
     // still goes, as from versions that never sent more.
     let bundle = match &copied {
         Some(clip::Copied::Files(files)) if to.sync_files && (files.len() > 1 || files[0].is_dir()) => {
             if are_ours(files, &last_sha.lock().unwrap()) {
-                return;
+                return Some(false);
             }
             bundle::pack(files, &settings::blob_dir()).unwrap_or_else(|e| {
                 core::log(format!("couldn't pack what was copied: {e}"));
@@ -1804,11 +1910,11 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
         Some(clip::Copied::Image(png)) if to.sync_files => {
             let sha = core::sha256_hex(&png);
             if *last_sha.lock().unwrap() == sha {
-                return;
+                return Some(false);
             }
             let path = settings::blob_dir().join(&sha);
             if std::fs::write(&path, &png).is_err() {
-                return;
+                return not_ours_to_send();
             }
             to.node.prune(&settings::blob_dir(), &sha);
             let name = chrono::Local::now().format("Screenshot %Y-%m-%d at %H.%M.%S.png").to_string();
@@ -1818,14 +1924,18 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
         Some(clip::Copied::Files(files)) if to.sync_files => {
             if let Some(b) = bundle {
                 to.node.prune(&settings::blob_dir(), &b.sha256);
-                let Some(clip) = share(Clip::bundle(&b), Some(&b.path)) else { return on_ui(|a| a.refresh()) };
+                let Some(clip) = share(Clip::bundle(&b), Some(&b.path)) else {
+                    on_ui(|a| a.refresh());
+                    return Some(false);
+                };
                 if b.unreadable > 0 {
                     core::log(format!("{} files or folders can't be read and weren't sent", b.unreadable));
                     let sha = b.sha256.clone();
                     on_ui(move |a| *a.left_out.borrow_mut() = Some((sha, b.unreadable)));
                     notify_left_out(b.unreadable);
                 }
-                return send_everywhere(clip, Some((b.path, files)), to);
+                send_everywhere(clip, Some((b.path, files)), to);
+                return Some(true);
             }
             // One that arrives everywhere, or one alone that others can ask for.
             let most = if files.len() == 1 { core::MAX_FILE } else { core::MAX_UNASKED };
@@ -1838,11 +1948,11 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
             // Reading gigabytes takes a while. What is copied meanwhile takes over, and mustn't wait.
             let same = || CHANGES.load(Ordering::SeqCst) == changes;
             let Ok((sha, size)) = core::sha256_file_while(&f, same) else {
-                if same() {
-                    not_sent(Some(why_not(&f)));
-                    not_ours_to_send();
+                if !same() {
+                    return None;
                 }
-                return;
+                not_sent(Some(why_not(&f)));
+                return not_ours_to_send();
             };
             let mime = mime_for(&name);
             let kind = if mime.starts_with("image/") { "image" } else { "file" };
@@ -1854,12 +1964,19 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
             }
             (clip, Some((f.clone(), vec![f])))
         }
+        // Emptied, or its app is gone or hangs.
+        None => {
+            not_ours_to_send();
+            return Some(false);
+        }
         _ => return not_ours_to_send(),
     };
+    let news = clip.is_some();
     match clip {
         Some(clip) => send_everywhere(clip, path, to),
         None => on_ui(|a| a.refresh()),
     }
+    Some(news)
 }
 
 const TOGETHER: &str = "files and folders can have up to 150 MB and 2,000 items together.";
@@ -1992,16 +2109,35 @@ fn show_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) 
     }
 }
 
+/// Whether a clip with this stamp has to wait for what was copied here before it, see `Copies`.
+/// To call with `last_sha` held, right before the clip is put on the clipboard.
+fn has_to_wait(stamp: u64, end: Instant) -> bool {
+    clip::catch_up();
+    COPIES.lock().unwrap().keep_waiting(stamp) && Instant::now() < end
+}
+
 /// Puts files from another device on the clipboard, unless something newer was copied
 /// while it was on its way. Returns whether it is still the newest clip for the others: a
 /// password copied here since keeps it off this clipboard (`last_sha` is empty then), but
 /// the other devices never hear of that one and still want the file.
-fn put_files(paths: &[PathBuf], as_picture: bool, sha: &str, last_sha: &Arc<Mutex<String>>) -> bool {
+fn put_files(paths: &[PathBuf], as_picture: bool, sha: &str, stamp: u64, last_sha: &Arc<Mutex<String>>) -> bool {
     let picture = as_picture.then(|| clip::picture(&paths[0])).flatten();
-    let last = last_sha.lock().unwrap();
-    if *last != sha {
-        return last.is_empty();
-    }
+    let (end, mut newer) = (Instant::now() + READ_FIRST, false);
+    let last = loop {
+        let last = last_sha.lock().unwrap();
+        if *last != sha {
+            return last.is_empty();
+        }
+        // A large file that is still being hashed: that isn't the newest clip yet.
+        if newer {
+            return true;
+        }
+        if !has_to_wait(stamp, end) {
+            break last;
+        }
+        drop(last);
+        newer = Copies::wait(stamp, end);
+    };
     put_picture_or_files(picture, paths, &last, last_sha);
     true
 }
@@ -2531,6 +2667,36 @@ fn reveal(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clip_waits_for_a_copy_that_is_not_read_yet() {
+        let (soon, waits) = (|| Instant::now() + Duration::from_secs(30), |stamp| COPIES.lock().unwrap().keep_waiting(stamp));
+        assert!(!waits(5) && !Copies::wait(5, soon()), "nothing was copied");
+
+        let copy = CHANGES.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(waits(5) && waits(15), "nobody knows yet which is newer");
+        assert!(!Copies::wait(5, Instant::now() + Duration::from_millis(20)), "but not for ever");
+        Copies::were_read(copy, 10);
+        assert!(waits(5) && !waits(15), "a newer clip doesn't wait for a large file");
+        assert!(Copies::wait(5, Instant::now()), "nor does an older one replace it");
+        let older = std::thread::spawn(move || Copies::wait(5, soon()));
+        Copies::are_settled(copy, 10, true);
+        assert!(older.join().unwrap(), "the copy is newer");
+        assert!(!Copies::wait(15, soon()));
+
+        // The last clip once more, from a clipboard manager, or nothing at all.
+        let again = CHANGES.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(waits(15));
+        Copies::are_settled(again, 20, false);
+        assert!(!waits(15) && !Copies::wait(15, soon()));
+
+        // Something else was copied before that one was dealt with: its turn is next.
+        let first = CHANGES.fetch_add(2, Ordering::SeqCst) + 1;
+        Copies::are_settled(first, 30, true);
+        assert!(waits(25) && waits(35));
+        Copies::are_settled(first + 1, 40, true);
+        assert!(!waits(25) && Copies::wait(25, soon()));
+    }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]

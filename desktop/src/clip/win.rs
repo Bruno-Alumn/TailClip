@@ -2,12 +2,12 @@ use crate::settings::Source;
 use super::{from_html_format, may_be_rich, text_wins, to_html_format, Copied};
 use clipboard_win::{formats, get, raw, register_format, Clipboard, Setter};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
-use windows_sys::Win32::System::DataExchange::{AddClipboardFormatListener, GetClipboardOwner};
+use windows_sys::Win32::System::DataExchange::{AddClipboardFormatListener, GetClipboardOwner, GetClipboardSequenceNumber};
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -37,16 +37,34 @@ const TRIES: usize = 60;
 /// The same for reading, which nobody waits for: Excel can hold on to a large copy for a while.
 const READ_TRIES: usize = 400;
 
+/// Windows counts the changes. This is what it said when the last one was looked at.
+static SEEN: AtomicU32 = AtomicU32::new(0);
+
+fn changed() {
+    // Several changes can arrive as one message, so what counts is what is there now.
+    let ours = format_present(OURS) && UNTOUCHED.load(Ordering::SeqCst);
+    if !ours {
+        UNTOUCHED.store(false, Ordering::SeqCst);
+        if let Some(f) = ON_CHANGE.get() {
+            f();
+        }
+    }
+}
+
+/// Tells of a change right away whose message is still on its way.
+pub fn catch_up() {
+    // SAFETY: takes nothing.
+    let now = unsafe { GetClipboardSequenceNumber() };
+    if SEEN.swap(now, Ordering::SeqCst) != now {
+        changed();
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_CLIPBOARDUPDATE {
-        // Several changes can arrive as one message, so what counts is what is there now.
-        let ours = format_present(OURS) && UNTOUCHED.load(Ordering::SeqCst);
-        if !ours {
-            UNTOUCHED.store(false, Ordering::SeqCst);
-            if let Some(f) = ON_CHANGE.get() {
-                f();
-            }
-        }
+        // SAFETY: takes nothing.
+        SEEN.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+        changed();
         return 0;
     }
     if msg == WM_HOTKEY {
@@ -210,7 +228,8 @@ pub fn paste_into(window: isize) {
     });
 }
 
-/// Calls `on_change` on this (the UI) thread whenever another app changes the clipboard.
+/// Calls `on_change` whenever another app changes the clipboard: on this (the UI) thread, or on
+/// the one that calls `catch_up`.
 /// Must be called on the thread that runs the event loop.
 pub fn watch(on_change: fn()) {
     let _ = ON_CHANGE.set(on_change);
@@ -220,6 +239,7 @@ pub fn watch(on_change: fn()) {
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(), hinst, std::ptr::null());
+        SEEN.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
         AddClipboardFormatListener(hwnd);
         WINDOW.store(hwnd as isize, Ordering::SeqCst);
     }
@@ -269,7 +289,7 @@ pub fn read() -> Option<Copied> {
     // it open, where clipboard-win's `get_clipboard` would close it.
     let open = Clipboard::new_attempts(READ_TRIES).ok()?;
     if is_private() {
-        return None;
+        return Some(Copied::Other);
     }
     if clipboard_win::is_format_avail(formats::CF_HDROP) {
         let files: Vec<String> = get(formats::FileList).unwrap_or_default();
@@ -301,6 +321,11 @@ pub fn read() -> Option<Copied> {
                 }
             }
         }
+        return text.map(with_html).or(Some(Copied::Other));
+    }
+    // Of no kind that TailClip knows. One that is empty, or has an empty text, is no copy.
+    if text.is_none() && !clipboard_win::is_format_avail(formats::CF_UNICODETEXT) && clipboard_win::count_formats().unwrap_or(0) > 0 {
+        return Some(Copied::Other);
     }
     text.map(with_html)
 }

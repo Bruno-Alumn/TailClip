@@ -40,13 +40,13 @@ enum Via {
 
 static VIA: Mutex<Via> = Mutex::new(Via::Nothing(None));
 
-/// Calls `on_change` on the UI thread whenever another app changes the clipboard.
+/// Calls `on_change` on a thread of its own whenever another app changes the clipboard.
 pub fn watch(on_change: fn()) {
     std::thread::spawn(move || {
         let mut said = String::new();
         loop {
             let began = Instant::now();
-            if let Err(e) = follow(|| drop(slint::invoke_from_event_loop(on_change))) {
+            if let Err(e) = follow(on_change) {
                 // Said once while it keeps failing the same way. On a desktop that offers
                 // neither way that is every try, for as long as TailClip runs.
                 if e != said || began.elapsed() > Duration::from_secs(10) {
@@ -93,6 +93,17 @@ fn write(content: Content) {
         }
         Via::X11(clipboard) => clipboard.write(content),
     }
+}
+
+/// Makes sure that `on_change` has been called for every change so far, for a moment at most.
+/// Wayland has no way to ask: there, what another app copies in the few milliseconds before
+/// TailClip writes is only heard of afterwards.
+pub fn catch_up() {
+    let x11 = match &*VIA.lock().unwrap() {
+        Via::X11(clipboard) => Arc::clone(clipboard),
+        _ => return,
+    };
+    x11.catch_up();
 }
 
 /// What was copied. Waits for the app it came from, so not for the UI thread.
@@ -187,6 +198,11 @@ fn pick(types: &[String], mut get: impl FnMut(&str) -> Option<Vec<u8>>) -> Optio
             return Some((Copied::Image(png), text));
         }
     } else if text.is_none() {
+        // Of no kind that TailClip knows. X11's own names say nothing about what is there.
+        let mut kinds = types.iter().filter(|t| !["TARGETS", "TIMESTAMP", "MULTIPLE", "SAVE_TARGETS"].contains(&t.as_str())).peekable();
+        if kinds.peek().is_some() && kinds.all(|t| !t.starts_with("text/") && !["UTF8_STRING", "STRING"].contains(&t.as_str())) {
+            return Some((Copied::Other, None));
+        }
         // Only some other kind of text, like HTML.
         text = types.iter().find(|t| t.starts_with("text/")).and_then(|t| decode_text(t, get(t)?));
         return text.filter(|t| !t.is_empty()).map(|t| (Copied::Text(t, None), None));
@@ -286,6 +302,9 @@ mod tests {
         assert!(is_picture(&[("text/plain", b"https://example.com/cat.png"), ("image/png", b"png"), ("text/html", b"<img src=x>")]));
         // Nothing came of the picture.
         assert_eq!(text(&[("text/plain", b"https://example.com/cat.png"), ("image/png", b"")]).as_deref(), Some("https://example.com/cat.png"));
+        // What only its own app knows is a copy too, unlike nothing.
+        assert!(matches!(picked(&[("TARGETS", b""), ("application/x-layers", b"two")]), Some(Copied::Other)));
+        assert!(picked(&[("TARGETS", b""), ("TIMESTAMP", b"")]).is_none() && picked(&[("UTF8_STRING", b"")]).is_none());
         // Files before everything else.
         assert!(matches!(picked(&[("text/plain", b"a.png"), ("image/png", b"png"), ("text/uri-list", b"file:///a.png\r\n")]), Some(Copied::Files(f)) if f == [Path::new("/a.png")]));
     }

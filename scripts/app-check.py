@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import uuid
 import zlib
 
 WINDOWS = os.name == "nt"
@@ -388,6 +389,112 @@ class Check:
         time.sleep(1)
         if self.clip.text() != "copied here 2":
             raise Failed(f"the clipboard went back to {self.clip.text()!r}")
+
+    def copied_in_an_app_that_hangs(self, target, data):
+        """TailClip hears of this copy, and can't read it until the app goes on. Returns the app."""
+        self.app.send_signal(signal.SIGSTOP)  # Or it could be quicker.
+        self.clip.put(target, data)
+        owner = int(subprocess.run(["pgrep", "-n", "-x", "xclip"], capture_output=True, check=True).stdout)
+        os.kill(owner, signal.SIGSTOP)
+        self.app.send_signal(signal.SIGCONT)
+        time.sleep(0.5)
+        return owner
+
+    def older_clip(self, text, since):
+        """Gives the app a clip that was copied on the daemon `since` then, and took until now."""
+        me, data = self.call(DAEMON, "/v1/hello")["me"], text.encode()
+        clip = {"id": uuid.uuid4().hex, "origin": me["id"], "origin_name": me["name"], "stamp": since, "kind": "text", "text": text,
+                "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        if not (self.call(APP, "/v1/clip", clip, me=me) or {}).get("accepted"):
+            raise Failed("the app didn't take the clip")
+
+    def now(self):
+        """A stamp after everything that was copied so far."""
+        time.sleep(0.05)
+        return max(int(time.time() * 1000), self.call(APP, "/v1/hello")["clock"] + 1)
+
+    def stays(self, what, there):
+        until(what, there)
+        time.sleep(1)
+        if not there():
+            raise Failed(f"not for long: {what}")
+
+    def clip_arrives_before_a_copy_is_read(self):
+        """Of the two, what is newer ends up on the clipboard, also if TailClip hasn't read it yet."""
+        before = self.now()
+        app = self.copied_in_an_app_that_hangs("UTF8_STRING", b"copied here just now")
+        self.older_clip("copied there before", before)
+        time.sleep(0.5)
+        os.kill(app, signal.SIGCONT)
+        self.copied_here("the copy made here is the newest", text="copied here just now")
+        self.stays("it is on the clipboard", lambda: self.clip.text() == "copied here just now")
+
+        app = self.copied_in_an_app_that_hangs("UTF8_STRING", b"copied here before")
+        self.send(text="copied there just now")
+        time.sleep(0.5)
+        os.kill(app, signal.SIGCONT)
+        self.stays("what came last is on the clipboard", lambda: self.clip.text() == "copied there just now")
+
+        # An app that is gone before anyone could read its copy has left nothing on the clipboard.
+        before = self.now()
+        app = self.copied_in_an_app_that_hangs("UTF8_STRING", b"never seen")
+        self.older_clip("instead of nothing", before)
+        os.kill(app, signal.SIGKILL)
+        until("nobody waits for that app", lambda: self.clip.text() == "instead of nothing", 5)
+        self.stays("the clip is on the clipboard", lambda: self.clip.text() == "instead of nothing")
+
+        # A password stays here, and on the clipboard. The clip is in the list.
+        before = self.now()
+        hint = "x-kde-passwordManagerHint"
+        app = self.copied_in_an_app_that_hangs(hint, b"secret")
+        self.older_clip("older than the password", before)
+        time.sleep(0.5)
+        os.kill(app, signal.SIGCONT)
+        self.stays("the password is on the clipboard", lambda: self.clip.get(hint) == b"secret")
+        if self.call(APP, "/v1/newest")["text"] != "older than the password":
+            raise Failed("the clip isn't the newest in the app")
+        self.send(text="newer than the password")
+        self.stays("the next clip is on the clipboard", lambda: self.clip.text() == "newer than the password")
+
+    def clip_arrives_while_a_file_is_hashed(self):
+        """A large file isn't the newest clip until then."""
+        path = self.path("takes a while.mov")
+        with open(path, "wb") as f:
+            f.write(b"takes a while")
+            f.truncate(1_900_000_000)
+        before = self.now()
+        self.clip.set_file(path)
+        time.sleep(0.2)
+        if not self.newest().get("name"):  # Or this computer is too quick for it.
+            self.older_clip("copied before the file", before)
+        until("the file is the newest", lambda: self.newest().get("name") == os.path.basename(path), 90)
+        self.stays("the file is on the clipboard", lambda: self.clip.files() == [path])
+        os.truncate(path, 1_800_000_000)
+        self.clip.set_file(path)
+        time.sleep(0.2)
+        self.send(text="copied after the file")
+        self.stays("the newer clip is on the clipboard", lambda: self.clip.text() == "copied after the file")
+        os.remove(path)
+
+    def file_arrives_before_a_copy_is_read(self):
+        """The file was copied first, and its device was away for a while."""
+        clip = self.cut_off("slow to come.bin")
+        self.other.kill()
+        self.other.wait()
+        self.start_app()
+        until("the app answers", lambda: self.call(APP, "/v1/hello"))
+        time.sleep(2)  # It has asked for the file by then.
+        app = self.copied_in_an_app_that_hangs("UTF8_STRING", b"copied after the file")
+        self.daemon_is_back()
+        # It goes on the clipboard right after it was saved. TailClip gives up on the app after 10 s.
+        downloads, end = pathlib.Path.home() / "Downloads" / "TailClip", time.monotonic() + 8
+        while not any(hashlib.sha256(f.read_bytes()).hexdigest() == clip["sha256"] for f in downloads.glob("slow to come*")) and time.monotonic() < end:
+            time.sleep(0.1)
+        time.sleep(0.5)
+        os.kill(app, signal.SIGCONT)
+        self.copied_here("the copy made here is the newest", text="copied after the file")
+        self.stays("it is on the clipboard", lambda: self.clip.text() == "copied after the file")
+        until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
 
     def received_text_is_not_sent_back(self):
         clip = self.send(text="only once")
@@ -869,6 +976,10 @@ class Check:
         checks += [self.rests]
         if not WINDOWS and shutil.which("gdbus"):
             checks += [self.quits_during_a_download]
+        if not WINDOWS:  # An app can be stopped there at any point.
+            checks[3:3] = [self.clip_arrives_before_a_copy_is_read, self.clip_arrives_while_a_file_is_hashed, self.file_arrives_before_a_copy_is_read]
+        if os.environ.get("TAILCLIP_CHECKS"):
+            checks = [getattr(self, name) for name in os.environ["TAILCLIP_CHECKS"].split()]
         bad = 0
         try:
             print("== connects", flush=True)
