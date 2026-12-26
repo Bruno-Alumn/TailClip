@@ -685,6 +685,16 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(app.fetching)
     }
 
+    func testAFilesNameHasItsAccentsTheWayOthersLookForThem() async throws {
+        let file = dir.appendingPathComponent("U\u{308}bersicht.txt")
+        try Data("notes".utf8).write(to: file)
+        pb.clearContents()
+        pb.writeObjects([file as NSURL])
+        await until { self.phone.newest?.kind == "file" }
+        // To Swift, both ways to write it are the same.
+        XCTAssertEqual(phone.newest?.name.map { Array($0.utf8) }, Array("\u{DC}bersicht.txt".utf8))
+    }
+
     private var filesOnClipboard: [URL] { ((pb.readObjects(forClasses: [NSURL.self]) as? [URL]) ?? []).map(\.standardizedFileURL) }
 
     func testSeveralFilesAndFoldersGoTogether() async throws {

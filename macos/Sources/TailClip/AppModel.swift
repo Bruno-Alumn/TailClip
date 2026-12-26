@@ -606,7 +606,8 @@ final class AppModel {
             defer { if tooMuch, contents.sha == lastSha { wasNotSent("Only “\(url.lastPathComponent)” was sent: \(Self.together)") } }
             guard let node, isNews(contents.sha, copied) else { return }
             let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-            send(url, contents, name: url.lastPathComponent, mime: mime, kind: mime.hasPrefix("image/") ? "image" : "file", node, copied: copied)
+            // macOS may store an "ü" as two characters. Others look for it as one.
+            send(url, contents, name: url.lastPathComponent.precomposedStringWithCanonicalMapping, mime: mime, kind: mime.hasPrefix("image/") ? "image" : "file", node, copied: copied)
         }
     }
 
