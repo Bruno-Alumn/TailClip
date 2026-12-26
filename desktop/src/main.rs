@@ -382,6 +382,14 @@ fn main() {
     }
 }
 
+/// Deletes the group's key, what is known of its devices and clips, and TailClip's own copies
+/// of images and files. What it saved to Downloads stays.
+fn forget_group(config: &Path, blobs: &Path) {
+    let _ = std::fs::remove_file(config.join("group.key"));
+    let _ = std::fs::remove_file(config.join("state.json"));
+    let _ = std::fs::remove_dir_all(blobs);
+}
+
 impl App {
     fn each(&self, f: impl Fn(&AppState)) {
         f(&self.flyout.global::<AppState>());
@@ -874,8 +882,9 @@ impl App {
         if let Some(node) = self.node.take() {
             node.flush();
         }
-        let _ = std::fs::remove_file(core::config_dir().join("group.key"));
-        let _ = std::fs::remove_file(core::config_dir().join("state.json"));
+        // The hub goes with the group, or the next group's copies would go there as well.
+        self.unpair_hub();
+        forget_group(&core::config_dir(), &settings::blob_dir());
         // The node keeps running until restart; quitting is the clean way out.
         slint::quit_event_loop().unwrap_or_default();
     }
@@ -2531,6 +2540,27 @@ mod tests {
         };
         // Twice in a row, as only the second is kept without it. Tried again if other tests got in between.
         assert!((0..5).any(|_| given_back() && given_back()));
+    }
+
+    #[test]
+    fn nothing_that_was_copied_stays_on_disk_after_leaving() {
+        let dir = std::env::temp_dir().join(format!("tailclip-leave-{}", std::process::id()));
+        let (config, blobs, own) = (dir.join("p2p"), dir.join("blobs"), dir.join("report.pdf"));
+        for d in [&config, &blobs] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(&own, "the user's").unwrap();
+        let node = tailclip_core::Node::open_in(config.clone(), GroupKey::generate(), "here".into());
+        std::fs::write(config.join("group.key"), "key").unwrap();
+        std::fs::write(blobs.join("0123"), "a picture").unwrap();
+        node.flush();
+        assert!(config.join("state.json").exists());
+
+        forget_group(&config, &blobs);
+        assert_eq!(std::fs::read_dir(&config).unwrap().count(), 0);
+        assert!(!blobs.exists(), "copies stay after leaving");
+        assert!(own.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
