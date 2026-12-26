@@ -162,12 +162,11 @@ object P2P {
         node = null
     }
 
-    /** Leaves the group and forgets what came from it. */
+    /** Leaves the group and forgets what came from it. All in one go: a `start` in between would join it again. */
+    @Synchronized
     fun leave(ctx: Context, prefs: Prefs) {
-        synchronized(this) {
-            node?.leave()
-            node = null
-        }
+        node?.leave()
+        node = null
         // Also if nothing was running.
         blobs(ctx).deleteRecursively()
         prefs.leaveP2P()

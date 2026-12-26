@@ -41,6 +41,9 @@ class TestDevice(override val key: String, override val name: String, private va
     override fun address(): InetAddress? = InetAddress.getByName("127.0.0.1")
     override var seed: String? = null
     override var along = 0L
+        get() { broken?.let { throw it }; return field }
+    /** What goes wrong whenever something is asked. */
+    @Volatile var broken: Error? = null
 
     /** What the app was told to put on the clipboard or save. */
     val applied = CopyOnWriteArrayList<JSONObject>()
@@ -504,6 +507,20 @@ class PeerNodeTest {
                     assertEquals(what, saysHello, b.node.peers.value["held"]!!.online)
                 }
             }
+        }
+    }
+
+    @Test fun `running out of memory or stack ends a call and not the app`() {
+        val (a, b) = pair()
+        // Android's JSON parser, unlike the one here, goes as deep as what it reads. This is asked for in every call.
+        for (e in listOf(StackOverflowError(), OutOfMemoryError())) {
+            b.broken = e
+            assertFalse(a.node.greet(b.addr))
+            b.node.catchUp("test")
+            until("B's call has ended") { !b.sees(a) }
+            assertFalse(b.node.sendText("hi"))
+            b.broken = null
+            assertTrue(a.node.greet(b.addr))
         }
     }
 

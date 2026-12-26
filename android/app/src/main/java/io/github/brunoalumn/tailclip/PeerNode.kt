@@ -320,7 +320,8 @@ class PeerNode(
                     pool.execute {
                         // A device can go silent, hang up or send nonsense at any point. That
                         // ends its connection; an exception escaping here would end the app.
-                        try { c.use(::handle) } catch (e: Exception) { Log.i(TAG, "dropped a connection: ${e.javaClass.simpleName}") }
+                        // So would running out of memory or stack, with JSON that is long or nested deeply.
+                        try { c.use(::handle) } catch (e: Throwable) { Log.i(TAG, "dropped a connection: ${e.javaClass.simpleName}") }
                     }
                 }
             }
@@ -891,8 +892,8 @@ class PeerNode(
             }
             greet(addr, patient = false, answered)
         }
-    } catch (e: Exception) {
-        // Unreachable, or an answer that isn't TailClip's.
+    } catch (e: Throwable) {
+        // Unreachable, or an answer that isn't TailClip's, or more than there is memory or stack for.
         false
     }
 
@@ -984,7 +985,7 @@ class PeerNode(
                 if (code == 401) markOffline(p.id, asked)
             }
         }
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
         Log.i(TAG, "couldn't reach ${p.name}: ${e.javaClass.simpleName}")
         markOffline(p.id, asked)
         0
