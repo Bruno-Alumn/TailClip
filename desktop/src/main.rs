@@ -694,7 +694,8 @@ impl App {
             "Can’t receive".to_string()
         } else {
             match online {
-                0 => "No other devices".into(),
+                0 if peers.is_empty() => "No other devices".into(),
+                0 => "No devices online".into(),
                 1 => "1 device".into(),
                 n => format!("{n} devices"),
             }
