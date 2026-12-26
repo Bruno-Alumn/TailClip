@@ -5,11 +5,14 @@ struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @AppStorage("settingsTab") private var tab = "general"
 
+    /// The window is as tall as what is in it, but stays on a small screen, with its title and tabs.
+    private var most: CGFloat { min(760, (NSScreen.main?.visibleFrame.height ?? 800) - 100) }
+
     var body: some View {
         TabView(selection: $tab) {
-            GeneralTab().tabItem { Label("General", systemImage: "gearshape") }.tag("general")
-            DevicesTab().tabItem { Label("Devices", systemImage: "laptopcomputer.and.iphone") }.tag("devices")
-            AppsTab().tabItem { Label("Apps", systemImage: "square.grid.2x2") }.tag("apps")
+            UpTo(height: most) { GeneralTab() }.tabItem { Label("General", systemImage: "gearshape") }.tag("general")
+            UpTo(height: most) { DevicesTab() }.tabItem { Label("Devices", systemImage: "laptopcomputer.and.iphone") }.tag("devices")
+            UpTo(height: most) { AppsTab() }.tabItem { Label("Apps", systemImage: "square.grid.2x2") }.tag("apps")
             AboutTab().tabItem { Label("About", systemImage: "info.circle") }.tag("about")
         }
         .frame(width: 500)
