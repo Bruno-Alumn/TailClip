@@ -2,6 +2,7 @@ package io.github.brunoalumn.tailclip
 
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -1266,7 +1267,7 @@ class PeerNode(
         try {
             if (sources.any { fetch(clip, sha, it.info, part) } && !hasLeft) return keep(part, sha).file
         } finally {
-            arriving.value = null
+            arriving.update { it - sha }
             if (hasLeft || part.length() <= left.length() || !part.renameTo(left)) part.delete()
         }
         return null
@@ -1281,8 +1282,8 @@ class PeerNode(
         return store.blobDir.listFiles { f -> f.name.startsWith(sha) && f.name.endsWith(".part") && (f.name == "$sha.part" || f.lastModified() < ended) }?.maxByOrNull { it.length() }
     }
 
-    /** How much of a large file is here, while it is on its way: its SHA-256 and a percentage. */
-    val arriving = MutableStateFlow<Pair<String, Int>?>(null)
+    /** How much of the large files that are on their way is here, in percent, by SHA-256. */
+    val arriving = MutableStateFlow<Map<String, Int>>(emptyMap())
 
     /** Fetches what is missing of a clip's file into `part`. Returns whether it is all there, and the right one. */
     private fun fetch(clip: JSONObject, sha: String, p: PeerInfo, part: File): Boolean =
@@ -1324,7 +1325,8 @@ class PeerNode(
                         if (here + n > size || runCatching { out.write(buf, 0, n) }.isFailure) { part.delete(); return false }
                         digest?.update(buf, 0, n)
                         here += n
-                        if (size >= LARGE) arriving.value = sha to (here * 100 / size).toInt()
+                        val percent = (here * 100 / size).toInt()
+                        if (size >= LARGE && arriving.value[sha] != percent) arriving.update { it + (sha to percent) }
                     }
                 }
             }

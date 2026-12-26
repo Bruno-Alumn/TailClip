@@ -771,7 +771,7 @@ private fun Thumb(clip: Clip, size: Int) = key(clip.id) {
 private fun extOf(clip: Clip): String =
     clip.filename?.substringAfterLast('.', "")?.takeIf { it.length in 1..5 }?.uppercase() ?: "FILE"
 
-private val NOTHING = MutableStateFlow<Pair<String, Int>?>(null)
+private val NOTHING = MutableStateFlow<Map<String, Int>>(emptyMap())
 
 @Composable
 private fun MetaLine(clip: Clip) {
@@ -787,7 +787,7 @@ private fun MetaLine(clip: Clip) {
     }
     val from = if (Incoming.isMine(me, clip)) stringResource(R.string.this_phone) else clip.device
     val parts = buildList {
-        if (!clip.isText) add(arriving?.takeIf { it.first == clip.sha256 }?.let { stringResource(R.string.arriving, it.second, fmtSize(clip.size)) } ?: fmtSize(clip.size))
+        if (!clip.isText) add(arriving[clip.sha256]?.let { stringResource(R.string.arriving, it, fmtSize(clip.size)) } ?: fmtSize(clip.size))
         add(time)
     }
     // A long name is shortened, not what comes after it.

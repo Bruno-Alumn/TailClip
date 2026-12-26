@@ -212,6 +212,36 @@ final class SyncTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(node.share(kind: "text", text: "next")).stamp, clips[1].stamp)
     }
 
+    /// Each says how far it is, and one that ends says nothing about the other.
+    func testTwoLargeFilesOnTheirWayAtOnceBothSayHowFarTheyAre() async throws {
+        let b = Node(key: GroupKey.generate(), name: "B", dir: tempDir())
+        let files = [10_000_000, 20_000_000].map { Data(count: $0) }
+        let clips = try files.enumerated().map { i, d in
+            let file = tempDir().appendingPathComponent("film.mov")
+            try d.write(to: file)
+            return try XCTUnwrap(Node(key: b.key, name: "X", dir: tempDir()).share(kind: "file", file: file, name: "film.mov", mime: "video/quicktime"))
+        }
+        // Half of each comes, and then the connection breaks: the first one's once both are here.
+        var firstEnds = false, secondEnds = false
+        var fetches: [Task<URL?, Never>] = [], asked: [() async -> String] = []
+        for i in 0..<2 {
+            let head = Data("HTTP/1.1 200 OK\r\nContent-Length: \(files[i].count)\r\nConnection: close\r\n\r\n".utf8)
+            let device = try await answering(head + files[i].prefix(files[i].count / 2)) { i == 0 ? firstEnds : secondEnds }
+            b.learn(PeerInfo(id: "half", name: "Half", platform: "linux", addr: device.addr, version: ""), seen: true)
+            fetches.append(Task { await b.fetchBlob(clips[i]) })
+            asked.append(device.asked)
+            await until(20) { b.arriving(clips[i]) == 50 }
+        }
+        XCTAssertEqual(clips.map(b.arriving), [50, 50])
+        firstEnds = true
+        _ = await fetches[0].value
+        XCTAssertEqual(clips.map(b.arriving), [nil, 50])
+        secondEnds = true
+        _ = await fetches[1].value
+        XCTAssertEqual(clips.map(b.arriving), [nil, nil])
+        for a in asked { _ = await a() }
+    }
+
     func testAFileThatWasCutOffGoesOnWhereItStopped() async throws {
         let key = GroupKey.generate()
         let a = await device(key, "A")

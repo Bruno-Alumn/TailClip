@@ -405,6 +405,69 @@ async fn answering(b: &Device, answers: Vec<Vec<u8>>) -> tokio::task::JoinHandle
     })
 }
 
+/// Each says how far it is, and that isn't news with every piece that comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_large_files_on_their_way_at_once_both_say_how_far_they_are() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let key = GroupKey::generate();
+    let b = Device::start(&key, "B").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let info = PeerInfo { id: "both".into(), name: "Both".into(), platform: "linux".into(), addr: listener.local_addr().unwrap().to_string(), version: String::new() };
+    b.node.state.lock().unwrap().peers.insert(info.id.clone(), Peer { info, online: true, lost: None });
+    let files = [10_000_000, 20_000_000].map(|n| vec![7u8; n]);
+    let clips = [0, 1].map(|i| Clip::file("file", "film.mov".into(), "video/quicktime".into(), sha256_hex(&files[i]), files[i].len() as u64));
+    let mut events = b.node.events.subscribe();
+    let fetches = clips.clone().map(|c| {
+        let (node, dir) = (Arc::clone(&b.node), b.dir.join("blobs"));
+        tokio::task::spawn_blocking(move || node.fetch_blob(&c, &dir))
+    });
+    let mut calls = vec![];
+    for _ in &files {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(s.read_u8().await.unwrap());
+        }
+        let i = usize::from(String::from_utf8(head).unwrap().contains(&clips[1].sha256));
+        s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", files[i].len()).as_bytes()).await.unwrap();
+        calls.push((i, s));
+    }
+    // By turns, half of each, in a hundred pieces.
+    for n in 0..100 {
+        for (i, s) in &mut calls {
+            let piece = files[*i].len() / 200;
+            s.write_all(&files[*i][n * piece..(n + 1) * piece]).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let far = || clips.each_ref().map(|c| b.node.arriving(&c.sha256));
+    for _ in 0..2000 {
+        if far() == [Some(50); 2] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(far(), [Some(50); 2]);
+    let mut news = 0;
+    loop {
+        match events.try_recv() {
+            Ok(Event::Arriving) => news += 1,
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => news += n,
+            Err(_) => break,
+        }
+    }
+    assert!(news <= 2 * 51, "{news}");
+    // One that is here says nothing about the other.
+    calls.sort_by_key(|c| c.0);
+    for ((i, mut s), fetch) in calls.into_iter().zip(fetches) {
+        s.write_all(&files[i][files[i].len() / 2..]).await.unwrap();
+        drop(s);
+        assert!(fetch.await.unwrap().is_some());
+        assert_eq!(far(), if i == 0 { [None, Some(50)] } else { [None; 2] });
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_was_cut_off_goes_on_where_it_stopped() {
     let key = GroupKey::generate();

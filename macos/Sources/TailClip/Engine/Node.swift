@@ -87,10 +87,10 @@ final class Node {
     /// How many images and files are being fetched right now, not only waited for.
     private var fetches = 0
     var isFetching: Bool { q.sync { fetches > 0 } }
-    /// How much of a large file is here: its SHA-256 and a percentage.
-    private var arriving: (sha: String, percent: Int)?
+    /// How much of the large files that are on their way is here, in percent, by SHA-256.
+    private var arriving: [String: Int] = [:]
     /// How much of this clip's file has arrived, in percent, while a large one is on its way.
-    func arriving(_ c: Clip) -> Int? { q.sync { arriving?.sha == c.sha256 ? arriving?.percent : nil } }
+    func arriving(_ c: Clip) -> Int? { q.sync { arriving[c.sha256] } }
 
     /// Called on the main queue.
     var onReceived: (Clip) -> Void = { _ in }
@@ -1091,7 +1091,7 @@ final class Node {
         }
         var found = false
         for p in sources where !found { found = await fetch(clip, from: p, into: part) }
-        if q.sync(execute: { defer { arriving = nil }; return arriving != nil }) { changed() }
+        if q.sync(execute: { arriving.removeValue(forKey: clip.sha256) != nil }) { changed() }
         // In one step: who fetched the same file a moment ago may be reading it. After this Mac has
         // left the group, nothing stays.
         let kept = q.sync {
@@ -1157,8 +1157,8 @@ final class Node {
         guard clip.size >= Self.large else { return }
         let percent = Int(min(bytes, clip.size) * 100 / clip.size)
         let news = q.sync {
-            guard arriving?.sha != clip.sha256 || arriving?.percent != percent else { return false }
-            arriving = (clip.sha256, percent)
+            guard arriving[clip.sha256] != percent else { return false }
+            arriving[clip.sha256] = percent
             return true
         }
         if news { changed() }

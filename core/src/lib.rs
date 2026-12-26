@@ -753,8 +753,8 @@ pub struct Node {
     stirs: tokio::sync::watch::Sender<u64>,
     /// How many images and files are being fetched right now.
     fetching: std::sync::atomic::AtomicUsize,
-    /// How much of a large file is here: its SHA-256 and a percentage.
-    arriving: Mutex<Option<(String, u8)>>,
+    /// How much of the large files that are on their way is here, in percent, by SHA-256.
+    arriving: Mutex<HashMap<String, u8>>,
 }
 
 /// A file that came along with a clip which may still be turned down. Then it goes again.
@@ -1005,7 +1005,7 @@ impl Node {
             }),
             events: tokio::sync::broadcast::channel(64).0,
             blobs: Mutex::new(blobs),
-            arriving: Mutex::new(None),
+            arriving: Default::default(),
             agent,
             dir,
             saving: Mutex::new(()),
@@ -1904,7 +1904,7 @@ impl Node {
         }
         let me = self.me().addr;
         let found = sources.into_iter().filter(|p| stays_inside(&p.addr, &me, sent_from)).any(|p| self.fetch_from(&p, clip, &part));
-        if self.arriving.lock().unwrap().take().is_some() {
+        if self.arriving.lock().unwrap().remove(&clip.sha256).is_some() {
             let _ = self.events.send(Event::Arriving);
         }
         let size = |p: &Path| p.metadata().map_or(0, |m| m.len());
@@ -2041,17 +2041,17 @@ impl Node {
         if clip.size < Self::LARGE {
             return;
         }
-        let now = Some((clip.sha256.clone(), (bytes.min(clip.size) * 100 / clip.size) as u8));
+        let now = (bytes.min(clip.size) * 100 / clip.size) as u8;
         let mut arriving = self.arriving.lock().unwrap();
-        if *arriving != now {
-            *arriving = now;
+        if arriving.get(&clip.sha256) != Some(&now) {
+            arriving.insert(clip.sha256.clone(), now);
             let _ = self.events.send(Event::Arriving);
         }
     }
 
     /// How much of a clip's file has arrived, in percent, while a large one is on its way.
     pub fn arriving(&self, clip_sha: &str) -> Option<u8> {
-        self.arriving.lock().unwrap().as_ref().filter(|(sha, _)| sha == clip_sha).map(|(_, percent)| *percent)
+        self.arriving.lock().unwrap().get(clip_sha).copied()
     }
 
     /// Fetches an announced image or file, trying again after each of `waits`: the device

@@ -388,12 +388,12 @@ class PeerNodeTest {
         fun whole(body: ByteArray) = "HTTP/1.1 200 OK\r\nContent-Length: ${data.size}\r\nConnection: close\r\n\r\n".toByteArray() + body
 
         // The connection breaks halfway. What came is kept, and the device counts as offline.
-        var asked = answering(b, whole(data.copyOf(half))) { b.node.arriving.value == sha to 50 }
+        var asked = answering(b, whole(data.copyOf(half))) { b.node.arriving.value == mapOf(sha to 50) }
         assertNull(b.node.fetchBlob(clip))
         assertFalse(asked().contains("Range:"))
         assertArrayEquals(data.copyOf(half), left.readBytes())
         assertEquals(listOf(false), b.node.peers.value.values.map { it.online })
-        assertNull("nothing is on its way any more", b.node.arriving.value)
+        assertEquals("nothing is on its way any more", emptyMap<String, Int>(), b.node.arriving.value)
 
         // The phone restarts, and the next device has the rest.
         b.sleep(); b.wake()
@@ -430,6 +430,31 @@ class PeerNodeTest {
             c.setRequestProperty("Range", range)
             assertEquals(range, expected, c.responseCode)
             c.disconnect()
+        }
+    }
+
+    /** Each says how far it is, and one that ends says nothing about the other. */
+    @Test fun `two large files on their way at once both say how far they are`() {
+        val b = device("B")
+        val files = listOf(10_000_000, 20_000_000).map { ByteArray(it) }
+        val clips = files.map { clipOf(it) }
+        val (one, two) = clips.map { it.getString("sha256") }
+        Held(b).use { held ->
+            val calls = clips.mapIndexed { i, clip ->
+                val fetching = thread { b.node.fetchBlob(clip) }
+                val (_, s) = held.next()
+                s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: ${files[i].size}\r\nConnection: close\r\n\r\n".toByteArray() + files[i].copyOf(files[i].size / 2))
+                until("half of it is here") { b.node.arriving.value[clip.getString("sha256")] == 50 }
+                fetching to s
+            }
+            assertEquals(mapOf(one to 50, two to 50), b.node.arriving.value)
+            for ((i, left) in listOf(mapOf(two to 50), emptyMap()).withIndex()) {
+                val (fetching, s) = calls[i]
+                s.getOutputStream().write(files[i], files[i].size / 2, files[i].size / 2)
+                s.close()
+                fetching.join(20_000)
+                assertEquals(left, b.node.arriving.value)
+            }
         }
     }
 
