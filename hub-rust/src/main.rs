@@ -441,8 +441,9 @@ impl AppState {
 
         let mut items = Vec::new();
         if let Ok(raw) = fs::read_to_string(&history_file) {
-            if let Ok(parsed) = serde_json::from_str::<Vec<ClipItem>>(&raw) {
-                for it in parsed {
+            if let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+                // One that makes no sense must not cost the others.
+                for it in parsed.into_iter().filter_map(|it| serde_json::from_value::<ClipItem>(it).ok()) {
                     if let Some(ref fid) = it.file_id {
                         if !files_dir.join(fid).is_file() {
                             continue;
@@ -3008,6 +3009,18 @@ assert agent.change_count is agent.osascript_counter
         let mut items = vec![text("a", 1), text("b", 1), text("c", 1)];
         trim_history(&mut items, 2, 10);
         assert_eq!(ids(&items), ["a", "b"]);
+    }
+
+    #[test]
+    fn test_one_clip_that_makes_no_sense_does_not_cost_the_history() {
+        let dir = std::env::temp_dir().join(format!("tailclip-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let saved = json!([clip("a"), 7, {"id": "b"}, clip("c")]);
+        fs::write(dir.join("history.json"), saved.to_string()).unwrap();
+        let state = AppState::open("t".into(), "127.0.0.1".into(), 0, dir.clone(), 30, 1);
+        let ids: Vec<_> = state.inner.lock().unwrap().items.iter().map(|i| i.id.clone()).collect();
+        assert_eq!(ids, ["a", "c"]);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

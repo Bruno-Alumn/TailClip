@@ -30,6 +30,9 @@ def check_hub(tmp: Path):
            "TAILCLIP_CONFIG_DIR": str(tmp / "config"), "TAILCLIP_DATA_DIR": str(tmp / "data")}
     (tmp / "config").mkdir()
     (tmp / "config" / "token").write_text(TOKEN)
+    # Saved with one clip that makes no sense.
+    (tmp / "data").mkdir()
+    (tmp / "data" / "history.json").write_text(json.dumps([7, {"id": "old", "kind": "text", "text": "old", "sha256": "0"}]))
     hub = subprocess.Popen([sys.executable, str(HERE / "server.py")], env=env, stdout=subprocess.DEVNULL)
 
     def ask(method, path, headers, body=None):
@@ -50,6 +53,7 @@ def check_hub(tmp: Path):
                 time.sleep(0.1)
         own = {"X-TailClip-Token": TOKEN}
         clip = {"Content-Type": "application/json"}
+        assert [i["id"] for i in ask("GET", "/api/history", own)[1]["items"]] == ["old"]
         assert ask("POST", "/api/clip", {**own, **clip}, b'{"text": "kept", "device": "peer"}')[0] == 200
         kept = ask("GET", "/api/history", own)[1]["items"][0]["id"]
 
@@ -99,6 +103,14 @@ def check_hub(tmp: Path):
             while more := events.recv(1 << 20):
                 got = (got + more)[-300_000:]
             assert b'"text": "119 ' in got, "the last thing it hears is the newest clip"
+
+        # The history can't be saved, as on a full disk. The other devices get the clip all the same.
+        (tmp / "data" / "history.json.tmp").mkdir()
+        with urllib.request.urlopen(urllib.request.Request(f"http://{at}/api/events?device=y", headers=own), timeout=30) as events:
+            events.readline()
+            assert ask("POST", "/api/clip", {**own, **clip}, b'{"text": "no room"}')[0] == 200
+            while b"no room" not in events.readline():
+                pass
 
         assert (tmp / "data").stat().st_mode & 0o077 == 0, "others on this computer can read the clips"
     finally:

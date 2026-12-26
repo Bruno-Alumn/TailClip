@@ -124,6 +124,9 @@ class HubState:
             if isinstance(data, list):
                 valid = []
                 for it in data:
+                    # One that makes no sense must not cost the others.
+                    if not isinstance(it, dict) or not isinstance(it.get("file_id") or "", str):
+                        continue
                     if it.get("file_id"):
                         if not (FILES_DIR / it["file_id"]).exists():
                             continue
@@ -134,8 +137,12 @@ class HubState:
 
     def _save(self):
         tmp = HISTORY_FILE.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self.items, indent=2))
-        os.replace(tmp, HISTORY_FILE)
+        try:
+            tmp.write_text(json.dumps(self.items, indent=2))
+            os.replace(tmp, HISTORY_FILE)
+        except OSError as exc:
+            # The disk is full. The other devices can have the clip all the same.
+            print(f"couldn't save the history: {exc}", file=sys.stderr)
 
     def _prune_files(self):
         keep = {it["file_id"] for it in self.items if it.get("file_id")}
