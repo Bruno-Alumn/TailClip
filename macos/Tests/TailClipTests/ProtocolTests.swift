@@ -34,6 +34,8 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(back?.key, k)
         XCTAssertEqual(back?.peer, "100.1.2.3:8788")
         XCTAssertNil(Invite("tailclip://join?p=1.2.3.4:1"))
+        // As a mail or a chat may break it.
+        XCTAssertEqual(Invite(link.enumerated().map { $0 % 30 == 29 ? "\($1)\r\n " : "\($1)" }.joined()), Invite(link))
         XCTAssertNil(Invite("http://100.1.2.3:8787/?token=abc"))
     }
 

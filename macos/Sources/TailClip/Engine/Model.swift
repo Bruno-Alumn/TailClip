@@ -158,7 +158,8 @@ struct Invite: Equatable {
 
     /// `tailclip://join?k=<key>&p=<ip:port>`
     init?(_ raw: String) {
-        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A mail or a chat may have broken it into lines.
+        let s = raw.filter { !$0.isWhitespace }
         guard s.hasPrefix("tailclip://join?"), let comps = URLComponents(string: s) else { return nil }
         var k: GroupKey?
         for item in comps.queryItems ?? [] {

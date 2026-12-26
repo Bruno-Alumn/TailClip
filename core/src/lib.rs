@@ -284,7 +284,9 @@ pub fn invite_link(key: &GroupKey, addr: &str) -> String {
 }
 
 pub fn parse_invite(link: &str) -> Option<(GroupKey, Option<String>)> {
-    let q = link.trim().split_once('?')?.1;
+    // A mail or a chat may have broken it into lines.
+    let link: String = link.split_whitespace().collect();
+    let q = link.split_once('?')?.1;
     let mut key = None;
     let mut peer = None;
     for part in q.split('&') {
@@ -3866,5 +3868,9 @@ mod tests {
         assert_eq!(k.request_token(), k2.request_token());
         assert_ne!(k.request_token(), GroupKey::generate().request_token());
         assert!(parse_invite("tailclip://join?p=1.2.3.4:1").is_none());
+        // As a mail or a chat may break it.
+        let broken: String = link.char_indices().map(|(i, c)| if i % 30 == 29 { format!("{c}\r\n ") } else { c.to_string() }).collect();
+        let (k2, peer) = parse_invite(&broken).unwrap();
+        assert_eq!((k2.to_b64(), peer.as_deref()), (k.to_b64(), Some("100.1.2.3:8788")));
     }
 }
