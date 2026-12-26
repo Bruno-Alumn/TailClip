@@ -1364,7 +1364,6 @@ async fn handle_post_clip(
         .take(32)
         .collect();
 
-    let now_iso = Utc::now().to_rfc3339();
     let item_id = Uuid::new_v4().simple().to_string()[..12].to_string();
 
     let raw_fname = headers
@@ -1419,7 +1418,7 @@ async fn handle_post_clip(
             sha256: digest,
             device: origin,
             platform,
-            created_at: now_iso,
+            created_at: Utc::now().to_rfc3339(),
         };
         let (saved, is_new) = state.insert(item);
         state.save_soon().await;
@@ -1545,7 +1544,7 @@ async fn handle_post_clip(
         sha256: hex::encode(hasher.finalize()),
         device: origin,
         platform,
-        created_at: now_iso,
+        created_at: Utc::now().to_rfc3339(),
     };
     let (saved, is_new) = state.insert(item);
     state.save_soon().await;
@@ -2608,9 +2607,11 @@ mod tests {
             hub.state.save();
             hub.state.clear();
             hub.state.save();
+            let before = Utc::now().to_rfc3339();
             s.write_all(rest).await.unwrap();
             let up = read_reply(&mut s).await;
             assert_eq!(up.status, 200);
+            assert!(up.json()["item"]["created_at"].as_str().unwrap() > before.as_str(), "it is newer than what came meanwhile");
             let id = up.json()["item"]["id"].as_str().unwrap().to_string();
             let down = request(&hub, "GET", &format!("/api/files/{id}"), &[], b"").await;
             assert_eq!(down.status, 200, "{}", String::from_utf8_lossy(&down.body));

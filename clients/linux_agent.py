@@ -113,7 +113,7 @@ def offer(of: float, sha: str, push):
     with state_lock:
         if of != copied_at or sha == last_sha or sha in sent:
             return
-        before, last_sha = last_sha, sha
+        last_sha = sha
     try:
         with push_lock:
             if last_sha != sha:
@@ -125,7 +125,7 @@ def offer(of: float, sha: str, push):
         with state_lock:
             # Unless another device's clip has come since.
             if last_sha == sha:
-                last_sha, waiting = before, is_away(e)
+                last_sha, waiting = "", is_away(e)
         raise
 
 

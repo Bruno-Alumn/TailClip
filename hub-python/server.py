@@ -530,7 +530,6 @@ class TailClipHandler(BaseHTTPRequestHandler):
             ctype = (self.headers.get("Content-Type") or "application/octet-stream").split(";")[0].strip().lower()
             origin = (self.headers.get("X-TailClip-Device") or (qs.get("device") or ["Unknown"])[0])[:64]
             platform = (self.headers.get("X-TailClip-Platform") or (qs.get("platform") or ["unknown"])[0])[:32]
-            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
             item_id = uuid.uuid4().hex[:12]
 
             raw_fname = unquote(self.headers.get("X-TailClip-Filename") or (qs.get("filename") or [""])[0])
@@ -557,7 +556,7 @@ class TailClipHandler(BaseHTTPRequestHandler):
                     "sha256": digest,
                     "device": origin,
                     "platform": platform,
-                    "created_at": now_iso,
+                    "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 }
                 saved, is_new = STATE.add_item(item)
                 return self._send_json(200, {"ok": True, "duplicate": not is_new, "item": saved})
@@ -609,7 +608,7 @@ class TailClipHandler(BaseHTTPRequestHandler):
                     "sha256": h.hexdigest(),
                     "device": origin,
                     "platform": platform,
-                    "created_at": now_iso,
+                    "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 }
                 saved, is_new = STATE.add_item(item)
             finally:

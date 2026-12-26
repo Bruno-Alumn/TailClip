@@ -450,6 +450,8 @@ def poll_loop(hub: str, token: str):
                         try:
                             offer(sha, lambda: push_binary(hub, token, b, p.name, mime, "image" if mime.startswith("image/") else "file"))
                         except urllib.error.HTTPError as e:
+                            if is_away(e):
+                                raise
                             log(f"the hub didn't take {p.name}: {e}")
                 elif kind == "image" and data.get("b64"):
                     b = base64.b64decode(data["b64"])

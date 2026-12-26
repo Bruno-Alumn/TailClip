@@ -74,8 +74,22 @@ def check_hub(tmp: Path):
             assert r.headers["X-Frame-Options"] == "DENY"
         assert ask("GET", "/api/info", {"X-TailClip-Token": "ü"})[0] == 401
 
-        # A device that stopped reading and missed something is hung up on, or it would never hear of it.
+        # A file that took its time is as new as the moment it got here.
         host, port = at.split(":")
+        with socket.create_connection((host, int(port)), timeout=30) as slow:
+            slow.sendall(f"POST /api/clip HTTP/1.1\r\nHost: x\r\nX-TailClip-Token: {TOKEN}\r\nX-TailClip-Filename: slow.bin\r\nConnection: close\r\nContent-Length: 2\r\n\r\n1".encode())
+            for _ in range(600):
+                if any((tmp / "data" / "files").glob("*slow.bin")):
+                    break
+                time.sleep(0.02)
+            before = ask("POST", "/api/clip", {**own, **clip}, b'{"text": "meanwhile"}')[1]["item"]
+            slow.sendall(b"2")
+            while slow.recv(1 << 16):
+                pass
+        items = ask("GET", "/api/history", own)[1]["items"]
+        assert items[0]["filename"] == "slow.bin" and items[0]["created_at"] > before["created_at"], items[:2]
+
+        # A device that stopped reading and missed something is hung up on, or it would never hear of it.
         with socket.create_connection((host, int(port)), timeout=30) as events:
             events.sendall(f"GET /api/events?device=x HTTP/1.1\r\nHost: x\r\nX-TailClip-Token: {TOKEN}\r\n\r\n".encode())
             events.recv(1)
@@ -175,6 +189,25 @@ def check_linux_agent():
         t.join(20)
     assert order == [b"large", "after it"], order
     agent.push_text, agent.push_binary = push, picture
+    # Something else is copied while a copy is on its way, and neither gets there. The first one is
+    # copied again.
+    started, go_on = threading.Event(), threading.Event()
+    def in_vain(*_):
+        started.set()
+        go_on.wait(20)
+        refuse()
+    agent.push_text = in_vain
+    threads = [threading.Thread(target=copy, kwargs={"text": text}) for text in (b"first", b"second")]
+    threads[0].start()
+    assert started.wait(20)
+    threads[1].start()
+    time.sleep(0.3)
+    go_on.set()
+    for t in threads:
+        t.join(20)
+    agent.push_text = push
+    copy(text=b"first")
+    assert sent.pop() == "first", sent
     # But not what the hub turns down, nor once a password is there.
     def too_large(*_):
         raise urllib.error.HTTPError("", 413, "", {}, None)
@@ -253,6 +286,8 @@ def check_mac_agent():
         for v in req.headers.values():
             v.encode("latin-1")
         asked.append(now[0])
+        if full:
+            raise urllib.error.HTTPError("", 500, "", {}, None)
         # The first ones get through while the hub is going away.
         if back > now[0] and len(asked) > get_through:
             raise urllib.error.URLError(ConnectionRefusedError())
@@ -280,7 +315,7 @@ def check_mac_agent():
             pass
 
     # Nobody says that the hub is back: only the sending failed. It is tried again, but not all the time.
-    get_through, back, says_so, agent.connected = 0, 12, False, True
+    full, get_through, back, says_so, agent.connected = False, 0, 12, False, True
     board = {"kind": "text", "text": "hello", "changeCount": "7"}
     look()
     assert 2 < len(asked) < 5 and asked[-1] >= back and not agent.waiting, asked
@@ -299,6 +334,10 @@ def check_mac_agent():
         look()
         # One and two, then three in vain, and three again. As root, nothing is unreadable.
         assert len(asked) == (4 if os.getuid() else 5) and not agent.waiting, asked
+        # The hub's disk is full. That takes a while to change.
+        full, says_so, agent.connected = True, False, True
+        look()
+        assert 2 < len(asked) < 5 and agent.waiting, asked
 
 
 def check_folder_of_someone_else(tmp: Path):
