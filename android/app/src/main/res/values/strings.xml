@@ -195,6 +195,7 @@
     <string name="p2p_remove_help">A device you remove comes back by itself if it connects again.</string>
     <string name="p2p_bad_invite">That isn’t a TailClip invite.</string>
     <string name="p2p_no_tailscale">Tailscale is off, so they can’t reach this phone.</string>
+    <string name="p2p_missing_tailscale">Tailscale isn’t installed, so they can’t reach this phone.</string>
     <plurals name="p2p_peers">
         <item quantity="one">%1$d of %2$d device reachable.</item>
         <item quantity="other">%1$d of %2$d devices reachable.</item>

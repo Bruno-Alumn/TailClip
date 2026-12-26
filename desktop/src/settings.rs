@@ -7,6 +7,10 @@ use std::path::PathBuf;
 pub struct Settings {
     #[serde(default)]
     pub name: Option<String>,
+    /// What Tailscale called this computer when it was last asked. It goes by that while it has no
+    /// name of its own.
+    #[serde(default)]
+    pub tailscale_name: Option<String>,
     #[serde(default)]
     pub paused: bool,
     #[serde(default = "yes")]

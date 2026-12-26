@@ -58,7 +58,7 @@ struct MenuView: View {
 
     private var statusText: String {
         if model.paused { return "Paused" }
-        if !model.listening { return model.portTaken ? "Can’t receive" : "Tailscale is off" }
+        if !model.listening { return model.portTaken ? "Can’t receive" : model.tailscaleInstalled ? "Tailscale is off" : "No Tailscale" }
         let n = model.onlinePeers.count
         if n == 0 { return model.peers.isEmpty ? "No other devices" : "No devices online" }
         return n == 1 ? "1 device" : "\(n) devices"
@@ -94,14 +94,7 @@ struct MenuView: View {
     }
 
     @ViewBuilder private var notices: some View {
-        if model.portTaken {
-            Notice(symbol: "exclamationmark.triangle", title: "This Mac can’t receive clips",
-                   message: "Another app uses port \(String(peerPort)), or TailClip is open for another user of this Mac.", action: "Try Again", tint: .red) {
-                model.node?.askEveryone()
-            }
-        } else {
-            TailscaleNotice()
-        }
+        ConnectionNotice()
         if model.access != .allowed {
             Notice(symbol: "doc.on.clipboard", title: "Allow clipboard access",
                    message: "macOS asks before apps read what you copy. Set TailClip to Always Allow so it can send your copies.",

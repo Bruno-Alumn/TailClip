@@ -480,6 +480,7 @@ fn main() {
             show_centred(app.welcome.window());
         }
     }
+    app.ask_name();
     // After an install or a move, point "Open at login" at this copy of the app.
     if login_item_enabled() {
         set_login_item(true);
@@ -755,11 +756,15 @@ impl App {
         let waiting = newest.as_ref().is_some_and(|c| self.can_download(c));
         let online = peers.iter().filter(|p| p.online).count();
         let listening = me.as_ref().is_some_and(|m| !m.addr.is_empty());
+        // Tailscale takes a moment to say whether it is on.
+        let starting = !listening && node.as_ref().is_some_and(|n| n.is_starting());
         let port_taken = listening && node.as_ref().is_some_and(|n| n.port_taken());
         let status = if node.is_none() {
             "Not set up".to_string()
+        } else if starting {
+            "Connecting…".to_string()
         } else if !listening {
-            "Tailscale is off".to_string()
+            if has_tailscale() { "Tailscale is off" } else { "No Tailscale" }.to_string()
         } else if port_taken {
             "Can’t receive".to_string()
         } else {
@@ -770,7 +775,9 @@ impl App {
                 n => format!("{n} devices"),
             }
         };
-        let notice = if node.is_some() && !listening {
+        let notice = if starting {
+            Notice::Nothing
+        } else if node.is_some() && !listening {
             if has_tailscale() { Notice::TailscaleOff } else { Notice::NoTailscale }
         } else if port_taken {
             Notice::PortTaken
@@ -820,7 +827,8 @@ impl App {
             recent = n.find(&search);
         }
         let note = self.recent_note.borrow().clone();
-        show_rows(&self.recent, recent.into_iter().map(|c| RecentRow {
+        // By place: what is reached in this list is looked up again below.
+        show_rows(&self.recent, |_, _| true, recent.into_iter().map(|c| RecentRow {
             meta: match &note {
                 Some((sha, note)) if *sha == c.sha256 => (*note).into(),
                 _ if node.as_ref().is_some_and(|n| n.arriving(&c.sha256).is_some()) => {
@@ -838,7 +846,7 @@ impl App {
             panel.set_at(now.map_or(-2, |i| i as i32));
         }
 
-        show_rows(&self.peers, peers
+        show_rows(&self.peers, |a, b| a.id == b.id, peers
             .iter()
             .map(|p| PeerRow {
                 id: p.info.id.clone().into(),
@@ -869,7 +877,9 @@ impl App {
         self.each(|g| {
             g.set_status_text(status.clone().into());
             g.set_status_ok(listening && !port_taken && online > 0);
-            g.set_status_bad(node.is_some() && (!listening || port_taken));
+            g.set_status_bad(node.is_some() && !starting && (!listening || port_taken));
+            g.set_starting(starting);
+            g.set_out_of_reach(matches!(notice, Notice::TailscaleOff | Notice::NoTailscale | Notice::PortTaken | Notice::Firewall));
             g.set_paused(settings.paused);
             g.set_search(search.clone().into());
             g.set_has_clip(newest.is_some());
@@ -940,8 +950,8 @@ impl App {
     // ------------------------------------------------------------------ group
 
     fn start_node(&self, key: GroupKey) {
-        let name = self.settings.borrow().name.clone().or_else(|| core::tailnet().and_then(|t| t.self_name)).unwrap_or_else(hostname);
-        let node = Node::open(key, name);
+        let name = { let s = self.settings.borrow(); s.name.clone().or(s.tailscale_name.clone()) };
+        let node = Node::open(key, name.unwrap_or_else(hostname));
         if let Some(old) = node.unreadable.clone() {
             notify_unreadable("Pinned texts or devices", old);
         }
@@ -1048,6 +1058,30 @@ impl App {
         }
         self.settings.borrow_mut().name = Some(name.clone());
         self.settings.borrow().save();
+        self.go_by(name);
+    }
+
+    /// Finds out what Tailscale calls this computer. Nothing waits for that: Tailscale can take
+    /// seconds to answer.
+    fn ask_name(&self) {
+        if self.settings.borrow().name.is_some() {
+            return;
+        }
+        self.rt.spawn_blocking(|| {
+            let Some(name) = core::tailnet().and_then(|t| t.self_name) else { return };
+            on_ui(|a| {
+                let mut s = a.settings.borrow_mut();
+                if s.name.is_none() && s.tailscale_name.as_ref() != Some(&name) {
+                    s.tailscale_name = Some(name.clone());
+                    s.save();
+                    drop(s);
+                    a.go_by(name);
+                }
+            });
+        });
+    }
+
+    fn go_by(&self, name: String) {
         if let Some(n) = self.node.borrow().as_ref() {
             n.rename(&name);
         }
@@ -1134,7 +1168,7 @@ impl App {
     }
 
     fn show_apps(&self) {
-        show_rows(&self.apps, app_rows(&self.settings.borrow().silent_apps, &self.used_apps.borrow()));
+        show_rows(&self.apps, |a, b| a.id == b.id, app_rows(&self.settings.borrow().silent_apps, &self.used_apps.borrow()));
     }
 
     /// Whether what is copied in this app is sent from now on.
@@ -2207,19 +2241,25 @@ fn app_rows(silent: &[Source], used: &[Source]) -> Vec<AppRow> {
     rows
 }
 
-/// Brings a list in the panel up to date. Only rows that changed are touched, so the one
-/// under the pointer or with the keyboard focus stays what it is.
-fn show_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+/// Brings a list in the panel up to date. Only rows that changed are touched, and one that is
+/// still about the `same` thing moves with it, so the row under the pointer or with the keyboard
+/// focus stays what it is.
+fn show_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, same: fn(&T, &T) -> bool, rows: Vec<T>) {
     use slint::Model;
-    while model.row_count() > rows.len() {
-        model.remove(model.row_count() - 1);
-    }
+    let n = rows.len();
     for (i, row) in rows.into_iter().enumerate() {
-        match model.row_data(i) {
-            Some(old) if old == row => {}
-            Some(_) => model.set_row_data(i, row),
-            None => model.push(row),
+        match (i..model.row_count()).find(|&j| model.row_data(j).is_some_and(|old| same(&old, &row))) {
+            Some(j) => {
+                (i..j).for_each(|_| { model.remove(i); });
+                if model.row_data(i).as_ref() != Some(&row) {
+                    model.set_row_data(i, row);
+                }
+            }
+            None => model.insert(i, row),
         }
+    }
+    while model.row_count() > n {
+        model.remove(model.row_count() - 1);
     }
 }
 
@@ -2707,8 +2747,9 @@ fn notify_unreadable(what: &str, old: PathBuf) {
 fn file_size(bytes: u64) -> String {
     let (n, unit) = match bytes {
         0..1_000 => return format!("{bytes} bytes"),
-        1_000..1_000_000 => (bytes as f64 / 1e3, "KB"),
-        1_000_000..1_000_000_000 => (bytes as f64 / 1e6, "MB"),
+        // What would be rounded up to 1000 is one of the next unit.
+        1_000..=999_000 => (bytes as f64 / 1e3, "KB"),
+        999_001..=999_000_000 => (bytes as f64 / 1e6, "MB"),
         _ => (bytes as f64 / 1e9, "GB"),
     };
     // Rounded up: a file just over 150 MB isn't one that comes by itself.
@@ -2929,8 +2970,36 @@ mod tests {
         assert_eq!(detail("200 MB".into(), Some(45), Some(COMING)), "45% of 200 MB");
     }
 
+    /// Someone on "Remove" of one device must not end up on another's when a device comes or goes.
+    #[test]
+    fn a_row_moves_with_its_device() {
+        use slint::Model;
+        let shown = VecModel::from(vec![("b", 0), ("c", 0), ("d", 0)]);
+        let told = Rc::new(RefCell::new(vec![]));
+        struct Told(Rc<RefCell<Vec<String>>>);
+        impl slint::private_unstable_api::re_exports::ModelChangeListener for Told {
+            fn row_changed(self: std::pin::Pin<&Self>, i: usize) { self.0.borrow_mut().push(format!("changed {i}")); }
+            fn row_added(self: std::pin::Pin<&Self>, i: usize, n: usize) { self.0.borrow_mut().push(format!("added {i} {n}")); }
+            fn row_removed(self: std::pin::Pin<&Self>, i: usize, n: usize) { self.0.borrow_mut().push(format!("removed {i} {n}")); }
+            fn reset(self: std::pin::Pin<&Self>) { self.0.borrow_mut().push("reset".into()); }
+        }
+        let listener = Box::pin(slint::private_unstable_api::re_exports::ModelChangeListenerContainer::new(Told(Rc::clone(&told))));
+        shown.model_tracker().attach_peer(listener.as_ref().model_peer());
+        let show = |rows: &[(&'static str, i32)]| {
+            show_rows(&shown, |a, b| a.0 == b.0, rows.to_vec());
+            assert_eq!(shown.iter().collect::<Vec<_>>(), rows);
+            told.take().join(", ")
+        };
+        assert_eq!(show(&[("a", 0), ("b", 0), ("c", 0), ("d", 0)]), "added 0 1");
+        assert_eq!(show(&[("a", 0), ("b", 0), ("c", 1), ("d", 0)]), "changed 2");
+        assert_eq!(show(&[("b", 0), ("d", 0)]), "removed 0 1, removed 1 1");
+        assert_eq!(show(&[("d", 0), ("b", 0)]), "removed 0 1, added 1 1", "renamed");
+        assert_eq!(show(&[]), "removed 1 1, removed 0 1");
+    }
+
     #[test]
     fn a_small_file_is_not_said_to_have_a_megabyte() {
+        assert_eq!([999_000, 999_500, 999_999_999].map(file_size), ["999 KB", "1.0 MB", "1.0 GB"]);
         assert_eq!([0, 999, 3_200, 48_000, 1_300_000, 121_600_000, 1_840_000_000].map(file_size), ["0 bytes", "999 bytes", "3.2 KB", "48 KB", "1.3 MB", "122 MB", "1.8 GB"]);
     }
 
@@ -3029,7 +3098,7 @@ mod tests {
         use slint::Model;
         let model = VecModel::<i32>::default();
         for rows in [vec![1, 2, 3], vec![4, 1, 2, 3], vec![4], vec![], vec![7, 8]] {
-            show_rows(&model, rows.clone());
+            show_rows(&model, |_, _| true, rows.clone());
             assert_eq!(model.iter().collect::<Vec<_>>(), rows);
         }
     }

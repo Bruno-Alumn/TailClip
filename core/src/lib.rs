@@ -825,6 +825,8 @@ pub struct Node {
     look: tokio::sync::Notify,
     /// Something else listens on TailClip's port at this device's address.
     port_taken: AtomicBool,
+    /// Tailscale has been asked where this device is, whatever came of it.
+    asked: AtomicBool,
     /// Goes up when a device comes back or a newer clip takes over, for whoever waits for a file.
     stirs: tokio::sync::watch::Sender<u64>,
     /// How many images and files are being fetched right now.
@@ -1103,6 +1105,7 @@ impl Node {
             early: Default::default(),
             look: tokio::sync::Notify::new(),
             port_taken: Default::default(),
+            asked: Default::default(),
             stirs: tokio::sync::watch::channel(0).0,
             fetching: Default::default(),
             unreadable,
@@ -2304,6 +2307,11 @@ impl Node {
         !st.peers.is_empty() && st.peers.values().all(|p| !p.online)
     }
 
+    /// Whether it isn't known yet if Tailscale is on, as in the first moments.
+    pub fn is_starting(&self) -> bool {
+        !self.asked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Whether nothing can reach this device because something else listens in its place: another
     /// program, or TailClip for another user of the computer.
     pub fn port_taken(&self) -> bool {
@@ -3033,6 +3041,8 @@ pub mod server {
                     log("Tailscale is off; waiting for it");
                 }
                 bound = ip;
+            }
+            if !node.asked.swap(true, std::sync::atomic::Ordering::Relaxed) || moved {
                 let _ = node.events.send(Event::PeersChanged);
             }
             if moved || ask_all {
@@ -3730,6 +3740,7 @@ mod tests {
         };
         until(&|| ASKED.load(Ordering::SeqCst) > 3).await;
         assert_eq!(node.me().addr, "127.0.0.99:8788", "it can be reached as before");
+        assert!(!node.is_starting());
         OFF.store(true, Ordering::SeqCst);
         until(&|| node.me().addr.is_empty()).await;
         running.abort();
@@ -3748,7 +3759,10 @@ mod tests {
             ASKED.fetch_add(1, Ordering::SeqCst);
             Err(NoAnswer)
         }));
+        assert!(node.is_starting());
+        let mut events = node.events.subscribe();
         tokio::time::sleep(Duration::from_secs(290)).await;
+        assert!(!node.is_starting() && events.try_recv().is_ok(), "the app is told that there is no answer");
         running.abort();
         assert!(ASKED.load(Ordering::SeqCst) > 5, "at 0, 5 and 15 s, and then every minute");
         let _ = fs::remove_dir_all(dir);

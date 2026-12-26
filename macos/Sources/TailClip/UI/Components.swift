@@ -135,12 +135,17 @@ struct Notice: View {
     }
 }
 
-/// What to do where Tailscale is missing or off, and nothing if it is on.
-struct TailscaleNotice: View {
+/// What keeps the other devices from reaching this Mac, and what to do about it.
+struct ConnectionNotice: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        if !model.tailscaleInstalled {
+        if model.portTaken {
+            Notice(symbol: "exclamationmark.triangle", title: "This Mac can’t receive clips",
+                   message: "Another app uses port \(String(peerPort)), or TailClip is open for another user of this Mac.", action: "Try Again", tint: .red) {
+                model.node?.askEveryone()
+            }
+        } else if !model.tailscaleInstalled {
             Notice(symbol: "network.slash", title: "Tailscale isn’t installed",
                    message: "TailClip finds your other devices through Tailscale.", action: "Get Tailscale", tint: .red) {
                 NSWorkspace.shared.open(URL(string: "https://tailscale.com/download/mac")!)

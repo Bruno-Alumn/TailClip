@@ -292,7 +292,7 @@ private fun PairScreen(onPaired: () -> Unit) {
                     if (link.isBlank()) IconButton(onClick = {
                         val clip = ctx.getSystemService(ClipboardManager::class.java).primaryClip
                         link = clip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim().orEmpty()
-                        if (link.isEmpty()) error = res.getString(R.string.clipboard_empty)
+                        error = if (link.isEmpty()) res.getString(R.string.clipboard_empty) else null
                     }) { Icon(Icons.Outlined.ContentPaste, stringResource(R.string.pair_paste)) }
                     else TextButton(onClick = { pairWith(link) }, enabled = !busy) { Text(stringResource(R.string.pair_connect)) }
                 },
@@ -1105,7 +1105,7 @@ private fun P2PSettings(onUnpaired: () -> Unit) {
         ActionRow(
             stringResource(R.string.p2p_title),
             when {
-                tailscaleOff(prefs) -> stringResource(R.string.p2p_no_tailscale)
+                tailscaleOff(prefs) -> stringResource(if (Tailscale.installed(ctx)) R.string.p2p_no_tailscale else R.string.p2p_missing_tailscale)
                 peers.isEmpty() -> stringResource(R.string.none_online)
                 else -> pluralStringResource(R.plurals.p2p_peers, peers.size, online, peers.size)
             },

@@ -61,7 +61,7 @@ final class AppModel {
     private(set) var recentNote: String?
     private(set) var listening = false
     /// Tailscale is on, but something else listens where TailClip would.
-    private(set) var portTaken = false
+    var portTaken = false
     private(set) var tailscaleInstalled = Tailnet.cli != nil
     var tailscaleOff: Bool { !listening && !portTaken }
     private(set) var hubConnected = false

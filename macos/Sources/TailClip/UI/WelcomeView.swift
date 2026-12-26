@@ -113,7 +113,7 @@ struct WelcomeView: View {
 
     private var access: some View {
         VStack(spacing: 12) {
-            Text(model.access == .allowed && !model.tailscaleOff ? "You’re all set" : "One last thing").font(.title2.weight(.semibold)).padding(.top, 14)
+            Text(model.access == .allowed && model.listening ? "You’re all set" : "One last thing").font(.title2.weight(.semibold)).padding(.top, 14)
             if model.access != .allowed {
                 Text("macOS asks before an app reads what you copy. Choose **Allow**, then set TailClip to **Always Allow** in Privacy & Security so your copies can reach your other devices.")
                     .multilineTextAlignment(.center).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -122,9 +122,9 @@ struct WelcomeView: View {
                 StatusDot(color: model.access == .allowed ? .green : .orange)
                 Text(model.access == .allowed ? "Clipboard access is on" : "Clipboard access isn’t on yet").font(.callout)
             }
-            TailscaleNotice()
+            ConnectionNotice()
             // An old invite, or a device that sleeps: nothing else would say so here.
-            if joined, !model.tailscaleOff, model.onlinePeers.isEmpty {
+            if joined, model.listening, model.onlinePeers.isEmpty {
                 Text("No devices online yet. TailClip connects by itself as soon as one of your other devices is on.")
                     .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }

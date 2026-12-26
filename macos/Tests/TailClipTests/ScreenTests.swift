@@ -51,4 +51,12 @@ final class ScreenTests: XCTestCase {
         let said = try words(WelcomeView(), model(.running))
         XCTAssertTrue(said.contains("Tailscale is off") || said.contains("Tailscale isn’t installed"), "\(said)")
     }
+
+    /// Nor can anything reach it while another app has the port.
+    func testTheLastStepSaysThatThePortIsTaken() throws {
+        let m = model(.running)
+        m.portTaken = true
+        let said = try words(WelcomeView(), m)
+        XCTAssertTrue(said.contains("This Mac can’t receive clips") && said.contains("One last thing"), "\(said)")
+    }
 }

@@ -31,6 +31,10 @@ export global AppState {
     in-out property <string> status-text: "Starting…";
     in-out property <bool> status-ok;
     in-out property <bool> status-bad;
+    /// Tailscale hasn't said yet whether it is on.
+    in-out property <bool> starting;
+    /// Something keeps the other devices from reaching this computer, and the notice says what.
+    in-out property <bool> out-of-reach;
     in-out property <bool> paused;
     // newest clip
     in-out property <bool> has-clip;
@@ -811,23 +815,31 @@ export component WelcomeWindow inherits Window {
             }
         }
 
-        if step == 2: VerticalLayout {
+        // Enter that is still held down from the step before doesn't press "Done".
+        if step == 2: FocusScope { focus-on-click: false; focus-on-tab-navigation: false; capture-key-pressed(e) => { e.repeat ? accept : reject } VerticalLayout {
             spacing: 12px;
-            Text { text: AppState.status-bad ? "One last thing" : "You’re all set"; font-size: 20px; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
+            Text { text: AppState.out-of-reach ? "One last thing" : AppState.starting ? "Connecting…" : "You’re all set"; font-size: 20px; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
             Text {
                 text: AppState.tray-hint;
                 wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
             }
             // Tailscale is off or missing, or something else keeps this computer from syncing.
-            if AppState.status-bad: Text { text: AppState.notice-title + ". " + AppState.notice-text; wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground; accessible-live-region: polite; }
+            if AppState.out-of-reach: Text { text: AppState.notice-title + ". " + AppState.notice-text; wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground; accessible-live-region: polite; }
             // An old invite, or a device that sleeps: nothing else would say so here.
-            if root.joined && !AppState.status-bad && !AppState.status-ok: Text { text: "No devices online yet. TailClip connects by itself as soon as one of your other devices is on."; wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground; }
+            if root.joined && !AppState.out-of-reach && !AppState.starting && !AppState.status-ok: Text { text: "No devices online yet. TailClip connects by itself as soon as one of your other devices is on."; wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground; }
             HorizontalLayout {
                 alignment: center;
                 spacing: 8px;
-                if AppState.status-bad && AppState.notice-action != "": Button { text: AppState.notice-action; clicked => { AppState.notice-clicked(); } }
-                Button { text: "Done"; primary: true; init => { self.focus(); } clicked => { AppState.close-welcome(); } }
+                if done.fixable: Button { text: AppState.notice-action; clicked => { AppState.notice-clicked(); } }
+                done := Button {
+                    text: "Done"; primary: true;
+                    property <bool> fixable: AppState.out-of-reach && AppState.notice-action != "";
+                    init => { self.focus(); }
+                    // The other button may have had the keyboard, and is gone.
+                    changed fixable => { if !self.fixable { self.focus(); } }
+                    clicked => { AppState.close-welcome(); }
+                }
             }
-        }
+        } }
     }
 }
