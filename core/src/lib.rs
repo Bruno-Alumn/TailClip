@@ -2399,9 +2399,7 @@ pub mod server {
         let (pieces, sent) = tokio::sync::mpsc::channel(4);
         tokio::task::spawn_blocking(move || {
             let _turn = turn;
-            let mut out = packed::packer(Pieces(pieces.clone()));
-            let done = std::io::copy(&mut std::io::Read::take(file, size - from), &mut out).and_then(|_| out.try_finish());
-            if let Err(e) = done {
+            if let Err(e) = packed::pack_file(std::io::Read::take(file, size - from), Pieces(pieces.clone())) {
                 let _ = pieces.blocking_send(Err(e));
             }
         });

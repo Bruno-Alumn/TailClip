@@ -765,8 +765,16 @@ async fn a_file_that_shrinks_travels_packed_and_goes_on_where_it_stopped() {
     assert_eq!(header_of(&asked[0].0, "range"), Some(format!("bytes={}-", here.len())));
     assert_eq!(header_of(&asked[0].0, "x-tailclip-accept").as_deref(), Some("deflate, file=1000000"));
 
-    // The same between two of ours.
+    // It broke in the middle of a part that was only stored.
     std::fs::remove_file(&got).unwrap();
+    b.node.state.lock().unwrap().peers.clear();
+    let stored = [&[0, 0x50, 0xc3, 0xaf, 0x3c], &data[..20_000]].concat();
+    let (_, device) = fake(&b, vec![chunked("200 OK", &stored)]).await;
+    assert_eq!(b.fetch(&clip).await, None);
+    device.await.unwrap();
+    assert!(std::fs::read(&left).unwrap() == data[..20_000]);
+
+    // The same between two of ours.
     std::fs::write(&left, &here).unwrap();
     b.node.state.lock().unwrap().peers.clear();
     b.greet(&a).await;

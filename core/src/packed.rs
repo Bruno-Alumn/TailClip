@@ -2,11 +2,12 @@
 //! bodies" and "A small file with its clip"): a text packed with DEFLATE takes a third of the
 //! bytes, and a small file that comes along needn't be asked for.
 
-use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
+use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compress, Compression, FlushCompress, Status};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// What a device can take, said with every request and answer.
 pub(crate) const ACCEPT: &str = "x-tailclip-accept";
@@ -62,6 +63,150 @@ pub(crate) fn unpack(body: impl Read, limit: usize) -> io::Result<Option<Vec<u8>
 
 pub(crate) fn packer<W: Write>(to: W) -> DeflateEncoder<W> {
     DeflateEncoder::new(to, EFFORT)
+}
+
+/// Packs a file on its way `to` another device, except where packing would only hold it up: then
+/// it goes into blocks that DEFLATE leaves as they are. Whoever unpacks it needn't know.
+pub(crate) fn pack_file(from: impl Read, to: impl Write) -> io::Result<()> {
+    let mut choice = Choice::default();
+    pack_by(|read, sent, busy, waited| choice.after(read, sent, busy, waited), from, to)
+}
+
+/// `stores` says after each piece whether the next one is stored, see `Choice::after`.
+fn pack_by(mut stores: impl FnMut(u64, u64, Duration, Duration) -> bool, mut from: impl Read, to: impl Write) -> io::Result<()> {
+    let mut out = Waiting { to, bytes: 0, waited: Duration::ZERO };
+    let (mut flow, mut storing, mut piece) = (Compress::new(EFFORT, false), false, vec![0; AT_ONCE]);
+    loop {
+        let start = Instant::now();
+        (out.bytes, out.waited) = (0, Duration::ZERO);
+        let n = match from.read(&mut piece) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            n => n?,
+        };
+        match (n, storing) {
+            (0, true) => return store(&[], &mut out),
+            (0, false) => return squeeze(&mut flow, &[], FlushCompress::Finish, &mut out),
+            (_, true) => store(&piece[..n], &mut out)?,
+            (_, false) => squeeze(&mut flow, &piece[..n], FlushCompress::None, &mut out)?,
+        }
+        let was_storing = storing;
+        storing = stores(n as u64, out.bytes, start.elapsed().saturating_sub(out.waited), out.waited);
+        if storing && !was_storing {
+            // Everything so far, up to a whole byte. What is stored passes by the packer, so
+            // that has to start afresh after it.
+            squeeze(&mut flow, &[], FlushCompress::Sync, &mut out)?;
+            flow.reset();
+        }
+    }
+}
+
+/// How much of a file is read at a time.
+const AT_ONCE: usize = 256 * 1024;
+
+fn squeeze(flow: &mut Compress, mut from: &[u8], flush: FlushCompress, out: &mut impl Write) -> io::Result<()> {
+    let mut room = [0; 32 * 1024];
+    loop {
+        let (read, made) = (flow.total_in(), flow.total_out());
+        let status = flow.compress(from, &mut room, flush).map_err(io::Error::other)?;
+        from = &from[(flow.total_in() - read) as usize..];
+        let made = (flow.total_out() - made) as usize;
+        if made > 0 {
+            out.write_all(&room[..made])?;
+        }
+        if status == Status::StreamEnd || from.is_empty() && made < room.len() && !matches!(flush, FlushCompress::Finish) {
+            return Ok(());
+        }
+    }
+}
+
+/// Stored blocks, to start at a whole byte: one without anything in it is the last.
+fn store(data: &[u8], out: &mut impl Write) -> io::Result<()> {
+    let block = |data: &[u8], last: bool| {
+        let size = data.len() as u16;
+        [&[last as u8][..], &size.to_le_bytes(), &(!size).to_le_bytes(), data].concat()
+    };
+    if data.is_empty() {
+        return out.write_all(&block(data, true));
+    }
+    data.chunks(u16::MAX.into()).try_for_each(|d| out.write_all(&block(d, false)))
+}
+
+/// Notes how much is written, and how long that takes.
+struct Waiting<W> {
+    to: W,
+    bytes: u64,
+    waited: Duration,
+}
+
+impl<W: Write> Write for Waiting<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let start = Instant::now();
+        let n = self.to.write(buf)?;
+        self.waited += start.elapsed();
+        self.bytes += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.to.flush()
+    }
+}
+
+/// Whether the next piece of a file is packed or stored (docs/design/protocol.md, "Packed
+/// bodies"). Goes by how long things took, so it does what is faster on this computer, to that
+/// device, right now, and packs if it makes little difference.
+struct Choice {
+    storing: bool,
+    /// Since it was decided last.
+    read: u64,
+    sent: u64,
+    busy: Duration,
+    waited: Duration,
+    /// How many bytes were packed in a second when that didn't have to wait.
+    rate: f64,
+    /// How much must have been sent without a wait before storing is tried.
+    trial: u64,
+}
+
+/// What buffers may take in on the way, however slow the connection behind them is.
+const SWALLOWED: u64 = 8_000_000;
+/// How long storing is watched before it is judged, again and again.
+const WATCH: Duration = Duration::from_millis(100);
+
+impl Default for Choice {
+    fn default() -> Self {
+        Self { storing: false, read: 0, sent: 0, busy: Duration::ZERO, waited: Duration::ZERO, rate: 0.0, trial: SWALLOWED }
+    }
+}
+
+impl Choice {
+    /// `read` bytes of the file became `sent`, which took `busy`, and the connection didn't take
+    /// them for as long as `waited`. Returns whether to store the next piece.
+    fn after(&mut self, read: u64, sent: u64, busy: Duration, waited: Duration) -> bool {
+        self.read += read;
+        self.sent += sent;
+        self.busy += busy;
+        self.waited += waited;
+        if self.storing {
+            let took = self.busy + self.waited;
+            if took < WATCH {
+                return true;
+            }
+            // Only worth its bytes if it is a good deal faster.
+            self.storing = self.read as f64 / took.as_secs_f64() >= 1.25 * self.rate;
+        } else if self.waited * 8 <= self.busy {
+            if self.sent < self.trial {
+                return false;
+            }
+            // The connection would take more. Whether it takes it all is only known by trying.
+            self.rate = self.read as f64 / self.busy.as_secs_f64();
+            self.storing = true;
+            // Trying costs something on a connection that isn't that fast, so ever more rarely.
+            self.trial *= 2;
+        }
+        (self.read, self.sent, self.busy, self.waited) = (0, 0, Duration::ZERO, Duration::ZERO);
+        self.storing
+    }
 }
 
 /// Reads what a file of `size` bytes can take up packed, and fails if there is more: empty blocks
@@ -186,6 +331,70 @@ mod tests {
 
         assert_eq!(pack(&text[..WORTH_IT - 1]), None);
         assert_eq!(pack(&noise(5_000)), None, "it wouldn't get shorter");
+    }
+
+    /// The same bytes in the tests of all three engines: packed, nothing, stored, and packed again
+    /// from scratch. The last block is empty.
+    const MIXED: &str = "4a54c8c9cc4b55c84f534854c8c94fd70151c8025c00000000ffff001000efff73746f7265642061732069742069730a4a54c8c9cc4b55c84f534854c8c94fd70151c8025c00000000ffff010000ffff";
+
+    #[test]
+    fn packed_and_stored_blocks_take_turns() {
+        let text = "a line of a log, a line of a log\n";
+        assert_eq!(unpack(&hex::decode(MIXED).unwrap()[..], 1_000).unwrap().unwrap(), [text, "stored as it is\n", text].concat().as_bytes());
+
+        let data = [&"line after line of a log\n".repeat(60_000).into_bytes()[..], &noise(1_500_000)].concat();
+        // Changes at every piece, never, at once, and in between.
+        for (way, turns) in [vec![true, false], vec![false], vec![true], vec![false, false, true, true, true]].iter().enumerate() {
+            for size in [0, 1, AT_ONCE - 1, AT_ONCE, AT_ONCE + 1, data.len()] {
+                let (mut out, mut turn) = (Vec::new(), turns.iter().cycle());
+                pack_by(|_, _, _, _| *turn.next().unwrap(), &data[..size], &mut out).unwrap();
+                assert!(out.len() <= size + size / 8 + 64 * 1024, "{way}, {size}: {}", out.len());
+                assert!(unpack(&out[..], size).unwrap().as_deref() == Some(&data[..size]), "{way}, {size}");
+                assert!(unpack(&out[..out.len() - 1], size).is_err(), "{way}, {size}: has an end");
+            }
+        }
+    }
+
+    /// Sends a file over a connection that takes `link` MB/s, and `buffer` MB at once, with a packer
+    /// that does `pack` MB/s and makes a third of it. Returns the seconds and MB that took, and how
+    /// often it changed its mind.
+    fn sent_over(link: f64, buffer: f64, pack: f64, size: f64) -> (f64, f64, u32) {
+        let (mut choice, mut storing, mut turns) = (Choice::default(), false, 0);
+        let (mut time, mut sent, mut waiting, mut left) = (0.0, 0.0, 0.0f64, size);
+        while left > 0.0 {
+            let read = 0.25;
+            let (busy, out) = if storing { (read / 3_000.0, read) } else { (read / pack, read / 3.0) };
+            waiting = (waiting - link * busy).max(0.0) + out;
+            let waited = (waiting - buffer).max(0.0) / link;
+            waiting -= waited * link;
+            (time, sent, left) = (time + busy + waited, sent + out, left - read);
+            let next = choice.after((read * 1e6) as u64, (out * 1e6) as u64, Duration::from_secs_f64(busy), Duration::from_secs_f64(waited));
+            turns += (next != storing) as u32;
+            storing = next;
+        }
+        (time + waiting / link, sent, turns)
+    }
+
+    #[test]
+    fn a_file_is_packed_unless_that_holds_it_up() {
+        for buffer in [0.2, 4.0] {
+            for pack in [30.0, 90.0] {
+                let packed = |link: f64, size: f64| size / 3.0 / link;
+                for link in [0.5, 2.5, 0.8 * pack / 3.0] {
+                    let (time, sent, _) = sent_over(link, buffer, pack, 400.0);
+                    assert!(sent < 1.05 * 400.0 / 3.0 && time < 1.06 * packed(link, 400.0), "{buffer} {pack} {link}: {time} s, {sent} MB");
+                }
+                // Between the two, it makes little difference, but trying mustn't cost much, or go on.
+                for part in [0.4, 0.6, 0.8, 1.0, 1.2] {
+                    let (time, sent, turns) = sent_over(part * pack, buffer, pack, 400.0);
+                    assert!(turns <= 10 && time < 1.07 * 400.0 / pack, "{buffer} {pack} {part}: {time} s, {sent} MB, {turns} turns");
+                }
+                let (time, _, turns) = sent_over(1_000.0, buffer, pack, 400.0);
+                assert!(turns == 1 && time < 0.25 * 400.0 / pack, "{buffer} {pack}: {time} s, {turns} turns");
+            }
+        }
+        // Nothing is tried with a file that soon is through.
+        assert_eq!(sent_over(1_000.0, 4.0, 60.0, 20.0).2, 0);
     }
 
     #[test]

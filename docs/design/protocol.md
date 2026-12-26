@@ -51,6 +51,12 @@ all three.
   - Pack JSON of 2,000 bytes or more, if that makes it smaller. Pack an image or file only if a
     sample of it shrinks to under 80%: photos, films and ZIP files of them don't. Use a fast
     level: the others take several times as long to save a little more.
+  - DEFLATE can have parts in it that are only stored, and whoever unpacks needn't know. On a fast network,
+    packing takes longer than sending, so a file goes by the time that its sender waits, not by a fixed speed.
+    Start with packing. Once 8 MB of packed bytes have left without a wait to speak of (buffers on the way can
+    swallow that much, however slow the connection is), store what follows. Look every 0.1 s whether that
+    gets through the file at least a quarter faster than it was packed before. If not, go back to packing, and
+    try again only after twice as many bytes as the last time.
   - The limits count unpacked bytes: stop unpacking JSON at 16 MiB (413), and a blob at its clip's `size`.
     A request body that can't be unpacked is a 400. An answer to `/v1/hello` has more around its clip: read
     64 KiB beyond the 16 MiB, packed or not.
