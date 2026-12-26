@@ -15,10 +15,17 @@ const HOLD: Duration = Duration::from_secs(4);
 /// At most one connection for each address.
 #[derive(Default)]
 pub(crate) struct Early {
-    /// With a number of its own, and the connection once it is made.
-    all: Mutex<HashMap<String, (u64, Option<TcpStream>)>>,
+    all: Mutex<HashMap<String, Call>>,
     changed: Condvar,
     count: std::sync::atomic::AtomicU64,
+}
+
+struct Call {
+    id: u64,
+    /// The connection, once it is made.
+    made: Option<TcpStream>,
+    /// A clip waits for it.
+    wanted: bool,
 }
 
 impl Early {
@@ -31,16 +38,16 @@ impl Early {
             if all.contains_key(&addr) {
                 return;
             }
-            all.insert(addr.clone(), (mine, None));
+            all.insert(addr.clone(), Call { id: mine, made: None, wanted: false });
         }
         let (early, to) = (Arc::clone(self), addr.clone());
         let started = std::thread::Builder::new().spawn(move || {
             let made = connect(&to);
             let mut all = early.all.lock().unwrap();
-            if made.is_some() {
-                all.insert(to.clone(), (mine, made));
+            if let Some(call) = all.get_mut(&to).filter(|_| made.is_some()) {
+                call.made = made;
                 early.changed.notify_all();
-                let still = |all: &mut HashMap<String, (u64, Option<TcpStream>)>| all.get(&to).is_some_and(|c| c.0 == mine);
+                let still = |all: &mut HashMap<String, Call>| all.get(&to).is_some_and(|c| c.id == mine);
                 let (after, waited) = early.changed.wait_timeout_while(all, HOLD, still).unwrap();
                 if !waited.timed_out() {
                     return;
@@ -57,11 +64,14 @@ impl Early {
     }
 
     /// The connection to `addr`, for one request. Waits for one that is being made: it has a head
-    /// start on any that would be made now.
+    /// start on any that would be made now. Not if another clip does already, which gets it.
     pub fn take(&self, addr: &str) -> Option<TcpStream> {
-        let coming = |all: &mut HashMap<String, (u64, Option<TcpStream>)>| all.get(addr).is_some_and(|c| c.1.is_none());
-        let mut all = self.changed.wait_while(self.all.lock().unwrap(), coming).unwrap();
-        let (_, made) = all.remove(addr)?;
+        let mut all = self.all.lock().unwrap();
+        if std::mem::replace(&mut all.get_mut(addr)?.wanted, true) {
+            return None;
+        }
+        let mut all = self.changed.wait_while(all, |all| all.get(addr).is_some_and(|c| c.made.is_none())).unwrap();
+        let made = all.remove(addr)?.made;
         self.changed.notify_all();
         made
     }
@@ -185,5 +195,26 @@ mod tests {
             assert!(early.take("a").is_none(), "it is for one request");
             assert!(early.all.lock().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn a_second_clip_makes_a_connection_of_its_own_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = listener.local_addr().unwrap();
+        let early = Arc::new(Early::default());
+        early.open("a".into(), move |_| {
+            std::thread::sleep(Duration::from_millis(500));
+            TcpStream::connect(to).ok()
+        });
+        let first = std::thread::spawn({
+            let early = Arc::clone(&early);
+            move || early.take("a").is_some()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        // Waiting would only take away from the time that it has to make one.
+        let start = Instant::now();
+        assert!(early.take("a").is_none());
+        assert!(start.elapsed() < Duration::from_millis(200), "{:?}", start.elapsed());
+        assert!(first.join().unwrap(), "the first still gets it");
     }
 }
