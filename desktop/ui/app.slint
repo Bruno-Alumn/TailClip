@@ -139,6 +139,13 @@ export global AppState {
     callback close-welcome();
 }
 
+// Something that went wrong. Screen readers say it when it appears.
+component Problem inherits Text {
+    wrap: word-wrap;
+    color: Palette.color-scheme == ColorScheme.dark ? #ff99a4 : #c42b1c;
+    accessible-live-region: assertive;
+}
+
 component Dot inherits Rectangle {
     in property <color> fill;
     width: 7px;
@@ -147,17 +154,34 @@ component Dot inherits Rectangle {
     background: fill;
 }
 
-// Keeps a text in the list of clips.
+// Keeps a text in the list of clips. Reached with Tab from its row.
 component PinButton inherits Rectangle {
     in property <bool> pinned;
     callback clicked();
+    callback focused();
+    // An arrow key was pressed: one row down (1) or up (-1).
+    callback step(int);
     width: 28px;
     height: 24px;
     border-radius: 4px;
     background: area.has-hover ? Palette.foreground.with-alpha(0.09) : transparent;
     accessible-role: button;
-    accessible-label: root.pinned ? "Unpin" : "Pin";
+    in property <string> label;
+    accessible-label: (root.pinned ? "Unpin " : "Pin ") + root.label;
     accessible-action-default => { root.clicked(); }
+    border-width: keys.has-focus ? 2px : 0px;
+    border-color: Palette.foreground.with-alpha(0.8);
+    keys := FocusScope {
+        focus-on-click: false;
+        enabled: root.visible;
+        changed has-focus => { if (self.has-focus) { root.focused(); } }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") { root.clicked(); return accept; }
+            if (event.text == Key.DownArrow) { root.step(1); return accept; }
+            if (event.text == Key.UpArrow) { root.step(-1); return accept; }
+            return reject;
+        }
+    }
     Image {
         source: root.pinned ? @image-url("../assets/ui/pinned.svg") : @image-url("../assets/ui/pin.svg");
         width: 14px;
@@ -165,7 +189,7 @@ component PinButton inherits Rectangle {
         colorize: Palette.foreground.with-alpha(root.pinned ? 0.75 : 0.55);
     }
     area := TouchArea { clicked => { root.clicked(); } }
-    out property <bool> pointed: area.has-hover;
+    out property <bool> has-keyboard: keys.has-focus;
 }
 
 // A row that can be clicked, or reached with Tab and chosen with Enter or Space.
@@ -227,7 +251,7 @@ component MenuRow inherits PanelRow {
         }
         Text { text: root.text; vertical-alignment: center; font-size: 13px; color: Palette.foreground; }
         Rectangle { horizontal-stretch: 1; }
-        Text { text: shortcut; vertical-alignment: center; font-size: 12px; color: Palette.foreground.with-alpha(0.5); }
+        Text { text: shortcut; vertical-alignment: center; font-size: 12px; color: Palette.foreground.with-alpha(0.6); }
     }
 }
 
@@ -243,11 +267,15 @@ component RecentClips inherits VerticalLayout {
     property <string> search: AppState.search;
     changed search => { root.at = -1; view.content-y = 0; }
     private property <length> row-height: 42px;
+    function show(i: int) {
+        if (i * root.row-height < -view.content-y) { view.content-y = -i * root.row-height; }
+        if ((i + 1) * root.row-height > view.visible-height - view.content-y) { view.content-y = view.visible-height - (i + 1) * root.row-height; }
+    }
     spacing: 2px;
     HorizontalLayout {
         padding-left: 12px;
         Text { text: root.search == "" ? "Recent" : "Find: " + root.search; font-size: 11px; font-weight: 600; vertical-alignment: center; overflow: elide; color: Palette.foreground.with-alpha(root.search == "" ? 0.6 : 0.9); }
-        if root.search == "": Text { text: "  Type to find one"; font-size: 11px; vertical-alignment: center; color: Palette.foreground.with-alpha(0.45); }
+        if root.search == "": Text { text: "  Type to find one"; font-size: 11px; vertical-alignment: center; color: Palette.foreground.with-alpha(0.6); }
         Rectangle { horizontal-stretch: 1; height: 24px; }
         if root.search == "": PanelRow {
             label: "Clear recent clips";
@@ -279,8 +307,7 @@ component RecentClips inherits VerticalLayout {
                 left => { if (root.at == i) { root.at = -1; } }
                 focused => {
                     root.at = i;
-                    if (i * root.row-height < -view.content-y) { view.content-y = -i * root.row-height; }
-                    if ((i + 1) * root.row-height > view.visible-height - view.content-y) { view.content-y = view.visible-height - (i + 1) * root.row-height; }
+                    root.show(i);
                 }
                 if row.in-view: VerticalLayout {
                     padding-left: 12px;
@@ -292,9 +319,16 @@ component RecentClips inherits VerticalLayout {
                 }
                 pin-button := PinButton {
                     x: parent.width - self.width - 8px;
-                    visible: clip.can-pin && (clip.pinned || row.pointed || self.pointed);
+                    visible: clip.can-pin;
                     pinned: clip.pinned;
-                    clicked => { AppState.pin(clip.sha); }
+                    label: clip.line;
+                    clicked => {
+                        // The row goes to another place, and the keyboard with it.
+                        if (self.has-keyboard) { root.at = i; row.take-focus(); }
+                        AppState.pin(clip.sha);
+                    }
+                    focused => { root.show(i); }
+                    step(by) => { root.at = clamp(i + by, 0, AppState.recent.length - 1); }
                 }
             }
         }
@@ -450,7 +484,7 @@ export component Flyout inherits Window {
                     if AppState.not-sent != "": HorizontalLayout {
                         padding-left: 12px;
                         padding-right: 12px;
-                        Text { text: AppState.not-sent; wrap: word-wrap; font-size: 12px; color: Palette.foreground.with-alpha(0.7); }
+                        Text { text: AppState.not-sent; wrap: word-wrap; font-size: 12px; color: Palette.foreground.with-alpha(0.7); accessible-live-region: polite; }
                     }
 
                     if AppState.recent.length > 0 || AppState.search != "": RecentClips { rows-in-view: AppState.notice-title == "" ? 4 : 2; }
@@ -651,7 +685,7 @@ export component SettingsWindow inherits Window {
                                 height: 156px;
                                 border-radius: 8px;
                                 background: white;
-                                Image { source: AppState.invite-qr; width: 140px; height: 140px; image-rendering: pixelated; }
+                                Image { source: AppState.invite-qr; width: 140px; height: 140px; image-rendering: pixelated; accessible-label: "QR code of the invite"; }
                             }
                             VerticalLayout {
                                 spacing: 8px;
@@ -679,7 +713,7 @@ export component SettingsWindow inherits Window {
                             hub := LineEdit { accessible-label: "Hub pairing link"; placeholder-text: "http://100.x.y.z:8787/?token=…"; horizontal-stretch: 1; accepted(t) => { AppState.pair-hub(t); } }
                             Button { text: "Pair"; clicked => { AppState.pair-hub(hub.text); } }
                         }
-                        if AppState.hub-error != "": Text { text: AppState.hub-error; color: #d13438; wrap: word-wrap; }
+                        if AppState.hub-error != "": Problem { text: AppState.hub-error; }
                     }
                     if !root.leaving: HorizontalLayout {
                         alignment: start;
@@ -711,12 +745,12 @@ export component SettingsWindow inherits Window {
                     alignment: center;
                     Button { text: AppState.update-available ? AppState.update-action : "Check for updates"; primary: AppState.update-available; enabled: !AppState.updating; clicked => { AppState.check-updates(); } }
                 }
-                if AppState.update-note != "": Text { text: AppState.update-note; horizontal-alignment: center; font-size: 12px; color: Palette.foreground.with-alpha(0.6); }
+                if AppState.update-note != "": Text { text: AppState.update-note; horizontal-alignment: center; font-size: 12px; color: Palette.foreground.with-alpha(0.6); accessible-live-region: polite; }
                 HorizontalLayout {
                     alignment: center;
                     Button { text: "Source code and help"; clicked => { AppState.open-source(); } }
                 }
-                Text { text: "Made with Slint"; horizontal-alignment: center; font-size: 11px; color: Palette.foreground.with-alpha(0.45); }
+                Text { text: "Made with Slint"; horizontal-alignment: center; font-size: 11px; color: Palette.foreground.with-alpha(0.6); }
             }
         }
     }
@@ -755,8 +789,8 @@ export component WelcomeWindow inherits Window {
                 text: "On a device that already has TailClip, open Add a Device and copy the invite. Then paste it here.";
                 wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
             }
-            invite := LineEdit { accessible-label: "Invite"; placeholder-text: "tailclip://join?…"; accepted(t) => { AppState.join-group(t); } }
-            if AppState.welcome-error != "": Text { text: AppState.welcome-error; wrap: word-wrap; color: #d13438; }
+            invite := LineEdit { accessible-label: "Invite"; placeholder-text: "tailclip://join?…"; init => { self.focus(); } accepted(t) => { AppState.join-group(t); } }
+            if AppState.welcome-error != "": Problem { text: AppState.welcome-error; }
             HorizontalLayout {
                 spacing: 8px;
                 Button { text: "Back"; clicked => { root.step = 0; } }
