@@ -986,9 +986,38 @@ impl Node {
         true
     }
 
-    /// Forgets the recent clips, except the newest one and what is pinned.
-    pub fn clear_recent(&self) {
-        self.state.lock().unwrap().older = Vec::new();
+    /// Forgets the recent clips, except the newest one and what is pinned. The other devices no
+    /// longer get the images and files that go, and this app's own copies in `dir`, the folder it
+    /// gives `fetch_blob`, are deleted a moment later. The user's files stay where they are.
+    pub fn clear_recent(&self, dir: &Path) {
+        let kept: Vec<String> = {
+            let mut st = self.state.lock().unwrap();
+            st.older = Vec::new();
+            st.newest.iter().chain(&st.behind).map(|c| c.sha256.clone()).collect()
+        };
+        let gone = self.blobs.lock().unwrap().extract_if(.., |b| !kept.contains(&b.sha)).map(|b| b.sha).collect();
+        self.save_soon();
+        let (Some(node), dir, now) = (self.this.upgrade(), dir.to_path_buf(), std::time::SystemTime::now()) else { return };
+        let _ = std::thread::Builder::new().spawn(move || node.sweep(&dir, &kept, &gone, now));
+    }
+
+    /// Deletes the copies in `dir` but the `kept` ones: those that are `gone` from the list since
+    /// `then`, and what else has been there for a while. What isn't held yet but was written a moment
+    /// ago is about to be, or is still on its way.
+    fn sweep(&self, dir: &Path, kept: &[String], gone: &HashSet<String>, then: std::time::SystemTime) {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let (Ok(name), Ok(meta)) = (e.file_name().into_string(), e.metadata()) else { continue };
+            let sha = name.split('.').next().unwrap_or("");
+            if !meta.is_file() || !is_sha256(sha) || kept.iter().any(|k| k == sha) {
+                continue;
+            }
+            let settled = if gone.contains(&name) || name.ends_with(&format!("{sha}.part")) { Duration::ZERO } else { Duration::from_secs(60) };
+            // Copied or received once more meanwhile, it stays.
+            let held = self.blobs.lock().unwrap();
+            if !held.iter().any(|b| b.sha == sha) && meta.modified().is_ok_and(|t| t + settled <= then) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
     }
 
     /// The next event, for an app's event loop; None once the node is gone. A loop that
@@ -2974,9 +3003,63 @@ mod tests {
         node.flush();
         let state = fs::read_to_string(dir.join("state.json")).unwrap();
         assert!(state.contains("copy 7") && !state.contains("copy 11"), "{state}");
-        node.clear_recent();
+        node.clear_recent(&dir);
         assert_eq!(lines(), ["copy 7"]);
         assert_eq!(node.recent_clip(&sha256_hex(b"copy 11")), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_was_cleared_is_gone_for_the_others_too() {
+        let (node, dir) = alone();
+        let blobs = dir.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        let theirs = |stamp, data: &[u8]| {
+            fs::write(blobs.join(sha256_hex(data)), data).unwrap();
+            let clip = Clip { id: sha256_hex(data), origin: "b".into(), stamp, ..Clip::file("file", "f".into(), "x/y".into(), sha256_hex(data), data.len() as u64) };
+            assert!(node.accept(clip.clone(), "received") && node.fetch_blob(&clip, &blobs).is_some());
+            clip.sha256
+        };
+        let old = theirs(1, b"old");
+        // The user's own file, and one from before a restart: that isn't in the list.
+        let mine = dir.join("mine.txt");
+        fs::write(&mine, "mine").unwrap();
+        let copied = node.new_file_clip("file", &mine, "mine.txt".into(), "text/plain".into()).unwrap();
+        let (before, coming) = (blobs.join(sha256_hex(b"before")), blobs.join(sha256_hex(b"coming")));
+        fs::write(&before, "before").unwrap();
+        fs::File::options().write(true).open(&before).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(120)).unwrap();
+        // Written, and about to be sent.
+        fs::write(&coming, "coming").unwrap();
+        // Half of a file that nobody waits for, and one that still arrives.
+        let part = |name: String| {
+            fs::write(blobs.join(&name), "half").unwrap();
+            blobs.join(name)
+        };
+        let (left, arriving) = (part(format!("{old}.part")), part(format!("{}.0123.part", "ab".repeat(32))));
+        // For the group, and one for this device only that came since: both are still in use.
+        let shared = theirs(copied.stamp + 1, b"shared");
+        let given = Clip { stamp: copied.stamp + 2, ..Clip::file("file", "g".into(), "x/y".into(), sha256_hex(b"given"), 5) };
+        fs::write(blobs.join(&given.sha256), "given").unwrap();
+        node.accept_given(given.clone());
+        assert!(node.fetch_blob(&given, &blobs).is_some());
+        assert!([&old, &copied.sha256, &shared, &given.sha256].iter().all(|sha| node.offered(sha).is_some()));
+
+        node.clear_recent(&blobs);
+        assert_eq!([&old, &copied.sha256, &shared, &given.sha256].map(|sha| node.offered(sha).is_some()), [false, false, true, true]);
+        let end = Instant::now() + Duration::from_secs(20);
+        while (blobs.join(&old).exists() || before.exists() || left.exists()) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut stay = [coming, arriving, blobs.join(&shared), blobs.join(&given.sha256)];
+        let mut there: Vec<_> = fs::read_dir(&blobs).unwrap().map(|e| e.unwrap().path()).collect();
+        stay.sort();
+        there.sort();
+        assert_eq!(there, stay);
+        assert_eq!(fs::read(&mine).unwrap(), b"mine", "the user's own file");
+        // Nor after a restart.
+        node.flush();
+        let again = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
+        assert!(again.offered(&copied.sha256).is_none() && again.offered(&shared).is_some());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -3103,7 +3186,7 @@ mod tests {
         node.new_clip_again(Clip::text("three".into()));
         assert_eq!(lines(&node), ["three", "*address", "*reply", "two", "one"]);
         assert_eq!(node.find("re").len(), 3);
-        node.clear_recent();
+        node.clear_recent(&std::env::temp_dir().join("tailclip-test-none"));
         for i in 0..60 {
             node.new_clip_again(Clip::text(format!("later {i}")));
         }

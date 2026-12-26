@@ -1418,7 +1418,7 @@ impl App {
     /// Forgets the recent clips except the newest one and what is pinned.
     pub fn clear_recent(&self) {
         if let Some(n) = self.node.borrow().as_ref() {
-            n.clear_recent();
+            n.clear_recent(&settings::blob_dir());
         }
         self.recent_note.take();
         self.refresh();

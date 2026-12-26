@@ -409,6 +409,43 @@ final class SyncTests: XCTestCase {
         XCTAssertNil(got)
     }
 
+    func testWhatWasClearedIsGoneForTheOthersToo() async throws {
+        let key = GroupKey.generate(), b = await device(key, "B"), dir = dirs.last!, blobs = dir.appendingPathComponent("blobs")
+        let mine = try file(10), old = try file(20), before = try file(30), coming = try file(40), newest = try file(50)
+        func put(_ data: Data, _ name: String, minutesAgo: Double = 0) throws {
+            try data.write(to: blobs.appendingPathComponent(name))
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60 * minutesAgo)], ofItemAtPath: blobs.appendingPathComponent(name).path)
+        }
+        func arrives(_ data: Data) async throws -> Int {
+            try await get(b, "/v1/clip", ["X-TailClip-File": "\(data.count)"], jsonEncoder.encode(fileClip(data, stamp: b.stampNow() + 1)) + data).0.statusCode
+        }
+        let took = try await arrives(old.data)
+        XCTAssertEqual(took, 200)
+        b.share(kind: "file", file: mine.url, name: "mine", mime: "x/y")
+        // From before a restart, so it isn't in the list; and one that is about to be sent.
+        try put(before.data, before.data.sha256Hex, minutesAgo: 2)
+        try put(coming.data, coming.data.sha256Hex)
+        // Half of a file that nobody waits for, and one that still arrives.
+        let arriving = "\(String(repeating: "ab", count: 32)).0123.part"
+        try put(Data("half".utf8), "\(old.data.sha256Hex).part")
+        try put(Data("half".utf8), arriving)
+        _ = try await arrives(newest.data)
+        func status(_ data: Data) async throws -> Int { try await get(b, "/v1/blob/\(data.sha256Hex)").0.statusCode }
+        for f in [old, mine, newest] { let had = try await status(f.data); XCTAssertEqual(had, 200) }
+
+        b.clearRecent()
+        let (gone, own, kept) = try await (status(old.data), status(mine.data), status(newest.data))
+        XCTAssertEqual([gone, own, kept], [404, 404, 200])
+        let stay = [coming.data.sha256Hex, arriving, newest.data.sha256Hex].sorted()
+        func there() -> [String] { ((try? FileManager.default.contentsOfDirectory(atPath: blobs.path)) ?? []).sorted() }
+        await until { there() == stay }
+        XCTAssertEqual(there(), stay)
+        XCTAssertEqual(try Data(contentsOf: mine.url), mine.data, "the user's own file")
+        // Nor after a restart.
+        b.stop()
+        XCTAssertEqual(Storage.loadState(from: dir)?.blobs?.map(\.sha), [newest.data.sha256Hex])
+    }
+
     func testNoFileStaysAfterLeaving() async throws {
         let b = await device(.generate(), "B"), dir = dirs.last!, blobs = dir.appendingPathComponent("blobs")
         let mine = try file(10), theirs = try file(20), late = try file(30)

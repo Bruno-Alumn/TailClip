@@ -184,10 +184,12 @@ object P2P {
         return done
     }
 
-    /** Empties the list of recent clips down to the newest and what is pinned. */
+    /** Empties the list of recent clips down to the newest and what is pinned, and deletes TailClip's copies of their files. */
     fun clearRecent(prefs: Prefs) {
-        recent.clear()
-        publish(prefs)
+        kotlin.concurrent.thread(name = "tailclip-clear") {
+            node?.clearRecent() ?: recent.clear()
+            publish(prefs)
+        }
     }
 
     /** Makes a clip on screen the newest one everywhere. Blocking; whether a device has it, or null if its image or file is nowhere to be found. */

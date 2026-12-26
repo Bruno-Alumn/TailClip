@@ -148,9 +148,13 @@ class Recent {
         entries = all.take(MAX_CLIPS).filterIndexed { i, e -> total += e.textBytes; i == 0 || e.textBytes == 0 || total <= MAX_TEXT_BYTES }
     }
 
-    /** Leaves only the newest, and what is pinned. */
+    /** Leaves only the newest, and what is pinned. Returns the SHA-256 of what went. */
     @Synchronized
-    fun clear() { entries = entries.take(1) }
+    fun clear(): Set<String> {
+        val gone = entries.drop(1).map { it.clip.optString("sha256") }
+        entries = entries.take(1)
+        return gone.filterNot(::has).toSet()
+    }
 
     @Synchronized
     fun forget() { entries = emptyList(); pinned = emptyList() }
@@ -1066,6 +1070,7 @@ class PeerNode(
         }
         val body = body(clip)
         val along = new?.takeIf { size in 1..MAX_ALONG }
+        if (to != null) given += sha else given -= sha
         if (to != null) return when (post(to, "/v1/give", body, along)) {
             200 -> true
             404 -> throw TooOld(to.name)
@@ -1332,6 +1337,26 @@ class PeerNode(
 
     /** Whether it is the newest clip here or in the group. */
     private fun isLatest(sha: String) = synchronized(lock) { listOfNotNull(newestClip, behind).any { it.optString("sha256") == sha } }
+
+    /**
+     * Leaves only the newest clip in the list, and what is pinned. Then deletes this phone's copies
+     * of the images and files that went, so that no other device gets them any more. What was sent to
+     * one device only isn't in the list, and stays: that device may still be about to fetch it. What
+     * isn't in the list yet but was written a moment ago is about to be. Blocking.
+     */
+    fun clearRecent() {
+        val now = System.currentTimeMillis()
+        val gone = recent.clear()
+        store.blobDir.listFiles()?.forEach { f ->
+            val sha = f.name.substringBefore('.')
+            val settled = if (f.name in gone || f.name == "$sha.part") 0 else 60_000
+            // Copied or received once more meanwhile, it stays.
+            if (SHA256.matches(sha) && sha !in given && !isLatest(sha) && !recent.has(sha) && f.lastModified() + settled <= now) f.delete()
+        }
+    }
+
+    /** The images and files that were sent to one device only, by SHA-256. */
+    private val given = ConcurrentHashMap.newKeySet<String>()
 
     /** Deletes this phone's own copy of a file. */
     fun drop(sha: String) { blob(sha)?.delete() }

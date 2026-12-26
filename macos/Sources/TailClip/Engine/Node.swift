@@ -151,10 +151,37 @@ final class Node {
         disk.async { self.save() }
     }
 
-    /// Forgets the recent clips but the newest and what is pinned.
+    /// Forgets the recent clips but the newest and what is pinned. The other devices no longer get
+    /// the images and files that go, and this Mac's own copies are deleted a moment later. The
+    /// user's files stay where they are.
     func clearRecent() {
-        q.sync { recents.clear() }
+        let (kept, gone) = q.sync {
+            recents.clear()
+            let kept = Set([newestClip, behind].compactMap { $0?.sha256 }), gone = Set(blobs.map(\.sha)).subtracting(kept)
+            blobs.removeAll { gone.contains($0.sha) }
+            unsent.subtract(gone)
+            return (kept, gone)
+        }
         changed()
+        let now = Date()
+        disk.async { [self] in
+            save()
+            sweep(but: kept, gone: gone, since: now)
+        }
+    }
+
+    /// Deletes this Mac's own copies but the `kept` ones: those that are `gone` from the list since
+    /// `then`, and what else has been there for a while. What isn't held yet but was written a moment
+    /// ago is about to be, or is still on its way.
+    private func sweep(but kept: Set<String>, gone: Set<String>, since then: Date) {
+        for file in (try? FileManager.default.contentsOfDirectory(at: blobDir, includingPropertiesForKeys: nil)) ?? [] {
+            let name = file.lastPathComponent, sha = String(name.prefix { $0 != "." })
+            guard isSha256(sha), !kept.contains(sha) else { continue }
+            let settled: TimeInterval = gone.contains(name) || name == "\(sha).part" ? 0 : 60
+            guard let day = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date, day + settled <= then else { continue }
+            // Copied or received once more meanwhile, it stays.
+            q.sync { if !blobs.contains(where: { $0.sha == sha }) { try? FileManager.default.removeItem(at: file) } }
+        }
     }
 
     // MARK: lifecycle

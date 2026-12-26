@@ -296,7 +296,10 @@ and unpacks bundles; phones send files, but no folders.
   - Automatic downloads stop at 150,000,000 bytes, and phones on mobile data at 25 MB.
   - A device serves only blobs it holds: its newest clip's, and the ones it
     sent or received recently (20 on computers, 5 on phones), also after a
-    restart. A file that was edited since it was copied is a 404: nobody could use the bytes.
+    restart. A file that was edited since it was copied is a 404: nobody could use the bytes. So is
+    one that the user has cleared from the list: the device's own copy goes with it, but neither the
+    file that was copied nor what is in Downloads. Clearing changes nothing on the other devices.
+    The newest clip's file stays, and so does one that was sent to a single device.
   - `name` comes from another device: save under its last path component only,
     without characters the system refuses.
   - A PNG goes on a computer's clipboard as a picture and as the file it was saved as, since

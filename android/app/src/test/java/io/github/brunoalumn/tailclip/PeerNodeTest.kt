@@ -536,6 +536,29 @@ class PeerNodeTest {
         }
     }
 
+    @Test fun `what was cleared is gone for the others too`() {
+        val a = device("A"); val b = device("B")
+        assertTrue(a.node.greet(b.addr))
+        fun send(name: String, to: PeerNode.PeerInfo? = null) = a.node.sendFile(name.byteInputStream(), name, "x/y", to).first
+        fun put(name: String, minutesAgo: Int = 0) = name.also { File(a.blobDir, it).apply { writeText("x"); setLastModified(System.currentTimeMillis() - minutesAgo * 60_000) } }
+        fun status(sha: String) = ask(a, "GET /v1/blob/$sha").status
+        val old = send("old")
+        // For one device, which may still be about to fetch it.
+        val given = send("given", a.node.peers.value["b"]!!.info)
+        val newest = send("newest")
+        // From before a restart, so it isn't in the list; and one that is about to be sent.
+        put("cd".repeat(32), minutesAgo = 2)
+        val coming = put("ef".repeat(32))
+        // Half of a file that nobody waits for, and one that still arrives.
+        put("$old.part")
+        val arriving = put("${"ab".repeat(32)}.0123.part")
+        assertEquals(listOf(200, 200, 200), listOf(old, given, newest).map(::status))
+        a.node.clearRecent()
+        assertEquals(listOf("newest"), a.recent)
+        assertEquals(listOf(404, 200, 200), listOf(old, given, newest).map(::status))
+        assertEquals(setOf(given, newest, coming, arriving), a.files)
+    }
+
     @Test fun `nothing of the group stays after leaving it`() {
         val b = device("B")
         val data = some(100_000, 3)
