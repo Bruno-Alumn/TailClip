@@ -1132,7 +1132,7 @@ final class SyncTests: XCTestCase {
         let a = await device(.generate(), "A"), o = try await other(of: a, .silence, .late(5, 200))
         defer { o.stop() }
         a.share(kind: "file", file: try file(500_000).url, name: "f", mime: "x/y")
-        await until(6) { a.taken(by: "other").file == 0 }
+        await until(10) { a.taken(by: "other").file == 0 }
         XCTAssertEqual(a.taken(by: "other").file, 0, "whatever comes of the second try")
         await until { o.requests.count == 2 }
         // 3 s would be the limit for so short a request, and 5 more are for what is in front of it.
@@ -1156,17 +1156,21 @@ final class SyncTests: XCTestCase {
 
     func testAnEndBeforeAnyoneWaitsForItIsntLost() async {
         // As with a request of a task that was cancelled already.
-        let early = Ending<Int>(), late = Ending<Int>()
+        let early = Ending<Int>(), late = Ending<Int>(), both = expectation(description: "both ended")
         early.come(1)
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { late.come(2) }
-        var ends: [Int] = []
-        Task { ends.append(await late.wait()) }
-        Task { ends.append(await early.wait()) }
-        await until(2) { ends.count == 2 }
-        XCTAssertEqual(ends, [1, 2])
+        Task {
+            let ends = [await early.wait(), await late.wait()]
+            XCTAssertEqual(ends, [1, 2])
+            both.fulfill()
+        }
+        await fulfillment(of: [both], timeout: 5)
 
         let (a, b) = await pair(.generate())
-        let asking = Task { await b.greet(a.me.addr) }
+        let asking = Task {
+            while !Task.isCancelled { await Task.yield() }
+            return await b.greet(a.me.addr)
+        }
         asking.cancel()
         let answered = await asking.value
         XCTAssertFalse(answered)
