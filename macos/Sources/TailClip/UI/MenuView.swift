@@ -106,8 +106,8 @@ struct MenuView: View {
             }
         } else if !model.listening {
             Notice(symbol: "network.slash", title: "Tailscale is off",
-                   message: "Turn it on and TailClip reconnects by itself.", action: "Open Tailscale", tint: .red) {
-                NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Tailscale.app"))
+                   message: "Turn it on and TailClip reconnects by itself.", action: Tailnet.app == nil ? nil : "Open Tailscale", tint: .red) {
+                if let app = Tailnet.app { NSWorkspace.shared.open(app) }
             }
         }
         if model.access != .allowed {

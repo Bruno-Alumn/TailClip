@@ -181,6 +181,12 @@ enum Tailnet {
         ])
     }
 
+    /// Tailscale's app. There is none if only its command line tool is installed, with Homebrew for one.
+    static var app: URL? {
+        let app = "/Applications/Tailscale.app"
+        return FileManager.default.fileExists(atPath: app) ? URL(fileURLWithPath: app) : nil
+    }
+
     static func firstTool(in candidates: [String]) -> String? {
         candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }

@@ -115,7 +115,8 @@ struct Notice: View {
     var symbol: String
     var title: String
     var message: String
-    var action: String
+    /// Nil if there is nothing to click.
+    var action: String?
     var tint: Color = .accentColor
     var perform: () -> Void
 
@@ -125,7 +126,7 @@ struct Notice: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.system(size: 12.5, weight: .semibold))
                 Text(message).font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Button(action, action: perform).buttonStyle(.link).font(.system(size: 11.5, weight: .medium)).padding(.top, 2)
+                if let action { Button(action, action: perform).buttonStyle(.link).font(.system(size: 11.5, weight: .medium)).padding(.top, 2) }
             }
             Spacer(minLength: 0)
         }
