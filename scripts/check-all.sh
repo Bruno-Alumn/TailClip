@@ -79,6 +79,8 @@ for r in "$logs"/*.result; do
     bad=1
     name=$(basename "$r" .result)
     echo "-- $name"
+    # Which test failed can be far above the end.
+    grep -E 'error:|FAILED|panicked at' "$logs/$name.log" | head -n 20
     tail -n 40 "$logs/$name.log"
 done
 [ "$bad" = 0 ] && echo "Every check passed."
