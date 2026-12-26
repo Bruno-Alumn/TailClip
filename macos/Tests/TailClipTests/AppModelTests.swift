@@ -778,8 +778,9 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(phone.recent.first { phone.pinned.contains($0.sha256) })
         // Sent once more since: that is the clip that is left when the pinned one goes.
         phone.share(kind: "text", text: "my address")
-        phone.share(kind: "text", text: "something else")
-        await until { self.app.newest?.text == "something else" && self.app.recent.count == 1 }
+        let last = phone.share(kind: "text", text: "something else")
+        // By its ID: the same text was the newest one before.
+        await until { self.app.newest?.id == last?.id && self.app.recent.count == 1 }
         _ = list.pin()
         await until { self.app.recent.first?.pinned == false }
         XCTAssertEqual(list.selected, 1, "still the chosen one")
