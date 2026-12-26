@@ -681,7 +681,7 @@ final class AppModel {
 
     private func hasNoRoom(for c: Clip) -> Bool {
         let free = try? Storage.blobDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
-        return free.map { $0 < Int64(c.size) + 200_000_000 } ?? false
+        return free.map { $0 < Int64(min(c.size, maxFile)) + 200_000_000 } ?? false
     }
 
     private func isFromAMac(_ c: Clip) -> Bool { node?.peers.contains { $0.info.id == c.origin && $0.info.platform == "macos" } == true }

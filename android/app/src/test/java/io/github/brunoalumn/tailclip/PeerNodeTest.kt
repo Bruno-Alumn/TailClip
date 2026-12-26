@@ -499,6 +499,16 @@ class PeerNodeTest {
         }
     }
 
+    @Test fun `an address that isn't one is harmless`() {
+        val b = device("B")
+        for (bad in listOf("[", "127.0.0.1:99999", "127.0.0.1:99999999999", "127.0.0.1:1/ x", "127.0.0.1:-7", "a b:1", "%:1")) {
+            via(b, "bad", bad)
+            assertFalse(bad, b.node.greet(bad))
+            assertFalse(bad, b.node.sendText("hi"))
+            assertNull(bad, b.node.fetchBlob(clipOf(some(10, 4))))
+        }
+    }
+
     @Test fun `nothing of the group stays after leaving it`() {
         val b = device("B")
         val data = some(100_000, 3)

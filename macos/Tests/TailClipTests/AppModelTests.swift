@@ -596,6 +596,13 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(app.askedFor)
     }
 
+    func testASizeThatCantBeIsHarmless() async {
+        mac.accept(Clip(id: "c", origin: "z", originName: "Z", stamp: mac.stampNow() + 1, kind: "file", text: nil, name: "f", mime: "x/y", size: .max, sha256: String(repeating: "0", count: 64), createdAt: ""), how: "received")
+        await until { self.app.canDownload }
+        app.download()
+        XCTAssertFalse(app.canDownload)
+    }
+
     func testAHubsBundleIsUnpacked() async throws {
         let zip = try Data(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../docs/design/bundle.zip").standardizedFileURL)
         let sha = zip.sha256Hex, h = HTTPServer()

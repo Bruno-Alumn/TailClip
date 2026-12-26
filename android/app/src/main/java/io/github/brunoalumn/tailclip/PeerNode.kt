@@ -1207,7 +1207,8 @@ class PeerNode(
             Log.i(TAG, "can't unpack the file from ${p.name}: ${e.message}")
             part.delete()
             return false
-        } catch (e: IOException) {
+        } catch (e: Exception) {
+            // Out of reach, or its address, another device's word, isn't one.
             // So that its next hello counts as coming back.
             markOffline(p.id, if (answered) System.nanoTime() else asked)
             Log.i(TAG, "couldn't get the file from ${p.name}: ${e.javaClass.simpleName}")

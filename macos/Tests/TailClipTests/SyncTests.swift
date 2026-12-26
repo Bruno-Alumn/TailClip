@@ -358,6 +358,18 @@ final class SyncTests: XCTestCase {
         }
     }
 
+    func testASizeThatCantBeIsHarmless() async throws {
+        let b = await device(.generate(), "B"), data = try file(100).data
+        var clip = fileClip(data), packed = Data()
+        clip.size = .max
+        try Packer().feed(data, last: true) { packed.append(contentsOf: $0) }
+        let head = "HTTP/1.1 200 OK\r\nX-TailClip-Encoding: deflate\r\nContent-Length: \(packed.count)\r\nConnection: close\r\n\r\n"
+        let o = try await other(of: b, .bytes(Data(head.utf8) + packed))
+        defer { o.stop() }
+        let got = await b.fetchBlob(clip)
+        XCTAssertNil(got)
+    }
+
     func testNoFileStaysAfterLeaving() async throws {
         let b = await device(.generate(), "B"), dir = dirs.last!, blobs = dir.appendingPathComponent("blobs")
         let mine = try file(10), theirs = try file(20), late = try file(30)

@@ -1027,7 +1027,9 @@ final class Node {
             if out == nil, end == nil { end = .refused }
             if end == nil, let packed = r?.value(forHTTPHeaderField: Packing.encoding) {
                 unpacker = packed.lowercased() == Packing.name ? try? Unpacker() : nil
-                packedLeft = size - here + (size - here) / 8 + 64 * 1024
+                // Another device states the size, and could say anything.
+                let missing = min(size - here, maxFile)
+                packedLeft = missing + missing / 8 + 64 * 1024
                 if unpacker == nil { end = .refused }
             }
             completionHandler(end == nil ? .allow : .cancel)
