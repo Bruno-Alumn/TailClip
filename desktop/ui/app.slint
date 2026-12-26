@@ -276,7 +276,13 @@ component RecentClips inherits VerticalLayout {
     spacing: 2px;
     HorizontalLayout {
         padding-left: 12px;
-        Text { text: root.search == "" ? "Recent" : "Find: " + root.search; font-size: 11px; font-weight: 600; vertical-alignment: center; overflow: elide; color: Palette.foreground.with-alpha(root.search == "" ? 0.6 : 0.9); }
+        Text {
+            text: root.search == "" ? "Recent" : "Find: " + root.search;
+            font-size: 11px; font-weight: 600; vertical-alignment: center; overflow: elide; color: Palette.foreground.with-alpha(root.search == "" ? 0.6 : 0.9);
+            // The keyboard isn't in a field or on a row: a screen reader says what was typed, and what Enter would copy.
+            accessible-label: root.search == "" ? self.text : self.text + (AppState.recent.length == 0 ? ", nothing found" : ", " + AppState.recent[0].line);
+            accessible-live-region: root.search == "" ? off : polite;
+        }
         if root.search == "": Text { text: "  Type to find one"; font-size: 11px; vertical-alignment: center; color: Palette.foreground.with-alpha(0.6); }
         Rectangle { horizontal-stretch: 1; height: 24px; }
         if root.search == "": PanelRow {
@@ -438,6 +444,7 @@ export component Flyout inherits Window {
                             padding: 12px;
                             spacing: 8px;
                             HorizontalLayout {
+                                spacing: 4px;
                                 Text { text: "Latest"; font-size: 11px; font-weight: 600; color: Palette.foreground.with-alpha(0.6); }
                                 Rectangle { horizontal-stretch: 1; }
                                 Text { text: AppState.clip-meta; font-size: 11px; color: Palette.foreground.with-alpha(0.6); overflow: elide; }
@@ -537,7 +544,7 @@ component Row inherits HorizontalLayout {
     VerticalLayout {
         horizontal-stretch: 1;
         alignment: center;
-        Text { text: label; color: Palette.foreground; }
+        Text { text: label; wrap: word-wrap; color: Palette.foreground; }
         if hint != "": Text { text: hint; font-size: 12px; wrap: word-wrap; color: Palette.foreground.with-alpha(0.6); }
     }
     @children
@@ -669,7 +676,7 @@ export component SettingsWindow inherits Window {
                             spacing: 10px;
                             VerticalLayout {
                                 horizontal-stretch: 1;
-                                Text { text: p.name; color: Palette.foreground; }
+                                Text { text: p.name; wrap: word-wrap; color: Palette.foreground; }
                                 Text { text: p.kind + (p.detail != "" ? " · " + p.detail : ""); font-size: 12px; color: Palette.foreground.with-alpha(0.6); }
                             }
                             Dot { y: (parent.height - self.height) / 2; fill: p.online ? #13a10e : Palette.foreground.with-alpha(0.25); }
@@ -727,8 +734,9 @@ export component SettingsWindow inherits Window {
                         HorizontalLayout {
                             alignment: start;
                             spacing: 8px;
+                            // Has the keyboard, so that Enter pressed twice doesn't leave.
+                            Button { text: "Cancel"; init => { self.focus(); } clicked => { root.leaving = false; } }
                             Button { text: "Leave group"; clicked => { AppState.leave-group(); } }
-                            Button { text: "Cancel"; clicked => { root.leaving = false; } }
                         }
                     }
                 }
@@ -766,6 +774,8 @@ export component WelcomeWindow inherits Window {
     background: Palette.background;
     default-font-size: 13px;
     in-out property <int> step: 0;
+    /// With an invite: some other device should be there.
+    in-out property <bool> joined;
 
     VerticalLayout {
         padding: 32px;
@@ -795,7 +805,7 @@ export component WelcomeWindow inherits Window {
             if AppState.welcome-error != "": Problem { text: AppState.welcome-error; }
             HorizontalLayout {
                 spacing: 8px;
-                Button { text: "Back"; clicked => { root.step = 0; } }
+                Button { text: "Back"; clicked => { AppState.welcome-error = ""; root.step = 0; } }
                 Rectangle { horizontal-stretch: 1; }
                 Button { text: "Join"; primary: true; enabled: invite.text != ""; clicked => { AppState.join-group(invite.text); } }
             }
@@ -803,14 +813,20 @@ export component WelcomeWindow inherits Window {
 
         if step == 2: VerticalLayout {
             spacing: 12px;
-            Text { text: "You’re all set"; font-size: 20px; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
+            Text { text: AppState.status-bad ? "One last thing" : "You’re all set"; font-size: 20px; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
             Text {
                 text: AppState.tray-hint;
                 wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
             }
+            // Tailscale is off or missing, or something else keeps this computer from syncing.
+            if AppState.status-bad: Text { text: AppState.notice-title + ". " + AppState.notice-text; wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground; accessible-live-region: polite; }
+            // An old invite, or a device that sleeps: nothing else would say so here.
+            if root.joined && !AppState.status-bad && !AppState.status-ok: Text { text: "No devices online yet. TailClip connects by itself as soon as one of your other devices is on."; wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground; }
             HorizontalLayout {
                 alignment: center;
-                Button { text: "Done"; primary: true; clicked => { AppState.close-welcome(); } }
+                spacing: 8px;
+                if AppState.status-bad && AppState.notice-action != "": Button { text: AppState.notice-action; clicked => { AppState.notice-clicked(); } }
+                Button { text: "Done"; primary: true; init => { self.focus(); } clicked => { AppState.close-welcome(); } }
             }
         }
     }

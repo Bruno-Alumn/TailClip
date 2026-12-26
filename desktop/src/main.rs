@@ -96,6 +96,8 @@ struct App {
     used_apps: RefCell<Vec<Source>>,
     /// Those to choose from in the settings.
     apps: Rc<VecModel<AppRow>>,
+    /// The other devices, as the settings show them.
+    peers: Rc<VecModel<PeerRow>>,
     /// What was typed into the panel to find one of them.
     search: RefCell<String>,
     /// What became of a recent clip that had to be fetched: (its SHA-256, what to show).
@@ -147,6 +149,48 @@ struct App {
     #[cfg(windows)]
     flyout_at: Cell<(f64, f64, f64)>,
     in_tray: RefCell<Option<InTray>>,
+    /// What needs the user now. A click on its button does what that says, whatever else is wrong.
+    notice: Cell<Notice>,
+}
+
+#[derive(Clone, Copy)]
+enum Notice {
+    Nothing,
+    NoTailscale,
+    TailscaleOff,
+    PortTaken,
+    Firewall,
+    Updating,
+    Update,
+    UpdateByHand,
+}
+
+impl Notice {
+    /// The title, the text, and what the button says, if there is one.
+    fn says(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Notice::Nothing => ("", "", ""),
+            Notice::NoTailscale => ("Tailscale isn’t installed", "TailClip finds your other devices through Tailscale.", "Get Tailscale"),
+            Notice::TailscaleOff => ("Tailscale is off", "Turn it on and TailClip reconnects by itself.", if cfg!(windows) { "Open Tailscale" } else { "" }),
+            Notice::PortTaken => ("This computer can’t receive clips", "Another app uses port 8788, or TailClip is open for another user of this computer.", ""),
+            Notice::Firewall => ("Your other devices can’t reach this computer", "The firewall blocks TailClip, so this computer can send but not receive. Allow it once and TailClip works both ways.", "Allow…"),
+            Notice::Updating => ("Updating TailClip", "It starts again by itself in a moment.", ""),
+            Notice::Update => ("An update is available", "It takes a few seconds, and your settings stay as they are.", "Update and restart"),
+            Notice::UpdateByHand => ("An update is available", "Download it and run it to update TailClip.", "Download"),
+        }
+    }
+}
+
+/// Whether Tailscale is on this computer, as far as one can see: it may only be turned off.
+fn has_tailscale() -> bool {
+    if cfg!(windows) {
+        let folders = ["ProgramW6432", "ProgramFiles"].into_iter().filter_map(std::env::var_os);
+        return folders.map(PathBuf::from).any(|f| f.join("Tailscale").join("tailscale.exe").exists());
+    }
+    // The path of an app that the desktop starts can lack some of these.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let usual = ["/usr/bin", "/usr/sbin", "/usr/local/bin", "/run/current-system/sw/bin", "/snap/bin"].map(PathBuf::from);
+    Path::new("/var/run/tailscale").exists() || std::env::split_paths(&path).chain(usual).any(|f| f.join("tailscale").exists())
 }
 
 /// What the tray icon's tooltip and menu say.
@@ -335,6 +379,7 @@ fn main() {
         recent: Rc::default(),
         used_apps: RefCell::default(),
         apps: Rc::default(),
+        peers: Rc::default(),
         search: RefCell::default(),
         recent_note: RefCell::new(None),
         left_out: RefCell::new(None),
@@ -362,6 +407,7 @@ fn main() {
         #[cfg(windows)]
         flyout_at: Cell::new((f64::NAN, 0.0, 0.0)),
         in_tray: RefCell::new(None),
+        notice: Cell::new(Notice::Nothing),
     });
     APP.with(|a| *a.borrow_mut() = Some(Rc::clone(&app)));
     // Wayland compositors and docks match windows to the app (and its icon) by this ID.
@@ -378,6 +424,7 @@ fn main() {
     app.wire(&app.welcome.global::<AppState>());
     app.flyout.global::<AppState>().set_recent(ModelRc::from(Rc::clone(&app.recent)));
     app.settings_win.global::<AppState>().set_apps(ModelRc::from(Rc::clone(&app.apps)));
+    app.settings_win.global::<AppState>().set_peers(ModelRc::from(Rc::clone(&app.peers)));
     app.settings_win.global::<AppState>().set_knows_apps(cfg!(windows));
     app.show_apps();
     app.watch_flyout_focus();
@@ -715,23 +762,21 @@ impl App {
                 n => format!("{n} devices"),
             }
         };
-        let (notice_title, notice_text, notice_action) = if node.is_some() && !listening {
-            ("Tailscale is off", "Turn it on and TailClip reconnects by itself.", if cfg!(windows) { "Open Tailscale" } else { "" })
+        let notice = if node.is_some() && !listening {
+            if has_tailscale() { Notice::TailscaleOff } else { Notice::NoTailscale }
         } else if port_taken {
-            ("This computer can’t receive clips", "Another app uses port 8788, or TailClip is open for another user of this computer.", "")
+            Notice::PortTaken
         } else if self.firewall_blocked.get() {
-            ("Your other devices can’t reach this computer", "The firewall blocks TailClip, so this computer can send but not receive. Allow it once and TailClip works both ways.", "Allow…")
+            Notice::Firewall
         } else if self.updating.get() {
-            ("Updating TailClip", "It starts again by itself in a moment.", "")
+            Notice::Updating
         } else if self.update.borrow().is_some() {
-            if self.update_by_hand.get() {
-                ("An update is available", "Download it and run it to update TailClip.", "Download")
-            } else {
-                ("An update is available", "It takes a few seconds, and your settings stay as they are.", "Update and restart")
-            }
+            if self.update_by_hand.get() { Notice::UpdateByHand } else { Notice::Update }
         } else {
-            ("", "", "")
+            Notice::Nothing
         };
+        self.notice.set(notice);
+        let (notice_title, notice_text, notice_action) = notice.says();
         let in_tray = InTray {
             status: if settings.paused { "Paused".into() } else { status.clone() },
             paused: settings.paused,
@@ -785,7 +830,7 @@ impl App {
             panel.set_at(now.map_or(-2, |i| i as i32));
         }
 
-        let rows: Vec<PeerRow> = peers
+        show_rows(&self.peers, peers
             .iter()
             .map(|p| PeerRow {
                 id: p.info.id.clone().into(),
@@ -794,7 +839,7 @@ impl App {
                 detail: p.info.version.clone().into(),
                 online: p.online,
             })
-            .collect();
+            .collect());
         let asked_for = self.asked_for.borrow().as_ref().filter(|(sha, _)| newest.as_ref().is_some_and(|c| *sha == c.sha256)).map(|(_, note)| *note);
         let coming = node.as_ref().zip(newest.as_ref()).is_some_and(|(n, c)| OnItsWay::has(n, &c.sha256));
         let not_here = if newest_file.is_some() { None } else { why_not_here(asked_for, waiting, coming, &settings) };
@@ -845,8 +890,7 @@ impl App {
             g.set_notice_title(notice_title.into());
             g.set_notice_text(notice_text.into());
             g.set_notice_action(notice_action.into());
-            g.set_any_offline(rows.iter().any(|p| !p.online));
-            g.set_peers(ModelRc::new(VecModel::from(rows.clone())));
+            g.set_any_offline(peers.iter().any(|p| !p.online));
             g.set_device_name(name.clone().into());
             g.set_open_at_login(at_login);
             g.set_login_hint(login_hint.clone().into());
@@ -959,6 +1003,7 @@ impl App {
         self.each(|g| {
             g.set_welcome_error(SharedString::new());
         });
+        self.welcome.set_joined(true);
         self.welcome.set_step(2);
         if let (Some(seed), Some(node)) = (seed, self.node.borrow().clone()) {
             self.rt.spawn_blocking(move || {
@@ -1013,6 +1058,8 @@ impl App {
             // It holds the group's key.
             put(&last, &self.last_sha, move || clip::write_text(&invite, None, true));
             self.each(|g| g.set_invite_copied(true));
+            // Something else may be on the clipboard soon.
+            slint::Timer::single_shot(Duration::from_secs(3), || with_app(|a| a.each(|g| g.set_invite_copied(false))));
         }
     }
 
@@ -1174,6 +1221,9 @@ impl App {
             // It goes on the clipboard, unless something else is copied before it is here.
             self.last_sha.lock().unwrap().clone_from(&c.sha256);
             self.fetch(c, true);
+        } else if !self.flyout.window().is_visible() {
+            // Chosen from the tray menu: there is no panel to say it in.
+            notify(format!("Couldn’t download {}", core::safe_file_name(c.title())), format!("{NO_ROOM}."), None);
         }
     }
 
@@ -1720,19 +1770,19 @@ impl App {
     }
 
     fn notice_clicked(&self) {
-        if self.firewall_blocked.get() {
+        match self.notice.get() {
             // Asks for the password in the system's own dialog (polkit), not a terminal.
-            self.rt.spawn_blocking(|| {
+            Notice::Firewall => drop(self.rt.spawn_blocking(|| {
                 let ok = open_firewall();
                 on_ui(move |a| {
                     a.firewall_blocked.set(!ok && firewall_blocked());
                     a.refresh();
                 });
-            });
-        } else if self.update.borrow().is_some() {
-            self.install_update();
-        } else if cfg!(windows) {
-            let _ = open::that_detached("tailscale:");
+            })),
+            Notice::Update | Notice::UpdateByHand => self.install_update(),
+            Notice::TailscaleOff => drop(open::that_detached("tailscale:")),
+            Notice::NoTailscale => drop(open::that_detached("https://tailscale.com/download")),
+            Notice::PortTaken | Notice::Updating | Notice::Nothing => {}
         }
     }
 
@@ -2636,9 +2686,16 @@ fn notify_saved(c: &Clip, file: &Path) {
     notify(format!("{name} from {}", c.origin_name), format!("Saved to {}.", settings::downloads_name()), Some(file.to_path_buf()));
 }
 
-/// "1.2 GB"
+/// "1.2 GB", as the other apps count.
 fn file_size(bytes: u64) -> String {
-    if bytes >= 1_000_000_000 { format!("{:.1} GB", bytes as f64 / 1e9) } else { format!("{} MB", bytes.div_ceil(1_000_000)) }
+    let (n, unit) = match bytes {
+        0..1_000 => return format!("{bytes} bytes"),
+        1_000..1_000_000 => (bytes as f64 / 1e3, "KB"),
+        1_000_000..1_000_000_000 => (bytes as f64 / 1e6, "MB"),
+        _ => (bytes as f64 / 1e9, "GB"),
+    };
+    // Rounded up: a file just over 150 MB isn't one that comes by itself.
+    if n < 10.0 { format!("{n:.1} {unit}") } else { format!("{:.0} {unit}", n.ceil()) }
 }
 
 /// Says that not everything that was copied has been sent.
@@ -2852,6 +2909,11 @@ mod tests {
         assert_eq!(detail("2 MB".into(), None, None), "2 MB");
         assert_eq!(detail("2 MB".into(), None, Some(COMING)), "2 MB · Waiting for the device that has it");
         assert_eq!(detail("200 MB".into(), Some(45), Some(COMING)), "45% of 200 MB");
+    }
+
+    #[test]
+    fn a_small_file_is_not_said_to_have_a_megabyte() {
+        assert_eq!([0, 999, 3_200, 48_000, 1_300_000, 121_600_000, 1_840_000_000].map(file_size), ["0 bytes", "999 bytes", "3.2 KB", "48 KB", "1.3 MB", "122 MB", "1.8 GB"]);
     }
 
     #[test]
