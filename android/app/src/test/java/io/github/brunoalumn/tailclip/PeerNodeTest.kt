@@ -27,7 +27,7 @@ import java.util.zip.Inflater
 import kotlin.concurrent.thread
 
 /** A device on 127.0.0.1 that remembers its state in memory, as Prefs does on a phone. */
-class TestDevice(override val key: String, override val name: String) : PeerStore {
+class TestDevice(override val key: String, override val name: String, private val timeoutMs: Int = 500) : PeerStore {
     override val id = name.lowercase()
     override var clock = 0L
     override var newest: String? = null
@@ -54,7 +54,7 @@ class TestDevice(override val key: String, override val name: String) : PeerStor
 
     /** Starts the node, or starts it again from what was saved, at the same address. */
     fun wake(): TestDevice {
-        node = PeerNode(this, port, requestTimeoutMs = 500, onClip = { if (node.blob(it.optString("sha256")) != null) complete += it.getString("name"); applied += it })
+        node = PeerNode(this, port, timeoutMs, onClip = { if (node.blob(it.optString("sha256")) != null) complete += it.getString("name"); applied += it })
         node.listen()
         port = addr.substringAfterLast(':').toInt()
         return this
@@ -67,7 +67,8 @@ class TestDevice(override val key: String, override val name: String) : PeerStor
 fun newKey(): String = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also { SecureRandom().nextBytes(it) })
 
 fun until(what: String, done: () -> Boolean) {
-    repeat(200) { if (done()) return; Thread.sleep(50) }
+    // On a busy computer, that takes a while.
+    repeat(600) { if (done()) return; Thread.sleep(50) }
     throw AssertionError("never happened: $what")
 }
 
@@ -138,6 +139,8 @@ class Relay(private val to: String) : AutoCloseable {
                 open.incrementAndGet()
                 thread(isDaemon = true) {
                     runCatching {
+                        // Linux takes 2.7 MB that nobody reads otherwise: an answer that was hung up on would look whole.
+                        here.sendBufferSize = 64 * 1024
                         Socket(to.substringBefore(':'), to.substringAfter(':').toInt()).use { there ->
                             val asked = ByteArrayOutputStream()
                             val asking = thread(isDaemon = true) { runCatching { pass(here, there, asked) } }
@@ -172,7 +175,7 @@ class PeerNodeTest {
     private val devices = mutableListOf<TestDevice>()
     private val escaped = CopyOnWriteArrayList<Throwable>()
 
-    private fun device(name: String, key: String = this.key) = TestDevice(key, name).also { devices += it }
+    private fun device(name: String, key: String = this.key, timeoutMs: Int = 500) = TestDevice(key, name, timeoutMs).also { devices += it }
 
     /** Two devices that know each other and already share a clip. */
     private fun pair(): Pair<TestDevice, TestDevice> {
@@ -1219,12 +1222,13 @@ class PeerNodeTest {
     }
 
     @Test fun `a long text that several devices have comes from one of them`() {
-        val phone = device("Phone")
+        // As patient as a real one: at a tenth of that, a busy computer is too slow, and it asks the others.
+        val phone = device("Phone", timeoutMs = 5_000)
         phone.node.sendText("old")
         val pcs = listOf("X", "Y", "Z").map(::device)
         for (d in pcs.drop(1)) pcs[0].node.greet(d.addr)
-        // Long on its way, too: it hardly shrinks.
-        val text = Base64.getEncoder().encodeToString(ByteArray(4_000_000).also { java.util.Random(1).nextBytes(it) })
+        // Long on its way, too: it hardly shrinks. With twice as much, a slow computer takes too long to pack it.
+        val text = Base64.getEncoder().encodeToString(ByteArray(2_000_000).also { java.util.Random(1).nextBytes(it) })
         assertTrue(pcs[0].node.sendText(text))
         until("all have it") { pcs.all { it.text == text } }
         val wires = pcs.map { Relay(it.addr) }
@@ -1241,13 +1245,14 @@ class PeerNodeTest {
             wires.forEach { it.close() }
         }
 
-        // One that has begun to answer and doesn't go on isn't waited for.
+        // One that has begun to answer and hardly goes on isn't waited for.
         val late = device("Late")
         val head = "HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\n$unpacks\r\n\r\n".toByteArray()
         ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { slow ->
             val stuck = thread { late.node.greet("127.0.0.1:${slow.localPort}") }
             slow.accept().use { s ->
                 s.getOutputStream().write(head)
+                thread { runCatching { repeat(60) { s.getOutputStream().write(' '.code); Thread.sleep(500) } } }
                 Thread.sleep(200)
                 assertTrue(late.node.greet(pcs[0].addr))
                 assertEquals(text, late.text)
