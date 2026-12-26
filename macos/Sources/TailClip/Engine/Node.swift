@@ -770,17 +770,25 @@ final class Node {
             if let (name, value) = form.header { r.setValue(value, forHTTPHeaderField: name) }
             var connection = early
             // For a time limit of its own: a device that is asleep needn't be waited for as long.
-            if form.hasFile, early == nil { connection = try await Connection(to: p.addr) }
+            if early == nil, readable { connection = try await Connection(to: p.addr, limit: patience + Double(before) / 100_000) }
             let answer = try await ask(r, on: connection, within: form.hasFile ? Self.withFile : .infinity)
             heard(from: p.id, answer.1.value(forHTTPHeaderField: Packing.accept))
             return answer
         }
         var answer: (Data, HTTPURLResponse)?
-        var form = await clip.best(for: taken(by: p.id)), connection = await early.take(p.addr)
+        var form = await clip.best(for: taken(by: p.id))
+        let asked = Date()
+        var connection = await early.take(p.addr)
+        /// How long the device has to take a call. However long it was waited for in vain by now, a clip
+        /// gets the same time for it. Always a little: one that is back since then answers at once.
+        var patience = max(0.3, 3 + asked.timeIntervalSinceNow)
+        /// Whether `Connection` understood what came back so far. URLSession takes any kind of answer.
+        var readable = true
         while true {
             let early = connection
             connection = nil
             do {
+                defer { patience = 3 }
                 answer = try await send(form, on: early)
                 // Another TailClip runs there by now, or something is wrong with the packing or the file.
                 guard form.header != nil, let status = answer?.1.statusCode, (400..<500).contains(status), status != 401, status != 413 else { break }
@@ -791,7 +799,9 @@ final class Node {
                 // arrives twice changes nothing. With a file, that can be what is wrong, unless
                 // the device wasn't even reached.
                 let code = (error as? URLError)?.code
-                guard early != nil || form.hasFile && code != .cannotConnectToHost else { break }
+                let strange = readable && code == .badServerResponse
+                guard early != nil || strange || form.hasFile && code != .cannotConnectToHost else { break }
+                if strange { readable = false }
                 guard form.hasFile else { continue }
                 if code == .timedOut {
                     before = form.body.count

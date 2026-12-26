@@ -1397,6 +1397,50 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(a.peers.first { $0.info.id == "other" }?.online, false, "but this does")
     }
 
+    func testADeviceThatIsGoneIsFoundOutAsFastWithAnEarlyConnectionOrALongText() async throws {
+        // `ready` is how long the clip takes after the early connection was begun, if there is one.
+        @Sendable func gone(_ pair: (Node, Node), _ text: String, ready: TimeInterval?) async throws {
+            let (a, b) = pair
+            // An address of this Mac's own network that nothing answers at, not even with a no.
+            a.learn(PeerInfo(id: b.me.id, name: "B", platform: "macos", addr: "127.0.0.2:9"), seen: true)
+            if let ready {
+                a.getReady()
+                try await Task.sleep(for: .seconds(ready))
+            }
+            let start = Date()
+            a.share(kind: "text", text: text)
+            await until(20) { !a.peers.contains(where: \.online) }
+            let took = Date().timeIntervalSince(start)
+            XCTAssertGreaterThan(took, 2.9)
+            XCTAssertLessThan(took, 4.5)
+            // It gets the clip as soon as it is back.
+            await b.greet(a.me.addr)
+            XCTAssertEqual(b.newest?.text, text)
+            XCTAssertEqual(a.peers.map(\.online), [true])
+        }
+        var pairs: [(Node, Node)] = []
+        for _ in 0..<4 {
+            let key = GroupKey.generate()
+            pairs.append((await device(key, "A"), await device(key, "B")))
+        }
+        let long = long, d = pairs
+        async let one: Void = gone(d[0], long, ready: nil), two: Void = gone(d[1], "short", ready: 0.05)
+        async let three: Void = gone(d[2], long, ready: 0.05), four: Void = gone(d[3], "short", ready: 2.8)
+        _ = try await (one, two, three, four)
+    }
+
+    func testAnAnswerThatOnlyURLSessionCanReadCounts() async throws {
+        let reply = String(decoding: try jsonEncoder.encode(PushReply(accepted: true, newest: nil)), as: UTF8.self)
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\(String(reply.utf8.count, radix: 16))\r\n\(reply)\r\n0\r\n\r\n"
+        let a = await device(.generate(), "A"), o = try await other(of: a, .bytes(Data(chunked.utf8)))
+        defer { o.stop() }
+        a.share(kind: "text", text: "hi")
+        await until { o.requests.count == 2 }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(o.requests.count, 2)
+        XCTAssertEqual(a.peers.map(\.online), [true])
+    }
+
     func testAClipWaitsForTheConnectionThatIsBeingMade() async {
         let early = Early(), started = Date()
         let none = await early.take("127.0.0.1:1")
