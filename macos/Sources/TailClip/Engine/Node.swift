@@ -496,7 +496,7 @@ final class Node {
 
     // MARK: talking to peers
 
-    private func request(_ addr: String, _ path: String, method: String = "GET", body: Data? = nil, timeout: TimeInterval = 3) throws -> URLRequest {
+    private func request(_ addr: String, _ path: String, method: String = "GET", body: Data? = nil, timeout: TimeInterval = 5) throws -> URLRequest {
         // Addresses come from other devices; one that isn't an address must not take the app down.
         guard let url = URL(string: "http://\(addr)\(path)") else { throw URLError(.badURL) }
         guard Tailnet.staysInside(addr) else { throw URLError(.cannotConnectToHost) }
@@ -552,6 +552,77 @@ final class Node {
         guard let resp = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         guard let packed = resp.value(forHTTPHeaderField: Packing.encoding) else { return (data, resp) }
         return (packed.lowercased() == Packing.name ? (try? Packing.unpack(data, atMost: HTTPServer.maxAnswer)) ?? Data() : Data(), resp)
+    }
+
+    /// How long a device may say nothing while something long goes to it or comes from it, before it
+    /// is asked whether it is still there.
+    private static let quiet: TimeInterval = 2
+
+    /// How long it has to answer that. A slow connection that is full of what is on its way takes some
+    /// seconds even for this, and drops packets.
+    private static let aside: TimeInterval = 8
+
+    /// Waits for a device that something long goes to or comes from. If nothing comes from it for a
+    /// while, a hello on the side tells whether it is only slow. If it doesn't answer that either, it
+    /// is shown as offline, until something comes after all. What is on its way keeps its time.
+    private final class Awaited: @unchecked Sendable {
+        private let lock = NSLock()
+        private var askAt = Date() + Node.quiet
+        private var gone = false, over = false
+        private let back: () -> Void
+
+        /// `isThere` asks it, `lost` and `back` show it as offline and online.
+        init(isThere: @escaping (_ within: TimeInterval) async -> Bool, lost: @escaping (_ asked: DispatchTime) -> Void, back: @escaping () -> Void) {
+            self.back = back
+            Task { [weak self] in
+                var patience = Node.aside
+                while let at = self?.next() {
+                    if at.timeIntervalSinceNow > 0 {
+                        try? await Task.sleep(for: .seconds(at.timeIntervalSinceNow))
+                        continue
+                    }
+                    let asked = DispatchTime.now(), started = Date(), answers = await isThere(patience)
+                    // It may well take longer the next time.
+                    if answers { patience = max(Node.aside, 2 * Date().timeIntervalSince(started)) }
+                    self?.asked(at, answers) { lost(asked) }
+                }
+            }
+        }
+
+        /// When to ask it, if nothing comes until then. Never again once it is over.
+        private func next() -> Date? { lock.withLock { over ? nil : askAt } }
+
+        private func asked(_ at: Date, _ answers: Bool, _ lost: () -> Void) {
+            lock.withLock {
+                // Something came meanwhile.
+                guard askAt == at else { return }
+                askAt = Date() + Node.quiet
+                guard !answers, !over else { return }
+                gone = true
+                lost()
+            }
+        }
+
+        /// Something came from it.
+        func heard() {
+            lock.withLock {
+                askAt = Date() + Node.quiet
+                if gone { back() }
+                gone = false
+            }
+        }
+
+        func end() { lock.withLock { over = true } }
+    }
+
+    /// Call `end` on it as soon as nothing is waited for any more.
+    private func awaiting(_ p: PeerInfo) -> Awaited {
+        Awaited(isThere: { [weak self] limit in
+            guard let self, var r = try? self.request(p.addr, "/v1/hello", timeout: limit) else { return false }
+            r.setValue(self.hello().newest?.place.header, forHTTPHeaderField: "X-TailClip-Have")
+            guard let (_, answer) = try? await self.ask(r) else { return false }
+            return answer.statusCode != 401
+        }, lost: { [weak self] in self?.markOffline(p.id, asked: $0) }, back: { [weak self] in self?.learn(p, seen: true) })
     }
 
     /// Says hello: learns the peer and those it knows, and whichever of the two has the
@@ -733,6 +804,9 @@ final class Node {
         let plain: Form
         let packed: Task<Data?, Never>?
         let file: Data?
+        /// How much longer than a short text it may take to get there. That counts it as it is without
+        /// packing, or a long text wouldn't outlast a pause that it would otherwise.
+        var time: TimeInterval { (Double(plain.body.count) / 100_000).rounded(.down) }
 
         init?(_ clip: Clip, for takers: [Accepts], file: Data? = nil) {
             guard let json = try? jsonEncoder.encode(clip) else { return nil }
@@ -772,17 +846,23 @@ final class Node {
     /// clip would only wait for its file.
     private static let withFile: TimeInterval = 5
 
+    /// How much longer the try after that has: what is left of the file may still be in front of it.
+    private static let leftOver: TimeInterval = 10
+
     private func push(_ clip: Body, to p: PeerInfo) async {
         let started = Date(), called = DispatchTime.now()
-        /// How much an earlier try may have left on the way.
-        var before = 0
+        // Anything else has its answer within 5 s, or none.
+        let awaited = clip.file != nil || clip.time > 0 ? awaiting(p) : nil
+        defer { awaited?.end() }
+        /// How much longer it may take because of what an earlier try may have left on the way.
+        var before: TimeInterval = 0
         func send(_ form: Body.Form, on early: Connection?) async throws -> (Data, HTTPURLResponse) {
             // A long text on a slow connection is still on its way after it has been handed over.
-            var r = try request(p.addr, "/v1/clip", method: "POST", body: form.body, timeout: form.hasFile ? Self.withFile : 5 + Double(before + form.body.count) / 100_000)
+            var r = try request(p.addr, "/v1/clip", method: "POST", body: form.body, timeout: form.hasFile ? Self.withFile : 5 + before + clip.time)
             if let (name, value) = form.header { r.setValue(value, forHTTPHeaderField: name) }
             var connection = early
             // For a time limit of its own: a device that is asleep needn't be waited for as long.
-            if early == nil, readable { connection = try await Connection(to: p.addr, limit: patience + Double(before) / 100_000) }
+            if early == nil, readable { connection = try await Connection(to: p.addr, limit: patience + before) }
             let answer = try await ask(r, on: connection, within: form.hasFile ? Self.withFile : .infinity)
             heard(from: p.id, answer.1.value(forHTTPHeaderField: Packing.accept))
             return answer
@@ -816,16 +896,18 @@ final class Node {
                 if strange { readable = false }
                 guard form.hasFile else { continue }
                 if code == .timedOut {
-                    before = form.body.count
+                    before = Self.leftOver
                     q.sync { withoutFiles[p.id] = Date() + 600 }
                 }
                 form = clip.plain
             }
         }
+        awaited?.end()
         guard let (data, resp) = answer else {
             if !Task.isCancelled { markOffline(p.id, asked: called) }
             return
         }
+        awaited?.heard()
         switch resp.statusCode {
         case 200:
             learn(PeerInfo(id: p.id, name: p.name, platform: p.platform, addr: p.addr), seen: true)
@@ -939,17 +1021,28 @@ final class Node {
         guard var r = try? request(p.addr, "/v1/blob/\(clip.sha256)", timeout: 30) else { return false }
         if here > 0 { r.setValue("bytes=\(here)-", forHTTPHeaderField: "Range") }
         let asked = DispatchTime.now()
-        let arrival = Arrival(into: part, here: here, size: clip.size) { [weak self] in self?.hasArrived(clip, $0) }
+        let awaited = awaiting(p)
+        let arrival = Arrival(into: part, here: here, size: clip.size) { [weak self] in
+            awaited.heard()
+            self?.hasArrived(clip, $0)
+        }
         let end = await arrival.run(files.dataTask(with: r))
+        awaited.end()
         if let answer = arrival.answer { heard(from: p.id, answer.value(forHTTPHeaderField: Packing.accept)) }
         switch end {
         case .broken(let e):
             // So that its next hello counts as coming back.
             if [.cannotConnectToHost, .timedOut, .networkConnectionLost, .notConnectedToInternet].contains(e?.code) { markOffline(p.id, asked: arrival.answer == nil ? asked : .now()) }
             return false
-        case .refused: return false
-        case .useless: break
-        case .complete: if Contents(part)?.sha == clip.sha256 { return true }
+        case .refused:
+            awaited.heard()
+            return false
+        case .useless: awaited.heard()
+        case .complete:
+            guard Contents(part)?.sha == clip.sha256 else { break }
+            // An earlier try may have broken off.
+            learn(p, seen: true)
+            return true
         }
         try? FileManager.default.removeItem(at: part)
         return false

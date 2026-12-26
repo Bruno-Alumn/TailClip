@@ -91,7 +91,7 @@ all three.
   - Wait for that answer as long as for one to a short text, 5 s, whatever the file's size: where it takes
     longer, the clip would only wait for its file.
   - If no answer came in time, what is left of the file may still be in front of the second try: give that
-    as much longer. For the next 10 minutes, that peer gets its clips without files.
+    10 s more, to connect and for its answer, however small the file is. For the next 10 minutes, that peer gets its clips without files.
 - **Only through Tailscale:** before a call to an address in 100.64.0.0/10, check
   that the system would send it from this device's own Tailscale address (connect
   a UDP socket and read its local address; that sends nothing). With Tailscale
@@ -247,10 +247,20 @@ and unpacks bundles; phones send files, but no folders.
 - **Sending:** after a local copy, `POST /v1/clip` to every known peer in
   parallel, with 3 s to connect, whatever the length of the clip. Wait 5 s for the answer, and a second
   longer for every 100 kB: a long text on a slow connection is still on its way after it has been
-  handed over.
+  handed over. Count the JSON as it is without packing. Otherwise a text that packs well wouldn't outlast
+  a pause that it would outlast plain.
 - **Offline:** a peer is offline when it doesn't answer, or answers 401. One
   that answers but turns a clip down is still online.
 - **Catching up:** `GET /v1/hello` to every known peer on start, after sleep,
+  - A hello has 3 s to connect and 5 s for its answer.
+  - Something long has more time than that: a clip with its file, JSON of 100 kB or more, and any blob that is
+    fetched. If nothing has come from the peer for 2 s meanwhile, ask it `GET /v1/hello` on a connection of its
+    own, only to see whether it is there: any answer but a 401 says so. Give that 8 s, or twice as long as its
+    last such answer took if that is more: on a connection of 10 kB/s that is full of a clip, a hello takes more
+    than 7 s. Ask again 2 s after each answer.
+  - If it doesn't answer, it counts as offline at once, about 10 s after it went silent, but what is on its way
+    keeps its time. Whatever comes from it, or a transfer that ends well after all, makes it online again.
+    Bytes that were handed over to the system are no sign of the peer.
   when the network or the Tailscale address changes, when the user opens the
   app, and when the screen turns on (phones).
   - When only its screen turned on, a phone asks the computers first, and the other phones only if no

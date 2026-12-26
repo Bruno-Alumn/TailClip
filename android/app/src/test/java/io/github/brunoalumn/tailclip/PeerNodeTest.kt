@@ -13,6 +13,7 @@ import org.junit.Before
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -444,6 +445,13 @@ class PeerNodeTest {
             return head() to s
         }
 
+        /** Java itself asks once more for what it only gets. None of that is left for `next`. */
+        fun hangUpUntil(done: Thread) {
+            server.soTimeout = 300
+            while (runCatching { server.accept().close() }.isSuccess || done.isAlive) { }
+            server.soTimeout = 30_000
+        }
+
         /** What that device says hello with. */
         fun hello(to: TestDevice) = ask(to, "GET /v1/hello", "X-TailClip-Peer: ${Base64.getUrlEncoder().encodeToString(info.json().toString().toByteArray())}")
         override fun close() = server.close()
@@ -491,7 +499,7 @@ class PeerNodeTest {
                     val (_, waiting) = held.next()
                     if (saysHello) held.hello(b)
                     waiting.close()
-                    calling.join(20_000)
+                    held.hangUpUntil(calling)
                     if (saysHello) Thread.sleep(200) else until("$what: it is gone") { !b.node.peers.value["held"]!!.online }
                     assertEquals(what, saysHello, b.node.peers.value["held"]!!.online)
                 }
@@ -1565,6 +1573,8 @@ class PeerNodeTest {
                     val s = server.accept().also { open += it }
                     val head = StringBuilder()
                     while (!head.endsWith("\r\n\r\n")) head.append(s.getInputStream().read().toChar())
+                    // It only asks whether anyone is there.
+                    if (head.startsWith("GET /v1/hello ")) { if (!again) s.use { it.getOutputStream().write(answer("200 OK", "{}".toByteArray())) }; continue }
                     asked += head.toString()
                     if (asked.size > 1 && !again) { s.getInputStream().readNBytes(100); if (asked.size == 2) Thread.sleep(afterMs); s.getOutputStream().write(answer("200 OK", took, "X-TailClip-Accept: deflate, file=1000000")); s.close() }
                 }
@@ -1577,8 +1587,8 @@ class PeerNodeTest {
             val a = device("A$i")
             thread {
                 runCatching {
-                    // The rest of a large one is still on its way when the clip goes again.
-                    val late = if (size > 100_000) 6_000L else 0
+                    // The rest of it is still on its way when the clip goes again. However small it is.
+                    val late = 6_000L
                     val (addr, asked) = slow(again = false, late)
                     via(a, "b", scripted(answer("200 OK", took, "X-TailClip-Accept: deflate, file=1000000")).first)
                     a.node.sendText("short")
@@ -2048,7 +2058,77 @@ class PeerNodeTest {
     @Test fun `the bytes of a text are counted without making them`() {
         for (s in listOf("", "plain", "ünïcode ✓", "🙂 and 請求書", "\u007f\u0080\u07ff\u0800\uffff")) assertEquals(s, s.toByteArray().size, utf8Size(s))
     }
-}
+
+    /** A device that `answers` whatever it is asked but hellos. Those it answers after `helloMs`, or never. */
+    private fun busy(helloMs: Long?, answers: (OutputStream) -> Unit): String {
+        val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        thread(isDaemon = true) {
+            while (true) {
+                val s = server.accept()
+                thread(isDaemon = true) {
+                    runCatching {
+                        val input = s.getInputStream()
+                        val head = StringBuilder()
+                        while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
+                        input.readNBytes(head.lines().find { it.startsWith("Content-Length:", ignoreCase = true) }?.substringAfter(':')?.trim()?.toInt() ?: 0)
+                        if (!head.startsWith("GET /v1/hello ")) s.use { answers(it.getOutputStream()) }
+                        else if (helloMs != null) { Thread.sleep(helloMs); s.use { it.getOutputStream().write(answer("200 OK", "{}".toByteArray(), unpacks)) } }
+                    }
+                }
+            }
+        }
+        return "127.0.0.1:${server.localPort}"
+    }
+
+    @Test fun `only a device that goes silent over something long is offline, until it goes on`() {
+        val failed = CopyOnWriteArrayList<Throwable>()
+        fun TestDevice.shows() = node.peers.value["b"]!!.online
+        fun TestDevice.untilLost() {
+            val since = System.nanoTime()
+            until("it is shown as offline") { !shows() }
+            assertTrue("no more than a slow connection takes", (System.nanoTime() - since) / 1_000_000 > 5_000)
+        }
+        fun side(name: String, work: (TestDevice) -> Unit): Thread {
+            val a = device(name)
+            return thread { runCatching { work(a) }.onFailure { failed += it } }
+        }
+        val text = "a long text ".repeat(250_000)
+        val all = listOf(
+            side("text") { a ->
+                via(a, "b", busy(helloMs = null) { out -> a.untilLost(); out.write(answer("200 OK", took)) })
+                assertTrue(a.node.sendText(text))
+                assertTrue(a.shows())
+            },
+            side("file") { a ->
+                val data = some(200_000, 5)
+                via(a, "b", busy(helloMs = null) { out ->
+                    val whole = answer("200 OK", data)
+                    out.write(whole, 0, 100_000)
+                    a.untilLost()
+                    out.write(whole, 100_000, whole.size - 100_000)
+                })
+                val clip = JSONObject().put("id", "x").put("origin", "b").put("origin_name", "B").put("stamp", 5).put("kind", "file").put("name", "x").put("size", data.size).put("sha256", PeerNode.sha256Hex(data))
+                assertArrayEquals(data, a.node.fetchBlob(clip)?.readBytes())
+                assertTrue(a.shows())
+            },
+            // The connection is full of the text, so that even a short answer takes seconds. The text has the
+            // time that one of its length takes, not that of the few bytes it packs to.
+            side("slow") { a ->
+                via(a, "b", scripted(answer("200 OK", took, unpacks)).first)
+                a.node.sendText("short")
+                val always = AtomicInteger()
+                via(a, "b", busy(helloMs = 3_000) { out ->
+                    repeat(120) { Thread.sleep(100); if (a.shows()) always.incrementAndGet() }
+                    out.write(answer("200 OK", took))
+                })
+                assertTrue(a.node.sendText(text))
+                assertEquals(120, always.get())
+                assertTrue(a.shows())
+            },
+        )
+        all.forEach { it.join(60_000) }
+        failed.firstOrNull()?.let { throw it }
+    }
 
     @Test fun `a long text may stand still on its way here`() {
         val a = device("A", timeoutMs = 2_000)
@@ -2063,3 +2143,4 @@ class PeerNodeTest {
         }
         assertEquals(long, a.text)
     }
+}

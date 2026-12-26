@@ -1019,6 +1019,8 @@ final class SyncTests: XCTestCase {
             case late(TimeInterval, Int)
             /// Just this, once told to with `release`.
             case held(Data)
+            /// This, and nothing more until `finish`.
+            case stuck(Data)
         }
 
         struct Request { var head: String, body: Data
@@ -1031,6 +1033,12 @@ final class SyncTests: XCTestCase {
         var accepts = "deflate, file=1000000"
         /// Reads 3 kB every 50 ms.
         var slowly = false
+        /// What it does with a hello on the side: count it as any other request, answer it after so
+        /// many seconds, or nothing.
+        enum Hello { case counts, after(TimeInterval), ignored }
+        var hello = Hello.counts
+        var says = "{}"
+        private var stuck: NWConnection?
 
         init(_ answers: [Answer]) {
             self.answers = answers
@@ -1067,7 +1075,22 @@ final class SyncTests: XCTestCase {
             more()
         }
 
+        /// The rest of what it held back.
+        func finish(_ d: Data) { queue.sync { stuck?.send(content: d, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in }) } }
+
+        private func late(_ seconds: TimeInterval, _ status: Int, on c: NWConnection) {
+            let text = "HTTP/1.1 \(status) Whatever\r\nX-TailClip-Accept: \(accepts)\r\nContent-Length: \(says.utf8.count)\r\n\r\n\(says)"
+            queue.asyncAfter(deadline: .now() + seconds) { c.send(content: Data(text.utf8), completion: .contentProcessed { _ in c.cancel() }) }
+        }
+
         private func answer(_ r: Request, on c: NWConnection) {
+            if r.head.hasPrefix("GET /v1/hello ") {
+                switch hello {
+                case .counts: break
+                case .after(let seconds): return late(seconds, 200, on: c)
+                case .ignored: return
+                }
+            }
             got.append(r)
             switch answers.count > 1 ? answers.removeFirst() : answers[0] {
             case .status(let status, let body):
@@ -1087,8 +1110,10 @@ final class SyncTests: XCTestCase {
                 func next(_ d: Data) { c.send(content: d, completion: .contentProcessed { if $0 == nil { next(more) } }) }
                 next(head)
             case .silence: break
-            case .late(let seconds, let status):
-                queue.asyncAfter(deadline: .now() + seconds) { c.send(content: Data("HTTP/1.1 \(status) Whatever\r\nContent-Length: 2\r\n\r\n{}".utf8), completion: .contentProcessed { _ in c.cancel() }) }
+            case .late(let seconds, let status): late(seconds, status, on: c)
+            case .stuck(let start):
+                stuck = c
+                c.send(content: start, completion: .contentProcessed { _ in })
             }
         }
 
@@ -1261,6 +1286,7 @@ final class SyncTests: XCTestCase {
         for early in [false, true] {
             let a = await device(.generate(), "A"), o = try await other(of: a, .silence, .status(200))
             defer { o.stop() }
+            o.hello = .after(0)
             if early {
                 a.getReady()
                 await until { o.connections == 1 }
@@ -1283,6 +1309,7 @@ final class SyncTests: XCTestCase {
     func testASmallFileHasAsLongAsALargerOne() async throws {
         let a = await device(.generate(), "A"), o = try await other(of: a, .late(3.5, 200))
         defer { o.stop() }
+        o.hello = .after(0)
         a.share(kind: "file", file: try file(700).url, name: "f", mime: "x/y")
         await until { o.requests.count == 1 }
         // Longer than the 3 s for connecting, and less than the 5 s for the answer.
@@ -1306,6 +1333,7 @@ final class SyncTests: XCTestCase {
         defer { o.stop() }
         // 60 kB/s, in steps that are far shorter than any limit.
         o.slowly = true
+        o.hello = .after(0)
         let url = try file(1_000_000).url, started = Date()
         a.share(kind: "file", file: url, name: "f", mime: "x/y")
         await until(10) { a.taken(by: "other").file == 0 }
@@ -1317,14 +1345,15 @@ final class SyncTests: XCTestCase {
     }
 
     func testTheTryAfterAFileThatTookTooLongHasMoreTime() async throws {
-        let a = await device(.generate(), "A"), o = try await other(of: a, .silence, .late(5, 200))
+        let a = await device(.generate(), "A"), o = try await other(of: a, .silence, .late(9, 200))
         defer { o.stop() }
-        a.share(kind: "file", file: try file(500_000).url, name: "f", mime: "x/y")
+        o.hello = .after(0)
+        a.share(kind: "file", file: try file(100_000).url, name: "f", mime: "x/y")
         await until(10) { a.taken(by: "other").file == 0 }
         XCTAssertEqual(a.taken(by: "other").file, 0, "whatever comes of the second try")
         await until { o.requests.count == 2 }
-        // 5 s would be the limit for so short a request, and 5 more are for what is in front of it.
-        try await Task.sleep(for: .seconds(5.5))
+        // 5 s would be the limit for so short a request, and 10 more are for what is in front of it.
+        try await Task.sleep(for: .seconds(9.5))
         XCTAssertEqual(a.peers.map(\.online), [true])
         XCTAssertEqual(o.requests.count, 2)
     }
@@ -1528,7 +1557,8 @@ final class SyncTests: XCTestCase {
         await until { a.newest?.id == "newer" }
         XCTAssertEqual(a.newest?.text, "newer")
         XCTAssertEqual(a.taken(by: "other"), Accepts(file: 7))
-        XCTAssertEqual([o.connections, o.requests.count], [1, 1])
+        await until { o.connections - o.unused == 1 }
+        XCTAssertEqual([o.connections - o.unused, o.requests.count], [1, 1])
     }
 
     func testAClipIsSentAgainIfTheEarlyConnectionFails() async throws {
@@ -1550,7 +1580,9 @@ final class SyncTests: XCTestCase {
                 await until { o.requests.count == (again ? 2 : 1) }
                 try await Task.sleep(for: .milliseconds(50))
                 XCTAssertEqual(o.requests.count, again ? 2 : 1, "\(answer)")
-                XCTAssertEqual(o.connections, o.requests.count, "\(answer)")
+                // While the early one was about to be there, there may have been a second.
+                await until { o.connections - o.unused == o.requests.count }
+                XCTAssertEqual(o.connections - o.unused, o.requests.count, "\(answer)")
                 if hasFile {
                     XCTAssertEqual(o.requests.map(\.file), again ? [700, nil] : [700], "\(answer)")
                     if again { XCTAssertEqual(a.taken(by: "other").file, 1_000_000, "not because of the file") }
@@ -1646,5 +1678,74 @@ final class SyncTests: XCTestCase {
             let made = try? await Connection(to: bad)
             XCTAssertNil(made, bad)
         }
+    }
+
+    /// Until `n` shows the other device as offline. That is more than a slow connection takes, and
+    /// less than what is on its way has.
+    private func untilLost(_ n: Node) async {
+        let since = Date()
+        await until(25) { n.peers.map(\.online) == [false] }
+        XCTAssertEqual(n.peers.map(\.online), [false])
+        XCTAssertGreaterThan(Date().timeIntervalSince(since), 5)
+    }
+
+    /// Side by side, as each of them takes a while.
+    func testOnlyADeviceThatGoesSilentOverSomethingLongIsOffline() async throws {
+        async let text: Void = silentOverALongText(), file: Void = silentOverAFile(), slow: Void = onlySlow()
+        _ = try await (text, file, slow)
+    }
+
+    private func silentOverALongText() async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .stuck(Data()))
+        defer { o.stop() }
+        o.hello = .ignored
+        a.share(kind: "text", text: String(repeating: "a long text ", count: 250_000))
+        await until { o.requests.count == 1 }
+        await untilLost(a)
+        let reply = String(decoding: try jsonEncoder.encode(PushReply(accepted: true, newest: nil)), as: UTF8.self)
+        o.finish(Data("HTTP/1.1 200 OK\r\nContent-Length: \(reply.utf8.count)\r\n\r\n\(reply)".utf8))
+        await until { a.peers.map(\.online) == [true] }
+        XCTAssertEqual(a.peers.map(\.online), [true])
+        XCTAssertEqual(o.requests.count, 1)
+    }
+
+    private func silentOverAFile() async throws {
+        let data = try file(200_000).data
+        let a = await device(.generate(), "A"), o = try await other(of: a, .stuck(Data("HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n".utf8) + data.prefix(100_000)))
+        defer { o.stop() }
+        o.hello = .ignored
+        let clip = Clip(id: "1", origin: "other", originName: "Other", stamp: 5, kind: "file", text: nil, name: "x", size: 200_000, sha256: data.sha256Hex, createdAt: "")
+        let fetched = Task { await a.fetchBlob(clip) }
+        await until { o.requests.count == 1 }
+        await untilLost(a)
+        o.finish(data.suffix(100_000))
+        let url = await fetched.value
+        XCTAssertEqual(try url.map { try Data(contentsOf: $0) }, data)
+        XCTAssertEqual(a.peers.map(\.online), [true])
+    }
+
+    /// The connection is full of the text, so that even a short answer takes seconds. The text has the
+    /// time that one of its length takes, not that of the few bytes it packs to.
+    private func onlySlow() async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .late(12, 200))
+        defer { o.stop() }
+        o.hello = .after(3)
+        a.share(kind: "text", text: String(repeating: "a long text ", count: 250_000))
+        await until { o.requests.count == 1 }
+        for _ in 0..<130 {
+            XCTAssertEqual(a.peers.map(\.online), [true])
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(o.requests.count, 1)
+        XCTAssertLessThan(o.requests[0].body.count, 100_000)
+    }
+
+    func testAHelloHas5SecondsForItsAnswer() async throws {
+        let a = await device(.generate(), "A"), b = await device(.generate(), "B"), o = Other([.late(3.7, 200)])
+        defer { o.stop() }
+        await until { o.port != 0 }
+        o.says = String(decoding: try await get(b, "/v1/hello").1, as: UTF8.self)
+        let there = await a.greet("127.0.0.1:\(o.port)")
+        XCTAssertTrue(there)
     }
 }

@@ -790,6 +790,56 @@ class PeerNode(
         return c
     }
 
+    /**
+     * Waits for a device that something long goes to or comes from, until it is closed. If nothing comes from
+     * it for a while, a hello on the side tells whether it is only slow. If it doesn't answer that either, it is
+     * shown as offline, until something comes after all. What is on its way keeps its time.
+     */
+    private inner class Awaited(private val p: PeerInfo) : AutoCloseable {
+        private var last = System.nanoTime()
+        private var gone = false
+        private var over = false
+        private var patience = ASIDE_MS
+        private var next = askIn(QUIET_MS)
+
+        private fun askIn(ms: Long): Future<*> = alarm.schedule({ pool.execute(::ask) }, ms, TimeUnit.MILLISECONDS)
+
+        private fun ask() {
+            val since = synchronized(this) {
+                val left = QUIET_MS - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - last)
+                if (!over && left > 0) next = askIn(left)
+                if (over || left > 0) return
+                last
+            }
+            val asked = System.nanoTime()
+            val answers = isThere(p.addr, patience)
+            // It may well take longer the next time.
+            if (answers) patience = maxOf(ASIDE_MS, 2 * TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - asked))
+            synchronized(this) {
+                if (over) return
+                if (!answers && last == since) { gone = true; markOffline(p.id, asked) }
+                next = askIn(QUIET_MS)
+            }
+        }
+
+        /** Something came from it. */
+        @Synchronized fun heard() {
+            last = System.nanoTime()
+            if (gone) { gone = false; if (learn(p.copy(version = ""), seen = true)) onChange() }
+        }
+
+        @Synchronized override fun close() { over = true; next.cancel(false) }
+    }
+
+    /** Whether a device answers at all. */
+    private fun isThere(addr: String, withinMs: Long): Boolean = try {
+        val c = open(addr, "/v1/hello")
+        c.connectTimeout = withinMs.toInt()
+        c.readTimeout = withinMs.toInt()
+        synchronized(lock) { shared }?.let(::have)?.let { c.setRequestProperty("X-TailClip-Have", it) }
+        (within(2 * withinMs, c) { c.responseCode } != 401).also { c.disconnect() }
+    } catch (_: Exception) { false }
+
     /** Hangs up if `work`, which must not read a body, takes longer. */
     private fun <T> within(ms: Long, c: HttpURLConnection, work: () -> T): T {
         val end = alarm.schedule({ c.disconnect() }, ms, TimeUnit.MILLISECONDS)
@@ -916,13 +966,11 @@ class PeerNode(
         val slow = tooSlow[p.id]?.let { System.nanoTime() - it < TimeUnit.MINUTES.toNanos(SLOW_MIN) } == true
         val file = along?.takeIf { can != null && it.length() <= can.file && !slow }
         val packed = if (file == null && can?.packed == true) body.packed else null
-        var c = post(p, path, packed ?: body.plain, packed != null, file)
-        // An older version may be there since, it can't read this after all, or the file takes too long.
-        if (c == null || (packed != null || file != null) && c.responseCode in 400..499 && c.responseCode != 401 && c.responseCode != 413) {
-            c?.disconnect()
-            // What is left of the file may still be in front of it.
-            c = post(p, path, body.plain, false, null, before = if (c == null) file!!.length() else 0)!!
-        }
+        // Counted as it is without packing, or a long text wouldn't outlast a pause that it would otherwise.
+        val time = body.plain.size / 100
+        // Anything else has its answer within 5 s, or none.
+        val awaited = if (file != null || time >= 1_000) Awaited(p) else null
+        val c = awaited.use { deliver(p, path, body, packed, file, time).also { awaited?.heard() } }
         c.responseCode.also { code ->
             if (code == 200) {
                 val reply = json(c)
@@ -942,8 +990,18 @@ class PeerNode(
         0
     }
 
-    /** Hands a body over, and a file after it, and waits for the answer. Null if that failed with a file on it. `before` is how much an earlier try left on the way. */
-    private fun post(p: PeerInfo, path: String, body: ByteArray, packed: Boolean, file: File?, before: Long = 0): HttpURLConnection? {
+    /** Posts a clip, `packed` or with its `file` if there is one, and as it is if that doesn't work. Throws if there is no answer. `time` is how many ms longer than a short one it may take. */
+    private fun deliver(p: PeerInfo, path: String, body: Body, packed: ByteArray?, file: File?, time: Int): HttpURLConnection {
+        val c = post(p, path, packed ?: body.plain, packed != null, file, time)
+        // An older version may be there since, it can't read this after all, or the file takes too long.
+        if (c != null && (packed == null && file == null || c.responseCode !in 400..499 || c.responseCode == 401 || c.responseCode == 413)) return c
+        c?.disconnect()
+        // What is left of the file may still be in front of it.
+        return post(p, path, body.plain, false, null, time, before = if (c == null) LEFT_OVER_MS else 0)!!
+    }
+
+    /** Hands a body over, and a file after it, and waits for the answer. Null if that failed with a file on it. `before` is how many ms longer it may take because of what an earlier try left on the way. */
+    private fun post(p: PeerInfo, path: String, body: ByteArray, packed: Boolean, file: File?, time: Int, before: Int = 0): HttpURLConnection? {
         val c = open(p.addr, path, "POST")
         val size = body.size + (file?.length() ?: 0)
         c.doOutput = true
@@ -951,9 +1009,9 @@ class PeerNode(
         c.setRequestProperty("Content-Type", "application/json")
         if (packed) c.setRequestProperty(ENCODING, DEFLATE)
         if (file != null) c.setRequestProperty(FILE, "${file.length()}")
-        c.connectTimeout += (before / 100).toInt()
+        c.connectTimeout += before
         // A long text on a slow connection is still on its way after it has been handed over.
-        c.readTimeout += ((before + size) / 100).toInt()
+        c.readTimeout += time + before
         c.connect()
         val started = System.nanoTime()
         fun send(): Int {
@@ -1172,12 +1230,13 @@ class PeerNode(
         var digest: MessageDigest? = null
         val asked = System.nanoTime()
         var answered = false
-        try {
+        try { Awaited(p).use { awaited ->
             val c = open(p.addr, "/v1/blob/$sha")
             c.readTimeout = 30_000
             if (here > 0) c.setRequestProperty("Range", "bytes=$here-")
             val code = c.responseCode
             answered = true
+            awaited.heard()
             heard(p.id, c)
             when (code) {
                 206 -> if (here == 0L || c.getHeaderField("Content-Range")?.startsWith("bytes $here-") != true) { c.disconnect(); return false }
@@ -1195,6 +1254,7 @@ class PeerNode(
                     while (true) {
                         val n = from.read(buf)
                         if (n < 0) break
+                        awaited.heard()
                         // More than was announced, or, most likely, no space left.
                         if (here + n > size || runCatching { out.write(buf, 0, n) }.isFailure) { part.delete(); return false }
                         digest?.update(buf, 0, n)
@@ -1204,7 +1264,7 @@ class PeerNode(
                 }
             }
             if (here < size) throw IOException("cut off")
-        } catch (e: ZipException) {
+        } } catch (e: ZipException) {
             // Not cut off, but wrong: nor can what came before it be trusted.
             Log.i(TAG, "can't unpack the file from ${p.name}: ${e.message}")
             part.delete()
@@ -1216,7 +1276,11 @@ class PeerNode(
             Log.i(TAG, "couldn't get the file from ${p.name}: ${e.javaClass.simpleName}")
             return false
         }
-        return ((digest?.let { hex(it.digest()) } ?: hash(part)) == sha).also { if (!it) part.delete() }
+        val right = (digest?.let { hex(it.digest()) } ?: hash(part)) == sha
+        if (!right) part.delete()
+        // An earlier try may have broken off.
+        else if (learn(p.copy(version = ""), seen = true)) onChange()
+        return right
     }
 
     /**
@@ -1281,6 +1345,12 @@ class PeerNode(
         /** How long that may take before the clip goes without it, and for how many minutes the next ones do as well. */
         private const val ALONG_MS = 5_000L
         private const val SLOW_MIN = 10L
+        /** How much longer the try after that has: what is left of the file may still be in front of it. */
+        private const val LEFT_OVER_MS = 10_000
+        /** How long a device may say nothing while something long goes to it or comes from it, before it is asked whether it is still there. */
+        private const val QUIET_MS = 2_000L
+        /** How long it has to answer that. A slow connection that is full of what is on its way takes some seconds even for this, and drops packets. */
+        private const val ASIDE_MS = 8_000L
         /** The largest file that is fetched without being asked for. */
         const val MAX_UNASKED = 150_000_000L
 

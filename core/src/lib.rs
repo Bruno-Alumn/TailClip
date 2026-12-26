@@ -31,7 +31,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 8788;
@@ -736,8 +736,20 @@ const PACKING: usize = 8;
 /// How long a device has to take a call.
 const CONNECT: Duration = Duration::from_secs(3);
 
-/// How much longer so many bytes may take on a slow connection.
-fn on_its_way(bytes: usize) -> Duration {
+/// How much longer the try after that has: what is left of the file may still be in front of it.
+const LEFT_OVER: Duration = Duration::from_secs(10);
+
+/// How long a device may say nothing while something long goes to it or comes from it, before it
+/// is asked whether it is still there.
+const QUIET: Duration = Duration::from_secs(2);
+
+/// How long it has to answer that. A slow connection that is full of what is on its way takes some
+/// seconds even for this, and drops packets.
+const ASIDE: Duration = Duration::from_secs(8);
+
+/// How much longer a clip of so many bytes may take on a slow connection. That counts them as they are
+/// without packing, or a long text wouldn't outlast a pause that it would otherwise.
+pub(crate) fn on_its_way(bytes: usize) -> Duration {
     Duration::from_secs(bytes as u64 / 100_000)
 }
 
@@ -746,6 +758,73 @@ const WORTH_WAITING: Duration = Duration::from_secs(24 * 3600);
 
 /// When to try again for a file.
 const PATIENTLY: [Duration; 6] = [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(60), Duration::from_secs(300), Duration::from_secs(900), WORTH_WAITING];
+
+/// Waits for a device that something long goes to or comes from. If nothing comes from it for a
+/// while, a hello on the side tells whether it is only slow. If it doesn't answer that either, it is
+/// shown as offline, until something comes after all. What is on its way keeps its time.
+struct Awaited(Arc<(Mutex<Silence>, Condvar)>);
+
+struct Silence {
+    node: Arc<Node>,
+    device: PeerInfo,
+    ask_at: Instant,
+    gone: bool,
+    over: bool,
+}
+
+impl Awaited {
+    fn new(node: Arc<Node>, device: PeerInfo) -> Self {
+        let shared = Arc::new((Mutex::new(Silence { node, device, ask_at: Instant::now() + QUIET, gone: false, over: false }), Condvar::new()));
+        let ours = Arc::clone(&shared);
+        // Without the thread, it is found out later, as the transfer ends.
+        let _ = std::thread::Builder::new().spawn(move || {
+            let (silence, changed) = &*ours;
+            let mut patience = ASIDE;
+            let mut now = silence.lock().unwrap();
+            while !now.over {
+                let (at, left) = (now.ask_at, now.ask_at.saturating_duration_since(Instant::now()));
+                if !left.is_zero() {
+                    now = changed.wait_timeout(now, left).unwrap().0;
+                    continue;
+                }
+                let (node, addr) = (Arc::clone(&now.node), now.device.addr.clone());
+                drop(now);
+                let asked = Instant::now();
+                let answers = matches!(node.call_once(&addr, "/v1/hello", None, None, patience), Ok(_) | Err(CallError::Refused(_)));
+                if answers {
+                    // It may well take longer the next time.
+                    patience = ASIDE.max(asked.elapsed() * 2);
+                }
+                now = silence.lock().unwrap();
+                // Nothing came meanwhile.
+                if now.ask_at == at {
+                    now.ask_at = Instant::now() + QUIET;
+                    if !answers && !now.over {
+                        now.gone = true;
+                        node.mark_offline(&now.device.id, asked);
+                    }
+                }
+            }
+        });
+        Self(shared)
+    }
+
+    /// Something came from it.
+    fn heard(&self) {
+        let mut now = self.0 .0.lock().unwrap();
+        now.ask_at = Instant::now() + QUIET;
+        if std::mem::take(&mut now.gone) {
+            now.node.learn(PeerInfo { version: String::new(), ..now.device.clone() }, true);
+        }
+    }
+}
+
+impl Drop for Awaited {
+    fn drop(&mut self) {
+        self.0 .0.lock().unwrap().over = true;
+        self.0 .1.notify_all();
+    }
+}
 
 /// Why a call to another device failed.
 enum CallError {
@@ -1324,14 +1403,14 @@ impl Node {
             can.file = 0;
         }
         let mut form = clip.best(can);
-        let mut before = 0;
+        let mut before = Duration::ZERO;
         loop {
             let was_early = early.is_some();
             // Only on a connection of its own can the file be given up in time.
             if form.file > 0 && !was_early {
                 early = Some(connect(addr, &self.me().addr, limit).ok_or_else(|| CallError::Gone("it can't be reached".into()))?);
             }
-            let done = self.call_once(addr, path, Some((form, before)), early.take(), limit + on_its_way(before));
+            let done = self.call_once(addr, path, Some((form, before + clip.time())), early.take(), limit + before);
             limit = CONNECT;
             match &done {
                 // An older version is there now, or it can't read this after all.
@@ -1340,7 +1419,7 @@ impl Node {
                 // The clip itself may well get there. What is left of this try is still in front of it.
                 Err(CallError::Late(_)) if form.file > 0 => {
                     self.slow.lock().unwrap().insert(addr.into(), Instant::now());
-                    before = form.body.len();
+                    before = LEFT_OVER;
                     form = clip.plain();
                 }
                 // It says nothing about the device, and a clip that arrives twice changes nothing.
@@ -1351,15 +1430,15 @@ impl Node {
     }
 
     /// `early` is a connection to use; without one, making it may take `limit`. With a clip comes how
-    /// much an earlier try has left on the way.
-    fn call_once(&self, addr: &str, path: &str, clip: Option<(packed::Form, usize)>, early: Option<std::net::TcpStream>, limit: Duration) -> Result<ureq::http::Response<ureq::Body>, CallError> {
+    /// much longer than usual it may take to get there.
+    fn call_once(&self, addr: &str, path: &str, clip: Option<(packed::Form, Duration)>, early: Option<std::net::TcpStream>, limit: Duration) -> Result<ureq::http::Response<ureq::Body>, CallError> {
         use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
         if !stays_inside(addr, &self.me().addr, sent_from) {
             return Err(CallError::Gone("Tailscale isn't carrying calls to it".into()));
         }
         let url = format!("http://{addr}{path}");
         let res = match clip {
-            Some((packed::Form { body, packed, file }, before)) => {
+            Some((packed::Form { body, packed, file }, longer)) => {
                 // A file that takes long is better fetched: the clip waits for all of it here.
                 let by = (file > 0).then(|| Instant::now() + WITH_FILE);
                 let mut req = early.map_or_else(|| self.agent.clone(), |s| early::on(s, &self.agent, by))
@@ -1374,12 +1453,11 @@ impl Node {
                 if file > 0 {
                     req = req.header(packed::FILE, file.to_string());
                 }
-                let body_is = if file > 0 { 0 } else { body.len() };
                 req.config()
                     .timeout_connect(Some(limit))
                     // A long text on a slow connection is still on its way after it has been handed over.
-                    .timeout_send_body(Some(Duration::from_secs(60) + on_its_way(before + body_is)))
-                    .timeout_recv_response(Some(Duration::from_secs(5) + on_its_way(before + body_is)))
+                    .timeout_send_body(Some(Duration::from_secs(60) + longer))
+                    .timeout_recv_response(Some(Duration::from_secs(5) + longer))
                     .build()
                     .send(body)
             }
@@ -1393,7 +1471,7 @@ impl Node {
                 if let Some(have) = self.have() {
                     req = req.header("X-TailClip-Have", have);
                 }
-                req.call()
+                req.config().timeout_connect(Some(limit)).timeout_recv_response(Some(limit.max(Duration::from_secs(5)))).build().call()
             }
         };
         let res = res.map_err(|e| match &e {
@@ -1453,11 +1531,25 @@ impl Node {
         Ok(info)
     }
 
-    /// Sends a clip to one peer, see `call`. Returns whether it was news there.
-    fn push(&self, p: &PeerInfo, clip: &packed::Outgoing, early: Option<std::net::TcpStream>, connect: Duration) -> Result<bool, String> {
+    /// Sends a clip to one device, see `call`, and notes if that isn't there.
+    fn send(&self, p: &PeerInfo, path: &str, clip: &packed::Outgoing, early: Option<std::net::TcpStream>, connect: Duration) -> Result<ureq::http::Response<ureq::Body>, CallError> {
+        // Anything else has its answer within 5 s, or none.
         let asked = Instant::now();
+        let awaited = if clip.takes_long() { self.this.upgrade().map(|node| Awaited::new(node, p.clone())) } else { None };
+        let done = self.call(&p.addr, path, Some(clip), early, connect);
+        if done.as_ref().is_err_and(CallError::is_offline) {
+            drop(awaited);
+            self.mark_offline(&p.id, asked);
+        } else if let (Some(awaited), Ok(_) | Err(CallError::Refused(_))) = (awaited, &done) {
+            awaited.heard();
+        }
+        done
+    }
+
+    /// Sends a clip to one peer, see `send`. Returns whether it was news there.
+    fn push(&self, p: &PeerInfo, clip: &packed::Outgoing, early: Option<std::net::TcpStream>, connect: Duration) -> Result<bool, String> {
         let reply = self
-            .call(&p.addr, "/v1/clip", Some(clip), early, connect)
+            .send(p, "/v1/clip", clip, early, connect)
             .and_then(|mut res| read_reply::<PushReply>(&mut res).map_err(CallError::Broken));
         match reply {
             Ok(reply) => {
@@ -1467,12 +1559,7 @@ impl Node {
                 }
                 Ok(reply.accepted)
             }
-            Err(e) => {
-                if e.is_offline() {
-                    self.mark_offline(&p.id, asked);
-                }
-                Err(e.text())
-            }
+            Err(e) => Err(e.text()),
         }
     }
 
@@ -1480,13 +1567,7 @@ impl Node {
     pub fn give(&self, to: &str, clip: Clip) -> Result<(), String> {
         let peer = self.state.lock().unwrap().peers.get(to).map(|p| p.info.clone()).ok_or("not in this group")?;
         let clip = Clip { stamp: self.stamp_now(), to: Some(peer.id.clone()), ..self.signed(clip) };
-        let asked = Instant::now();
-        self.call(&peer.addr, "/v1/give", Some(&self.outgoing(&clip)), None, CONNECT).map(drop).map_err(|e| {
-            if e.is_offline() {
-                self.mark_offline(&peer.id, asked);
-            }
-            e.text()
-        })
+        self.send(&peer, "/v1/give", &self.outgoing(&clip), None, CONNECT).map(drop).map_err(CallError::text)
     }
 
     /// The stamp of something that is copied right now, for `new_clip_since`: reading and
@@ -1606,11 +1687,11 @@ impl Node {
             self.used_again(&clip.sha256);
             return Some(p);
         }
-        let sources: Vec<(String, String)> = {
+        let sources: Vec<PeerInfo> = {
             let st = self.state.lock().unwrap();
             let mut all: Vec<&Peer> = st.peers.values().filter(|p| !p.info.addr.is_empty()).collect();
             all.sort_by_key(|p| (p.info.id != clip.origin, !p.online));
-            all.into_iter().map(|p| (p.info.id.clone(), p.info.addr.clone())).collect()
+            all.into_iter().map(|p| p.info.clone()).collect()
         };
         let _ = fs::create_dir_all(dir);
         // What an earlier try left behind, under a name of its own meanwhile: the same file may
@@ -1623,7 +1704,7 @@ impl Node {
             let _ = fs::rename(p, &part);
         }
         let me = self.me().addr;
-        let found = sources.into_iter().filter(|(_, addr)| stays_inside(addr, &me, sent_from)).any(|(id, addr)| self.fetch_from(&id, &addr, clip, &part));
+        let found = sources.into_iter().filter(|p| stays_inside(&p.addr, &me, sent_from)).any(|p| self.fetch_from(&p, clip, &part));
         if self.arriving.lock().unwrap().take().is_some() {
             let _ = self.events.send(Event::Arriving);
         }
@@ -1642,7 +1723,9 @@ impl Node {
 
     /// Fetches what is missing of a clip's file into `part`. Returns whether it is all there, and
     /// the right one.
-    fn fetch_from(&self, id: &str, addr: &str, clip: &Clip, part: &Path) -> bool {
+    fn fetch_from(&self, from: &PeerInfo, clip: &Clip, part: &Path) -> bool {
+        let PeerInfo { id, addr, .. } = from;
+        let Some(awaited) = self.this.upgrade().map(|node| Awaited::new(node, from.clone())) else { return false };
         let mut here = part.metadata().map_or(0, |m| m.len());
         if here >= clip.size {
             here = 0;
@@ -1668,6 +1751,7 @@ impl Node {
             self.mark_offline(id, asked);
             return false;
         };
+        awaited.heard();
         self.heard(addr, header(&res, packed::ACCEPT));
         let rest = header(&res, "content-range").is_some_and(|v| v.starts_with(&format!("bytes {here}-")));
         let out = match res.status().as_u16() {
@@ -1698,6 +1782,7 @@ impl Node {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    awaited.heard();
                     // More than was announced, or, most likely, a full disk.
                     if here + n as u64 > clip.size || std::io::Write::write_all(&mut out, &buf[..n]).is_err() {
                         drop(out);
@@ -1728,7 +1813,10 @@ impl Node {
         }
         let sha = hasher.map(|h| hex::encode(h.finalize())).or_else(|| Some(sha256_file(part).ok()?.0));
         let right = sha.is_some_and(|sha| sha == clip.sha256);
-        if !right {
+        if right {
+            // An earlier try may have broken off.
+            self.learn(PeerInfo { version: String::new(), ..from.clone() }, true);
+        } else {
             let _ = fs::remove_file(part);
         }
         right

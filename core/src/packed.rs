@@ -301,6 +301,16 @@ impl Outgoing {
         Form { body: &self.plain, packed: false, file: 0 }
     }
 
+    /// How much longer than a short text it may take to get there.
+    pub fn time(&self) -> Duration {
+        crate::on_its_way(self.plain.len())
+    }
+
+    /// Whether it may take long enough for a device to fall asleep over it.
+    pub fn takes_long(&self) -> bool {
+        self.file.is_some() || !self.time().is_zero()
+    }
+
     /// The form that serves a device best.
     pub fn best(&self, can: Accepts) -> Form<'_> {
         if let Some((path, size)) = self.file.as_ref().filter(|f| f.1 <= can.file) {
