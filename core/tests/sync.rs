@@ -1557,3 +1557,19 @@ async fn nonsense_from_the_network_is_turned_away_and_harms_nothing() {
     assert_eq!(a.text().as_deref(), Some("and still syncing"));
     assert!(!PANICKED.load(std::sync::atomic::Ordering::SeqCst), "something panicked");
 }
+
+/// A clip as another device sends it, with these fields instead of the usual ones.
+fn clip_with(change: impl FnOnce(&mut Clip)) -> Clip {
+    let mut c = Clip { id: uuid::Uuid::new_v4().to_string(), origin: "zz".into(), origin_name: "Z".into(), stamp: tick(0), ..Clip::text("from Z".into()) };
+    change(&mut c);
+    c
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clock_at_its_end_stays_there() {
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    a.node.accept(clip_with(|c| c.stamp = u64::MAX), "received");
+    a.node.accept_given(clip_with(|c| c.text = Some("for A".into())));
+    assert_eq!(a.text().as_deref(), Some("for A"));
+    assert_eq!(a.node.state.lock().unwrap().clock, u64::MAX);
+}

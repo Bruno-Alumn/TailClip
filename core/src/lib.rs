@@ -1173,7 +1173,7 @@ impl Node {
         if let Some(file) = file {
             self.settle(&clip, &file);
         }
-        st.clock = clip.stamp.max(st.clock + 1);
+        st.clock = clip.stamp.max(st.clock.saturating_add(1));
         let clip = Clip { stamp: st.clock, to: Some(self.me().id), ..clip };
         st.put(clip.clone());
         drop(st);
