@@ -312,23 +312,44 @@ pub fn config_dir() -> PathBuf {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Default)]
 struct Saved {
     id: String,
     clock: u64,
     newest: Option<Clip>,
     peers: Vec<PeerInfo>,
     /// Images and files this device can hand out (SHA-256 and path), newest last.
-    #[serde(default)]
     blobs: Vec<(String, String)>,
     /// How those files were when they had these contents, by SHA-256.
-    #[serde(default)]
     read: HashMap<String, FileState>,
     /// IDs of the devices taken off the list, see `Node::remove`.
-    #[serde(default)]
     removed: HashSet<String>,
-    #[serde(default)]
     pinned: Vec<Clip>,
+}
+
+impl Saved {
+    /// Reads what can be read. One thing that is missing or makes no sense must not cost the
+    /// device its ID, or someone their pinned texts.
+    fn from_json(json: &[u8]) -> Self {
+        fn one<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Option<T> {
+            serde_json::from_value(v).ok()
+        }
+        fn each<T: serde::de::DeserializeOwned, All: FromIterator<T>>(v: serde_json::Value) -> All {
+            one::<Vec<_>>(v).into_iter().flatten().filter_map(one).collect()
+        }
+        let mut all: HashMap<String, serde_json::Value> = serde_json::from_slice(json).unwrap_or_default();
+        let mut take = |field: &str| all.remove(field).unwrap_or_default();
+        Self {
+            id: one(take("id")).unwrap_or_default(),
+            clock: one(take("clock")).unwrap_or_default(),
+            newest: one(take("newest")),
+            peers: each(take("peers")),
+            blobs: each(take("blobs")),
+            read: one::<HashMap<_, _>>(take("read")).into_iter().flatten().filter_map(|(sha, state)| Some((sha, one(state)?))).collect(),
+            removed: each(take("removed")),
+            pinned: each(take("pinned")),
+        }
+    }
 }
 
 /// Replaces a file in one step, readable only by this user from the moment it exists.
@@ -942,15 +963,13 @@ impl Node {
     /// Opens a node that keeps its state in `dir`.
     pub fn open_in(dir: PathBuf, key: GroupKey, name: String) -> Arc<Self> {
         let _ = fs::create_dir_all(&dir);
-        let saved: Option<Saved> = fs::read(dir.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        let id = saved.as_ref().map(|s| s.id.clone()).unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        let saved = fs::read(dir.join("state.json")).map(|b| Saved::from_json(&b)).unwrap_or_default();
+        let id = Some(saved.id).filter(|id| !id.is_empty()).unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
         let mut peers = HashMap::new();
-        for p in saved.as_ref().map(|s| s.peers.clone()).unwrap_or_default() {
+        for p in saved.peers {
             peers.insert(p.id.clone(), Peer { info: p, online: false, lost: None });
         }
-        let blobs = saved.as_ref().map(|s| s.blobs.clone()).unwrap_or_default();
-        let read = saved.as_ref().map(|s| s.read.clone()).unwrap_or_default();
-        let blobs = blobs.into_iter().map(|(sha, p)| Held { read: read.get(&sha).map(|r| (*r, true)), sha, path: p.into(), new: false }).filter(|b| b.path.is_file()).collect();
+        let blobs = saved.blobs.into_iter().map(|(sha, p)| Held { read: saved.read.get(&sha).map(|r| (*r, true)), sha, path: p.into(), new: false }).filter(|b| b.path.is_file()).collect();
         // Short waits for a device that isn't there, longer ones for long text on a slow link.
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_connect(Some(CONNECT))
@@ -974,10 +993,10 @@ impl Node {
             token: key.request_token(),
             key,
             state: Mutex::new(State {
-                clock: saved.as_ref().map(|s| s.clock).unwrap_or(0),
-                removed: saved.as_ref().map(|s| s.removed.clone()).unwrap_or_default(),
-                pinned: saved.as_ref().map(|s| s.pinned.clone()).unwrap_or_default(),
-                newest: saved.and_then(|s| s.newest),
+                clock: saved.clock.max(saved.newest.as_ref().map_or(0, |c| c.stamp)),
+                removed: saved.removed,
+                pinned: saved.pinned,
+                newest: saved.newest,
                 behind: None,
                 older: Vec::new(),
                 peers,

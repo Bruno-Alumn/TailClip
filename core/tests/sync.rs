@@ -1030,6 +1030,53 @@ fn saving_from_many_threads_keeps_the_state_readable() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// One thing in state.json that can't be read, as from a newer version or a damaged disk, costs that thing alone.
+#[test]
+fn what_can_be_read_of_the_saved_state_is_kept() {
+    let key = GroupKey::generate();
+    let dir = std::env::temp_dir().join(format!("tailclip-test-{}", uuid::Uuid::new_v4()));
+    let node = Node::open_in(dir.clone(), key.clone(), "A".into());
+    for id in ["b", "c"] {
+        node.learn(PeerInfo { id: id.into(), name: id.to_uppercase(), platform: "linux".into(), addr: format!("127.0.0.1:{}", id.as_bytes()[0]), version: String::new() }, true);
+    }
+    for t in ["one", "two"] {
+        assert!(node.pin(&node.new_text_clip(t.into()).sha256, true));
+    }
+    for name in ["a.pdf", "b.pdf"] {
+        std::fs::write(dir.join(name), name).unwrap();
+        node.new_file_clip("file", &dir.join(name), name.into(), "application/pdf".into()).unwrap();
+    }
+    node.flush();
+    let file = dir.join("state.json");
+    let good: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    // How much of it there is after a start with this: whether it is the same device, its newest clip, devices, pinned texts and files.
+    let after = |state: &serde_json::Value| {
+        std::fs::write(&file, serde_json::to_vec(state).unwrap()).unwrap();
+        let again = Node::open_in(dir.clone(), key.clone(), "A".into());
+        let files = ["a.pdf", "b.pdf"].map(|f| Clip::file("file", f.into(), String::new(), sha256_hex(f.as_bytes()), 5));
+        let held = files.iter().filter(|c| again.local_blob(c, &dir.join("blobs")).is_some()).count();
+        let state = again.state.lock().unwrap();
+        let peers = state.peers.len();
+        assert!(state.clock >= state.newest.as_ref().map_or(0, |c| c.stamp), "what is copied next would count as older");
+        drop(state);
+        (again.me().id == node.me().id, again.newest().is_some(), peers, again.recent().iter().filter(|r| r.pinned).count(), held)
+    };
+    assert_eq!(after(&good), (true, true, 2, 2, 2));
+    for field in good.as_object().unwrap().keys() {
+        let mut bad = good.clone();
+        bad[field] = serde_json::json!(-1.5);
+        let is = |f: &str| usize::from(field == f);
+        assert_eq!(after(&bad), (field != "id", field != "newest", 2 - 2 * is("peers"), 2 - 2 * is("pinned"), 2 - 2 * is("blobs")), "{field}");
+    }
+    for field in ["peers", "pinned", "blobs"] {
+        let mut bad = good.clone();
+        bad[field][0] = serde_json::json!({"id": 7});
+        let is = |f: &str| usize::from(field == f);
+        assert_eq!(after(&bad), (true, true, 2 - is("peers"), 2 - is("pinned"), 2 - is("blobs")), "one of the {field}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn old_files_are_cleared_out() {
     let dir = std::env::temp_dir().join(format!("tailclip-test-{}", uuid::Uuid::new_v4()));

@@ -103,9 +103,9 @@ final class Node {
         token = key.requestToken
         try? FileManager.default.createDirectory(at: dir.appendingPathComponent("blobs"), withIntermediateDirectories: true)
         let saved = Storage.loadState(from: dir)
-        myself = PeerInfo(id: saved?.id ?? newID(),
+        myself = PeerInfo(id: saved.flatMap { $0.id.isEmpty ? nil : $0.id } ?? newID(),
                           name: name, platform: platformName, version: appVersion)
-        clock = saved?.clock ?? 0
+        clock = max(saved?.clock ?? 0, saved?.newest?.stamp ?? 0)
         newestClip = saved?.newest
         recents = RecentClips(pinned: saved?.pinned ?? [])
         if let newestClip { recents.add(newestClip) }

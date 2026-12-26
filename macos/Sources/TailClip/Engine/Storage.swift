@@ -87,6 +87,12 @@ enum Storage {
         var pinned: [Clip]?
     }
 
+    /// One of several things that were saved, if it makes sense.
+    struct Readable<T: Decodable>: Decodable {
+        let it: T?
+        init(from d: Decoder) { it = try? T(from: d) }
+    }
+
     struct Blob: Codable, Equatable {
         var sha: String
         var path: String
@@ -291,5 +297,17 @@ enum Tailnet {
             if b[0] == 100, b[1] & 0xC0 == 64 { return "\(b[0]).\(b[1]).\(b[2]).\(b[3])" }
         }
         return nil
+    }
+}
+
+extension Storage.Saved {
+    /// Reads what can be read. One thing that is missing or makes no sense must not cost this Mac its
+    /// ID, or someone their pinned texts.
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        func one<T: Decodable>(_ key: CodingKeys) -> T? { try? c.decode(T.self, forKey: key) }
+        func each<T: Decodable>(_ key: CodingKeys) -> [T]? { (one(key) as [Storage.Readable<T>]?)?.compactMap(\.it) }
+        self.init(id: one(.id) ?? "", clock: one(.clock) ?? 0, newest: one(.newest), peers: each(.peers) ?? [], hubURL: one(.hubURL),
+                  blobs: each(.blobs), removed: each(.removed).map(Set.init), pinned: each(.pinned))
     }
 }

@@ -179,6 +179,39 @@ final class SyncTests: XCTestCase {
         return ("127.0.0.1:\(l.port!.rawValue)", { await self.fulfillment(of: [asked], timeout: 5); return head })
     }
 
+    /// One thing in state.json that can't be read, as from a newer version or a damaged disk, costs that thing alone.
+    func testWhatCanBeReadOfTheSavedStateIsKept() throws {
+        let dir = tempDir(), file = dir.appendingPathComponent("state.json")
+        let clips = try ["one", "two"].map { try XCTUnwrap(Node(key: GroupKey.generate(), name: "X", dir: tempDir()).share(kind: "text", text: $0)) }
+        Storage.saveState(.init(id: "me", clock: 7, newest: clips[1], peers: ["b", "c"].map { PeerInfo(id: $0, name: $0, platform: "linux", addr: "127.0.0.1:1", version: "") },
+                                hubURL: "http://hub", blobs: ["a", "b"].map { .init(sha: $0, path: dir.path) }, removed: ["d", "e"], pinned: clips), to: dir)
+        let good = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        // How much of it there is with this.
+        func after(_ state: [String: Any]) throws -> [String: Int] {
+            try JSONSerialization.data(withJSONObject: state).write(to: file)
+            guard let s = Storage.loadState(from: dir) else { return [:] }
+            return ["id": s.id == "me" ? 1 : 0, "clock": s.clock == 7 ? 1 : 0, "newest": s.newest == nil ? 0 : 1, "peers": s.peers.count, "hubURL": s.hubURL == nil ? 0 : 1,
+                    "blobs": s.blobs?.count ?? 0, "removed": s.removed?.count ?? 0, "pinned": s.pinned?.count ?? 0]
+        }
+        let all = ["id": 1, "clock": 1, "newest": 1, "peers": 2, "hubURL": 1, "blobs": 2, "removed": 2, "pinned": 2]
+        XCTAssertEqual(try after(good), all)
+        XCTAssertEqual(Set(good.keys), Set(all.keys))
+        for field in all.keys {
+            var bad = good, left = all
+            (bad[field], left[field]) = (-1.5, 0)
+            XCTAssertEqual(try after(bad), left, field)
+            guard var list = good[field] as? [Any] else { continue }
+            list[0] = ["id": 7]
+            (bad[field], left[field]) = (list, 1)
+            XCTAssertEqual(try after(bad), left, "one of \(field)")
+        }
+        // A device without an ID gets one, and what is copied next doesn't count as older.
+        _ = try after(good.merging(["id": 7, "clock": "x"]) { $1 })
+        let node = Node(key: GroupKey.generate(), name: "A", dir: dir)
+        XCTAssertEqual(node.me.id.count, 32)
+        XCTAssertGreaterThan(try XCTUnwrap(node.share(kind: "text", text: "next")).stamp, clips[1].stamp)
+    }
+
     func testAFileThatWasCutOffGoesOnWhereItStopped() async throws {
         let key = GroupKey.generate()
         let a = await device(key, "A")
