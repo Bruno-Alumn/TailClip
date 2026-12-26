@@ -2118,26 +2118,15 @@ impl Node {
             if let Some(ip) = &net.self_ip {
                 self.set_addr(format!("{ip}:{PORT}"));
             }
-            let online_ips: Vec<String> = net.online.iter().map(|(ip, _)| ip.clone()).collect();
+            candidates = self.to_greet(&net);
             let st = self.state.lock().unwrap();
-            for ip in &online_ips {
-                let addr = format!("{ip}:{PORT}");
-                // A device of ours that was away is tried every round; others only now and then.
-                let try_it = match st.peers.values().find(|p| p.info.addr == addr) {
-                    Some(p) => !p.online,
-                    None => st.not_tailclip.get(&addr).is_none_or(|t| t.elapsed() > Duration::from_secs(300)),
-                };
-                if try_it {
-                    candidates.push(addr);
-                }
-            }
             // Devices Tailscale reports offline are offline for us too, except phones: they
             // doze without telling Tailscale and still answer.
             let gone: Vec<String> = st
                 .peers
                 .values()
                 .filter(|p| p.online && !p.info.addr.is_empty() && p.info.platform != "android")
-                .filter(|p| !online_ips.iter().chain(&net.others).any(|ip| p.info.addr.starts_with(&format!("{ip}:"))))
+                .filter(|p| !net.online.iter().map(|(ip, _)| ip).chain(&net.others).any(|ip| p.info.addr.starts_with(&format!("{ip}:"))))
                 .map(|p| p.info.id.clone())
                 .collect();
             drop(st);
@@ -2156,6 +2145,20 @@ impl Node {
         for addr in self.greet_all(candidates) {
             self.state.lock().unwrap().not_tailclip.insert(addr, Instant::now());
         }
+    }
+
+    /// The addresses to say hello to in a round, going by who Tailscale says is there.
+    fn to_greet(&self, net: &Tailnet) -> Vec<String> {
+        let st = self.state.lock().unwrap();
+        // A device of ours that was away is tried every round; others only now and then.
+        let try_it = |addr: &String| match st.peers.values().find(|p| p.info.addr == *addr) {
+            Some(p) => !p.online,
+            None => st.not_tailclip.get(addr).is_none_or(|t| t.elapsed() > Duration::from_secs(300)),
+        };
+        // Of what belongs to others, only a device that joined with an invite.
+        let known = |addr: &String| st.peers.values().any(|p| p.info.addr == *addr);
+        let theirs = net.others.iter().map(|ip| format!("{ip}:{PORT}")).filter(known);
+        net.online.iter().map(|(ip, _)| format!("{ip}:{PORT}")).chain(theirs).filter(try_it).collect()
     }
 
     /// Whether there is someone to look for: a device that went missing within the last hour,
@@ -3754,6 +3757,7 @@ mod tests {
             "a":{"UserID":1,"HostName":"mine","TailscaleIPs":["100.64.0.2"],"Online":true},
             "b":{"UserID":1,"HostName":"mine, off","TailscaleIPs":["100.64.0.3"],"Online":false},
             "c":{"UserID":2,"HostName":"tagged server","TailscaleIPs":["100.64.0.4"],"Online":true},
+            "e":{"UserID":2,"HostName":"another","TailscaleIPs":["100.64.0.7"],"Online":true},
             "d":{"UserID":2,"HostName":"tagged, off","TailscaleIPs":["100.64.0.5"],"Online":false}}}"#,
         )
         .unwrap();
@@ -3773,8 +3777,11 @@ mod tests {
         };
         node.discover_with(Some(net.clone()), asked);
         assert_eq!(online().len(), 5, "they were heard from after Tailscale was asked");
-        node.discover_with(Some(net), Instant::now());
+        node.discover_with(Some(net.clone()), Instant::now());
         assert_eq!(online(), ["a", "c"], "c belongs to someone else on the tailnet, and is there");
+        // It didn't answer once, and still is.
+        node.mark_offline("c", Instant::now());
+        assert_eq!(node.to_greet(&net), ["100.64.0.4:8788"], "nor is any other device of theirs asked");
         let _ = fs::remove_dir_all(dir);
     }
 
