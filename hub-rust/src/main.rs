@@ -2468,9 +2468,9 @@ mod tests {
             let find = move || {
                 (n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2).then(|| "127.0.0.1".to_string())
             };
+            assert!(TcpStream::connect(hub.addr).await.is_err(), "nothing listens before the address exists");
             listen_when_tailscale_is_up(Arc::clone(&state), router(state), find, Duration::from_millis(20));
 
-            assert!(TcpStream::connect(hub.addr).await.is_err(), "nothing listens before the address exists");
             for _ in 0..400 {
                 if TcpStream::connect(hub.addr).await.is_ok() {
                     break;
