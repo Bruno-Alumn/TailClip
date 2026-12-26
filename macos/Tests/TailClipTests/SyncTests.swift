@@ -1102,6 +1102,17 @@ final class SyncTests: XCTestCase {
         }
     }
 
+    func testASmallFileHasAsLongAsALargerOne() async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .late(3.5, 200))
+        defer { o.stop() }
+        a.share(kind: "file", file: try file(700).url, name: "f", mime: "x/y")
+        await until { o.requests.count == 1 }
+        // Longer than the 3 s for connecting, and less than the 5 s for the answer.
+        try await Task.sleep(for: .seconds(4.5))
+        XCTAssertEqual(o.requests.map(\.file), [700])
+        XCTAssertEqual(a.peers.map(\.online), [true])
+    }
+
     func testAFileThatMovesSlowlyHasNoMoreTime() async throws {
         let a = await device(.generate(), "A"), o = try await other(of: a, .status(200))
         defer { o.stop() }
