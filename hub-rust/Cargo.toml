@@ -19,6 +19,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+# In the binary already, with tokio.
+socket2 = "0.6"
 subtle = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "io-util", "sync", "time", "process", "signal"] }
 tokio-stream = { version = "0.1", features = ["sync"] }

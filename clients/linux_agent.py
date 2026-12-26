@@ -33,7 +33,12 @@ WL_COPY = os.environ.get("TAILCLIP_WL_COPY") or shutil.which("wl-copy") or "wl-c
 NOTIFY = os.environ.get("TAILCLIP_NOTIFY") or shutil.which("notify-send")
 
 state_lock = threading.Lock()
+# Seconds until what couldn't be sent is tried again.
+RETRY_AFTER = 5
 last_sha = ""
+# Something that was copied here couldn't be sent yet.
+waiting = False
+retry = None
 suppress_until = 0.0
 active_copy_proc = None
 
@@ -92,6 +97,31 @@ def wl_set(mime: str, data: bytes):
     active_copy_proc = p
 
 
+def offer(sha: str, push):
+    """Sends what was copied, unless it is what was sent or received last. If that fails, it isn't
+    the last: the next look at the clipboard tries again."""
+    global last_sha, waiting
+    with state_lock:
+        if sha == last_sha:
+            return
+        before, last_sha = last_sha, sha
+        waiting = True
+    try:
+        push()
+        waiting = False
+    except Exception as e:
+        with state_lock:
+            waiting = waiting and can_wait(e)
+            if last_sha == sha:
+                last_sha = before
+        raise
+
+
+def can_wait(e: Exception) -> bool:
+    """Whether it was the hub that couldn't be reached, not one that turned the clip down."""
+    return isinstance(e, OSError) and not (isinstance(e, urllib.error.HTTPError) and e.code < 500)
+
+
 def push_text(token: str, text: str):
     body = json.dumps({"text": text, "device": DEVICE, "platform": PLATFORM}).encode("utf-8")
     req = urllib.request.Request(
@@ -101,8 +131,6 @@ def push_text(token: str, text: str):
         headers={
             "Content-Type": "application/json",
             "X-TailClip-Token": token,
-            "X-TailClip-Device": DEVICE,
-            "X-TailClip-Platform": PLATFORM,
         },
     )
     with urllib.request.urlopen(req, timeout=15) as resp:
@@ -111,13 +139,13 @@ def push_text(token: str, text: str):
 
 def push_binary(token: str, data: bytes, filename: str, mime: str, kind: str):
     req = urllib.request.Request(
-        f"{HUB_URL}/api/clip",
+        # A header can't hold every name.
+        f"{HUB_URL}/api/clip?device={quote(DEVICE)}",
         data=data,
         method="POST",
         headers={
             "Content-Type": mime or "application/octet-stream",
             "X-TailClip-Token": token,
-            "X-TailClip-Device": DEVICE,
             "X-TailClip-Platform": PLATFORM,
             "X-TailClip-Filename": quote(filename),
             "X-TailClip-Kind": kind,
@@ -135,14 +163,9 @@ def upload_file_path(token: str, fpath: Path):
         return
     data = fpath.read_bytes()
     sha = hashlib.sha256(data).hexdigest()
-    global last_sha
-    with state_lock:
-        if sha == last_sha:
-            return
-        last_sha = sha
     mime = mimetypes.guess_type(fpath.name)[0] or "application/octet-stream"
     kind = "image" if mime.startswith("image/") else "file"
-    push_binary(token, data, fpath.name, mime, kind)
+    offer(sha, lambda: push_binary(token, data, fpath.name, mime, kind))
 
 
 def is_secret() -> bool:
@@ -153,8 +176,17 @@ def is_secret() -> bool:
     return hint is None or hint.startswith(b"secret")
 
 
+def not_sent(token: str, what: str, e: Exception):
+    global retry
+    print(f"[TailClip-Linux] {what} push err: {e}", file=sys.stderr, flush=True)
+    # One look at a time: it takes what is on the clipboard by then.
+    if can_wait(e) and (retry is None or retry is threading.current_thread() or not retry.is_alive()):
+        retry = threading.Timer(RETRY_AFTER, check_local_clipboard, [token])
+        retry.daemon = True
+        retry.start()
+
+
 def check_local_clipboard(token: str):
-    global last_sha
     with state_lock:
         if time.monotonic() < suppress_until:
             return
@@ -176,7 +208,8 @@ def check_local_clipboard(token: str):
                         try:
                             upload_file_path(token, p)
                         except Exception as e:
-                            print(f"[TailClip-Linux] file push err: {e}", file=sys.stderr, flush=True)
+                            not_sent(token, "file", e)
+                            break
             return
 
     # 2. Copied image (screenshots / browser image copy)
@@ -185,14 +218,10 @@ def check_local_clipboard(token: str):
         # Asked again once it is read: it may have been copied since the first look.
         if raw and len(raw) <= MAX_AUTO_FILE_BYTES and not is_secret():
             sha = hashlib.sha256(raw).hexdigest()
-            with state_lock:
-                if sha == last_sha:
-                    return
-                last_sha = sha
             try:
-                push_binary(token, raw, "screenshot.png", "image/png", "image")
+                offer(sha, lambda: push_binary(token, raw, "screenshot.png", "image/png", "image"))
             except Exception as e:
-                print(f"[TailClip-Linux] image push err: {e}", file=sys.stderr, flush=True)
+                not_sent(token, "image", e)
             return
 
     # 3. Copied plain text
@@ -204,26 +233,22 @@ def check_local_clipboard(token: str):
                 if not text:
                     return
                 sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
-                with state_lock:
-                    if sha == last_sha:
-                        return
-                    last_sha = sha
                 try:
-                    push_text(token, text)
+                    offer(sha, lambda: push_text(token, text))
                 except Exception as e:
-                    print(f"[TailClip-Linux] text push err: {e}", file=sys.stderr, flush=True)
+                    not_sent(token, "text", e)
             return
 
 
 def apply_remote_item(token: str, item: dict):
-    global last_sha, suppress_until
+    global last_sha, suppress_until, waiting
     if not item or item.get("device") == DEVICE:
         return
     sha = item.get("sha256", "")
     with state_lock:
         if sha and sha == last_sha:
             return
-        last_sha = sha
+        last_sha, waiting = sha, False
         suppress_until = time.monotonic() + 1.8
 
     kind = item.get("kind")
@@ -260,14 +285,23 @@ def apply_remote_item(token: str, item: dict):
         notify("TailClip · File Ready", f"{fname} from {src} — press Cmd+V or check ~/Downloads/TailClip")
 
 
+def news(event: str, data: dict, seen):
+    """The clip to take from an event, and when the newest one so far was made. After a while
+    without the hub, that is the newest of what was missed. Not when this agent has only just
+    started, nor in place of something copied here that waits for the hub."""
+    clip = (data if event == "clip" else data.get("latest")) or {}
+    made = clip.get("created_at") or ""
+    missed = seen is not None and made > seen and not waiting
+    return clip if event == "clip" or missed else None, max(seen or "", made)
+
+
 def sse_loop(token: str):
-    backoff = 1.0
+    backoff, seen = 1.0, None
     while True:
         try:
             url = f"{HUB_URL}/api/events?device={quote(DEVICE)}&platform={quote(PLATFORM)}"
             req = urllib.request.Request(url, headers={"X-TailClip-Token": token})
             with urllib.request.urlopen(req, timeout=60) as resp:
-                backoff = 1.0
                 event_name = ""
                 for raw_line in resp:
                     line = raw_line.decode("utf-8", "ignore").rstrip("\r\n")
@@ -276,14 +310,17 @@ def sse_loop(token: str):
                         continue
                     if line.startswith(":"):
                         continue
+                    backoff = 1.0
                     if line.startswith("event:"):
                         event_name = line[6:].strip()
-                    elif line.startswith("data:") and event_name == "clip":
+                    elif line.startswith("data:") and event_name in ("clip", "hello"):
+                        data = json.loads(line[5:].strip())
                         try:
-                            item = json.loads(line[5:].strip())
+                            item, seen = news(event_name, data, seen)
                             apply_remote_item(token, item)
                         except Exception as e:
                             print(f"[TailClip-Linux] apply err: {e}", file=sys.stderr, flush=True)
+            raise ConnectionError("the hub hung up")
         except Exception as e:
             print(f"[TailClip-Linux] SSE reconnect in {backoff:.0f}s: {e}", file=sys.stderr, flush=True)
             time.sleep(backoff)

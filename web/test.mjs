@@ -203,4 +203,37 @@ for (const [status, end] of [[500, "onload"], [401, "onload"], [413, "onload"], 
   assert.ok(entry.error, `nothing to try again after ${status}`);
   assert.deepEqual(said, [`report.pdf: ${entry.error}`]);
 }
+
+// A name that no header can hold: that would throw, and the file would be gone without a word.
+let asked;
+page.world.XMLHttpRequest = class {
+  constructor() { this.upload = {}; }
+  open(_, path) { asked = path; }
+  setRequestHeader(_, value) { assert.match(value, /^[\x20-\x7e]*$/); }
+  send() { this.status = 200; this.onload(); }
+};
+vm.runInContext("myName = 'Bruno’s laptop'", page.world);
+await page.world.upload({ file: { name: "Résumé.pdf", type: "", size: 1 } });
+assert.equal(asked, `/api/clip?device=${encodeURIComponent("Bruno’s laptop")}`);
+
+// No more clips than the hub has: the files of the others are gone.
+page = await open({ items: [clip("b"), clip("a")] });
+page.hub.say("hello", { version: "1.0.0", ids: ["b", "a"], keeps: 2 });
+page.hub.say("clip", clip("c"));
+assert.deepEqual(page.shown(), ["c", "b"]);
+
+// The token has changed: what was typed is still there, also after signing in with the new one.
+page = await open();
+const answers = page.world.fetch;
+page.world.fetch = async (path) => ({ status: path === "/api/login" ? 200 : 401, ok: path === "/api/login" });
+page.draft.value = "not sent yet";
+await page.send();
+assert.equal(page.draft.value, "not sent yet");
+page.world.fetch = (path) => (path === "/api/login" ? Promise.resolve({ ok: true }) : answers(path));
+const before = page.sources.length;
+await page.world.signedIn();
+assert.deepEqual([page.reloads, page.draft.value, page.sources.length], [0, "not sent yet", before + 1]);
+page.draft.value = "";
+await page.world.signedIn();
+assert.equal(page.reloads, 1);
 process.exit();

@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 
 APP_DIR = Path(os.environ.get("TAILCLIP_APP_DIR") or Path(__file__).resolve().parent.parent)
@@ -67,7 +68,10 @@ def detect_tailscale_ip() -> str:
 
 def safe_filename(name: str) -> str:
     name = Path(name or "file.bin").name
-    cleaned = "".join(c if c.isalnum() or c in "._- ()+" else "_" for c in name).strip(" .")
+    # Letters of any script with the marks on them, which some systems write as characters of their own.
+    cleaned = "".join(" " if unicodedata.category(c) == "Zs"
+                      else c if c.isalnum() or c in "._- ()+\u200c\u200d" or unicodedata.category(c)[0] in "MS" and ord(c) > 127
+                      else "_" for c in name).strip(" .")
     return shorten_name(cleaned) or "file.bin"
 
 
@@ -214,6 +218,10 @@ class HubState:
                 del self.subscribers[sub_id]
                 self._broadcast("peers", self.peers_locked())
 
+    def is_subscribed(self, sub_id: str) -> bool:
+        with self.lock:
+            return sub_id in self.subscribers
+
     def peers_locked(self) -> list[dict]:
         seen: dict[tuple[str, str], dict] = {}
         for _, info in self.subscribers.values():
@@ -255,6 +263,11 @@ TAILSCALE_IP: str
 class TailClipHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def setup(self):
+        super().setup()
+        # Finds out about a device that is gone without a word, and lets go of its connection.
+        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+
     def log_message(self, fmt, *args):
         # Quiet normal polling/SSE logs; log errors to stderr
         pass
@@ -282,7 +295,7 @@ class TailClipHandler(BaseHTTPRequestHandler):
 
     def _authed(self, qs: dict) -> bool:
         tok = self._extract_token(qs)
-        return bool(tok) and hmac.compare_digest(tok, STATE.token)
+        return bool(tok) and hmac.compare_digest(tok.encode(), STATE.token.encode())
 
     def _send_json(self, code: int, obj, extra_headers: dict | None = None):
         body = json.dumps(obj).encode("utf-8")
@@ -330,7 +343,7 @@ class TailClipHandler(BaseHTTPRequestHandler):
 
         # Web UI entry: if ?token= matches, set HttpOnly cookie and redirect cleanly
         if path in ("/", "/index.html"):
-            if "token" in qs and hmac.compare_digest(qs["token"][0].strip(), STATE.token):
+            if "token" in qs and hmac.compare_digest(qs["token"][0].strip().encode(), STATE.token.encode()):
                 self.send_response(302)
                 self.send_header(
                     "Set-Cookie",
@@ -341,7 +354,8 @@ class TailClipHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             html = (WEB_DIR / "index.html").read_bytes()
-            return self._send_bytes(200, html, "text/html; charset=utf-8", {"Cache-Control": "no-store"})
+            return self._send_bytes(200, html, "text/html; charset=utf-8",
+                                    {"Cache-Control": "no-store", "X-Frame-Options": "DENY"})
 
         if path == "/api/health":
             return self._send_json(200, {"ok": True, "host": TAILSCALE_IP, "port": PORT})
@@ -379,7 +393,7 @@ class TailClipHandler(BaseHTTPRequestHandler):
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
             try:
-                init_payload = {"peers": STATE.peers()}
+                init_payload = {"peers": STATE.peers(), "keeps": MAX_HISTORY}
                 # The web app has a list already, and only wants to know if it is still right.
                 if "ids" in qs:
                     with STATE.lock:
@@ -388,7 +402,9 @@ class TailClipHandler(BaseHTTPRequestHandler):
                     init_payload["latest"] = STATE.latest()
                 self.wfile.write(f"event: hello\ndata: {json.dumps(init_payload)}\n\n".encode("utf-8"))
                 self.wfile.flush()
-                while True:
+                # Dropped, it has missed something since it stopped reading. When it connects again,
+                # it hears what there is.
+                while STATE.is_subscribed(sub_id):
                     try:
                         msg = q.get(timeout=20)
                         self.wfile.write(msg)
@@ -400,6 +416,7 @@ class TailClipHandler(BaseHTTPRequestHandler):
                 pass
             finally:
                 STATE.unsubscribe(sub_id)
+                self.close_connection = True
             return
 
         if path.startswith("/api/files/"):
@@ -413,6 +430,13 @@ class TailClipHandler(BaseHTTPRequestHandler):
             mime = item.get("mime") or "application/octet-stream"
             fname = safe_filename(item.get("filename") or "file.bin")
             size = fpath.stat().st_size
+            etag = f'"{item.get("sha256")}"'
+            if etag in [t.strip() for t in self.headers.get("If-None-Match", "").split(",")]:
+                self.send_response(304)
+                self.send_header("Cache-Control", "private, no-cache")
+                self.send_header("ETag", etag)
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(size))
@@ -421,7 +445,9 @@ class TailClipHandler(BaseHTTPRequestHandler):
             inline_ok = mime in ("image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp")
             disp = "inline" if inline_ok and qs.get("inline") == ["1"] else "attachment"
             self.send_header("Content-Disposition", content_disposition(disp, fname))
-            self.send_header("Cache-Control", "private, max-age=3600")
+            # Asked for again each time, so that it is gone with its clip.
+            self.send_header("Cache-Control", "private, no-cache")
+            self.send_header("ETag", etag)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
             self.end_headers()
@@ -469,7 +495,7 @@ class TailClipHandler(BaseHTTPRequestHandler):
             except Exception:
                 return self._send_json(400, {"error": "Invalid JSON"})
             tok = str(body.get("token", "")).strip()
-            if not hmac.compare_digest(tok, STATE.token):
+            if not hmac.compare_digest(tok.encode(), STATE.token.encode()):
                 return self._send_json(401, {"error": "Invalid token"})
             return self._send_json(
                 200,

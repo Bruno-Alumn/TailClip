@@ -139,14 +139,19 @@ fn safe_filename(name: &str) -> String {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("file.bin");
+    // Letters of any script with the marks on them, which some systems write as characters of their
+    // own. Not what is invisible, or turns the direction of the text around, but for the two that
+    // join and part letters.
     let cleaned: String = base
         .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || "._- ()+".contains(c) {
-                c
-            } else {
-                '_'
-            }
+        .map(|c| match c {
+            '\u{200c}' | '\u{200d}' => c,
+            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => '_',
+            '\u{e000}'..='\u{f8ff}' | '\u{feff}' | '\u{fff0}'..='\u{ffff}' | '\u{e0000}'..='\u{10ffff}' => '_',
+            _ if c.is_alphanumeric() || "._- ()+".contains(c) => c,
+            _ if c.is_control() || c.is_ascii() => '_',
+            _ if c.is_whitespace() => ' ',
+            _ => c,
         })
         .collect();
     let trimmed = cleaned.trim_matches(|c| c == ' ' || c == '.');
@@ -762,7 +767,11 @@ async fn handle_index(
                 .into_response();
         }
     }
-    asset_response(&headers, "web/index.html", "text/html; charset=utf-8", "no-cache")
+    let mut page = asset_response(&headers, "web/index.html", "text/html; charset=utf-8", "no-cache");
+    // A page from another port of this computer, or another device of the tailnet, could show it
+    // inside its own, signed in, and lead clicks to "Clear history".
+    page.headers_mut().insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    page
 }
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
@@ -949,6 +958,7 @@ async fn handle_events(
             "version": VERSION,
             "agents": assets::agent_hashes(),
             "update": state.updater.status(),
+            "keeps": state.max_history,
         });
         // The web app has a list already, and only wants to know if it is still right.
         if qs.contains_key("ids") {
@@ -968,16 +978,10 @@ async fn handle_events(
         Ok::<Event, Infallible>(Event::default().event("hello").data(init_payload))
     });
 
-    let updates = BroadcastStream::new(rx).filter_map(move |res| {
-        let _keep_guard = &guard;
-        async move {
-            match res {
-                Ok(msg) => Some(Ok::<Event, Infallible>(
-                    Event::default().event(msg.event).data(msg.data),
-                )),
-                Err(_) => None,
-            }
-        }
+    // A device that stopped reading for so long that it has missed something is hung up on. When it
+    // connects again, it hears what there is.
+    let updates = BroadcastStream::new(rx).scan(guard, |_, res| {
+        std::future::ready(res.ok().map(|msg| Ok::<Event, Infallible>(Event::default().event(msg.event).data(msg.data))))
     });
 
     let stream = hello.chain(updates);
@@ -1009,13 +1013,19 @@ async fn handle_get_file(
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "File not found" }))).into_response();
     };
     let fpath = state.files_dir.join(&fid);
-    let cache = "private, max-age=3600";
+    // What an id names never changes, but it can be deleted: a browser has to ask each time.
+    let cache = "private, no-cache";
     if qs.contains_key("thumb") && item.kind == "image" {
+        let etag = format!("\"{}-small\"", item.sha256);
+        if has_already(&headers, &etag) {
+            return (StatusCode::NOT_MODIFIED, [(header::CACHE_CONTROL, cache)]).into_response();
+        }
         let (st, name) = (Arc::clone(&state), fid.clone());
         if let Ok(Some(small)) = tokio::task::spawn_blocking(move || thumb_of(&st, &name)).await {
             return (
                 [
                     (header::CONTENT_TYPE, small.mime),
+                    (header::ETAG, etag.as_str()),
                     (header::CACHE_CONTROL, cache),
                     (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                     (header::CONTENT_SECURITY_POLICY, "sandbox; default-src 'none'"),
@@ -1025,7 +1035,6 @@ async fn handle_get_file(
                 .into_response();
         }
     }
-    // What an id names never changes, so after its hour a browser only has to ask.
     let etag = HeaderValue::from_str(&format!("\"{}\"", item.sha256)).ok();
     if etag.as_ref().and_then(|t| t.to_str().ok()).is_some_and(|t| has_already(&headers, t)) {
         return (StatusCode::NOT_MODIFIED, [(header::CACHE_CONTROL, cache)]).into_response();
@@ -2101,6 +2110,9 @@ fn close_inherited_fds() {
 fn prompt(listener: TcpListener) -> impl Listener<Io = tokio::net::TcpStream, Addr = SocketAddr> {
     listener.tap_io(|stream| {
         let _ = stream.set_nodelay(true);
+        // Finds out about a device that is gone without a word, and lets go of its connection.
+        let alive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(120)).with_interval(Duration::from_secs(30));
+        let _ = socket2::SockRef::from(&*stream).set_tcp_keepalive(&alive);
     })
 }
 
@@ -2275,6 +2287,12 @@ mod tests {
         assert_eq!(safe_filename("hello world (1).png"), "hello world (1).png");
         assert_eq!(safe_filename("..."), "file.bin");
         assert_eq!(safe_filename(""), "file.bin");
+        // Marks on letters are characters of their own on a Mac, and in many scripts everywhere.
+        for name in ["Re\u{301}sume\u{301}.pdf", "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}.txt", "\u{e44}\u{e17}\u{e22}\u{e49}.txt", "\u{1f468}\u{200d}\u{1f4bb}.png"] {
+            assert_eq!(safe_filename(name), name);
+        }
+        assert_eq!(safe_filename("at 8.09\u{202f}PM.png"), "at 8.09 PM.png");
+        assert_eq!(safe_filename("a\u{202e}gpj.exe"), "a_gpj.exe", "it would read as a picture");
     }
 
     #[test]
@@ -2676,6 +2694,28 @@ mod tests {
         });
     }
 
+    /// Otherwise it would never hear of what it has missed.
+    #[test]
+    fn test_the_stream_ends_for_a_device_that_missed_something() {
+        block_on(async {
+            let hub = test_hub().await;
+            let (mut events, _) = open_events(&hub, "/api/events?device=x").await;
+            for _ in 0..200 {
+                hub.state.broadcast("clip", &"x".repeat(200_000));
+                tokio::task::yield_now().await;
+            }
+            // The end of the answer: what is left of the connection could take another request.
+            let mut got = Vec::new();
+            let end = tokio::time::timeout(Duration::from_secs(20), async {
+                while !got.ends_with(b"\r\n0\r\n\r\n") {
+                    events.read_buf(&mut got).await.unwrap();
+                }
+            });
+            assert!(end.await.is_ok(), "it goes on after {} MB", got.len() / 1_000_000);
+            assert!(got.len() < 40_000_000, "it missed nothing");
+        });
+    }
+
     #[test]
     fn test_a_clip_goes_out_before_the_history_is_on_the_disk() {
         block_on(async {
@@ -2728,6 +2768,13 @@ mod tests {
             let small = request(&hub, "GET", &thumb, &[], b"").await;
             assert!(small.body.len() < icon.len() / 4, "{}", small.body.len());
             assert_eq!(small.header("x-content-type-options").unwrap(), "nosniff");
+            // A browser has to ask each time, or it would show a picture that was deleted.
+            let tag = small.header("etag").unwrap();
+            assert_ne!(tag, etag);
+            for r in [&full, &small] {
+                assert_eq!(r.header("cache-control").unwrap(), "private, no-cache");
+            }
+            assert_eq!(request(&hub, "GET", &thumb, &[("If-None-Match", &tag)], b"").await.status, 304);
             assert_eq!(hub.state.thumbs.lock().unwrap().len(), 1);
             // It goes when its clip does, and something that isn't a picture comes as it is.
             hub.state.clear();
@@ -2754,6 +2801,8 @@ mod tests {
                 }
             }
             assert_eq!(hub.state.inner.lock().unwrap().items.len(), 1);
+            // Nor can it show the hub's inside its own, and lead clicks there.
+            assert_eq!(request_as(&hub, signed_in, "GET", "/", &[], b"").await.header("x-frame-options").unwrap(), "DENY");
             // The hub's own page, one that doesn't say, and whoever has the token itself.
             assert_eq!(request_as(&hub, signed_in, "DELETE", "/api/items/kept", &[("Origin", "http://test")], b"").await.status, 200);
             assert_eq!(request_as(&hub, signed_in, "POST", "/api/clear", &[], b"").await.status, 200);
@@ -2940,6 +2989,13 @@ assert agent.change_count is agent.osascript_counter
         assert_eq!(wayland_display(&dir, "wayland-0"), None);
         // Left behind by a desktop that crashed: the file is there, nobody answers.
         drop(std::os::unix::net::UnixListener::bind(dir.join("wayland-0")).unwrap());
+        // A program that another test starts in this moment has the socket too, until it runs.
+        for _ in 0..1000 {
+            if wayland_display(&dir, "wayland-0").is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(wayland_display(&dir, "wayland-0"), None);
         fs::write(dir.join("wayland-1.lock"), b"").unwrap();
         let _desktop = std::os::unix::net::UnixListener::bind(dir.join("wayland-1")).unwrap();

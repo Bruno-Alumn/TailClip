@@ -144,20 +144,28 @@ def cmd_send(path_str: str):
     mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
     kind = "image" if mime.startswith("image/") else "file"
     req = urllib.request.Request(
-        f"http://127.0.0.1:{PORT}/api/clip",
+        f"http://127.0.0.1:{PORT}/api/clip?device={quote(socket.gethostname())}",
         data=data,
         method="POST",
         headers={
             "Content-Type": mime,
             "X-TailClip-Token": tok,
-            "X-TailClip-Device": socket.gethostname(),
             "X-TailClip-Platform": "linux",
             "X-TailClip-Filename": quote(p.name),
             "X-TailClip-Kind": kind,
         },
     )
-    with urllib.request.urlopen(req, timeout=120) as r:
-        resp = json.loads(r.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            resp = json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        raise SystemExit("The file is larger than the hub accepts." if e.code == 413 else f"The hub answered {e.code}.")
+    except OSError:
+        # A hub that finds it too large hangs up before it has read all of it.
+        most = hub("/api/info").get("max_upload_mb")
+        if most and len(data) > most * 1024 * 1024:
+            raise SystemExit(f"The file is larger than the hub accepts ({most} MB).")
+        raise SystemExit("The hub didn't take the file. Try again.")
     print(f"Synced {p.name} ({len(data)} bytes) -> id={resp['item']['id']}")
 
 

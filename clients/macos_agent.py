@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 
 CONFIG_DIR = Path.home() / ".config" / "tailclip"
@@ -107,6 +108,8 @@ function run(argv) {
 state_lock = threading.Lock()
 last_sha = ""
 last_change_count = -1
+# Something that was copied here couldn't be sent yet.
+waiting = False
 
 
 def log(msg: str):
@@ -227,12 +230,36 @@ def notify(title: str, body: str):
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def offer(sha: str, push):
+    """Sends what was copied, unless it is what was sent or received last. If that fails, it isn't
+    the last: the next look at the clipboard tries again."""
+    global last_sha, waiting
+    with state_lock:
+        if sha == last_sha:
+            return
+        before, last_sha = last_sha, sha
+        waiting = True
+    try:
+        push()
+        waiting = False
+    except Exception as e:
+        with state_lock:
+            waiting = waiting and can_wait(e)
+            if last_sha == sha:
+                last_sha = before
+        raise
+
+
+def can_wait(e: Exception) -> bool:
+    """Whether it was the hub that couldn't be reached, not one that turned the clip down."""
+    return isinstance(e, OSError) and not (isinstance(e, urllib.error.HTTPError) and e.code < 500)
+
+
 def push_text(hub: str, token: str, text: str):
     body = json.dumps({"text": text, "device": DEVICE, "platform": PLATFORM}).encode("utf-8")
     req = urllib.request.Request(
         f"{hub}/api/clip", data=body, method="POST",
-        headers={"Content-Type": "application/json", "X-TailClip-Token": token,
-                 "X-TailClip-Device": DEVICE, "X-TailClip-Platform": PLATFORM},
+        headers={"Content-Type": "application/json", "X-TailClip-Token": token},
     )
     with urllib.request.urlopen(req, timeout=15) as r:
         r.read()
@@ -240,9 +267,10 @@ def push_text(hub: str, token: str, text: str):
 
 def push_binary(hub: str, token: str, data: bytes, filename: str, mime: str, kind: str):
     req = urllib.request.Request(
-        f"{hub}/api/clip", data=data, method="POST",
+        # A header can't hold every name: "Bruno’s-MacBook" would fail.
+        f"{hub}/api/clip?device={quote(DEVICE)}", data=data, method="POST",
         headers={"Content-Type": mime or "application/octet-stream", "X-TailClip-Token": token,
-                 "X-TailClip-Device": DEVICE, "X-TailClip-Platform": PLATFORM,
+                 "X-TailClip-Platform": PLATFORM,
                  "X-TailClip-Filename": quote(filename), "X-TailClip-Kind": kind},
     )
     with urllib.request.urlopen(req, timeout=120) as r:
@@ -250,14 +278,14 @@ def push_binary(hub: str, token: str, data: bytes, filename: str, mime: str, kin
 
 
 def apply_remote(hub: str, token: str, item: dict):
-    global last_sha, last_change_count
+    global last_sha, last_change_count, waiting
     if not item or item.get("device") == DEVICE:
         return
     sha = item.get("sha256", "")
     with state_lock:
         if sha and sha == last_sha:
             return
-        last_sha = sha
+        last_sha, waiting = sha, False
 
     kind = item.get("kind")
     src = item.get("device", "Other device")
@@ -297,14 +325,23 @@ def apply_remote(hub: str, token: str, item: dict):
             pass
 
 
+def news(event: str, data: dict, seen):
+    """The clip to take from an event, and when the newest one so far was made. After a while
+    without the hub, that is the newest of what was missed. Not when this agent has only just
+    started, nor in place of something copied here that waits for the hub."""
+    clip = (data if event == "clip" else data.get("latest")) or {}
+    made = clip.get("created_at") or ""
+    missed = seen is not None and made > seen and not waiting
+    return clip if event == "clip" or missed else None, max(seen or "", made)
+
+
 def sse_loop(hub: str, token: str, auto_update: bool):
-    backoff = 1.0
+    backoff, seen = 1.0, None
     while True:
         try:
             url = f"{hub}/api/events?device={quote(DEVICE)}&platform={PLATFORM}&version={VERSION}"
             req = urllib.request.Request(url, headers={"X-TailClip-Token": token})
             with urllib.request.urlopen(req, timeout=60) as resp:
-                backoff = 1.0
                 ev = ""
                 for raw in resp:
                     line = raw.decode("utf-8", "ignore").rstrip("\r\n")
@@ -313,19 +350,22 @@ def sse_loop(hub: str, token: str, auto_update: bool):
                         continue
                     if line.startswith(":"):
                         continue
+                    backoff = 1.0
                     if line.startswith("event:"):
                         ev = line[6:].strip()
-                    elif line.startswith("data:") and ev == "clip":
+                    elif line.startswith("data:") and ev in ("clip", "hello"):
+                        data = json.loads(line[5:].strip())
                         try:
-                            apply_remote(hub, token, json.loads(line[5:].strip()))
+                            item, seen = news(ev, data, seen)
+                            apply_remote(hub, token, item)
                         except Exception as e:
                             log(f"apply err: {e}")
-                    elif line.startswith("data:") and ev == "hello" and auto_update:
                         try:
-                            hello = json.loads(line[5:].strip())
-                            maybe_update(hub, token, (hello.get("agents") or {}).get(PLATFORM, ""))
+                            if ev == "hello" and auto_update:
+                                maybe_update(hub, token, (data.get("agents") or {}).get(PLATFORM, ""))
                         except Exception as e:
                             log(f"update failed: {e}")
+            raise ConnectionError("the hub hung up")
         except Exception as e:
             log(f"SSE reconnect in {backoff:.0f}s: {e}")
             time.sleep(backoff)
@@ -333,12 +373,14 @@ def sse_loop(hub: str, token: str, auto_update: bool):
 
 
 def poll_loop(hub: str, token: str):
-    global last_change_count, last_sha
+    global last_change_count
+    retry_at = 0.0
     while True:
+        cc = -1
         try:
             cc = change_count()
             with state_lock:
-                changed = (cc != -1 and cc != last_change_count)
+                changed = (cc != -1 and cc != last_change_count) and time.monotonic() >= retry_at
             if changed:
                 # Apps often write a copy in several steps; read once it settles.
                 for _ in range(3):
@@ -351,7 +393,7 @@ def poll_loop(hub: str, token: str):
                 data = json.loads(raw_json) if raw_json else {}
                 with state_lock:
                     # JXA hands the counter back as a string; compare it as a number.
-                    last_change_count = int(data.get("changeCount", cc))
+                    cc = last_change_count = int(data.get("changeCount", cc))
                 kind = data.get("kind")
                 if kind == "files":
                     for p_str in data.get("paths", []):
@@ -359,29 +401,23 @@ def poll_loop(hub: str, token: str):
                         if p.is_file() and 0 < p.stat().st_size <= MAX_AUTO_FILE_BYTES:
                             b = p.read_bytes()
                             sha = hashlib.sha256(b).hexdigest()
-                            with state_lock:
-                                if sha == last_sha:
-                                    continue
-                                last_sha = sha
                             mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
-                            push_binary(hub, token, b, p.name, mime, "image" if mime.startswith("image/") else "file")
+                            offer(sha, lambda: push_binary(hub, token, b, p.name, mime, "image" if mime.startswith("image/") else "file"))
                 elif kind == "image" and data.get("b64"):
                     b = base64.b64decode(data["b64"])
                     if len(b) <= MAX_AUTO_FILE_BYTES:
                         sha = hashlib.sha256(b).hexdigest()
-                        with state_lock:
-                            if sha != last_sha:
-                                last_sha = sha
-                                push_binary(hub, token, b, screenshot_name(), "image/png", "image")
+                        offer(sha, lambda: push_binary(hub, token, b, screenshot_name(), "image/png", "image"))
                 elif kind == "text" and data.get("text"):
                     txt = data["text"]
                     sha = hashlib.sha256(txt.encode("utf-8")).hexdigest()
-                    with state_lock:
-                        if sha != last_sha:
-                            last_sha = sha
-                            push_text(hub, token, txt)
+                    offer(sha, lambda: push_text(hub, token, txt))
         except Exception as e:
             log(f"poll err: {e}")
+            with state_lock:
+                # Still on the clipboard, and nothing has come since: once more, a bit later.
+                if can_wait(e) and cc != -1 and last_change_count == cc:
+                    last_change_count, retry_at = -2, time.monotonic() + 5
         time.sleep(0.55)
 
 
