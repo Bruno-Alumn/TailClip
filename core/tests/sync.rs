@@ -1605,3 +1605,150 @@ async fn old_news_doesnt_put_two_devices_at_one_address() {
         assert!(a.sees_online(other));
     }
 }
+
+/// Real requests and answers with something broken in them, in ways nobody thought of. The same
+/// ones each time; with TAILCLIP_FUZZ_ROUNDS there are more of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_is_broken_on_the_way_harms_nothing() {
+    static PANICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        PANICKED.store(true, std::sync::atomic::Ordering::SeqCst);
+        usual(info);
+    }));
+    let rounds = std::env::var("TAILCLIP_FUZZ_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(100);
+
+    let key = GroupKey::generate();
+    let (a, b) = (Device::start(&key, "A").await, Device::start(&key, "B").await);
+    let data = long_text().into_bytes();
+    let file = a.file("secret name", &data);
+    let named = |c: &mut Clip| (c.kind, c.text, c.name, c.size, c.sha256) = ("file".into(), None, Some("../x".into()), data.len() as u64, sha256_hex(&data));
+    let me = |id: &str| {
+        use base64::Engine;
+        let info = PeerInfo { id: id.into(), name: "F".into(), platform: "linux".into(), addr: "127.0.0.1:1".into(), version: String::new() };
+        format!("X-TailClip-Peer: {}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&info).unwrap()))
+    };
+    let request = |first: &str, headers: &[&str], body: &[u8]| {
+        let headers: String = headers.iter().map(|h| format!("{h}\r\n")).collect();
+        [format!("{first} HTTP/1.1\r\nHost: a\r\nX-TailClip-Key: {}\r\n{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n", a.node.token, me("fuzz"), body.len()).as_bytes(), body].concat()
+    };
+    let json = |c: &Clip| serde_json::to_vec(c).unwrap();
+    let with_file = clip_with(named);
+    let along = format!("X-TailClip-File: {}", data.len());
+    let requests = [
+        request("GET /v1/hello", &[ACCEPT, "X-TailClip-Have: 5-zz"], b""),
+        request(&format!("GET /v1/blob/{}", file.sha256), &[ACCEPT, "Range: bytes=100-"], b""),
+        request("POST /v1/clip", &[], &json(&clip_with(|_| ()))),
+        request("POST /v1/clip", &[PACKED], &deflate(&json(&clip_with(|_| ())))),
+        request("POST /v1/clip", &[&along], &[&json(&with_file)[..], &data].concat()),
+        request("POST /v1/give", &[&along], &[&json(&with_file)[..], &data].concat()),
+    ];
+    // Without addresses: a broken one could be somebody's.
+    let info = |id: &str| PeerInfo { id: id.into(), addr: String::new(), ..b.node.me() };
+    let hello = Hello { me: info("q"), clock: 5, newest: Some(clip_with(|_| ())), peers: vec![info("p")] };
+    let hello = serde_json::to_vec(&hello).unwrap();
+    let answers = [
+        answer("200 OK", &[ACCEPT], &hello),
+        answer("200 OK", &[ACCEPT, PACKED], &deflate(&hello)),
+        answer("200 OK", &["X-TailClip-Accept: deflate, file=1000000"], &serde_json::to_vec(&PushReply { accepted: false, newest: Some(clip_with(|_| ())) }).unwrap()),
+        answer("200 OK", &[], &data),
+        answer("200 OK", &[PACKED], &deflate(&data)),
+        answer("206 Partial Content", &["Content-Range: bytes 1000-99999/200000"], &data[1000..]),
+    ];
+
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 16) as usize % n.max(1)
+    };
+    let odd: [&[u8]; 22] = [b"\r\n", b"\r\n\r\n", b"\0", b"\xff\xfe", b"-1", b"0", b"18446744073709551615", b"99999999999999999999", b"X-TailClip-File: 7\r\n", b"X-TailClip-Encoding: deflate\r\n",
+        b"X-TailClip-Encoding: br\r\n", b"Transfer-Encoding: chunked\r\n", b"Content-Length: 5\r\n", b"Range: bytes=18446744073709551615-\r\n", b"X-TailClip-Have: 1-\r\n", b"null", b"\"", b"{", b"../../", b"\\u0000", b"\\ud800", b"HTTP/1.1 100 Continue\r\n\r\n"];
+    let mut broken = |whole: &Vec<u8>| {
+        let mut all = whole.to_vec();
+        let head = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        for _ in 0..1 + below(3) {
+            // Mostly the head and the start of the body: that is where a byte matters.
+            let most = if below(4) == 0 { all.len() } else { all.len().min(head + 400) };
+            let at = below(most);
+            let to = all.len().min(at + 1 + below(30));
+            match below(6) {
+                0 => all.truncate(at),
+                1 => drop(all.drain(at..to)),
+                2 => drop(all.splice(at..at, all[at..to].to_vec())),
+                3 => drop(all.splice(at..at, odd[below(odd.len())].to_vec())),
+                4 => drop(all.splice(at..to, odd[below(odd.len())].to_vec())),
+                _ if at < all.len() => all[at] ^= 1 << below(8),
+                _ => {}
+            }
+        }
+        all
+    };
+
+    let bad: Vec<Vec<u8>> = (0..rounds).flat_map(|_| requests.iter().map(&mut broken).collect::<Vec<_>>()).collect();
+    let mut understood = 0;
+    // Several at once: some wait for more that never comes.
+    for some in bad.chunks(60) {
+        let replies = some.iter().map(|bad| tokio::spawn(exchange(a.addr, bad.clone()))).collect::<Vec<_>>();
+        for (bad, reply) in some.iter().zip(replies) {
+            let good = reply.await.unwrap().starts_with(b"HTTP/1.1 2");
+            // Whoever gets anything out of it has said the key.
+            let knows = bad.windows(64).any(|w| w == a.node.token.as_bytes());
+            assert!(knows || !good, "{:?}", String::from_utf8_lossy(&bad[..bad.len().min(400)]));
+            understood += usize::from(good);
+        }
+    }
+    // Broken enough to matter, and not so broken that nobody looks at the rest.
+    assert!((rounds / 2..rounds * 5).contains(&understood), "{understood} of {} requests were understood", bad.len());
+
+    for _ in 0..rounds {
+        for (i, whole) in answers.iter().enumerate() {
+            b.node.state.lock().unwrap().peers.clear();
+            let (addr, device) = fake(&b, vec![broken(whole)]).await;
+            let (n, f, dir) = (Arc::clone(&b.node), file.clone(), b.dir.join("blobs"));
+            tokio::task::spawn_blocking(move || match i {
+                0 | 1 => drop(n.greet(&addr)),
+                2 => drop(n.give("fake", Clip::text("for one".into()))),
+                _ => drop(n.fetch_blob(&f, &dir)),
+            })
+            .await
+            .unwrap();
+            device.abort();
+        }
+    }
+    // Nothing half done is left, and both go on as before.
+    assert!(!PANICKED.load(std::sync::atomic::Ordering::SeqCst), "something panicked");
+    for d in [&a, &b] {
+        for f in std::fs::read_dir(d.dir.join("blobs")).into_iter().flatten().flatten() {
+            let name = f.file_name().into_string().unwrap();
+            assert!(name.ends_with(".part") || sha256_file(&f.path()).unwrap().0 == name, "{name}");
+        }
+        assert!(d.node.newest().is_none_or(|c| c.kind != "text" || c.text.is_some()));
+        d.node.state.lock().unwrap().peers.clear();
+    }
+    a.greet(&b).await;
+    a.node.state.lock().unwrap().peers.retain(|id, _| *id == b.node.me().id);
+    assert_eq!(a.copy("still here").await, [Ok(true)]);
+    assert_eq!(b.text().as_deref(), Some("still here"));
+}
+
+/// Sends raw bytes, says that this is all if no answer comes, and returns whatever does.
+async fn exchange(addr: SocketAddr, request: Vec<u8>) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = loop {
+        match tokio::net::TcpStream::connect(addr).await {
+            // Each connection keeps its port for a while after its end, and there are only so many.
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => tokio::time::sleep(Duration::from_secs(1)).await,
+            s => break s.unwrap(),
+        }
+    };
+    let _ = s.write_all(&request).await;
+    let mut reply = Vec::new();
+    if tokio::time::timeout(Duration::from_millis(300), s.read_to_end(&mut reply)).await.is_ok() {
+        return reply;
+    }
+    let _ = s.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(30), s.read_to_end(&mut reply)).await.expect("an answer or the end, not silence");
+    reply
+}
