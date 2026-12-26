@@ -31,7 +31,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 8788;
@@ -693,6 +693,8 @@ pub struct Node {
     /// See `leave`.
     left: AtomicBool,
     this: Weak<Node>,
+    /// The devices that something is on its way to or from.
+    awaited: Mutex<Vec<Weak<Mutex<Silence>>>>,
     /// What the devices can take, by address, as they said last.
     others: Mutex<HashMap<String, packed::Accepts>>,
     /// See `take_files`.
@@ -738,10 +740,14 @@ const PACKING: usize = 8;
 /// How long a device has to take a call.
 const CONNECT: Duration = Duration::from_secs(3);
 
-/// How much longer the try after that has: what is left of the file may still be in front of it.
+/// How long it has to answer once a clip was handed over. Whether it is there at all shows sooner,
+/// see `Awaited`.
+const ANSWER: Duration = Duration::from_secs(15);
+
+/// How much longer it has to take the call after that: what is left of the file may still be in front of it.
 const LEFT_OVER: Duration = Duration::from_secs(10);
 
-/// How long a device may say nothing while something long goes to it or comes from it, before it
+/// How long a device may say nothing while a clip goes to it or a file comes from it, before it
 /// is asked whether it is still there.
 const QUIET: Duration = Duration::from_secs(2);
 
@@ -761,63 +767,89 @@ const WORTH_WAITING: Duration = Duration::from_secs(24 * 3600);
 /// When to try again for a file.
 const PATIENTLY: [Duration; 6] = [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(60), Duration::from_secs(300), Duration::from_secs(900), WORTH_WAITING];
 
-/// Waits for a device that something long goes to or comes from. If nothing comes from it for a
+/// Waits for a device that a clip goes to or a file comes from. If nothing comes from it for a
 /// while, a hello on the side tells whether it is only slow. If it doesn't answer that either, it is
 /// shown as offline, until it answers the next one, or something comes after all. What is on its way
 /// keeps its time.
-struct Awaited(Arc<(Mutex<Silence>, Condvar)>);
+struct Awaited(Arc<Mutex<Silence>>);
 
 struct Silence {
     node: Arc<Node>,
     device: PeerInfo,
     ask_at: Instant,
+    /// How long it has to answer.
+    patience: Duration,
+    asking: bool,
     over: bool,
 }
 
 impl Awaited {
     fn new(node: Arc<Node>, device: PeerInfo) -> Self {
-        let shared = Arc::new((Mutex::new(Silence { node, device, ask_at: Instant::now() + QUIET, over: false }), Condvar::new()));
-        let ours = Arc::clone(&shared);
-        // Without the thread, it is found out later, as the transfer ends.
-        let _ = std::thread::Builder::new().spawn(move || {
-            let (silence, changed) = &*ours;
-            let mut patience = ASIDE;
-            let mut now = silence.lock().unwrap();
-            while !now.over {
-                let (at, left) = (now.ask_at, now.ask_at.saturating_duration_since(Instant::now()));
-                if !left.is_zero() {
-                    now = changed.wait_timeout(now, left).unwrap().0;
-                    continue;
+        let silence = Arc::new(Mutex::new(Silence { node: Arc::clone(&node), device, ask_at: Instant::now() + QUIET, patience: ASIDE, asking: false, over: false }));
+        let mut all = node.awaited.lock().unwrap();
+        all.push(Arc::downgrade(&silence));
+        // One thread looks after all of them: most have their answer long before anyone is asked.
+        // Without it, it is found out later, as the transfer ends.
+        let this = Arc::downgrade(&node);
+        if all.len() == 1 && std::thread::Builder::new().spawn(move || Self::watch(this)).is_err() {
+            all.clear();
+        }
+        Self(silence)
+    }
+
+    /// Asks each device that has been silent for too long, until none is waited for.
+    fn watch(node: Weak<Node>) {
+        while let Some(node) = node.upgrade() {
+            // Whoever is waited for from now on has at least as long.
+            let mut next = Instant::now() + QUIET;
+            let mut all = node.awaited.lock().unwrap();
+            all.retain(|silence| {
+                let Some(silence) = silence.upgrade() else { return false };
+                let mut now = silence.lock().unwrap();
+                if !now.asking && now.ask_at <= Instant::now() {
+                    let ours = Arc::clone(&silence);
+                    now.asking = std::thread::Builder::new().spawn(move || Self::ask(&ours)).is_ok();
+                } else if !now.asking {
+                    next = next.min(now.ask_at);
                 }
-                let (node, addr) = (Arc::clone(&now.node), now.device.addr.clone());
-                drop(now);
-                let asked = Instant::now();
-                let answers = matches!(node.call_once(&addr, "/v1/hello", None, None, patience), Ok(_) | Err(CallError::Refused(_)));
-                if answers {
-                    // It may well take longer the next time.
-                    patience = ASIDE.max(asked.elapsed() * 2);
-                }
-                now = silence.lock().unwrap();
-                // Nothing came meanwhile.
-                if now.ask_at == at {
-                    now.ask_at = Instant::now() + QUIET;
-                    if now.over {
-                        break;
-                    }
-                    if answers {
-                        node.is_back(&now.device.id, false);
-                    } else {
-                        node.mark_offline(&now.device.id, asked);
-                    }
-                }
+                true
+            });
+            if all.is_empty() {
+                return;
             }
-        });
-        Self(shared)
+            drop(all);
+            drop(node);
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    fn ask(silence: &Mutex<Silence>) {
+        let (node, addr, at, patience) = {
+            let now = silence.lock().unwrap();
+            (Arc::clone(&now.node), now.device.addr.clone(), now.ask_at, now.patience)
+        };
+        let asked = Instant::now();
+        let answers = matches!(node.get(&addr, "/v1/hello", patience), Ok(_) | Err(CallError::Refused(_)));
+        let mut now = silence.lock().unwrap();
+        now.asking = false;
+        if answers {
+            // It may well take longer the next time.
+            now.patience = ASIDE.max(asked.elapsed() * 2);
+        }
+        // Nothing came meanwhile.
+        if now.ask_at == at && !now.over {
+            now.ask_at = Instant::now() + QUIET;
+            if answers {
+                node.is_back(&now.device.id, false);
+            } else {
+                node.mark_offline(&now.device.id, asked);
+            }
+        }
     }
 
     /// Something came from it.
     fn heard(&self) {
-        let mut now = self.0 .0.lock().unwrap();
+        let mut now = self.0.lock().unwrap();
         now.ask_at = Instant::now() + QUIET;
         now.node.is_back(&now.device.id, true);
     }
@@ -825,8 +857,7 @@ impl Awaited {
 
 impl Drop for Awaited {
     fn drop(&mut self) {
-        self.0 .0.lock().unwrap().over = true;
-        self.0 .1.notify_all();
+        self.0.lock().unwrap().over = true;
     }
 }
 
@@ -919,6 +950,7 @@ impl Node {
             unsaved: AtomicBool::new(false),
             left: AtomicBool::new(false),
             this: this.clone(),
+            awaited: Default::default(),
             others: Default::default(),
             takes: Default::default(),
             slow: Default::default(),
@@ -1456,11 +1488,10 @@ impl Node {
         }
     }
 
-    /// Blocking HTTP call to another node: a POST with a clip, first on the connection that was
-    /// made `early`, if any, or a GET that says which clip we have. Without an early one, the
-    /// device has the time `limit` to take the first call.
-    fn call(&self, addr: &str, path: &str, clip: Option<&packed::Outgoing>, mut early: Option<std::net::TcpStream>, mut limit: Duration) -> Result<ureq::http::Response<ureq::Body>, CallError> {
-        let Some(clip) = clip else { return self.call_once(addr, path, None, None, limit) };
+    /// Hands a clip to another device, first on the connection that was made `early`, if any.
+    /// Without one, the device has the time `limit` to take the first call. `awaited` begins once it has.
+    fn post(&self, p: &PeerInfo, path: &str, clip: &packed::Outgoing, mut early: Option<std::net::TcpStream>, mut limit: Duration, awaited: &mut Option<Awaited>) -> Result<ureq::http::Response<ureq::Body>, CallError> {
+        let addr = &p.addr;
         let mut can = self.others.lock().unwrap().get(addr).copied().unwrap_or_default();
         if self.slow.lock().unwrap().get(addr).is_some_and(|since| since.elapsed() < SLOW_FOR) {
             can.file = 0;
@@ -1469,11 +1500,12 @@ impl Node {
         let mut before = Duration::ZERO;
         loop {
             let was_early = early.is_some();
-            // Only on a connection of its own can the file be given up in time.
-            if form.file > 0 && !was_early {
-                early = Some(connect(addr, &self.me().addr, limit).ok_or_else(|| CallError::Gone("it can't be reached".into()))?);
+            let made = early.take().or_else(|| connect(addr, &self.me().addr, limit + before));
+            let made = made.ok_or_else(|| CallError::Gone("it can't be reached".into()))?;
+            if awaited.is_none() {
+                *awaited = self.this.upgrade().map(|node| Awaited::new(node, p.clone()));
             }
-            let done = self.call_once(addr, path, Some((form, before + clip.time())), early.take(), limit + before);
+            let done = self.post_once(addr, path, form, made, clip.time());
             limit = CONNECT;
             match &done {
                 // An older version is there now, or it can't read this after all.
@@ -1492,51 +1524,54 @@ impl Node {
         }
     }
 
-    /// `early` is a connection to use; without one, making it may take `limit`. With a clip comes how
-    /// much longer than usual it may take to get there.
-    fn call_once(&self, addr: &str, path: &str, clip: Option<(packed::Form, Duration)>, early: Option<std::net::TcpStream>, limit: Duration) -> Result<ureq::http::Response<ureq::Body>, CallError> {
-        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    /// Hands one form of a clip over on `made`. It may take so much `longer` than usual to get there.
+    fn post_once(&self, addr: &str, path: &str, form: packed::Form, made: std::net::TcpStream, longer: Duration) -> Result<ureq::http::Response<ureq::Body>, CallError> {
+        let packed::Form { body, packed, file } = form;
+        // A file that takes long is better fetched: the clip waits for all of it here.
+        let by = (file > 0).then(|| Instant::now() + WITH_FILE);
+        let mut req = early::on(made, &self.agent, by)
+            .post(format!("http://{addr}{path}"))
+            .header("X-TailClip-Key", &self.token)
+            .header("X-TailClip-Peer", &self.peer_header())
+            .header(packed::ACCEPT, self.accepts())
+            .content_type("application/json");
+        if packed {
+            req = req.header(packed::ENCODING, packed::DEFLATE);
+        }
+        if file > 0 {
+            req = req.header(packed::FILE, file.to_string());
+        }
+        let res = req
+            .config()
+            // A long text on a slow connection is still on its way after it has been handed over.
+            .timeout_send_body(Some(Duration::from_secs(60) + longer))
+            .timeout_recv_response(Some(ANSWER + longer))
+            .build()
+            .send(body);
+        self.answered(addr, res)
+    }
+
+    /// Asks another device for something, and says which clip we have. It has the time `limit` to take the call.
+    fn get(&self, addr: &str, path: &str, limit: Duration) -> Result<ureq::http::Response<ureq::Body>, CallError> {
         if !stays_inside(addr, &self.me().addr, sent_from) {
             return Err(CallError::Gone("Tailscale isn't carrying calls to it".into()));
         }
-        let url = format!("http://{addr}{path}");
-        let res = match clip {
-            Some((packed::Form { body, packed, file }, longer)) => {
-                // A file that takes long is better fetched: the clip waits for all of it here.
-                let by = (file > 0).then(|| Instant::now() + WITH_FILE);
-                let mut req = early.map_or_else(|| self.agent.clone(), |s| early::on(s, &self.agent, by))
-                    .post(&url)
-                    .header("X-TailClip-Key", &self.token)
-                    .header("X-TailClip-Peer", &self.peer_header())
-                    .header(packed::ACCEPT, self.accepts())
-                    .content_type("application/json");
-                if packed {
-                    req = req.header(packed::ENCODING, packed::DEFLATE);
-                }
-                if file > 0 {
-                    req = req.header(packed::FILE, file.to_string());
-                }
-                req.config()
-                    .timeout_connect(Some(limit))
-                    // A long text on a slow connection is still on its way after it has been handed over.
-                    .timeout_send_body(Some(Duration::from_secs(60) + longer))
-                    .timeout_recv_response(Some(Duration::from_secs(5) + longer))
-                    .build()
-                    .send(body)
-            }
-            None => {
-                let mut req = self
-                    .agent
-                    .get(&url)
-                    .header("X-TailClip-Key", &self.token)
-                    .header("X-TailClip-Peer", &self.peer_header())
-                    .header(packed::ACCEPT, self.accepts());
-                if let Some(have) = self.have() {
-                    req = req.header("X-TailClip-Have", have);
-                }
-                req.config().timeout_connect(Some(limit)).timeout_recv_response(Some(limit.max(Duration::from_secs(5)))).build().call()
-            }
-        };
+        let mut req = self
+            .agent
+            .get(format!("http://{addr}{path}"))
+            .header("X-TailClip-Key", &self.token)
+            .header("X-TailClip-Peer", &self.peer_header())
+            .header(packed::ACCEPT, self.accepts());
+        if let Some(have) = self.have() {
+            req = req.header("X-TailClip-Have", have);
+        }
+        let res = req.config().timeout_connect(Some(limit)).timeout_recv_response(Some(limit.max(Duration::from_secs(5)))).build().call();
+        self.answered(addr, res)
+    }
+
+    /// What came of a call.
+    fn answered(&self, addr: &str, res: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<ureq::http::Response<ureq::Body>, CallError> {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
         let res = res.map_err(|e| match &e {
             // Hung up on us partway, as a device does with a clip it finds too long.
             ureq::Error::Io(io) if matches!(io.kind(), BrokenPipe | ConnectionReset | ConnectionAborted) => CallError::Broken(e.to_string()),
@@ -1564,7 +1599,7 @@ impl Node {
     /// Says hello to an address. On success, learns the peer and the peers it knows, and
     /// whichever of the two has the older clip gets the newer one.
     pub fn greet(&self, addr: &str) -> Result<PeerInfo, String> {
-        let mut res = self.call(addr, "/v1/hello", None, None, CONNECT).map_err(CallError::text)?;
+        let mut res = self.get(addr, "/v1/hello", CONNECT).map_err(CallError::text)?;
         let h: Hello = read_reply(&mut res)?;
         let mut info = h.me.clone();
         if info.addr.is_empty() {
@@ -1594,12 +1629,10 @@ impl Node {
         Ok(info)
     }
 
-    /// Sends a clip to one device, see `call`, and notes if that isn't there.
+    /// Sends a clip to one device, see `post`, and notes if that isn't there.
     fn send(&self, p: &PeerInfo, path: &str, clip: &packed::Outgoing, early: Option<std::net::TcpStream>, connect: Duration) -> Result<ureq::http::Response<ureq::Body>, CallError> {
-        // Anything else has its answer within 5 s, or none.
-        let asked = Instant::now();
-        let awaited = if clip.takes_long() { self.this.upgrade().map(|node| Awaited::new(node, p.clone())) } else { None };
-        let done = self.call(&p.addr, path, Some(clip), early, connect);
+        let (asked, mut awaited) = (Instant::now(), None);
+        let done = self.post(p, path, clip, early, connect, &mut awaited);
         if done.as_ref().is_err_and(CallError::is_offline) {
             drop(awaited);
             self.mark_offline(&p.id, asked);
@@ -3295,6 +3328,43 @@ mod tests {
         fs::write(blobs.join(&clip.sha256), "first").unwrap();
         assert_eq!(node.fetch_blob(&clip, &blobs), Some(blobs.join(&clip.sha256)));
         assert!(listed(&node));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Connecting has a limit of its own, and most copies also go to some device that is away.
+    #[test]
+    fn a_device_is_only_asked_on_the_side_once_it_has_taken_the_clip() {
+        let (node, dir) = alone();
+        // On a Mac, nothing answers there, not even with a no.
+        node.learn(PeerInfo { id: "b".into(), name: "B".into(), platform: "linux".into(), addr: "127.0.0.2:9".into(), version: String::new() }, true);
+        let clip = node.new_text_clip("short".into());
+        let sending = std::thread::spawn({
+            let node = Arc::clone(&node);
+            move || node.push_all(&clip)
+        });
+        while !sending.is_finished() {
+            assert!(node.awaited.lock().unwrap().is_empty());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // One that takes it and says nothing is, by one thread for all, which ends after them.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        node.learn(PeerInfo { id: "b".into(), name: "B".into(), platform: "linux".into(), addr, version: String::new() }, true);
+        let sending = std::thread::spawn({
+            let (node, clip) = (Arc::clone(&node), node.newest().unwrap());
+            move || node.push_all(&clip)
+        });
+        let (clip, _) = listener.accept().unwrap();
+        let since = Instant::now();
+        let (hello, _) = listener.accept().unwrap();
+        assert!(since.elapsed() > QUIET / 2, "{:?}", since.elapsed());
+        drop((clip, hello));
+        drop(listener);
+        sending.join().unwrap();
+        while !node.awaited.lock().unwrap().is_empty() {
+            assert!(since.elapsed() < Duration::from_secs(40), "still looked after");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let _ = fs::remove_dir_all(dir);
     }
 

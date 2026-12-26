@@ -1145,12 +1145,12 @@ async fn a_clip_is_sent_again_if_the_early_connection_fails() {
                 assert_eq!(text(&body), "twice");
                 let _ = early.write_all(&bytes).await;
                 let kept = if stay { Some(early) } else { drop(early); None };
-                let (mut s, _, body) = next_request(&listener).await;
+                let (mut s, _, body) = next_clip(&listener, &[]).await;
                 assert_eq!(text(&body), "twice");
                 s.write_all(&answer("200 OK", &[], TAKEN)).await.unwrap();
                 drop(kept);
             };
-            let (sent, _) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(a.copy("twice"), device) }).await.unwrap_or_else(|_| panic!("{name}: no second try"));
+            let (sent, _) = tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(a.copy("twice"), device) }).await.unwrap_or_else(|_| panic!("{name}: no second try"));
             assert_eq!(sent, [Ok(true)], "{name}");
             assert!(a.node.state.lock().unwrap().peers["fake"].online, "{name}");
         }));
@@ -2230,6 +2230,101 @@ async fn a_device_that_is_only_slow_stays_online() {
     });
     text.await.unwrap();
     file.await.unwrap();
+}
+
+/// Asks `a` to send a short text while nothing gets through to the other device, as on a train. With
+/// `early`, over a connection that was made before. Returns what came of it, whether it was shown as online all
+/// the time, and how often it was sent.
+async fn over_a_pause(pause: u64, early: bool) -> (Vec<Result<bool, String>>, bool, usize) {
+    use tokio::io::AsyncWriteExt;
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let listener = known(&a).await;
+    if early {
+        a.node.get_ready();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (mut waiting, mut clips, mut always) = (vec![], 0, true);
+    let sending = a.copy("on its way");
+    tokio::pin!(sending);
+    let end = tokio::time::Instant::now() + Duration::from_secs(pause);
+    // Kept from one look to the next, see `slowly`.
+    let mut next = Box::pin(next_request(&listener));
+    let done = loop {
+        tokio::select! {
+            done = &mut sending => break done,
+            (s, head, _) = &mut next => {
+                next = Box::pin(next_request(&listener));
+                clips += head.starts_with("post /v1/clip ") as usize;
+                waiting.push((s, head));
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        always &= shown(&a);
+        if tokio::time::Instant::now() >= end {
+            for (mut s, head) in waiting.drain(..) {
+                let _ = s.write_all(&answer("200 OK", &[], if head.starts_with("get ") { b"{}" } else { TAKEN })).await;
+            }
+        }
+    };
+    assert!(shown(&a), "it has answered");
+    (done, always, clips)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_text_outlasts_a_pause_like_a_long_one() {
+    let tries = [(7, false), (7, true), (12, false), (12, true)].map(|(pause, early)| tokio::spawn(async move { (pause, early, over_a_pause(pause, early).await) }));
+    for t in tries {
+        let (pause, early, (done, always, clips)) = t.await.unwrap();
+        assert_eq!((done, clips), (vec![Ok(true)], 1), "{pause} s, early {early}");
+        // One that says nothing at all for 10 s may have gone.
+        assert!(always || pause > 10, "{pause} s, early {early}");
+    }
+}
+
+/// The system still takes its calls, and nobody answers them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_is_frozen_is_offline_soon_whatever_it_was_sent() {
+    let tries = [("short", false), ("short", true), ("file", false)].map(|(what, early)| {
+        tokio::spawn(async move {
+            let a = Device::start(&GroupKey::generate(), "A").await;
+            let _listener = known(&a).await;
+            let clip = if what == "file" { a.file("small", &[7; 100_000]) } else { a.node.new_text_clip("short".into()) };
+            if early {
+                a.node.get_ready();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let n = Arc::clone(&a.node);
+            std::thread::spawn(move || n.push_all(&clip));
+            let took = until_lost(&a).await;
+            assert!((5.0..20.0).contains(&took.as_secs_f64()), "{took:?} for {what}, early {early}");
+        })
+    });
+    for t in tries {
+        t.await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_that_waits_for_its_answer_holds_up_no_newer_one() {
+    use tokio::io::AsyncWriteExt;
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let listener = known(&a).await;
+    let (older, ()) = tokio::join!(a.copy("older"), async {
+        let (mut waits, _, _) = next_request(&listener).await;
+        let start = std::time::Instant::now();
+        let (newer, body) = tokio::join!(a.copy("newer"), async {
+            let (mut s, _, body) = next_clip(&listener, &[]).await;
+            s.write_all(&answer("200 OK", &[], TAKEN)).await.unwrap();
+            body
+        });
+        assert_eq!(newer, [Ok(true)]);
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        // By the time that the older one gets there, the device has the newer one, and says so.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let has = [br#"{"accepted":false,"newest":"#.to_vec(), body, b"}".to_vec()].concat();
+        waits.write_all(&answer("200 OK", &[], &has)).await.unwrap();
+    });
+    assert_eq!((older, a.text().as_deref(), shown(&a)), (vec![Ok(false)], Some("newer"), true));
 }
 
 /// One hello on the side got lost, or took too long. The next one is answered, long before the clip is.

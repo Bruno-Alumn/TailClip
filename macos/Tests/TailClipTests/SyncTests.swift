@@ -352,8 +352,8 @@ final class SyncTests: XCTestCase {
                 // URLSession tries once more by itself.
                 let hangingUp = Task { while !Task.isCancelled { o.hangUp(); try? await Task.sleep(for: .milliseconds(20)) } }
                 await calling.value
-                hangingUp.cancel()
                 if saysHello { try await Task.sleep(for: .milliseconds(200)) } else { await until { !b.peers[0].online } }
+                hangingUp.cancel()
                 XCTAssertEqual(b.peers[0].online, saysHello, what)
             }
         }
@@ -369,8 +369,9 @@ final class SyncTests: XCTestCase {
         let it = try XCTUnwrap(b.peers.first).info
         b.share(kind: "text", text: "new")
         await until(30) { o.requests.count == 1 }
-        // The answer to an earlier clip comes while this one is on its way, and never gets there.
+        // The answer to an earlier clip comes while this one is on its way, and then the connection is gone.
         b.learn(it, seen: true)
+        o.hangUp()
         await until(60) { o.requests.count == 3 }
         XCTAssertEqual(o.requests.map { String($0.head.prefix { $0 != " " }) }, ["POST", "GET", "POST"])
         XCTAssertEqual(try JSONDecoder().decode(Clip.self, from: XCTUnwrap(o.requests.last).body).text, "new")
@@ -1109,9 +1110,9 @@ final class SyncTests: XCTestCase {
         var accepts = "deflate, file=1000000"
         /// Reads 3 kB every 50 ms.
         var slowly = false
-        /// What it does with a hello on the side: count it as any other request, answer it after so
-        /// many seconds, or nothing.
-        enum Hello { case counts, after(TimeInterval), ignored }
+        /// What it does with a hello on the side: count it and its connection as any other, answer it after so
+        /// many seconds or not before a time, or nothing.
+        enum Hello { case counts, after(TimeInterval), stalls(until: Date), ignored }
         var hello = Hello.counts
         var says = "{}"
         private var stuck: NWConnection?
@@ -1161,9 +1162,11 @@ final class SyncTests: XCTestCase {
 
         private func answer(_ r: Request, on c: NWConnection) {
             if r.head.hasPrefix("GET /v1/hello ") {
+                if case .counts = hello {} else { made -= 1 }
                 switch hello {
                 case .counts: break
                 case .after(let seconds): return late(seconds, 200, on: c)
+                case .stalls(let end): return late(max(0, end.timeIntervalSinceNow), 200, on: c)
                 case .ignored: return
                 }
             }
@@ -1394,14 +1397,72 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(a.peers.map(\.online), [true])
     }
 
-    func testAShortTextHas5SecondsForItsAnswerToo() async throws {
-        let a = await device(.generate(), "A"), o = try await other(of: a, .late(3.5, 200))
+    /// Side by side, as each of them takes a while.
+    func testAShortTextOutlastsAPauseLikeALongOne() async throws {
+        async let a: Void = overAPause(7, early: false), b: Void = overAPause(7, early: true)
+        async let c: Void = overAPause(12, early: false), d: Void = overAPause(12, early: true)
+        _ = try await (a, b, c, d)
+    }
+
+    /// Nothing gets through to the other device for `pause` seconds, as on a train.
+    private func overAPause(_ pause: TimeInterval, early: Bool) async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .late(pause, 200))
         defer { o.stop() }
-        a.share(kind: "text", text: "hi")
+        o.hello = .stalls(until: Date() + pause)
+        if early {
+            a.getReady()
+            await until { o.connections == 1 }
+        }
+        o.hello = .stalls(until: Date() + pause)
+        a.share(kind: "text", text: "on its way")
+        // One that says nothing at all for 10 s may have gone.
+        var always = true
+        for _ in 0..<Int(pause * 10 + 15) {
+            always = always && a.peers.map(\.online) == [true]
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        await until { a.peers.map(\.online) == [true] }
+        XCTAssertEqual(a.peers.map(\.online), [true], "\(pause) s, early \(early)")
+        XCTAssertTrue(always || pause > 10, "\(pause) s, early \(early)")
+        XCTAssertEqual(o.requests.count, 1, "\(pause) s, early \(early)")
+    }
+
+    /// The system still takes its calls, and nobody answers them.
+    func testADeviceThatIsFrozenIsOfflineSoonWhateverItWasSent() async throws {
+        async let a: Void = frozen(early: false), b: Void = frozen(early: true)
+        _ = try await (a, b)
+    }
+
+    private func frozen(early: Bool) async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .silence)
+        defer { o.stop() }
+        o.hello = .ignored
+        if early {
+            a.getReady()
+            await until { o.connections == 1 }
+        }
+        let started = Date()
+        a.share(kind: "text", text: "short")
+        await until(30) { a.peers.map(\.online) == [false] }
+        let took = Date().timeIntervalSince(started)
+        XCTAssertTrue((5..<20).contains(took), "\(took) s, early \(early)")
+    }
+
+    func testATextThatWaitsForItsAnswerHoldsUpNoNewerOne() async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .late(7, 200), .status(200))
+        defer { o.stop() }
+        o.hello = .after(0)
+        a.share(kind: "text", text: "older")
         await until { o.requests.count == 1 }
-        try await Task.sleep(for: .seconds(4.5))
-        XCTAssertEqual(o.requests.count, 1)
+        let started = Date()
+        a.share(kind: "text", text: "newer")
+        await until { o.requests.count == 2 }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4)
+        XCTAssertEqual(try o.requests.map { try JSONDecoder().decode(Clip.self, from: $0.body).text }, ["older", "newer"])
+        try await Task.sleep(for: .seconds(8))
         XCTAssertEqual(a.peers.map(\.online), [true])
+        XCTAssertEqual(o.requests.count, 2)
+        XCTAssertEqual(a.newest?.text, "newer")
     }
 
     func testAFileThatMovesSlowlyHasNoMoreTime() async throws {
@@ -1428,7 +1489,7 @@ final class SyncTests: XCTestCase {
         await until(10) { a.taken(by: "other").file == 0 }
         XCTAssertEqual(a.taken(by: "other").file, 0, "whatever comes of the second try")
         await until { o.requests.count == 2 }
-        // 5 s would be the limit for so short a request, and 10 more are for what is in front of it.
+        // Longer than the file itself had.
         try await Task.sleep(for: .seconds(7.5))
         XCTAssertEqual(a.peers.map(\.online), [true])
         XCTAssertEqual(o.requests.count, 2)
@@ -1647,13 +1708,14 @@ final class SyncTests: XCTestCase {
         ]
         for (answer, again) in answers {
             for hasFile in [false, true] {
-                if hasFile, case .silence = answer { continue }  // It takes 3 seconds.
+                if hasFile, case .silence = answer { continue }  // It takes 15 seconds.
                 let a = await device(.generate(), "A"), o = try await other(of: a, answer, .status(200))
                 defer { o.stop() }
+                o.hello = .after(0)
                 a.getReady()
                 await until { o.connections == 1 }
                 if hasFile { a.share(kind: "file", file: try file(700).url, name: "f", mime: "x/y") } else { a.share(kind: "text", text: "hi") }
-                await until { o.requests.count == (again ? 2 : 1) }
+                await until(40) { o.requests.count == (again ? 2 : 1) }
                 try await Task.sleep(for: .milliseconds(50))
                 XCTAssertEqual(o.requests.count, again ? 2 : 1, "\(answer)")
                 // While the early one was about to be there, there may have been a second.

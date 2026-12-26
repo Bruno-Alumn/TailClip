@@ -90,10 +90,10 @@ all three.
   - If the connection breaks off, no answer comes in time, or it is a 4xx other than 401 and 413,
     send the clip once more without the file, before the peer counts as offline. If that was a
     connection made early, this is also its second try: there is no third with the file.
-  - Wait for that answer as long as for one to a short text, 5 s, whatever the file's size: where it takes
-    longer, the clip would only wait for its file.
+  - Wait 5 s for that answer, whatever the file's size: where it takes longer, the clip would only wait for
+    its file.
   - If no answer came in time, what is left of the file may still be in front of the second try: give that
-    10 s more, to connect and for its answer, however small the file is. For the next 10 minutes, that peer gets its clips without files.
+    10 s more to connect, however small the file is. For the next 10 minutes, that peer gets its clips without files.
 - **Only through Tailscale:** before a call to an address in 100.64.0.0/10, check
   that the system would send it from this device's own Tailscale address (connect
   a UDP socket and read its local address; that sends nothing). With Tailscale
@@ -247,19 +247,22 @@ and unpacks bundles; phones send files, but no folders.
     the ID, doesn't take the peer back from gossip, and forgets the ID once it hears
     from the peer itself. The other devices aren't told.
 - **Sending:** after a local copy, `POST /v1/clip` to every known peer in
-  parallel, with 3 s to connect, whatever the length of the clip. Wait 5 s for the answer, and a second
+  parallel, with 3 s to connect, whatever the length of the clip. Wait 15 s for the answer, and a second
   longer for every 100 kB: a long text on a slow connection is still on its way after it has been
   handed over. Count the JSON as it is without packing. Otherwise a text that packs well wouldn't outlast
   a pause that it would outlast plain.
+  - If someone waits to hear whether a device has it, don't let them wait that long for a no: a device
+    that is shown as offline counts as one that doesn't have it, though the clip may still get there.
 - **Offline:** a peer is offline when it doesn't answer, or answers 401. One
   that answers but turns a clip down is still online.
   - A hello has 3 s to connect and 5 s for its answer.
-  - Something long has more time than that: a clip with its file, JSON of 100 kB or more, and any blob that is
-    fetched. If nothing has come from the peer for 2 s meanwhile, ask it `GET /v1/hello` on a connection of its
+  - A clip that is sent and a blob that is fetched have more time than that. If nothing has come from the peer for
+    2 s meanwhile, ask it `GET /v1/hello` on a connection of its
     own, only to see whether it is there: any answer but a 401 says so. Hang up once the answer starts, or name
     a clip in `X-TailClip-Have` that is newer than any: a long text in it would be in front of what is on its way. Give that 8 s, or twice as long as its
     last such answer took if that is more: on a connection of 10 kB/s that is full of a clip, a hello takes more
-    than 7 s. Ask again 2 s after each answer.
+    than 7 s. Ask again 2 s after each answer. For a clip, this begins once the peer has taken the call:
+    connecting has a limit of its own, and most copies also go to some device that is away.
   - If it doesn't answer, it counts as offline at once, about 10 s after it went silent, but what is on its way
     keeps its time. An answer to the next hello makes it online again, and so does whatever else comes from it but
     a 401. That says nothing else about it: its name or address may have changed since the transfer began, and if it was

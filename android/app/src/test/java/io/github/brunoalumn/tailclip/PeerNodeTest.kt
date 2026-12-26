@@ -2147,13 +2147,17 @@ class PeerNodeTest {
         val all = listOf(
             side("text") { a ->
                 var helloMs: Long? = null
+                var answered = false
                 via(a, "b", busy({ helloMs }) { out ->
                     a.untilLost()
                     helloMs = 0
                     until("it answers again, though not to the text yet") { a.shows() }
                     out.write(answer("200 OK", took))
+                    answered = true
                 })
-                assertTrue(a.node.sendText(text))
+                assertFalse("nobody waits for what may never get there", a.node.sendText(text))
+                until("the text is there after all") { answered }
+                Thread.sleep(500)
                 assertTrue(a.shows())
             },
             side("file") { a ->
@@ -2188,6 +2192,67 @@ class PeerNodeTest {
         )
         all.forEach { it.join(60_000) }
         failed.firstOrNull()?.let { throw it }
+    }
+
+    @Test fun `a short text outlasts a pause like a long one`() {
+        val failed = CopyOnWriteArrayList<Throwable>()
+        val all = listOf(7, 12).map { pause ->
+            val a = device("A$pause")
+            thread {
+                runCatching {
+                    // Nothing gets through for so many seconds, as on a train.
+                    val end = System.nanoTime() + pause * 1_000_000_000L
+                    fun left() = maxOf(0, (end - System.nanoTime()) / 1_000_000)
+                    val clips = AtomicInteger()
+                    via(a, "b", busy({ left() }) { out -> clips.incrementAndGet(); Thread.sleep(left()); out.write(answer("200 OK", took)) })
+                    val sent = a.node.sendText("on its way")
+                    // One that says nothing at all for 10 s may have gone.
+                    if (pause < 10) assertTrue(sent && a.node.peers.value["b"]!!.online)
+                    until("it is online again") { left() == 0L && a.node.peers.value["b"]!!.online }
+                    // Nor is it given up now.
+                    Thread.sleep(1_000)
+                    assertTrue(a.node.peers.value["b"]!!.online)
+                    assertEquals(1, clips.get())
+                }.onFailure { failed += it }
+            }
+        }
+        all.forEach { it.join(60_000) }
+        failed.firstOrNull()?.let { throw it }
+    }
+
+    @Test fun `a frozen device is offline soon, and nobody waits for it any longer`() {
+        val failed = CopyOnWriteArrayList<Throwable>()
+        val all = listOf(false, true).map { give ->
+            val a = device("A$give")
+            thread {
+                runCatching {
+                    // The system still takes its calls, and nobody answers them.
+                    via(a, "b", busy({ null }) { Thread.sleep(60_000) })
+                    val started = System.nanoTime()
+                    assertFalse(a.node.sendText("short", to = a.node.peers.value["b"]!!.info.takeIf { give }))
+                    val took = (System.nanoTime() - started) / 1_000_000
+                    assertTrue("$took ms", took in 5_000..20_000)
+                    assertFalse(a.node.peers.value["b"]!!.online)
+                }.onFailure { failed += it }
+            }
+        }
+        all.forEach { it.join(60_000) }
+        failed.firstOrNull()?.let { throw it }
+    }
+
+    @Test fun `a text that waits for its answer holds up no newer one`() {
+        val a = device("A")
+        val clips = AtomicInteger()
+        via(a, "b", busy({ 0 }) { out -> if (clips.incrementAndGet() == 1) Thread.sleep(7_000); out.write(answer("200 OK", took)) })
+        val older = thread { a.node.sendText("older") }
+        until("it is on its way") { clips.get() == 1 }
+        val started = System.nanoTime()
+        assertTrue(a.node.sendText("newer"))
+        assertTrue((System.nanoTime() - started) / 1_000_000 < 4_000)
+        older.join(30_000)
+        assertEquals("newer", a.text)
+        assertTrue(a.node.peers.value["b"]!!.online)
+        assertEquals(2, clips.get())
     }
 
     @Test fun `a device that turns down the key is not online`() {

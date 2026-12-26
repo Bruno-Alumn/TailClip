@@ -600,7 +600,7 @@ final class Node {
         return (packed.lowercased() == Packing.name ? (try? Packing.unpack(data, atMost: HTTPServer.maxAnswer)) ?? Data() : Data(), resp)
     }
 
-    /// How long a device may say nothing while something long goes to it or comes from it, before it
+    /// How long a device may say nothing while a clip goes to it or a file comes from it, before it
     /// is asked whether it is still there.
     private static let quiet: TimeInterval = 2
 
@@ -608,7 +608,7 @@ final class Node {
     /// seconds even for this, and drops packets.
     private static let aside: TimeInterval = 8
 
-    /// Waits for a device that something long goes to or comes from. If nothing comes from it for a
+    /// Waits for a device that a clip goes to or a file comes from. If nothing comes from it for a
     /// while, a hello on the side tells whether it is only slow. If it doesn't answer that either, it
     /// is shown as offline, until it answers the next one, or something comes after all. What is on its
     /// way keeps its time.
@@ -890,29 +890,34 @@ final class Node {
         }
     }
 
+    /// How long a device has to answer once a clip was handed over. Whether it is there at all shows
+    /// sooner, see `Awaited`.
+    private static let answer: TimeInterval = 15
+
     /// How long a try with a file may take to be sent and answered. Where that isn't enough, the
     /// clip would only wait for its file.
     private static let withFile: TimeInterval = 5
 
-    /// How much longer the try after that has: what is left of the file may still be in front of it.
+    /// How much longer it has to take the call after that: what is left of the file may still be in front of it.
     private static let leftOver: TimeInterval = 10
 
     /// Returns whether the device couldn't be reached, but counts as online, see `markOffline`.
     @discardableResult
     private func push(_ clip: Body, to p: PeerInfo) async -> Bool {
         let started = Date(), called = DispatchTime.now()
-        // Anything else has its answer within 5 s, or none.
-        let awaited = clip.file != nil || clip.time > 0 ? awaiting(p) : nil
+        /// Once it has taken a call. Until then, connecting has a limit of its own.
+        var awaited: Awaited?
         defer { awaited?.end() }
-        /// How much longer it may take because of what an earlier try may have left on the way.
+        /// How much longer it has to take a call because of what an earlier try may have left on the way.
         var before: TimeInterval = 0
         func send(_ form: Body.Form, on early: Connection?) async throws -> (Data, HTTPURLResponse) {
             // A long text on a slow connection is still on its way after it has been handed over.
-            var r = try request(p.addr, "/v1/clip", method: "POST", body: form.body, timeout: form.hasFile ? Self.withFile : 5 + before + clip.time)
+            var r = try request(p.addr, "/v1/clip", method: "POST", body: form.body, timeout: form.hasFile ? Self.withFile : Self.answer + clip.time)
             if let (name, value) = form.header { r.setValue(value, forHTTPHeaderField: name) }
             var connection = early
             // For a time limit of its own: a device that is asleep needn't be waited for as long.
             if early == nil, readable { connection = try await Connection(to: p.addr, limit: patience + before) }
+            if awaited == nil { awaited = awaiting(p) }
             let answer = try await ask(r, on: connection, within: form.hasFile ? Self.withFile : .infinity)
             heard(from: p.id, answer.1.value(forHTTPHeaderField: Packing.accept))
             return answer

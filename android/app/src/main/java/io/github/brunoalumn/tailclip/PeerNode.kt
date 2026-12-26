@@ -34,9 +34,9 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -812,11 +812,11 @@ class PeerNode(
     }
 
     /**
-     * Waits for a device that something long goes to or comes from, until it is closed. If nothing comes from
-     * it for a while, a hello on the side tells whether it is only slow. If it doesn't answer that either, it is
+     * Waits for a device that a clip goes to or a file comes from, until it is closed. If nothing comes from
+     * it for a while, a hello on the side tells whether it is only slow. If it doesn't answer that either, it is `lost`:
      * shown as offline, until it answers the next one, or something comes after all. What is on its way keeps its time.
      */
-    private inner class Awaited(private val p: PeerInfo) : AutoCloseable {
+    private inner class Awaited(private val p: PeerInfo, private val lost: () -> Unit = {}) : AutoCloseable {
         private var last = System.nanoTime()
         private var over = false
         private var patience = ASIDE_MS
@@ -838,7 +838,7 @@ class PeerNode(
             if (answers) patience = maxOf(ASIDE_MS, 2 * TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - asked))
             synchronized(this) {
                 if (over) return
-                if (last == since) { if (answers) isBack(p.id, heard = false) else markOffline(p.id, asked) }
+                if (last == since) { if (answers) isBack(p.id, heard = false) else { markOffline(p.id, asked); lost() } }
                 next = askIn(QUIET_MS)
             }
         }
@@ -938,7 +938,7 @@ class PeerNode(
     }
 
     /** Sends our newest clip to a device that was away when it came. */
-    private fun handOver(to: PeerInfo) { synchronized(lock) { shared }?.let { push(to, body(it)) } }
+    private fun handOver(to: PeerInfo) { synchronized(lock) { shared }?.let { post(to, "/v1/clip", body(it)) } }
 
     /**
      * Asks every known peer for news: on start, when the network returns, when the screen
@@ -977,11 +977,8 @@ class PeerNode(
     /** Who to ask for news. With `ComputersFirst`, other phones only if no computer answers, or if one of them has a file this phone waits for. */
     enum class Whom { Everyone, ComputersFirst, Phones }
 
-    /** Sends a clip to one peer, with its file if that goes `along`. True if it's there now. */
-    private fun push(p: PeerInfo, body: Body, along: File? = null) = post(p, "/v1/clip", body, along) == 200
-
-    /** Returns what the peer answered, or 0 if it didn't. */
-    private fun post(p: PeerInfo, path: String, body: Body, along: File? = null, asked: Long = System.nanoTime()): Int = try {
+    /** Returns what the peer answered, or 0 if it didn't. `lost` is called when it has been silent for so long that it is shown as offline. It may still answer. */
+    private fun post(p: PeerInfo, path: String, body: Body, along: File? = null, asked: Long = System.nanoTime(), lost: () -> Unit = {}): Int = try {
         val started = System.currentTimeMillis()
         val can = abilities[p.id]
         val slow = tooSlow[p.id]?.let { System.nanoTime() - it < TimeUnit.MINUTES.toNanos(SLOW_MIN) } == true
@@ -989,9 +986,11 @@ class PeerNode(
         val packed = if (file == null && can?.packed == true) body.packed else null
         // Counted as it is without packing, or a long text wouldn't outlast a pause that it would otherwise.
         val time = body.plain.size / 100
-        // Anything else has its answer within 5 s, or none.
-        val awaited = if (file != null || time >= 1_000) Awaited(p) else null
-        val c = awaited.use { deliver(p, path, body, packed, file, time).also { if (it.responseCode != 401) awaited?.heard() } }
+        // Once it has taken a call. Until then, connecting has a limit of its own.
+        var awaited: Awaited? = null
+        val c = try {
+            deliver(p, path, body, packed, file, time) { if (awaited == null) awaited = Awaited(p, lost) }.also { if (it.responseCode != 401) awaited?.heard() }
+        } finally { awaited?.close() }
         c.responseCode.also { code ->
             if (code == 200) {
                 val reply = json(c)
@@ -1012,17 +1011,17 @@ class PeerNode(
     }
 
     /** Posts a clip, `packed` or with its `file` if there is one, and as it is if that doesn't work. Throws if there is no answer. `time` is how many ms longer than a short one it may take. */
-    private fun deliver(p: PeerInfo, path: String, body: Body, packed: ByteArray?, file: File?, time: Int): HttpURLConnection {
-        val c = post(p, path, packed ?: body.plain, packed != null, file, time)
+    private fun deliver(p: PeerInfo, path: String, body: Body, packed: ByteArray?, file: File?, time: Int, connected: () -> Unit): HttpURLConnection {
+        val c = post(p, path, packed ?: body.plain, packed != null, file, time, connected = connected)
         // An older version may be there since, it can't read this after all, or the file takes too long.
         if (c != null && (packed == null && file == null || c.responseCode !in 400..499 || c.responseCode == 401 || c.responseCode == 413)) return c
         c?.disconnect()
         // What is left of the file may still be in front of it.
-        return post(p, path, body.plain, false, null, time, before = if (c == null) LEFT_OVER_MS else 0)!!
+        return post(p, path, body.plain, false, null, time, before = if (c == null) LEFT_OVER_MS else 0, connected)!!
     }
 
-    /** Hands a body over, and a file after it, and waits for the answer. Null if that failed with a file on it. `before` is how many ms longer it may take because of what an earlier try left on the way. */
-    private fun post(p: PeerInfo, path: String, body: ByteArray, packed: Boolean, file: File?, time: Int, before: Int = 0): HttpURLConnection? {
+    /** Hands a body over, and a file after it, and waits for the answer. Null if that failed with a file on it. `before` is how many ms longer it has to take the call, because of what an earlier try left on the way. */
+    private fun post(p: PeerInfo, path: String, body: ByteArray, packed: Boolean, file: File?, time: Int, before: Int = 0, connected: () -> Unit): HttpURLConnection? {
         val c = open(p.addr, path, "POST")
         val size = body.size + (file?.length() ?: 0)
         c.doOutput = true
@@ -1032,8 +1031,9 @@ class PeerNode(
         if (file != null) c.setRequestProperty(FILE, "${file.length()}")
         c.connectTimeout += before
         // A long text on a slow connection is still on its way after it has been handed over.
-        c.readTimeout += time + before
+        c.readTimeout = REPLY_MS + time
         c.connect()
+        connected()
         val started = System.nanoTime()
         fun send(): Int {
             c.outputStream.use { out -> write(body, out, c::disconnect); file?.inputStream()?.use { it.copyTo(out, 64 * 1024) } }
@@ -1071,18 +1071,28 @@ class PeerNode(
         val body = body(clip)
         val along = new?.takeIf { size in 1..MAX_ALONG }
         if (to != null) given += sha else given -= sha
-        if (to != null) return when (post(to, "/v1/give", body, along)) {
-            200 -> true
-            404 -> throw TooOld(to.name)
-            else -> false
+        // What each device answered, or 0 as soon as it is shown as offline: it may still get the clip, but nobody waits for that.
+        val answers = LinkedBlockingQueue<Pair<String, Int>>()
+        fun send(p: PeerInfo, path: String) = pool.execute { answers += p.id to post(p, path, body, along) { answers += p.id to 0 } }
+        if (to != null) {
+            send(to, "/v1/give")
+            return when (answers.take().second) {
+                200 -> true
+                404 -> throw TooOld(to.name)
+                else -> false
+            }
         }
-        val pushes = ExecutorCompletionService<Boolean>(pool)
-        val sent = peers.value.values.map { it.info }.filter { it.addr.isNotEmpty() }.onEach { p -> pushes.submit { push(p, body, along) } }
+        val waiting = peers.value.values.map { it.info }.filter { it.addr.isNotEmpty() }.onEach { send(it, "/v1/clip") }.mapTo(HashSet()) { it.id }
         // While it is on its way.
         save(clip, body.json)
         stir()
         onChange()
-        return sent.any { runCatching { pushes.take().get() }.getOrDefault(false) }
+        while (waiting.isNotEmpty()) {
+            val (id, answer) = answers.take()
+            if (answer == 200) return true
+            waiting -= id
+        }
+        return false
     }
 
     /**
@@ -1384,10 +1394,12 @@ class PeerNode(
         const val MAX_ALONG = 1_000_000L
         /** How long that may take before the clip goes without it, and for how many minutes the next ones do as well. */
         private const val ALONG_MS = 5_000L
+        /** How long a device has to answer once a clip was handed over. Whether it is there at all shows sooner, see [Awaited]. */
+        private const val REPLY_MS = 15_000
         private const val SLOW_MIN = 10L
-        /** How much longer the try after that has: what is left of the file may still be in front of it. */
+        /** How much longer the device has to take the call after that: what is left of the file may still be in front of it. */
         private const val LEFT_OVER_MS = 10_000
-        /** How long a device may say nothing while something long goes to it or comes from it, before it is asked whether it is still there. */
+        /** How long a device may say nothing while a clip goes to it or a file comes from it, before it is asked whether it is still there. */
         private const val QUIET_MS = 2_000L
         /** How long it has to answer that. A slow connection that is full of what is on its way takes some seconds even for this, and drops packets. */
         private const val ASIDE_MS = 8_000L
