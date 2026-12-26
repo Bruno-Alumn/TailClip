@@ -1045,23 +1045,54 @@ async fn getting_ready_for_a_device_that_is_gone_changes_nothing() {
     assert!(!a.sees_online(&b));
 }
 
-/// An address where nothing answers, not even with a no, and what keeps it like that.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-async fn silence() -> (String, Vec<Box<dyn std::any::Any + Send>>) {
-    // A Mac has only one of the addresses that lead back to it. Linux has them all, but doesn't
-    // answer where too many wait already.
-    if cfg!(target_os = "macos") {
-        return ("127.0.0.2:9".into(), vec![]);
-    }
+/// A listener where so many wait already that Linux drops whoever else comes, as if that got lost
+/// on the way.
+#[cfg(target_os = "linux")]
+async fn full() -> (tokio::net::TcpListener, Vec<tokio::net::TcpStream>) {
     let s = tokio::net::TcpSocket::new_v4().unwrap();
     s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let full = s.listen(1).unwrap();
-    let addr = full.local_addr().unwrap();
-    let mut keep: Vec<Box<dyn std::any::Any + Send>> = vec![Box::new(full)];
+    let (listener, mut waiting) = (s.listen(1).unwrap(), vec![]);
+    let addr = listener.local_addr().unwrap();
     while let Ok(s) = tokio::time::timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(addr)).await {
-        keep.push(Box::new(s.unwrap()));
+        waiting.push(s.unwrap());
     }
-    (addr.to_string(), keep)
+    (listener, waiting)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_takes_a_while_to_answer_is_not_gone() {
+    let key = GroupKey::generate();
+    // It is there before the early connection asks for the second time, and after that.
+    for back in [500, 1_500] {
+        let (a, b) = pair(&key).await;
+        let (listener, _waiting) = full().await;
+        a.node.state.lock().unwrap().peers.values_mut().for_each(|p| p.info.addr = listener.local_addr().unwrap().to_string());
+        a.node.get_ready();
+        let node = Arc::clone(&b.node);
+        let answers = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(back)).await;
+            server::answer(node, listener).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(a.copy("late").await, [Ok(true)], "{back}");
+        assert_eq!(b.text().as_deref(), Some("late"));
+        assert!(a.sees_online(&b));
+        answers.abort();
+    }
+}
+
+/// An address where nothing answers, not even with a no, and what keeps it like that.
+#[cfg(target_os = "linux")]
+async fn silence() -> (String, impl Send) {
+    let full = full().await;
+    (full.0.local_addr().unwrap().to_string(), full)
+}
+
+/// A Mac has only one of the addresses that lead back to it.
+#[cfg(target_os = "macos")]
+async fn silence() -> (String, impl Send) {
+    ("127.0.0.2:9".into(), ())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
