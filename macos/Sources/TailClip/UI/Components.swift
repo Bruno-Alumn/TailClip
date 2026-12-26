@@ -71,6 +71,45 @@ struct StatusDot: View {
     }
 }
 
+extension Color {
+    /// Behind white text. The accent color itself is too light for that.
+    static let selection = Color(nsColor: .selectedContentBackgroundColor)
+}
+
+/// Something that is wrong, in a form. The color is only on the symbol: as text it would be too pale to read.
+struct Warning: View {
+    var text: String
+    var tint: Color
+    init(_ text: String, tint: Color = .orange) { (self.text, self.tint) = (text, tint) }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(tint).accessibilityHidden(true)
+            Text(text).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.callout)
+    }
+}
+
+/// VoiceOver doesn't notice by itself that a message has appeared.
+@MainActor func announce(_ message: String?) {
+    if let message { AccessibilityNotification.Announcement(message).post() }
+}
+
+/// As tall as what is in it, up to a limit. A form that is given less scrolls.
+struct UpTo: Layout {
+    var height: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let size = subviews[0].sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        return CGSize(width: size.width, height: min(size.height, height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews[0].place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
 /// A rounded notice with an action, for things that need the user (permissions, updates).
 struct Notice: View {
     var symbol: String

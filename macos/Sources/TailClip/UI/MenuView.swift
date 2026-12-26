@@ -295,7 +295,7 @@ struct RecentRow: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(clip.line).font(.system(size: 12.5)).lineLimit(1).truncationMode(clip.kind == "text" ? .tail : .middle)
                     Text("\(clip.from) · \(arriving.map { "\($0)% received" } ?? relativeTime(clip.created))").font(.system(size: 10.5)).lineLimit(1)
-                        .foregroundStyle(hover ? .white.opacity(0.8) : .secondary)
+                        .foregroundStyle(hover ? .white.opacity(0.9) : .secondary)
                 }
                 Spacer(minLength: 0)
                 if fetching {
@@ -308,7 +308,7 @@ struct RecentRow: View {
             .padding(.leading, 8)
             .padding(.trailing, clip.canPin ? 30 : 8)
             .frame(height: Self.height)
-            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(hover ? Color.accentColor : .clear))
+            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(hover ? Color.selection : .clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -346,12 +346,12 @@ struct MenuRow: View {
                 Image(systemName: symbol).font(.system(size: 12)).frame(width: 16).foregroundStyle(hover ? .white : .secondary)
                 Text(title).font(.system(size: 13))
                 Spacer()
-                if let shortcut { Text(shortcut).font(.system(size: 12)).foregroundStyle(hover ? .white.opacity(0.8) : .secondary) }
+                if let shortcut { Text(shortcut).font(.system(size: 12)).foregroundStyle(hover ? .white.opacity(0.9) : .secondary) }
             }
             .foregroundStyle(hover ? .white : .primary)
             .padding(.horizontal, 8)
             .padding(.vertical, 4.5)
-            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(hover ? Color.accentColor : .clear))
+            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(hover ? Color.selection : .clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -74,12 +74,12 @@ struct WelcomeView: View {
         Button(action: perform) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.system(size: 13, weight: .semibold))
-                Text(detail).font(.system(size: 11.5)).foregroundStyle(primary ? .white.opacity(0.85) : .secondary)
+                Text(detail).font(.system(size: 11.5)).foregroundStyle(primary ? .white.opacity(0.9) : .secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 14).padding(.vertical, 10)
             .foregroundStyle(primary ? .white : .primary)
-            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(primary ? Color.accentColor : Color.primary.opacity(0.06)))
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(primary ? Color.selection : Color.primary.opacity(0.06)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -92,7 +92,7 @@ struct WelcomeView: View {
                 .multilineTextAlignment(.center).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             TextField("Invite", text: $invite, prompt: Text("tailclip://join?…"))
                 .textFieldStyle(.roundedBorder).onSubmit(submit)
-            if let error { Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+            if let error { Warning(error, tint: .red) }
             HStack {
                 Button("Back") { step = 0; error = nil }
                 Spacer()
@@ -104,6 +104,7 @@ struct WelcomeView: View {
 
     private func submit() {
         error = model.join(invite)
+        announce(error)
         if error == nil { step = 2 }
     }
 

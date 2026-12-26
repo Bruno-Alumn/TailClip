@@ -36,13 +36,17 @@ private struct GeneralTab: View {
                 Picker("Open recent clips with", selection: $model.shortcut) {
                     ForEach(Shortcut.allCases) { Text($0.label) }
                 }
-                Text(model.shortcutTaken ? "Another app uses these keys. Choose others." : "From any app: choose a clip with the arrow keys or type to find it, press Return, and paste. ⇧Return leaves out its formatting.")
-                    .font(.callout).foregroundStyle(model.shortcutTaken ? .orange : .secondary)
+                if model.shortcutTaken {
+                    Warning("Another app uses these keys. Choose others.")
+                } else {
+                    Text("From any app: choose a clip with the arrow keys or type to find it, press Return, and paste. ⇧Return leaves out its formatting.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 if model.shortcut != .off {
                     Toggle("Paste the clip you choose", isOn: $model.pasteChosen)
                     if model.pasteChosen, !model.mayPaste {
                         HStack {
-                            Text("macOS has to allow it: turn on TailClip under Accessibility.").font(.callout).foregroundStyle(.orange)
+                            Warning("macOS has to allow it: turn on TailClip under Accessibility.")
                             Spacer()
                             Button("Open Accessibility Settings") { model.openPasteSettings() }
                         }
@@ -139,6 +143,7 @@ struct DevicesTab: View {
                         if let qr = qrImage(link, size: 140) {
                             Image(nsImage: qr).interpolation(.none).resizable().frame(width: 140, height: 140)
                                 .padding(8).background(RoundedRectangle(cornerRadius: 10).fill(.white))
+                                .accessibilityLabel("QR code of the invite")
                         }
                         VStack(alignment: .leading, spacing: 8) {
                             Text("**Phone:** open the TailClip app and scan this code.")
@@ -166,8 +171,8 @@ struct DevicesTab: View {
                     Button("Stop Using the Hub") { model.unpairHub() }
                 } else {
                     TextField("Hub pairing link", text: $hubLink, prompt: Text("http://100.x.y.z:8787/?token=…"))
-                        .onSubmit { hubError = model.pairHub(hubLink); if hubError == nil { hubLink = "" } }
-                    if let hubError { Text(hubError).foregroundStyle(.red).font(.callout) }
+                        .onSubmit { hubError = model.pairHub(hubLink); announce(hubError); if hubError == nil { hubLink = "" } }
+                    if let hubError { Warning(hubError, tint: .red) }
                 }
             } header: {
                 Text("Older devices")
