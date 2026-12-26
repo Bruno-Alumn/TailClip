@@ -1918,6 +1918,25 @@ final class SyncTests: XCTestCase {
         XCTAssertNil(hello.newest?.text)
     }
 
+    /// A disk that can't be read any more cuts its file off at the same place each time.
+    func testAFileThatKeepsBreakingOffIsntAskedForWithoutAPause() async throws {
+        let data = try file(200_000).data
+        let a = await device(.generate(), "A"), o = try await other(of: a, .stuck(Data("HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n".utf8) + data.prefix(100_000)))
+        defer { o.stop() }
+        // What comes together with the end can get lost.
+        let ends = Task { while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(100)); o.hangUp() } }
+        let clip = Clip(id: "1", origin: "other", originName: "Other", stamp: 5, kind: "file", text: nil, name: "x", size: 200_000, sha256: data.sha256Hex, createdAt: "")
+        let tries = Task { await a.fetchBlob(clip, retryingAfter: [0.6, 0.6, 0.6], askedFor: true) }
+        await until(15) { o.requests.count > 4 }
+        // Without a pause, it never ends.
+        guard o.requests.count == 4 else { return XCTFail("asked \(o.requests.count) times") }
+        let got = await tries.value
+        ends.cancel()
+        XCTAssertNil(got)
+        XCTAssertEqual(o.requests.count, 4)
+        XCTAssertEqual(a.peers.map(\.online), [false])
+    }
+
     func testADeviceThatTurnsDownTheKeyIsNotOnline() async throws {
         let a = await device(.generate(), "A"), o = try await other(of: a, .late(60, 200), .status(401))
         defer { o.stop() }

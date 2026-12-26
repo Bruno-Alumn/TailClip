@@ -462,7 +462,7 @@ class PeerNodeTest {
         override fun close() = server.close()
     }
 
-    private fun clipOf(data: ByteArray) = JSONObject().put("id", UUID.randomUUID().toString()).put("origin", "held").put("origin_name", "Held").put("stamp", 1)
+    private fun clipOf(data: ByteArray) = JSONObject().put("created_at", "").put("id", UUID.randomUUID().toString()).put("origin", "held").put("origin_name", "Held").put("stamp", 1)
         .put("kind", "file").put("name", "f").put("mime", "x/y").put("size", data.size).put("sha256", PeerNode.sha256Hex(data))
 
     @Test fun `what one fetch goes on with is not taken by another`() {
@@ -590,6 +590,13 @@ class PeerNodeTest {
             greeting.join(20_000)
             assertNull(got)
             assertEquals(emptyList<String>(), b.blobDir.list()!!.toList())
+            // Nor is anything sent that was still being read, or was next.
+            assertFalse(b.node.sendFile("late".byteInputStream(), "late.pdf", "application/pdf").second)
+            assertFalse(b.node.sendText("late"))
+            assertFalse(b.node.greet(held.info.addr))
+            assertTrue(held.isLeftAlone(300))
+            assertEquals(emptyList<String>(), b.blobDir.list()!!.toList())
+            assertEquals(listOf("mine.pdf"), b.node.recent.clips.map { it.optString("name") })
             assertNull("its devices", b.peers)
             assertNull(b.newest)
             assertEquals(0L, b.clock)
@@ -838,7 +845,7 @@ class PeerNodeTest {
 
     @Test fun `a clock at its end stays there`() {
         val a = device("A")
-        fun text(id: String, stamp: Long) = JSONObject().put("id", id).put("origin", "z").put("origin_name", "Z").put("stamp", stamp).put("kind", "text").put("text", id).put("size", 5).put("sha256", id)
+        fun text(id: String, stamp: Long) = JSONObject().put("created_at", "").put("id", id).put("origin", "z").put("origin_name", "Z").put("stamp", stamp).put("kind", "text").put("text", id).put("size", 5).put("sha256", id)
         for (c in listOf(text("last", Long.MAX_VALUE), text("later", 5))) assertEquals(200, ask(a, "POST /v1/give", body = c.toString().toByteArray()).status)
         assertEquals("later", a.text)
         assertEquals(Long.MAX_VALUE, a.clock)
@@ -1406,7 +1413,7 @@ class PeerNodeTest {
     @Test fun `a text without its text is never taken`() {
         val (a, _) = pair()
         val before = a.newest
-        val hollow = JSONObject().put("id", "x").put("origin", "z").put("origin_name", "Z").put("stamp", Long.MAX_VALUE - 1).put("kind", "text").put("size", 5).put("sha256", "x")
+        val hollow = JSONObject().put("created_at", "").put("id", "x").put("origin", "z").put("origin_name", "Z").put("stamp", Long.MAX_VALUE - 1).put("kind", "text").put("size", 5).put("sha256", "x")
         for (clip in listOf(hollow, JSONObject(hollow.toString()).put("text", JSONObject.NULL), JSONObject(hollow.toString()).apply { remove("kind") })) {
             for (path in listOf("clip", "give")) assertEquals(400, ask(a, "POST /v1/$path", body = clip.toString().toByteArray()).status)
             val hello = JSONObject().put("me", PeerNode.PeerInfo("z", "Z", "linux", "").json()).put("clock", 0).put("newest", clip).put("peers", JSONArray())
@@ -1415,6 +1422,19 @@ class PeerNodeTest {
         assertEquals(before, a.newest)
         assertEquals("first", a.text)
         assertEquals(emptyList<JSONObject>(), a.applied)
+    }
+
+    /** The other devices couldn't read this phone's hello for as long as it had such a clip. */
+    @Test fun `a clip that lacks something isn't taken`() {
+        val (a, _) = pair()
+        fun clip() = clipOf(some(5, 1)).put("stamp", Long.MAX_VALUE - 1)
+        for (without in listOf("id", "origin", "origin_name", "stamp", "kind", "size", "sha256", "created_at")) {
+            for (path in listOf("clip", "give")) assertEquals(without, 400, ask(a, "POST /v1/$path", body = clip().apply { remove(without) }.toString().toByteArray()).status)
+        }
+        for (path in listOf("clip", "give")) assertEquals(400, ask(a, "POST /v1/$path", body = clip().put("size", -1).toString().toByteArray()).status)
+        assertEquals("first", a.text)
+        assertEquals(200, ask(a, "POST /v1/clip", body = clip().toString().toByteArray()).status)
+        assertEquals("f", a.node.newest!!.optString("name"))
     }
 
     @Test fun `a long text that several devices have comes from one of them`() {
@@ -1677,7 +1697,7 @@ class PeerNodeTest {
         val data = some(500, 1)
         val sha = PeerNode.sha256Hex(data)
         var stamp = b.node.newest!!.getLong("stamp")
-        fun clip(change: JSONObject.() -> Unit = {}) = JSONObject().put("id", "id${++stamp}").put("origin", "a").put("origin_name", "A").put("stamp", stamp)
+        fun clip(change: JSONObject.() -> Unit = {}) = JSONObject().put("created_at", "").put("id", "id${++stamp}").put("origin", "a").put("origin_name", "A").put("stamp", stamp)
             .put("kind", "image").put("name", "x.png").put("mime", "image/png").put("size", data.size).put("sha256", sha).apply(change)
         fun post(clip: JSONObject, count: String = "${data.size}", vararg more: String, path: String = "clip", file: ByteArray = data) =
             ask(b, "POST /v1/$path", "X-TailClip-File: $count", *more, body = clip.toString().toByteArray() + file)
@@ -1836,7 +1856,7 @@ class PeerNodeTest {
 
             // The phone waits for a file from the other one, and for as long as it does.
             knows(quick, tablet)
-            val clip = JSONObject().put("id", "x").put("origin", "other").put("stamp", Long.MAX_VALUE - 1).put("kind", "file").put("name", "x").put("size", 5).put("sha256", "0".repeat(64))
+            val clip = JSONObject().put("created_at", "").put("id", "x").put("origin", "other").put("origin_name", "Other").put("stamp", Long.MAX_VALUE - 1).put("kind", "file").put("name", "x").put("size", 5).put("sha256", "0".repeat(64))
             assertTrue(phone.node.accept(clip, "test"))
             val waits = thread { phone.node.fetchBlob(clip, listOf(60_000L)) }
             until("it has looked for the file once") { wire.calls.any { "/v1/blob/" in it.first.head } }
@@ -1918,7 +1938,7 @@ class PeerNodeTest {
     @Test fun `a hello with the longest clip in it is read, and no longer one`() {
         val (a, b) = pair()
         fun hello(size: Int): ByteArray {
-            val clip = JSONObject().put("id", "x").put("origin", "z").put("origin_name", "Z").put("stamp", Long.MAX_VALUE - 1).put("kind", "text").put("size", 5).put("sha256", "x").put("text", "")
+            val clip = JSONObject().put("created_at", "").put("id", "x").put("origin", "z").put("origin_name", "Z").put("stamp", Long.MAX_VALUE - 1).put("kind", "text").put("size", 5).put("sha256", "x").put("text", "")
             val rest = JSONObject().put("me", PeerNode.PeerInfo("z", "Z", "linux", "").json()).put("clock", 0).put("newest", clip).put("peers", JSONArray()).toString()
             return rest.replace("\"text\":\"\"", "\"text\":\"" + "x".repeat(size - rest.length) + "\"").toByteArray()
         }
@@ -2170,7 +2190,7 @@ class PeerNodeTest {
                     a.untilLost()
                     out.write(whole, 100_000, whole.size - 100_000)
                 })
-                val clip = JSONObject().put("id", "x").put("origin", "b").put("origin_name", "B").put("stamp", 5).put("kind", "file").put("name", "x").put("size", data.size).put("sha256", PeerNode.sha256Hex(data))
+                val clip = JSONObject().put("created_at", "").put("id", "x").put("origin", "b").put("origin_name", "B").put("stamp", 5).put("kind", "file").put("name", "x").put("size", data.size).put("sha256", PeerNode.sha256Hex(data))
                 assertArrayEquals(data, a.node.fetchBlob(clip)?.readBytes())
                 assertTrue(a.shows())
                 assertEquals("New name" to "127.0.0.1:9", a.node.peers.value["b"]!!.info.run { name to addr })
@@ -2255,6 +2275,44 @@ class PeerNodeTest {
         assertEquals(2, clips.get())
     }
 
+    @Test fun `a file that keeps breaking off isn't asked for without a pause`() {
+        val b = device("B")
+        val data = some(2_000, 1); val other = some(500, 2)
+        val bad = clipOf(data); val good = clipOf(other).put("stamp", 0)
+        Held(b).use { held ->
+            val asked = AtomicInteger()
+            // A disk that can't be read any more cuts its file off at the same place each time.
+            thread(isDaemon = true) {
+                runCatching {
+                    while (true) {
+                        val (head, s) = held.next()
+                        val isBad = bad.getString("sha256") in head
+                        s.use { it.getOutputStream().write(if (isBad) answer("200 OK", data).let { a -> a.copyOf(a.size - 1_000) } else answer("200 OK", other)) }
+                        if (isBad) asked.incrementAndGet()
+                    }
+                }
+            }
+            b.node.accept(bad, "test")
+            var got: File? = null
+            val tries = thread(isDaemon = true) { got = b.node.fetchBlob(bad, listOf(400L, 400L, 400L)) }
+            tries.join(20_000)
+            assertFalse("asked $asked times", tries.isAlive)
+            assertNull(got)
+            // Java itself may ask once more.
+            assertTrue("asked $asked times", asked.get() in 4..8)
+            assertFalse(b.node.peers.value["held"]!!.online)
+
+            // Another file that arrives from the device shows that it is back, for this one too.
+            val before = asked.get()
+            thread(isDaemon = true) { b.node.fetchBlob(bad, listOf(60_000L)) }
+            until("it was asked again") { asked.get() > before }
+            Thread.sleep(500)
+            val then = asked.get()
+            assertNotNull(b.node.fetchBlob(good))
+            until("the one that waits heard of it") { asked.get() > then }
+        }
+    }
+
     @Test fun `a device that turns down the key is not online`() {
         val b = device("B")
         Held(b).use { held ->
@@ -2284,7 +2342,7 @@ class PeerNodeTest {
 
     @Test fun `a long text may stand still on its way here`() {
         val a = device("A", timeoutMs = 2_000)
-        val clip = JSONObject().put("id", "x").put("origin", "b").put("origin_name", "B").put("stamp", 5).put("kind", "text").put("text", long).toString().toByteArray()
+        val clip = JSONObject().put("created_at", "").put("id", "x").put("origin", "b").put("origin_name", "B").put("stamp", 5).put("kind", "text").put("text", long).put("size", long.length).put("sha256", "x").toString().toByteArray()
         Socket("127.0.0.1", a.addr.substringAfter(':').toInt()).use { s ->
             s.soTimeout = 20_000
             val auth = "X-TailClip-Key: ${PeerNode.requestToken(Base64.getUrlDecoder().decode(key))}"

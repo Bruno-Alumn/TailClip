@@ -737,6 +737,8 @@ const SLOW_FOR: Duration = Duration::from_secs(600);
 /// device takes to read it; any more are sent as they are.
 const PACKING: usize = 8;
 
+const HAS_LEFT: &str = "this device has left the group";
+
 /// How long a device has to take a call.
 const CONNECT: Duration = Duration::from_secs(3);
 
@@ -780,12 +782,14 @@ struct Silence {
     /// How long it has to answer.
     patience: Duration,
     asking: bool,
+    /// It was offline until something came from it.
+    came_back: bool,
     over: bool,
 }
 
 impl Awaited {
     fn new(node: Arc<Node>, device: PeerInfo) -> Self {
-        let silence = Arc::new(Mutex::new(Silence { node: Arc::clone(&node), device, ask_at: Instant::now() + QUIET, patience: ASIDE, asking: false, over: false }));
+        let silence = Arc::new(Mutex::new(Silence { node: Arc::clone(&node), device, ask_at: Instant::now() + QUIET, patience: ASIDE, asking: false, came_back: false, over: false }));
         let mut all = node.awaited.lock().unwrap();
         all.push(Arc::downgrade(&silence));
         // One thread looks after all of them: most have their answer long before anyone is asked.
@@ -840,7 +844,9 @@ impl Awaited {
         if now.ask_at == at && !now.over {
             now.ask_at = Instant::now() + QUIET;
             if answers {
-                node.is_back(&now.device.id, false);
+                if node.is_back(&now.device.id, false) {
+                    node.stir();
+                }
             } else {
                 node.mark_offline(&now.device.id, asked);
             }
@@ -851,13 +857,19 @@ impl Awaited {
     fn heard(&self) {
         let mut now = self.0.lock().unwrap();
         now.ask_at = Instant::now() + QUIET;
-        now.node.is_back(&now.device.id, true);
+        now.came_back |= now.node.is_back(&now.device.id, true);
     }
 }
 
 impl Drop for Awaited {
     fn drop(&mut self) {
-        self.0.lock().unwrap().over = true;
+        let mut now = self.0.lock().unwrap();
+        now.over = true;
+        // Whoever waits for a file hears of it only now, if it didn't break off again. A file that always
+        // does would be asked for without a pause otherwise.
+        if now.came_back && now.node.is_online(&now.device.id) {
+            now.node.stir();
+        }
     }
 }
 
@@ -1438,19 +1450,23 @@ impl Node {
 
     /// A device is there, as something shows that is about nothing else: what is known of it may have
     /// changed since that began, and it may have been taken off the list. `heard`: a call to it that
-    /// was made before this and fails is old news, see `mark_offline`.
-    fn is_back(&self, id: &str, heard: bool) {
+    /// was made before this and fails is old news, see `mark_offline`. Returns whether it was offline.
+    fn is_back(&self, id: &str, heard: bool) -> bool {
         let mut st = self.state.lock().unwrap();
-        let Some(p) = st.peers.get_mut(id) else { return };
+        let Some(p) = st.peers.get_mut(id) else { return false };
         let was = std::mem::replace(&mut p.online, true);
         if heard {
             st.heard.insert(id.into(), Instant::now());
         }
         drop(st);
         if !was {
-            self.stir();
             let _ = self.events.send(Event::PeersChanged);
         }
+        !was
+    }
+
+    fn is_online(&self, id: &str) -> bool {
+        self.state.lock().unwrap().peers.get(id).is_some_and(|p| p.online)
     }
 
     fn stir(&self) {
@@ -1499,6 +1515,9 @@ impl Node {
         let mut form = clip.best(can);
         let mut before = Duration::ZERO;
         loop {
+            if self.has_left() {
+                return Err(CallError::Gone(HAS_LEFT.into()));
+            }
             let was_early = early.is_some();
             let made = early.take().or_else(|| connect(addr, &self.me().addr, limit + before));
             let made = made.ok_or_else(|| CallError::Gone("it can't be reached".into()))?;
@@ -1518,7 +1537,7 @@ impl Node {
                     form = clip.plain();
                 }
                 // It had its time, and doesn't answer anything else either.
-                Err(CallError::Late(_)) if was_early && !self.state.lock().unwrap().peers.get(&p.id).is_some_and(|p| p.online) => return done,
+                Err(CallError::Late(_)) if was_early && !self.is_online(&p.id) => return done,
                 // It says nothing about the device, and a clip that arrives twice changes nothing.
                 Err(CallError::Gone(_) | CallError::Cut(_) | CallError::Late(_) | CallError::Broken(_)) if was_early => {}
                 _ => return done,
@@ -1555,6 +1574,9 @@ impl Node {
 
     /// Asks another device for something, and says which clip we have. It has the time `limit` to take the call.
     fn get(&self, addr: &str, path: &str, limit: Duration) -> Result<ureq::http::Response<ureq::Body>, CallError> {
+        if self.has_left() {
+            return Err(CallError::Gone(HAS_LEFT.into()));
+        }
         if !stays_inside(addr, &self.me().addr, sent_from) {
             return Err(CallError::Gone("Tailscale isn't carrying calls to it".into()));
         }
@@ -1658,7 +1680,7 @@ impl Node {
     /// Asks a device that couldn't be reached with a clip, but was heard from meanwhile. It counts as
     /// online, so no round will look for it, and it may not have heard of that clip.
     fn ask_again(&self, p: &PeerInfo) {
-        if !self.state.lock().unwrap().peers.get(&p.id).is_some_and(|p| p.online) {
+        if !self.is_online(&p.id) {
             return;
         }
         let asked = Instant::now();

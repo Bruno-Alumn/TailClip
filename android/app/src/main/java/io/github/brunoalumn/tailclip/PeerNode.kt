@@ -523,7 +523,7 @@ class PeerNode(
     }
 
     /** The clip a device sent, or null if it isn't one. */
-    private fun clip(json: String) = runCatching { JSONObject(json) }.getOrNull()?.takeIf { it.optString("id").isNotEmpty() && !isHollow(it) }
+    private fun clip(json: String) = runCatching { JSONObject(json) }.getOrNull()?.takeIf { it.optString("id").isNotEmpty() && isWhole(it) }
 
     /** Answers a request, packed if the caller `unpacks` and it is worth it. */
     private fun send(s: Socket, r: Reply, unpacks: Boolean) {
@@ -609,7 +609,7 @@ class PeerNode(
         synchronized(lock) {
             if (!running) return false
             seen(clip.optLong("stamp"))
-            if (isHollow(clip) || !isNewer(clip, shared)) return false
+            if (!isWhole(clip) || !isNewer(clip, shared)) return false
             firstEver = shared == null
             settle(clip, file)
             recent.add(clip)
@@ -741,17 +741,17 @@ class PeerNode(
     /**
      * A device is there, as something shows that is about nothing else: what is known of it may have
      * changed since that began, and it may have been taken off the list. `heard`: a call to it that
-     * was made before this and fails is old news, see [markOffline].
+     * was made before this and fails is old news, see [markOffline]. Returns whether it was offline.
      */
-    private fun isBack(id: String, heard: Boolean) {
+    private fun isBack(id: String, heard: Boolean): Boolean {
         synchronized(lock) {
-            val p = peers.value[id]?.takeIf { running } ?: return
+            val p = peers.value[id]?.takeIf { running } ?: return false
             if (heard) lastHeard[id] = System.nanoTime()
-            if (p.online) return
+            if (p.online) return false
             peers.value = peers.value + (id to p.copy(online = true))
         }
-        stir()
         onChange()
+        return true
     }
 
     // ------------------------------------------------------------------ talking to peers
@@ -795,6 +795,7 @@ class PeerNode(
     }
 
     private fun open(addr: String, path: String, method: String = "GET"): HttpURLConnection {
+        if (hasLeft) throw IOException("this phone has left the group")
         if (!staysInside(addr, { store.address()?.address })) throw IOException("Tailscale isn't carrying calls to $addr")
         // Straight to the device: a proxy set for the Wi-Fi network can't reach the tailnet.
         val c = URL("http://$addr$path").openConnection(Proxy.NO_PROXY) as HttpURLConnection
@@ -819,6 +820,8 @@ class PeerNode(
     private inner class Awaited(private val p: PeerInfo, private val lost: () -> Unit = {}) : AutoCloseable {
         private var last = System.nanoTime()
         private var over = false
+        /** It was offline until something came from it. */
+        private var cameBack = false
         private var patience = ASIDE_MS
         private var next = askIn(QUIET_MS)
 
@@ -838,7 +841,7 @@ class PeerNode(
             if (answers) patience = maxOf(ASIDE_MS, 2 * TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - asked))
             synchronized(this) {
                 if (over) return
-                if (last == since) { if (answers) isBack(p.id, heard = false) else { markOffline(p.id, asked); lost() } }
+                if (last == since) { if (!answers) { markOffline(p.id, asked); lost() } else if (isBack(p.id, heard = false)) stir() }
                 next = askIn(QUIET_MS)
             }
         }
@@ -846,10 +849,18 @@ class PeerNode(
         /** Something came from it. */
         @Synchronized fun heard() {
             last = System.nanoTime()
-            isBack(p.id, heard = true)
+            if (isBack(p.id, heard = true)) cameBack = true
         }
 
-        @Synchronized override fun close() { over = true; next.cancel(false) }
+        /**
+         * Whoever waits for a file hears only now that the device is back, if it is still there: a file
+         * that always breaks off would be asked for without a pause otherwise.
+         */
+        @Synchronized override fun close() {
+            over = true
+            next.cancel(false)
+            if (cameBack && peers.value[p.id]?.online == true) stir()
+        }
     }
 
     /** Whether a device answers at all. */
@@ -1061,6 +1072,8 @@ class PeerNode(
      */
     private fun share(sha: String, size: Long, to: PeerInfo?, new: File? = null, fill: JSONObject.() -> Unit): Boolean {
         val clip = synchronized(lock) {
+            // While the file was read, or the one before it was sent.
+            if (hasLeft) return false
             clock = maxOf(System.currentTimeMillis(), afterClock())
             store.clock = clock
             JSONObject().put("id", UUID.randomUUID().toString().replace("-", "")).put("origin", store.id)
@@ -1201,6 +1214,7 @@ class PeerNode(
         if (!part.renameTo(file)) throw IOException("couldn't keep the file")
         file.setLastModified(System.currentTimeMillis())
         clearOut(file)
+        if (hasLeft) file.delete()
         return Kept(file, file.takeUnless { known })
     }
 
@@ -1262,7 +1276,7 @@ class PeerNode(
         var digest: MessageDigest? = null
         val asked = System.nanoTime()
         var answered = false
-        try { Awaited(p).use { awaited ->
+        Awaited(p).use { awaited -> try {
             val c = open(p.addr, "/v1/blob/$sha")
             c.readTimeout = 30_000
             if (here > 0) c.setRequestProperty("Range", "bytes=$here-")
@@ -1296,7 +1310,7 @@ class PeerNode(
                 }
             }
             if (here < size) throw IOException("cut off")
-        } } catch (e: ZipException) {
+        } catch (e: ZipException) {
             // Not cut off, but wrong: nor can what came before it be trusted.
             Log.i(TAG, "can't unpack the file from ${p.name}: ${e.message}")
             part.delete()
@@ -1307,7 +1321,7 @@ class PeerNode(
             markOffline(p.id, if (answered) System.nanoTime() else asked)
             Log.i(TAG, "couldn't get the file from ${p.name}: ${e.javaClass.simpleName}")
             return false
-        }
+        } }
         val right = (digest?.let { hex(it.digest()) } ?: hash(part)) == sha
         if (!right) part.delete()
         return right
@@ -1673,8 +1687,13 @@ class PeerNode(
         /** As much of a clip as it takes to compare it, or null if that makes no sense. */
         private fun parseHave(have: String) = have.substringBefore('-', "").toLongOrNull()?.let { JSONObject().put("stamp", it).put("origin", have.substringAfter('-')) }
 
-        /** A text that comes without its text is only there to be compared. */
-        private fun isHollow(c: JSONObject) = c.optString("kind", "text") == "text" && c.isNull("text")
+        /**
+         * Whether a clip has all that one has to have: other devices can't read a hello with one that
+         * hasn't. A text that comes without its text is only there to be compared.
+         */
+        private fun isWhole(c: JSONObject) = listOf("id", "origin", "origin_name", "kind", "sha256", "created_at").all { c.opt(it) is String } &&
+            listOf("stamp", "size").all { (c.opt(it) as? Number)?.toDouble()?.let { n -> n >= 0 } == true } &&
+            (c.optString("kind") != "text" || !c.isNull("text"))
 
         /** Newer means a later stamp; ties go to the higher origin ID. */
         fun isNewer(c: JSONObject, than: JSONObject?): Boolean {

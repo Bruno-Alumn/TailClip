@@ -611,6 +611,11 @@ async fn what_is_on_its_way_leaves_nothing_after_leaving() {
     a.node.learn(PeerInfo { id: "c".into(), name: "C".into(), platform: "linux".into(), addr: "127.0.0.1:1".into(), version: String::new() }, true);
     assert_eq!(a.fetch(&late).await, None);
     a.node.flush();
+    // Nor does the group get what was copied before, and sent only now.
+    let sent = a.copy("nobody's business").await;
+    assert!(sent.len() == 2 && sent.iter().all(|r| *r == Err("this device has left the group".into())), "{sent:?}");
+    assert!(a.node.greet(&listener.local_addr().unwrap().to_string()).is_err());
+    assert!(nobody(&listener).await);
     // Nothing is written on another thread either.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!a.dir.join("state.json").exists() && !blobs.exists());
@@ -2378,6 +2383,49 @@ async fn a_file_that_arrives_says_nothing_new_about_its_device() {
         let now = a.node.state.lock().unwrap().peers.get("fake").map(|p| (p.info.name.clone(), p.info.addr.clone()));
         assert_eq!(now, (!removed).then(|| ("New name".into(), "127.0.0.1:9".into())));
     }
+}
+
+/// A disk that can't be read any more cuts its file off at the same place each time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_keeps_breaking_off_isnt_asked_for_without_a_pause() {
+    use tokio::io::AsyncWriteExt;
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let listener = known(&a).await;
+    let (data, other) = ([7; 2_000], [8; 500]);
+    let [bad, good] = [&data[..], &other[..]].map(|d| clip_with(|c| (c.kind, c.text, c.name, c.size, c.sha256) = ("file".into(), None, Some("x".into()), d.len() as u64, sha256_hex(d))));
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (counts, sha) = (Arc::clone(&asked), bad.sha256.clone());
+    let serving = tokio::spawn(async move {
+        loop {
+            let (mut s, head, _) = next_request(&listener).await;
+            let is_bad = head.contains(&sha);
+            let all = answer("200 OK", &[], if is_bad { &data } else { &other });
+            let _ = s.write_all(if is_bad { &all[..1_000] } else { &all }).await;
+            counts.fetch_add(is_bad as usize, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let times = || asked.load(std::sync::atomic::Ordering::SeqCst);
+    a.node.accept(bad.clone(), "test");
+    let (n, dir) = (Arc::clone(&a.node), a.dir.join("blobs"));
+    let pause = Duration::from_millis(400);
+    let tries = async { n.fetch_blob_retrying(&bad, &dir, &[pause; 3]).await };
+    assert_eq!(tokio::time::timeout(Duration::from_secs(20), tries).await, Ok(None), "asked {} times", times());
+    assert_eq!(times(), 4);
+    assert!(!shown(&a));
+
+    // Another file that arrives from the device shows that it is back, for this one too.
+    let waits = tokio::spawn(async move { n.fetch_blob_retrying(&bad, &dir, &[Duration::from_secs(60)]).await });
+    while times() < 5 || a.node.is_fetching() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(a.fetch(&good).await.is_some());
+    let since = std::time::Instant::now();
+    while times() < 6 {
+        assert!(since.elapsed() < Duration::from_secs(20), "nobody told it");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    waits.abort();
+    serving.abort();
 }
 
 /// Nor is it there for this group if it turns down the key, and nor does that end a silence.

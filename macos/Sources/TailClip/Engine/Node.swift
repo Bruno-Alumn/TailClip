@@ -518,17 +518,17 @@ final class Node {
 
     /// A device is there, as something shows that is about nothing else: what is known of it may have
     /// changed since that began, and it may have been taken off the list. `heard`: a call to it that
-    /// was made before this and fails is old news, see `markOffline`.
-    private func isBack(_ id: String, heard: Bool) {
+    /// was made before this and fails is old news, see `markOffline`. Returns whether it was offline.
+    private func isBack(_ id: String, heard: Bool) -> Bool {
         let news: Bool = q.sync {
             guard let p = peerMap[id] else { return false }
             if heard { lastHeard[id] = .now() }
             if p.online { return false }
             peerMap[id]?.online = true
-            stir()
             return true
         }
         if news { changed() }
+        return news
     }
 
     func forgetAll() {
@@ -616,11 +616,13 @@ final class Node {
         private let lock = NSLock()
         private var askAt = Date() + Node.quiet
         private var over = false
-        private let back: (_ heard: Bool) -> Void
+        /// It was offline until something came from it.
+        private var cameBack = false
+        private let back: (_ heard: Bool) -> Bool, isThereAgain: () -> Void
 
-        /// `isThere` asks it, `lost` and `back` show it as offline and online.
-        init(isThere: @escaping (_ within: TimeInterval) async -> Bool, lost: @escaping (_ asked: DispatchTime) -> Void, back: @escaping (_ heard: Bool) -> Void) {
-            self.back = back
+        /// `isThere` asks it, `lost` and `back` show it as offline and online. `isThereAgain` tells those who wait for it.
+        init(isThere: @escaping (_ within: TimeInterval) async -> Bool, lost: @escaping (_ asked: DispatchTime) -> Void, back: @escaping (_ heard: Bool) -> Bool, isThereAgain: @escaping () -> Void) {
+            (self.back, self.isThereAgain) = (back, isThereAgain)
             Task { [weak self] in
                 var patience = Node.aside
                 while let at = self?.next() {
@@ -644,7 +646,7 @@ final class Node {
                 // Something came meanwhile.
                 guard askAt == at, !over else { return }
                 askAt = Date() + Node.quiet
-                if answers { back(false) } else { lost() }
+                if !answers { lost() } else if back(false) { isThereAgain() }
             }
         }
 
@@ -652,11 +654,20 @@ final class Node {
         func heard() {
             lock.withLock {
                 askAt = Date() + Node.quiet
-                back(true)
+                if back(true) { cameBack = true }
             }
         }
 
-        func end() { lock.withLock { over = true } }
+        /// Whoever waits for a file hears only now that it is back, if it is still there: a file that
+        /// always breaks off would be asked for without a pause otherwise.
+        func end() {
+            let tells = lock.withLock { () -> Bool in
+                over = true
+                defer { cameBack = false }
+                return cameBack
+            }
+            if tells { isThereAgain() }
+        }
     }
 
     /// Call `end` on it as soon as nothing is waited for any more.
@@ -668,7 +679,10 @@ final class Node {
             r.setValue(Clip.Place(stamp: UInt64(Int64.max), origin: self.me.id).header, forHTTPHeaderField: "X-TailClip-Have")
             guard let (_, answer) = try? await self.ask(r) else { return false }
             return answer.statusCode != 401
-        }, lost: { [weak self] in self?.markOffline(p.id, asked: $0) }, back: { [weak self] in self?.isBack(p.id, heard: $0) })
+        }, lost: { [weak self] in self?.markOffline(p.id, asked: $0) }, back: { [weak self] in self?.isBack(p.id, heard: $0) ?? false }, isThereAgain: { [weak self] in
+            guard let self else { return }
+            q.sync { if self.peerMap[p.id]?.online == true { self.stir() } }
+        })
     }
 
     /// Says hello: learns the peer and those it knows, and whichever of the two has the
@@ -1084,19 +1098,16 @@ final class Node {
             self?.hasArrived(clip, $0)
         }
         let end = await arrival.run(files.dataTask(with: r))
+        if case .broken(let e) = end {
+            // So that its next hello counts as coming back.
+            if [.cannotConnectToHost, .timedOut, .networkConnectionLost, .notConnectedToInternet].contains(e?.code) { markOffline(p.id, asked: arrival.answer == nil ? asked : .now()) }
+        } else if arrival.answer?.statusCode != 401 { awaited.heard() }
         awaited.end()
         if let answer = arrival.answer { heard(from: p.id, answer.value(forHTTPHeaderField: Packing.accept)) }
         switch end {
-        case .broken(let e):
-            // So that its next hello counts as coming back.
-            if [.cannotConnectToHost, .timedOut, .networkConnectionLost, .notConnectedToInternet].contains(e?.code) { markOffline(p.id, asked: arrival.answer == nil ? asked : .now()) }
-            return false
-        case .refused:
-            if arrival.answer?.statusCode != 401 { awaited.heard() }
-            return false
-        case .useless: awaited.heard()
+        case .broken, .refused: return false
+        case .useless: break
         case .complete:
-            awaited.heard()
             if Contents(part)?.sha == clip.sha256 { return true }
         }
         try? FileManager.default.removeItem(at: part)
