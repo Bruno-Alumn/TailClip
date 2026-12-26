@@ -707,10 +707,19 @@ function undoHtml(it) {
 }
 async function commitDelete(id) {
   deleting.delete(id);
-  const before = state.items;
-  state.items = state.items.filter((x) => x.id !== id); renderItems();
+  const it = state.items.find((x) => x.id === id);
+  change((items) => items.filter((x) => x.id !== id));
   try { const r = await api(`/api/items/${encodeURIComponent(id)}`, { method: "DELETE" }); if (!r.ok && r.status !== 404) throw new Error(); }
-  catch (err) { if (err.message !== "signed out") { state.items = before; renderItems(); showComposerError("Couldn’t delete. Check that the hub is reachable."); } }
+  catch (err) {
+    if (err.message === "signed out") return;
+    // Back to where it was, among what has arrived since.
+    if (it) change((items) => {
+      const others = items.filter((x) => x.id !== id), at = others.findIndex((x) => x.created_at < it.created_at);
+      others.splice(at < 0 ? others.length : at, 0, it);
+      return others;
+    });
+    showComposerError("Couldn’t delete. Check that the hub is reachable.");
+  }
 }
 // Leaving the page during the undo window still deletes what was deleted.
 addEventListener("pagehide", () => {
@@ -1054,14 +1063,14 @@ function upload(entry) {
     if (xhr.status >= 200 && xhr.status < 300) {
       state.sending = state.sending.filter((s) => s !== entry);
       announce(`Sent ${entry.file.name}`);
-    } else if (xhr.status === 401) {
-      showLogin();
     } else {
+      if (xhr.status === 401) showLogin();
       entry.error = xhr.status === 413 ? `Larger than the hub accepts (${state.info?.max_upload_mb || 250}\u00a0MB)` : `Couldn’t send (error ${xhr.status}). Try again.`;
+      announce(`${entry.file.name}: ${entry.error}`);
     }
     renderSending(); done();
   };
-  xhr.onerror = () => { entry.error = "Couldn’t reach the hub. Check Tailscale, then try again."; renderSending(); done(); };
+  xhr.onerror = () => { entry.error = "Couldn’t reach the hub. Check Tailscale, then try again."; announce(`${entry.file.name}: ${entry.error}`); renderSending(); done(); };
   xhr.onabort = () => { state.sending = state.sending.filter((s) => s !== entry); renderSending(); done(); };
   xhr.send(entry.file);
   renderSending();

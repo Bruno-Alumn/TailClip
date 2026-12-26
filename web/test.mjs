@@ -178,4 +178,29 @@ page.hub.say("clip", clip("h"));
 page.history.shift()([clip("g"), clip("f")]);
 await settle();
 assert.deepEqual(page.shown(), ["h"]);
+
+// A clip that couldn't be deleted comes back to its place, next to what arrived meanwhile.
+const at = (id, day) => ({ ...clip(id), created_at: `2026-01-0${day}T00:00:00Z` });
+page = await open({ items: [at("c", 3), at("b", 2), at("a", 1)] });
+let fail;
+page.world.fetch = () => new Promise((_, no) => { fail = () => no(new Error("no hub")); });
+const deleted = page.world.commitDelete("b");
+page.hub.say("clip", at("d", 4));
+assert.deepEqual(page.shown(), ["d", "c", "a"]);
+fail();
+await deleted;
+assert.deepEqual(page.shown(), ["d", "c", "b", "a"], "a clip was lost with a delete that failed");
+
+// An upload that fails is said aloud, and can be tried again also after signing in.
+for (const [status, end] of [[500, "onload"], [401, "onload"], [413, "onload"], [0, "onerror"]]) {
+  let xhr;
+  page.world.XMLHttpRequest = class { constructor() { xhr = this; this.upload = {}; this.status = status; } open() {} setRequestHeader() {} send() {} };
+  const said = [], entry = { file: { name: "report.pdf", type: "", size: 1 } };
+  page.world.announce = (what) => said.push(what);
+  const over = page.world.upload(entry);
+  xhr[end]();
+  await over;
+  assert.ok(entry.error, `nothing to try again after ${status}`);
+  assert.deepEqual(said, [`report.pdf: ${entry.error}`]);
+}
 process.exit();
