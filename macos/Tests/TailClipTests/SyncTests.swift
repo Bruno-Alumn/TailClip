@@ -1023,18 +1023,19 @@ final class SyncTests: XCTestCase {
         let clip = Clip(id: "c", origin: "z", originName: "Z", stamp: a.stampNow() + 1, kind: "file", text: nil, name: "f", mime: "x/y", size: 500, sha256: sha, createdAt: "")
         _ = try await get(a, "/v1/clip", ["X-TailClip-File": "500"], jsonEncoder.encode(clip) + came.data)
         XCTAssertNotNil(a.heldFile(sha))
+        // It says so with its answer, which counts from the next clip on.
+        o.accepts = "file=5000000"
         sent = await share(came)
         XCTAssertNil(sent)
 
         // Whatever a device says, no more than the protocol allows.
-        o.accepts = "file=5000000"
-        try await o.join(a) { _ = try await self.get($0, $1, $2) }
+        await until { a.taken(by: "other").file > 1000 }
         sent = await share(try file(1_000_001))
         XCTAssertNil(sent)
+        o.accepts = "deflate"
         sent = await share(try file(1_000_000))
         XCTAssertEqual(sent, 1_000_000)
-        o.accepts = "deflate"
-        try await o.join(a) { _ = try await self.get($0, $1, $2) }
+        await until { a.taken(by: "other").file == 0 }
         sent = await share(try file(10))
         XCTAssertNil(sent)
     }
