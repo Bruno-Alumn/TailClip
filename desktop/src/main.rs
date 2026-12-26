@@ -383,6 +383,13 @@ fn main() {
         core::log(format!("the windows stopped working: {e}"));
         std::process::exit(1);
     }
+    // Else it would only end once nothing is being fetched any more. A download can take minutes,
+    // in which opening TailClip again would do nothing. What is short has time to finish.
+    APP.with(|a| a.take());
+    match Rc::try_unwrap(app) {
+        Ok(App { rt, .. }) => rt.shutdown_timeout(Duration::from_secs(3)),
+        Err(_) => core::log("something still holds on to the app"),
+    }
 }
 
 /// Deletes the group's key, what is known of its devices and clips, and TailClip's own copies
