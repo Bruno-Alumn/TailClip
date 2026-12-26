@@ -29,7 +29,7 @@ all three.
   kept connection can die while a device sleeps, and the next clip would go into
   it. Send small answers in one piece with `TCP_NODELAY` on, or their end waits
   a round trip for their start to be confirmed. A connection on which nothing
-  moves for a while (15 s on computers) is closed.
+  moves for a while (15 s on computers, 30 s on phones when they send something long) is closed.
 - **Connecting early:** as soon as something is copied, while it is still being read, a device may
   connect to the peers that are online, and then send the clip's request on that connection.
   - Not for a copy that won't be sent: first look whether it is private (see "Private content") or
@@ -38,7 +38,8 @@ all three.
     connection. If it fails before an answer came, for whatever reason, send the request again on a new
     one: a clip that arrives twice changes nothing. If there is nothing to send after all, close it.
   - One for each peer is enough, however often something is copied. If it isn't up yet when the clip
-    is ready, go on waiting for it, within the usual time limit: a new one would have to start over.
+    is ready, go on waiting for it, within the usual time limit: a new one would have to start over. The
+    next clip doesn't wait for one that another gets, but makes its own at once.
   - One that can't be made says nothing about the peer by itself: a clip still tries to connect again. But the
     time it waited for the early one counts, so that a peer that is gone is found out in 3 s, not in 6. Leave
     that last try 0.3 s at least: a peer that is back meanwhile answers a new call at once.
@@ -57,7 +58,8 @@ all three.
     packing takes longer than sending, so a file goes by the time that its sender waits, not by a fixed speed.
     Start with packing. Once 8 MB of packed bytes have left without a wait to speak of (buffers on the way can
     swallow that much, however slow the connection is), store what follows, from the next whole byte on. What
-    is packed after that must not refer to anything before it, since the packer didn't see it all.
+    is packed after that must not refer to anything before it, since the packer didn't see it all. Make sure
+    that everything is out of the packer first: with some libraries, one call to flush it isn't enough.
     Look every 0.1 s whether storing gets through the file at least a quarter faster than it was packed
     before. If not, go back to packing, and try again only after twice as many bytes as the last time.
   - The limits count unpacked bytes: stop unpacking JSON at 16 MiB (413), and a blob at its clip's `size`.
@@ -127,7 +129,7 @@ PushReply { accepted: bool, newest: Clip|null }
 Clips are ordered by `(stamp, origin)`; the greater pair is newer.
 - **Making a clip:** each device keeps `clock`, the largest stamp it has
   seen. A new local clip gets `stamp = max(now in ms, clock + 1)`, and `clock`
-  becomes that stamp.
+  becomes that stamp. A clock at the largest number it can hold stays there.
 - **What takes long to read:** a computer takes the stamp when something is copied, before
   it reads and packs it. If another device's clip is newer by the time it is ready, the
   copy isn't sent, and only shows up in the list of recent clips. What someone shares
@@ -226,6 +228,8 @@ and unpacks bundles; phones send files, but no folders.
   - Computers read `tailscale status --json` and try port 8788 on online
     devices of the same Tailscale user.
   - Everyone merges the `peers` list of every `Hello` (gossip).
+  - One address is one device. A device that is heard from replaces any other that was known at its
+    address. Gossip that puts another device at a known address is old news: ignore it.
   - Android can't read Tailscale's status and relies on gossip and its invite. It
     asks the inviting device at every catch-up until that has answered.
   - A round looks for peers that are away. A device that comes back says hello
@@ -240,7 +244,7 @@ and unpacks bundles; phones send files, but no folders.
     the ID, doesn't take the peer back from gossip, and forgets the ID once it hears
     from the peer itself. The other devices aren't told.
 - **Sending:** after a local copy, `POST /v1/clip` to every known peer in
-  parallel, with 3 s to connect, whatever the length of the clip. Wait for the answer a second
+  parallel, with 3 s to connect, whatever the length of the clip. Wait 5 s for the answer, and a second
   longer for every 100 kB: a long text on a slow connection is still on its way after it has been
   handed over.
 - **Offline:** a peer is offline when it doesn't answer, or answers 401. One
