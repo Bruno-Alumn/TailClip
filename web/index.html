@@ -494,6 +494,7 @@ details.more-info p { margin-top: 8px; }
       <p class="form-error" id="clearError" role="alert" hidden></p>
     </div>
   </div>
+  <div class="sr-only" aria-live="polite" id="announceSheet"></div>
 </dialog>
 
 <dialog class="alert" id="confirmClear" aria-labelledby="clearTitle">
@@ -590,7 +591,8 @@ function singleUrl(text) {
   if (!/^https?:\/\/\S+$/i.test(t)) return null;
   try { return new URL(t); } catch { return null; }
 }
-function announce(msg) { const a = $("#announce"); a.textContent = ""; setTimeout(() => { a.textContent = msg; }, 50); }
+// While the sheet is open, screen readers hear nothing that is outside it.
+function announce(msg) { const a = $($("#devices").open ? "#announceSheet" : "#announce"); a.textContent = ""; setTimeout(() => { a.textContent = msg; }, 50); }
 
 async function api(path, opts = {}) {
   const r = await fetch(path, opts);
@@ -606,13 +608,18 @@ async function copyText(text) {
   // The hub is plain HTTP inside the tailnet, where the async clipboard API is off; execCommand still works.
   const ta = document.createElement("textarea");
   ta.value = text; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
-  document.body.append(ta); ta.select();
+  // Nothing outside an open dialog can be selected.
+  const from = document.activeElement;
+  (document.querySelector("dialog[open]") || document.body).append(ta); ta.select();
   let ok = false; try { ok = document.execCommand("copy"); } catch {}
-  ta.remove(); return ok;
+  ta.remove(); from?.focus({ preventScroll: true });
+  return ok;
 }
 async function copyImage(it) {
-  const blob = await (await fetch(fileUrl(it, true))).blob();
-  await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
+  // The picture is handed over as a promise: once it has arrived, the click may be too long
+  // ago for the browser to allow a copy.
+  const blob = fetch(fileUrl(it, true)).then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.blob(); });
+  await navigator.clipboard.write([new ClipboardItem({ [it.mime]: blob })]);
 }
 function flash(btn, cls, ic, label, say, ms) {
   if (btn.dataset.busy) return;
