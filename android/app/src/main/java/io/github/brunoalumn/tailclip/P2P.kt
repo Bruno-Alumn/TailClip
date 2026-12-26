@@ -113,6 +113,8 @@ object P2P {
         kotlin.concurrent.thread(name = "tailclip-incoming") {
             // Of two clips at once, only the newer one belongs on the clipboard.
             if (node?.newest?.optString("id") != id) return@thread
+            // Asked again before each step. A node that has stopped since doesn't know of a newer one.
+            val isNewest = { node?.newest.let { it == null || it.optString("id") == id } }
             val sha = c.optString("sha256")
             if (!again) prefs.latest.comes(sha, given = c.has("to"))
             if (c.optString("kind") != "text") {
@@ -123,7 +125,7 @@ object P2P {
             try {
                 // The phone may have left the Wi-Fi by the time the file can be had.
                 val from = source(c, RETRIES_MS) { c.optLong("size") <= Incoming.largest(ctx, prefs) }
-                if (Incoming.apply(ctx, prefs, c.toClip(prefs.p2pId), from, again) && prefs.awaited == sha) prefs.awaited = ""
+                if (Incoming.apply(ctx, prefs, c.toClip(prefs.p2pId), from, again, isNewest) && prefs.awaited == sha) prefs.awaited = ""
             } finally {
                 onItsWay.remove(sha)
             }

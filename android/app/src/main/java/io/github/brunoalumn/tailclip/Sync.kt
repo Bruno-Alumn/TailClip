@@ -147,9 +147,12 @@ class Latest(private val saved: KMutableProperty0<String>, private val given: KM
     /**
      * Whether to apply a clip that arrived. Peers bring each clip once, so from them the same
      * content again means someone copied it again. A hub brings its own copy of the same clip,
-     * and two computers linked to one hub each make a peer clip of it, seconds apart.
+     * and two computers linked to one hub each make a peer clip of it, seconds apart. Of two clips
+     * that arrive together, each on a thread of its own, the older one can get here last: not
+     * unless it `isNewest`.
      */
-    fun take(sha: String, hub: Boolean): Boolean = synchronized(LOCK) {
+    fun take(sha: String, hub: Boolean, isNewest: () -> Boolean = { true }): Boolean = synchronized(LOCK) {
+        if (!isNewest()) return false
         val twin = sha == lastTaken && now() - takenAt < TWINS_MS
         if (sha == saved.get() && (hub || twin)) return false
         saved.set(sha)
@@ -212,14 +215,15 @@ object Incoming {
 
     /**
      * False if the clip's file couldn't be fetched. `again` is for one that was cut off the last
-     * time: it counts as taken already.
+     * time: it counts as taken already. `isNewest` tells whether nothing newer has come or was
+     * sent since.
      */
-    fun apply(ctx: Context, prefs: Prefs, clip: Clip, source: ClipSource, again: Boolean = false): Boolean {
+    fun apply(ctx: Context, prefs: Prefs, clip: Clip, source: ClipSource, again: Boolean = false, isNewest: () -> Boolean = { true }): Boolean {
         if (isMine(prefs, clip) || clip.sha256.isEmpty()) return true
-        if (!(again && clip.sha256 == prefs.lastSha) && !prefs.latest.take(clip.sha256, prefs.hubPaired)) return true
+        if (!(again && clip.sha256 == prefs.lastSha) && !prefs.latest.take(clip.sha256, prefs.hubPaired, isNewest)) return true
         if (clip.isText) {
             val text = clip.text ?: return true
-            if (prefs.autoCopy) main.post {
+            if (prefs.autoCopy) onMain(isNewest) {
                 if (!setText(ctx, text, clip.html)) Notifications.received(
                     ctx, clip.id.hashCode(), ctx.getString(R.string.notif_text, clip.device), ctx.getString(R.string.notif_text_too_long), Notifications.openApp(ctx),
                 )
@@ -246,11 +250,15 @@ object Incoming {
         // An image that took a while must not replace something newer on the clipboard.
         if (clip.isImage && clip.sha256 == prefs.lastSha) {
             prefs.lastReceivedUri = uris[0].toString()
-            main.post { setClipboard(ctx, clipData(ctx, name, uris)) }
+            onMain(isNewest) { setClipboard(ctx, clipData(ctx, name, uris)) }
             Notifications.received(ctx, clip.id.hashCode(), ctx.getString(R.string.notif_image, clip.device), ctx.getString(R.string.notif_image_text), opening(ctx, clip, uris))
         } else notifySaved(ctx, clip, uris)
         return true
     }
+
+    /** Writes to the clipboard once the main thread gets to it, unless something newer is there or on its way by then. */
+    internal fun onMain(isNewest: () -> Boolean, post: (Runnable) -> Unit = { main.post(it) }, write: () -> Unit) =
+        post(Runnable { if (isNewest()) write() })
 
     private fun opening(ctx: Context, clip: Clip, uris: List<Uri>) = PendingIntent.getActivity(
         ctx, clip.id.hashCode(), viewer(ctx, clip, uris).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE,

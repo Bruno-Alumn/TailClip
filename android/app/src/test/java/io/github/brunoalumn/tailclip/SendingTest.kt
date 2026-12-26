@@ -49,6 +49,32 @@ class SendingTest {
     private val latest = Latest(this::saved, this::given) { clock }
 
     @Test
+    fun `of two clips that arrive together the newer one ends up on the clipboard`() {
+        var newest = "A"
+        val mainThread = mutableListOf<Runnable>()
+        val clipboard = mutableListOf<String>()
+        fun arrives(clip: String) {
+            val isNewest = { newest == clip }
+            if (latest.take(clip, hub = false, isNewest)) Incoming.onMain(isNewest, mainThread::add) { clipboard += clip }
+        }
+        // The main thread is busy until both are here.
+        arrives("A")
+        newest = "B"
+        arrives("B")
+        mainThread.forEach { it.run() }
+        assertEquals(listOf("B"), clipboard)
+
+        // The older one's thread is the slower one.
+        mainThread.clear(); clipboard.clear()
+        newest = "D"
+        arrives("D")
+        arrives("C")
+        mainThread.forEach { it.run() }
+        assertEquals(listOf("D"), clipboard)
+        assertEquals("a picture that is on its way waits for this", "D", saved)
+    }
+
+    @Test
     fun `a clip copied again elsewhere is applied, whatever this phone sent in between`() {
         assertTrue(latest.take("A", hub = false))
         // While sending C, and once nobody took it.
