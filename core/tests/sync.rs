@@ -587,6 +587,35 @@ async fn a_clip_is_not_lost_when_its_push_fails_while_the_device_counts_as_onlin
     assert!(a.node.state.lock().unwrap().peers.values().all(|p| !p.online));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_on_its_way_leaves_nothing_after_leaving() {
+    use tokio::io::AsyncWriteExt;
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let listener = known(&a).await;
+    let blobs = a.dir.join("blobs");
+    a.node.new_text_clip("a secret of the group".into());
+    let late = Clip::file("file", "f".into(), String::new(), sha256_hex(b"late"), 4);
+    let leaving = async {
+        let (mut s, _) = listener.accept().await.unwrap();
+        read_request(&mut s).await;
+        // As the desktop app does.
+        a.node.leave();
+        let _ = std::fs::remove_file(a.dir.join("state.json"));
+        std::fs::remove_dir_all(&blobs).unwrap();
+        s.write_all(&answer("200 OK", &[], b"late")).await.unwrap();
+    };
+    let (got, _) = tokio::join!(a.fetch(&late), leaving);
+    assert_eq!(got, None);
+    let small = Clip { id: "s".into(), origin: "b".into(), stamp: u64::MAX / 2, ..Clip::file("file", "s".into(), String::new(), sha256_hex(b"small"), 5) };
+    ask(&a, "POST /v1/clip", &["X-TailClip-File: 5"], &[&serde_json::to_vec(&small).unwrap()[..], b"small"].concat()).await;
+    a.node.learn(PeerInfo { id: "c".into(), name: "C".into(), platform: "linux".into(), addr: "127.0.0.1:1".into(), version: String::new() }, true);
+    assert_eq!(a.fetch(&late).await, None);
+    a.node.flush();
+    // Nothing is written on another thread either.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!a.dir.join("state.json").exists() && !blobs.exists());
+}
+
 /// A device that isn't one of ours: it answers each request with the next of `answers`, and
 /// returns what it was sent, the head in lower case and the body. `b` knows it as "fake".
 async fn fake(b: &Device, answers: Vec<Vec<u8>>) -> (String, tokio::task::JoinHandle<Vec<(String, Vec<u8>)>>) {

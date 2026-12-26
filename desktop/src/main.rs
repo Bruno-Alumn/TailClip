@@ -881,14 +881,14 @@ impl App {
     }
 
     fn leave_group(&self) {
-        // Nothing is left to write when the app ends, which would bring the file below back.
+        // It writes nothing after this, which would bring the files below back.
         if let Some(node) = self.node.take() {
-            node.flush();
+            node.leave();
         }
         // The hub goes with the group, or the next group's copies would go there as well.
         self.unpair_hub();
         forget_group(&core::config_dir(), &settings::blob_dir());
-        // The node keeps running until restart; quitting is the clean way out.
+        // The node keeps running until then; quitting is the clean way out.
         slint::quit_event_loop().unwrap_or_default();
     }
 

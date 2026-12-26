@@ -690,6 +690,8 @@ pub struct Node {
     saving: Mutex<()>,
     /// Something changed that state.json doesn't have yet, see `save_soon`.
     unsaved: AtomicBool,
+    /// See `leave`.
+    left: AtomicBool,
     this: Weak<Node>,
     /// What the devices can take, by address, as they said last.
     others: Mutex<HashMap<String, packed::Accepts>>,
@@ -913,6 +915,7 @@ impl Node {
             dir,
             saving: Mutex::new(()),
             unsaved: AtomicBool::new(false),
+            left: AtomicBool::new(false),
             this: this.clone(),
             others: Default::default(),
             takes: Default::default(),
@@ -1018,7 +1021,7 @@ impl Node {
     /// itself a moment later; this is for an app that is about to end.
     pub fn flush(&self) {
         let _one_at_a_time = self.saving.lock().unwrap();
-        if !self.unsaved.swap(false, Ordering::SeqCst) {
+        if self.has_left() || !self.unsaved.swap(false, Ordering::SeqCst) {
             return;
         }
         let (blobs, read) = {
@@ -1041,6 +1044,17 @@ impl Node {
         if let Ok(b) = serde_json::to_vec(&saved) {
             let _ = private_write(&self.dir.join("state.json"), &b);
         }
+    }
+
+    /// This device leaves the group, and the app deletes what is on the disk after this. What is
+    /// still on its way must not bring any of it back: nothing is written from now on.
+    pub fn leave(&self) {
+        let _not_while_writing = self.saving.lock().unwrap();
+        self.left.store(true, Ordering::SeqCst);
+    }
+
+    fn has_left(&self) -> bool {
+        self.left.load(Ordering::SeqCst)
     }
 
     /// Where an image or file is that another device asks for, unless it was edited since it was
@@ -1224,7 +1238,7 @@ impl Node {
     fn stage(&self, clip: &Clip, bytes: &[u8]) -> Option<Staged> {
         let (most, dir) = self.takes.lock().unwrap().clone();
         let size = bytes.len() as u64;
-        if clip.kind == "text" || size > most || size != clip.size || sha256_hex(bytes) != clip.sha256 || self.local_blob(clip, &dir).is_some() {
+        if self.has_left() || clip.kind == "text" || size > most || size != clip.size || sha256_hex(bytes) != clip.sha256 || self.local_blob(clip, &dir).is_some() {
             return None;
         }
         fs::create_dir_all(&dir).ok()?;
@@ -1692,7 +1706,7 @@ impl Node {
 
     /// Fetches an announced image or file into `dir/<sha256>`: from its origin first, then any peer.
     pub fn fetch_blob(&self, clip: &Clip, dir: &Path) -> Option<PathBuf> {
-        if !is_sha256(&clip.sha256) {
+        if self.has_left() || !is_sha256(&clip.sha256) {
             return None;
         }
         let dest = dir.join(&clip.sha256);
@@ -1722,6 +1736,10 @@ impl Node {
             let _ = self.events.send(Event::Arriving);
         }
         let size = |p: &Path| p.metadata().map_or(0, |m| m.len());
+        if self.has_left() {
+            let _ = fs::remove_file(&part);
+            return None;
+        }
         if found && fs::rename(&part, &dest).is_ok() {
             self.keep_blob(&clip.sha256, &dest);
             self.save_soon();
@@ -1737,6 +1755,9 @@ impl Node {
     /// Fetches what is missing of a clip's file into `part`. Returns whether it is all there, and
     /// the right one.
     fn fetch_from(&self, from: &PeerInfo, clip: &Clip, part: &Path) -> bool {
+        if self.has_left() {
+            return false;
+        }
         let PeerInfo { id, addr, .. } = from;
         let Some(awaited) = self.this.upgrade().map(|node| Awaited::new(node, from.clone())) else { return false };
         let mut here = part.metadata().map_or(0, |m| m.len());
@@ -1793,6 +1814,8 @@ impl Node {
         let mut buf = vec![0u8; 1 << 16];
         loop {
             match reader.read(&mut buf) {
+                // The app only ends once nothing is being fetched any more.
+                Ok(_) if self.has_left() => return false,
                 Ok(0) => break,
                 Ok(n) => {
                     awaited.heard();

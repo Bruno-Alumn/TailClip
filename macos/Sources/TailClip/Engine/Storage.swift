@@ -23,8 +23,10 @@ enum Storage {
         return d
     }
 
-    /// Deletes TailClip's own copies of what was copied and received, not what is in Downloads.
-    static func deleteBlobs() {
+    /// Deletes what is known of the group's devices and clips, and TailClip's own copies of what
+    /// was copied and received, not what is in Downloads.
+    static func forgetGroup() {
+        try? FileManager.default.removeItem(at: supportDir.appendingPathComponent("state.json"))
         try? FileManager.default.removeItem(at: blobDir)
     }
 

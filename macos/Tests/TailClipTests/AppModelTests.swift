@@ -226,6 +226,16 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
     }
 
+    func testLeavingWithoutAKeyForgetsWhatIsKnownToo() throws {
+        XCTAssertNotEqual(Storage.service, service, "this would delete this Mac's own key")
+        // As when macOS didn't hand over the key: nothing runs, and the state is on the disk.
+        let locked = AppModel(watcher: PasteboardWatcher(NSPasteboard.withUniqueName()), phase: .running)
+        let clip = Clip(id: "c", origin: "z", originName: "Z", stamp: 5, kind: "text", text: "a secret", size: 8, sha256: "0", createdAt: "")
+        Storage.saveState(Storage.Saved(id: "me", clock: 5, newest: clip, peers: [], pinned: [clip]), to: Storage.supportDir)
+        locked.leaveGroup()
+        XCTAssertNil(Node(key: .generate(), name: "Mac").newest, "the next group would get it")
+    }
+
     func testAFileThatCannotBeSavedIsStillPasted() async throws {
         // As when macOS keeps TailClip out of Downloads.
         try Data().write(to: Storage.downloads)

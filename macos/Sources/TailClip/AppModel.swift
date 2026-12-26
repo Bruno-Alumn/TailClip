@@ -342,7 +342,8 @@ final class AppModel {
         node = nil
         watch()
         Storage.deleteKey()
-        Storage.deleteBlobs()
+        // Also if nothing was running, because the key couldn't be read.
+        Storage.forgetGroup()
         peers = []
         (newest, recent, rows, fetching, recentNote) = (nil, [], [:], nil, nil)
         (newestFiles, newestFileSha, askedFor) = ([], "", nil)
