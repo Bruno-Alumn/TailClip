@@ -41,6 +41,9 @@ object P2P {
     private var askedPhones = true
     private var targets: ShareTargets? = null
 
+    /** The images and files that other devices can fetch. */
+    private fun blobs(ctx: Context) = File(ctx.cacheDir, "blobs")
+
     private class Store(private val ctx: Context, private val prefs: Prefs) : PeerStore {
         override val key = prefs.p2pKey!!
         override val id get() = prefs.p2pId
@@ -50,7 +53,7 @@ object P2P {
         override var peers by prefs::p2pPeers
         override var lastApplied by prefs::p2pLastApplied
         override var removed by prefs::p2pRemoved
-        override val blobDir = File(ctx.cacheDir, "blobs")
+        override val blobDir = blobs(ctx)
         override fun address() = tailscaleIp()
         override val seed get() = prefs.p2pSeed
         override val along get() = Incoming.along(ctx)
@@ -160,8 +163,9 @@ object P2P {
     }
 
     /** Leaves the group and forgets what came from it. */
-    fun leave(prefs: Prefs) {
+    fun leave(ctx: Context, prefs: Prefs) {
         stop()
+        blobs(ctx).deleteRecursively()
         prefs.leaveP2P()
         recent.forget()
         targets?.show(emptyList())

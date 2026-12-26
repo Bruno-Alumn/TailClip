@@ -1089,7 +1089,7 @@ private fun P2PSettings(onUnpaired: () -> Unit) {
         confirmButton = {
             TextButton(onClick = {
                 leaving = false
-                P2P.leave(prefs)
+                P2P.leave(ctx, prefs)
                 joined = false
                 if (!prefs.paired) { SyncService.stop(ctx); onUnpaired() }
             }) { Text(stringResource(R.string.p2p_leave)) }
