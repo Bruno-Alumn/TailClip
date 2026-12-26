@@ -356,7 +356,10 @@ fn main() {
         set_login_item(true);
     }
     app.refresh();
-    core::prune_blobs(&settings::blob_dir(), app.node.borrow().as_ref().and_then(|n| n.newest()).map(|c| c.sha256).as_deref());
+    match app.node.borrow().as_ref() {
+        Some(node) => node.prune(&settings::blob_dir(), ""),
+        None => core::prune_blobs(&settings::blob_dir(), None),
+    }
 
     // Keeps "2 min ago" honest, and looks for an update when the last look was 6 hours ago.
     let timer = slint::Timer::default();
@@ -1800,14 +1803,14 @@ fn share_copy(to: CopiedHere, last_sha: &Mutex<String>) {
             if std::fs::write(&path, &png).is_err() {
                 return;
             }
-            core::prune_blobs(&settings::blob_dir(), Some(&sha));
+            to.node.prune(&settings::blob_dir(), &sha);
             let name = chrono::Local::now().format("Screenshot %Y-%m-%d at %H.%M.%S.png").to_string();
             let clip = Clip::file("image", name, "image/png".into(), sha, png.len() as u64);
             (share(clip, Some(&path)), Some((path.clone(), vec![path])))
         }
         Some(clip::Copied::Files(files)) if to.sync_files => {
             if let Some(b) = bundle {
-                core::prune_blobs(&settings::blob_dir(), Some(&b.sha256));
+                to.node.prune(&settings::blob_dir(), &b.sha256);
                 let Some(clip) = share(Clip::bundle(&b), Some(&b.path)) else { return on_ui(|a| a.refresh()) };
                 if b.unreadable > 0 {
                     core::log(format!("{} files or folders can't be read and weren't sent", b.unreadable));

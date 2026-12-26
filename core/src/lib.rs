@@ -1005,6 +1005,14 @@ impl Node {
         blobs.drain(..extra);
     }
 
+    /// An image or file that is here already was copied or received once more: it counts as new.
+    fn used_again(&self, sha: &str) {
+        let mut blobs = self.blobs.lock().unwrap();
+        if let Some(i) = blobs.iter().position(|b| b.sha == sha) {
+            blobs[i..].rotate_left(1);
+        }
+    }
+
     /// A clip as it is sent, with its file if that is small and the others can't have it yet: it
     /// wasn't sent or received before.
     fn outgoing(&self, clip: &Clip) -> packed::Outgoing {
@@ -1149,13 +1157,19 @@ impl Node {
         }
     }
 
-    /// Clears out `dir` after a file has come, but for that one and those of the newest clips.
-    fn prune(&self, dir: &Path, sha: &str) {
-        let newest: Vec<String> = {
+    /// Clears out `dir` after a file has come, but for that one, those of the newest clips, and
+    /// what was copied or received last: a file sent again is older than its last clip.
+    pub fn prune(&self, dir: &Path, sha: &str) {
+        let mut keep: Vec<String> = {
             let st = self.state.lock().unwrap();
-            st.newest.iter().chain(&st.behind).map(|c| c.sha256.clone()).collect()
+            st.newest.iter().chain(&st.behind).map(|c| c.sha256.clone()).chain([sha.into()]).collect()
         };
-        prune_all_but(dir, &newest.iter().map(String::as_str).chain([sha]).collect::<Vec<_>>());
+        for b in self.blobs.lock().unwrap().iter().rev() {
+            if keep.len() < KEEP_BLOBS && !keep.contains(&b.sha) {
+                keep.push(b.sha.clone());
+            }
+        }
+        prune_all_but(dir, &keep.iter().map(String::as_str).collect::<Vec<_>>());
     }
 
     /// Takes a clip that another device gave to this one only.
@@ -1566,7 +1580,8 @@ impl Node {
             }
             return Some(p.clone());
         }
-        self.blobs.lock().unwrap().retain(|b| b.sha != clip.sha256);
+        // Reading takes a while: it may have been copied again or fetched meanwhile.
+        self.blobs.lock().unwrap().retain(|b| b.sha != clip.sha256 || Some(&b.path) != known.as_ref());
         None
     }
 
@@ -1577,6 +1592,7 @@ impl Node {
         }
         let dest = dir.join(&clip.sha256);
         if let Some(p) = self.local_blob(clip, dir) {
+            self.used_again(&clip.sha256);
             return Some(p);
         }
         let sources: Vec<(String, String)> = {
@@ -1591,6 +1607,8 @@ impl Node {
         let left = dir.join(format!("{}.part", clip.sha256));
         let part = dir.join(format!("{}.{}.part", clip.sha256, uuid::Uuid::new_v4().simple()));
         if let Some(p) = leftover(dir, &clip.sha256) {
+            // Not left over any more, though nothing is written to it before a device answers.
+            let _ = fs::File::options().append(true).open(&p).and_then(|f| f.set_modified(std::time::SystemTime::now()));
             let _ = fs::rename(p, &part);
         }
         let me = self.me().addr;
@@ -3037,6 +3055,27 @@ mod tests {
         fs::write(blobs.join(&clip.sha256), "first").unwrap();
         assert_eq!(node.fetch_blob(&clip, &blobs), Some(blobs.join(&clip.sha256)));
         assert!(listed(&node));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_copy_made_while_an_older_one_is_read_is_still_handed_out() {
+        let (node, dir) = alone();
+        let (edited, copy) = (dir.join("edited.mov"), dir.join("copy.mov"));
+        let size = 1_000_000_000;
+        fs::File::create(&edited).unwrap().set_len(size).unwrap();
+        fs::write(&copy, "x").unwrap();
+        let clip = Clip::file("file", "film.mov".into(), String::new(), sha256_hex(b"film"), size);
+        node.hold(&clip.sha256, &edited, Some((size, 1)), true);
+        // Reading a file that was edited since takes a while.
+        let reading = std::thread::spawn({
+            let (node, clip, dir) = (Arc::clone(&node), clip.clone(), dir.join("blobs"));
+            move || node.local_blob(&clip, &dir)
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        node.keep_copied(&clip.sha256, &copy);
+        reading.join().unwrap();
+        assert_eq!(node.offered(&clip.sha256), Some(copy));
         let _ = fs::remove_dir_all(dir);
     }
 

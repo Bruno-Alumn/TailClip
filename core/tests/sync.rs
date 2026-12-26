@@ -467,6 +467,48 @@ async fn a_file_that_was_cut_off_goes_on_where_it_stopped() {
     assert!(std::fs::read(b.fetch(&clip).await.expect("fetched")).unwrap() == data);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn what_one_fetch_goes_on_with_is_not_taken_by_another() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let b = Device::start(&GroupKey::generate(), "B").await;
+    let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    let clip = Clip::file("file", "film.mov".into(), String::new(), sha256_hex(&data), data.len() as u64);
+    let (blobs, half) = (b.dir.join("blobs"), data.len() / 2);
+    std::fs::create_dir_all(&blobs).unwrap();
+    // Left hours ago.
+    let left = blobs.join(format!("{}.part", clip.sha256));
+    std::fs::write(&left, &data[..half]).unwrap();
+    age(&left, 120);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let info = PeerInfo { id: "slow".into(), name: "Slow".into(), platform: "linux".into(), addr: listener.local_addr().unwrap().to_string(), version: String::new() };
+    b.node.state.lock().unwrap().peers.insert(info.id.clone(), Peer { info, online: true, lost: None });
+    let asked = async || {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(s.read_u8().await.unwrap());
+        }
+        (s, String::from_utf8(head).unwrap().to_lowercase().contains("range: "))
+    };
+    let fetch = || {
+        let (node, blobs, clip) = (Arc::clone(&b.node), blobs.clone(), clip.clone());
+        tokio::task::spawn_blocking(move || node.fetch_blob(&clip, &blobs).map(|f| std::fs::read(f).unwrap()))
+    };
+
+    // The device takes a while to answer, and meanwhile the same file is asked for once more.
+    let first = fetch();
+    let (mut one, rest) = asked().await;
+    assert!(rest);
+    let second = fetch();
+    let (mut two, rest) = asked().await;
+    assert!(!rest, "that is taken");
+    one.write_all(&answer("206 Partial Content", &[&format!("Content-Range: bytes {half}-{}/{}", data.len() - 1, data.len())], &data[half..])).await.unwrap();
+    assert!(first.await.unwrap().is_some_and(|d| d == data));
+    two.write_all(&answer("200 OK", &[], &data)).await.unwrap();
+    assert!(second.await.unwrap().is_some_and(|d| d == data));
+    assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), 1, "nothing is left over");
+}
+
 /// A device that isn't one of ours: it answers each request with the next of `answers`, and
 /// returns what it was sent, the head in lower case and the body. `b` knows it as "fake".
 async fn fake(b: &Device, answers: Vec<Vec<u8>>) -> (String, tokio::task::JoinHandle<Vec<(String, Vec<u8>)>>) {
@@ -1384,6 +1426,28 @@ async fn the_newest_clips_keep_their_files_whatever_else_comes() {
     let clip = b.file("fetched", b"fetched");
     assert_eq!(a.fetch(&clip).await, Some(blobs.join(&clip.sha256)));
     assert!(newest.exists() && given.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_sent_again_counts_as_new() {
+    let key = GroupKey::generate();
+    let (a, b) = pair(&key).await;
+    let blobs = b.dir.join("blobs");
+    let old = a.file("old.pdf", b"old");
+    let had = b.fetch(&old).await.expect("fetched");
+    age(&had, 600);
+    for i in 0..KEEP_BLOBS + 5 {
+        std::fs::write(blobs.join(format!("other {i}")), "x").unwrap();
+        age(&blobs.join(format!("other {i}")), i as u64 + 1);
+    }
+    // Copied again, and then something else comes.
+    assert_eq!(b.fetch(&old).await, Some(had.clone()));
+    b.push(b.node.new_clip_again(old)).await;
+    let next = a.file("next.pdf", b"next");
+    a.push(next.clone()).await;
+    assert!(b.fetch(&next).await.is_some());
+    assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), KEEP_BLOBS);
+    assert!(had.exists(), "it is the last but one");
 }
 
 #[tokio::test(flavor = "multi_thread")]

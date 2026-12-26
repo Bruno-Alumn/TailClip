@@ -1112,7 +1112,11 @@ class PeerNode(
         // be on its way for two reasons at once.
         val left = File(store.blobDir, "$sha.part")
         val part = File(store.blobDir, "$sha.${UUID.randomUUID()}.part")
-        leftover(sha)?.renameTo(part)
+        leftover(sha)?.let {
+            // Not left over any more, though nothing is written to it before a device answers.
+            it.setLastModified(System.currentTimeMillis())
+            it.renameTo(part)
+        }
         try {
             if (sources.any { fetch(clip, sha, it.info, part) }) return keep(part, sha).file
         } finally {

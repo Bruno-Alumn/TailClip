@@ -251,6 +251,90 @@ final class SyncTests: XCTestCase {
         }
     }
 
+    private func fileClip(_ data: Data, stamp: UInt64 = 1) -> Clip {
+        Clip(id: UUID().uuidString, origin: "other", originName: "O", stamp: stamp, kind: "file", text: nil, name: "f", mime: "x/y", size: UInt64(data.count), sha256: data.sha256Hex, createdAt: "")
+    }
+
+    private func whole(_ data: Data, from start: Int = 0) -> Data {
+        let head = start == 0 ? "200 OK" : "206 Partial Content\r\nContent-Range: bytes \(start)-\(data.count - 1)/\(data.count)"
+        return Data("HTTP/1.1 \(head)\r\nContent-Length: \(data.count - start)\r\nConnection: close\r\n\r\n".utf8) + data[start...]
+    }
+
+    func testWhatOneFetchGoesOnWithIsNotTakenByAnother() async throws {
+        let b = await device(.generate(), "B"), blobs = dirs.last!.appendingPathComponent("blobs")
+        let data = try file(100_000).data, half = 50_000, clip = fileClip(data)
+        // Left hours ago.
+        let left = blobs.appendingPathComponent("\(clip.sha256).part")
+        try data.prefix(half).write(to: left)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -7200)], ofItemAtPath: left.path)
+        let o = try await other(of: b, .held(whole(data, from: half)), .held(whole(data)))
+        defer { o.stop() }
+        // The device takes a while to answer, and meanwhile the same file is asked for once more.
+        async let first = b.fetchBlob(clip)
+        await until { o.requests.count == 1 }
+        async let second = b.fetchBlob(clip)
+        await until { o.requests.count == 2 }
+        XCTAssertEqual(o.requests.map { $0.head.contains("Range: ") }, [true, false])
+        o.release()
+        for got in await [first, second] { XCTAssertEqual(try Data(contentsOf: XCTUnwrap(got)), data) }
+        XCTAssertEqual(o.requests.count, 2)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path), [clip.sha256])
+    }
+
+    func testAFileFetchedTwiceAtOnceIsThereFromTheFirstOn() async throws {
+        let b = await device(.generate(), "B"), blobs = dirs.last!.appendingPathComponent("blobs")
+        let data = try file(1_000).data, clip = fileClip(data), dest = blobs.appendingPathComponent(clip.sha256)
+        let o = try await other(of: b, .held(whole(data)))
+        defer { o.stop() }
+        let watching = Task.detached {
+            var isThere = false, gone = 0
+            while !Task.isCancelled {
+                let now = access(dest.path, F_OK) == 0
+                if isThere, !now { gone += 1 }
+                isThere = now
+            }
+            return gone
+        }
+        for _ in 0..<20 {
+            let before = o.requests.count, fetches = (0..<5).map { _ in Task { await b.fetchBlob(clip) } }
+            await until { o.requests.count == before + fetches.count }
+            o.release()
+            for f in fetches { let got = await f.value; XCTAssertEqual(got, dest) }
+            try FileManager.default.removeItem(at: dest)
+        }
+        watching.cancel()
+        let gone = await watching.value
+        XCTAssertLessThanOrEqual(gone, 20, "only when it was deleted")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path), [])
+    }
+
+    func testAFileThatIsSentAgainCountsAsNew() async throws {
+        let (a, b) = await pair(.generate()), blobs = dirs.last!.appendingPathComponent("blobs")
+        func age(_ name: String, _ minutes: Int) throws {
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: Double(-60 * minutes))], ofItemAtPath: blobs.appendingPathComponent(name).path)
+        }
+        let old = try XCTUnwrap(a.share(kind: "file", file: file(1_000_001).url, name: "old", mime: "x/y"))
+        var got = await b.fetchBlob(old)
+        XCTAssertNotNil(got)
+        b.stop()  // Waits until what is too much has been deleted.
+        for i in 0..<Storage.keepBlobs + 5 {
+            try Data("x".utf8).write(to: blobs.appendingPathComponent("other \(i)"))
+            try age("other \(i)", i + 1)
+        }
+        try age(old.sha256, 600)
+        // Copied again, and then something else comes.
+        got = await b.fetchBlob(old)
+        XCTAssertNotNil(got)
+        b.share(kind: "file", file: got, name: "old", mime: "x/y")
+        let next = try file(10), part = blobs.appendingPathComponent("next.part")
+        try next.data.write(to: part)
+        b.accept(fileClip(next.data, stamp: b.stampNow() + 1), how: "received", file: part)
+        b.stop()
+        XCTAssertEqual(b.newest?.sha256, next.data.sha256Hex)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path).count, Storage.keepBlobs)
+        XCTAssertNotNil(b.heldFile(old.sha256), "it is the last but one")
+    }
+
     func testAnAddressThatIsntOneIsHarmless() async {
         let n = await device(.generate(), "A")
         for bad in ["", "[", "127.0.0.1:99999999", "127.0.0.1:1/ x"] {
@@ -874,6 +958,8 @@ final class SyncTests: XCTestCase {
             case silence
             /// An answer after that many seconds.
             case late(TimeInterval, Int)
+            /// Just this, once told to with `release`.
+            case held(Data)
         }
 
         struct Request { var head: String, body: Data
@@ -899,6 +985,9 @@ final class SyncTests: XCTestCase {
         /// Those of them that ended without a request.
         var unused: Int { queue.sync { left } }
         func stop() { queue.sync { l.cancel(); open.forEach { $0.cancel() } } }
+        func hangUp() { queue.sync { open.forEach { $0.cancel() } } }
+        private var held: [() -> Void] = []
+        func release() { queue.sync { held.forEach { $0() }; held = [] } }
 
         private func accept(_ c: NWConnection) {
             made += 1
@@ -927,6 +1016,8 @@ final class SyncTests: XCTestCase {
                 c.send(content: Data(text.utf8), completion: .contentProcessed { _ in c.cancel() })
             case .bytes(let d):
                 c.send(content: d, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in c.cancel() })
+            case .held(let d):
+                held.append { c.send(content: d, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in c.cancel() }) }
             case .slowly(let d):
                 func next(_ d: Data) {
                     guard let byte = d.first else { return c.cancel() }

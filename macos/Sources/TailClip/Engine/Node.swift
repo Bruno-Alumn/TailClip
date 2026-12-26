@@ -883,23 +883,25 @@ final class Node {
         // be on its way for two reasons at once.
         let fm = FileManager.default
         let left = blobDir.appendingPathComponent("\(clip.sha256).part"), part = blobDir.appendingPathComponent("\(clip.sha256).\(UUID().uuidString).part")
-        if let l = leftover(clip.sha256) { try? fm.moveItem(at: l, to: part) }
+        if let l = leftover(clip.sha256) {
+            // Not left over any more, though nothing is written to it before a device answers.
+            try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: l.path)
+            try? fm.moveItem(at: l, to: part)
+        }
         var found = false
         for p in sources where !found { found = await fetch(clip, from: p, into: part) }
         if q.sync(execute: { defer { arriving = nil }; return arriving != nil }) { changed() }
-        if found {
-            try? fm.removeItem(at: dest)
-            try? fm.moveItem(at: part, to: dest)
-            keepBlob(clip.sha256, dest)
+        // In one step: who fetched the same file a moment ago may be reading it.
+        let kept = q.sync {
+            guard found, Darwin.rename(part.path, dest.path) == 0 else { return false }
+            hold(clip.sha256, dest)
+            return true
+        }
+        if kept {
             save()
             return dest
         }
-        if Self.size(part) > Self.size(left) {
-            try? fm.removeItem(at: left)
-            try? fm.moveItem(at: part, to: left)
-        } else {
-            try? fm.removeItem(at: part)
-        }
+        if found || Self.size(part) <= Self.size(left) || Darwin.rename(part.path, left.path) != 0 { try? fm.removeItem(at: part) }
         return nil
     }
 
@@ -1093,7 +1095,12 @@ final class Node {
         blobs.append(read.flatMap { $0.sha == sha && $0.path == file.path ? $0 : nil } ?? Storage.Blob(sha: sha, path: file.path))
         blobs = blobs.suffix(Storage.keepBlobs)
         unsent.formIntersection(blobs.map(\.sha))
-        disk.async { Storage.pruneBlobs(in: self.blobDir, keeping: [sha, self.newest?.sha256]) }
+        disk.async { [self] in
+            // A file that was sent again is older than its last clip, so its age alone doesn't tell.
+            var keep: Set<String?> = [sha, newest?.sha256]
+            for b in q.sync(execute: { blobs }).reversed() where keep.count < Storage.keepBlobs { keep.insert(b.sha) }
+            Storage.pruneBlobs(in: blobDir, keeping: keep)
+        }
     }
 }
 

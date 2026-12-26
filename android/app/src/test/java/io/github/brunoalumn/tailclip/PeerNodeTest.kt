@@ -429,6 +429,57 @@ class PeerNodeTest {
         }
     }
 
+    /** A device `on` knows. The next request it gets is held until `then`, which gets what was asked and the connection. */
+    private inner class Held(on: TestDevice) : AutoCloseable {
+        private val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        val info = PeerNode.PeerInfo("held", "Held", "linux", "127.0.0.1:${server.localPort}")
+        init { server.soTimeout = 30_000; on.node.peers.value = mapOf(info.id to PeerNode.Peer(info, true)) }
+
+        fun next(): Pair<String, Socket> {
+            val s = server.accept()
+            val got = ByteArrayOutputStream()
+            fun head() = String(got.toByteArray(), Charsets.ISO_8859_1)
+            while ("\r\n\r\n" !in head()) got.write(s.getInputStream().read())
+            repeat(head().lines().find { it.startsWith("Content-Length:", ignoreCase = true) }?.substringAfter(':')?.trim()?.toInt() ?: 0) { s.getInputStream().read() }
+            return head() to s
+        }
+
+        /** What that device says hello with. */
+        fun hello(to: TestDevice) = ask(to, "GET /v1/hello", "X-TailClip-Peer: ${Base64.getUrlEncoder().encodeToString(info.json().toString().toByteArray())}")
+        override fun close() = server.close()
+    }
+
+    private fun clipOf(data: ByteArray) = JSONObject().put("id", UUID.randomUUID().toString()).put("origin", "held").put("origin_name", "Held").put("stamp", 1)
+        .put("kind", "file").put("name", "f").put("mime", "x/y").put("size", data.size).put("sha256", PeerNode.sha256Hex(data))
+
+    @Test fun `what one fetch goes on with is not taken by another`() {
+        val b = device("B")
+        val data = some(100_000, 1)
+        val half = data.size / 2
+        val clip = clipOf(data)
+        // Left hours ago.
+        File(b.blobDir, "${clip.getString("sha256")}.part").apply { writeBytes(data.copyOf(half)); setLastModified(System.currentTimeMillis() - 7_200_000) }
+        Held(b).use { held ->
+            val got = CopyOnWriteArrayList<File>()
+            fun fetch() = thread { b.node.fetchBlob(clip)?.let { got += it } }
+            // The device takes a while to answer, and meanwhile the same file is asked for once more.
+            val first = fetch()
+            val (rest, one) = held.next()
+            assertTrue(rest, "Range: bytes=$half-" in rest)
+            val second = fetch()
+            val (all, two) = held.next()
+            assertFalse("that is taken", "Range:" in all)
+            one.use { it.getOutputStream().write(answer("206 Partial Content", data.copyOfRange(half, data.size), "Content-Range: bytes $half-${data.size - 1}/${data.size}")) }
+            first.join(20_000)
+            assertEquals(1, got.size)
+            assertArrayEquals(data, got[0].readBytes())
+            two.use { it.getOutputStream().write(answer("200 OK", data)) }
+            second.join(20_000)
+            assertEquals(2, got.size)
+            assertEquals(listOf(clip.getString("sha256")), b.blobDir.list()!!.toList())
+        }
+    }
+
     @Test fun `wrong bytes and hashes that aren't one are never kept`() {
         val (a, b) = pair()
         a.node.sendFile("hello".byteInputStream(), "report.pdf", "application/pdf")
