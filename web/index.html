@@ -14,26 +14,53 @@
 <style>
 :root {
   color-scheme: light dark;
-  --bg:         light-dark(#f5f6f8, #0d1117);
-  --surface:    light-dark(#ffffff, #161b24);
-  --surface-2:  light-dark(#eef0f3, #1f2531);
-  --hover:      light-dark(#f7f8fa, #1a1f29);
-  --line:       light-dark(#e3e6eb, #283040);
-  --text:       light-dark(#111827, #e8ecf3);
-  --text-2:     light-dark(#4a5363, #a4aec0);
-  --text-3:     light-dark(#697184, #7e889c);
-  --brand:      light-dark(#0b2a8a, #5ec8f6);
-  --brand-ink:  light-dark(#ffffff, #04132f);
-  --brand-soft: light-dark(#e7efff, #142640);
-  --link:       light-dark(#0a58ca, #72cdf6);
-  --danger:     light-dark(#b42318, #ff8a80);
-  --ok:         light-dark(#137333, #7ee2a8);
-  --focus:      light-dark(#1d6fe8, #72cdf6);
-  --shadow:     light-dark(rgb(16 24 40 / 0.06), rgb(0 0 0 / 0));
+  --bg:         #f5f6f8;
+  --surface:    #ffffff;
+  --surface-2:  #eef0f3;
+  --hover:      #f7f8fa;
+  --line:       #e3e6eb;
+  --text:       #111827;
+  --text-2:     #4a5363;
+  --text-3:     #697184;
+  --brand:      #0b2a8a;
+  --brand-ink:  #ffffff;
+  --brand-soft: #e7efff;
+  --link:       #0a58ca;
+  --danger:     #b42318;
+  --ok:         #137333;
+  --focus:      #1d6fe8;
+  --shadow:     rgb(16 24 40 / 0.06);
+  --danger-ink: #fff;
+  --warn:       #8a4b00;
+  --warn-soft:  #fff4e5;
   --radius: 16px;
   --radius-sm: 10px;
   --tap: 36px;
   accent-color: var(--brand);
+}
+/* Not light-dark(): Safari before 17.5 doesn't know it and would show no colours at all. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg:         #0d1117;
+    --surface:    #161b24;
+    --surface-2:  #1f2531;
+    --hover:      #1a1f29;
+    --line:       #283040;
+    --text:       #e8ecf3;
+    --text-2:     #a4aec0;
+    --text-3:     #7e889c;
+    --brand:      #5ec8f6;
+    --brand-ink:  #04132f;
+    --brand-soft: #142640;
+    --link:       #72cdf6;
+    --danger:     #ff8a80;
+    --ok:         #7ee2a8;
+    --focus:      #72cdf6;
+    --shadow:     rgb(0 0 0 / 0);
+    --danger-ink: #2a0b08;
+    --warn:       #f5c26b;
+    --warn-soft:  #2b2112;
+  }
 }
 @media (pointer: coarse) { :root { --tap: 44px; } }
 
@@ -76,7 +103,7 @@ code, .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; 
 .btn.quiet:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
 .btn.icon { width: var(--tap); padding: 0; }
 .btn.danger { color: var(--danger); }
-.btn.danger.solid { background: var(--danger); color: light-dark(#fff, #2a0b08); }
+.btn.danger.solid { background: var(--danger); color: var(--danger-ink); }
 .btn.done, .btn.done:hover { color: var(--ok); }
 .btn.primary.done { background: var(--brand); color: var(--brand-ink); }
 .btn.failed, .btn.failed:hover:not(:disabled) { color: var(--danger); }
@@ -106,7 +133,7 @@ code, .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; 
 .banner {
   display: flex; align-items: center; gap: 10px; margin: 0 0 12px; padding: 10px 14px;
   border-radius: var(--radius-sm); font-size: 14px;
-  background: light-dark(#fff4e5, #2b2112); color: light-dark(#8a4b00, #f5c26b);
+  background: var(--warn-soft); color: var(--warn);
   /* Stays in view further down the list: nothing below it is up to date while it shows. */
   position: sticky; top: calc(8px + env(safe-area-inset-top)); z-index: 2;
 }
