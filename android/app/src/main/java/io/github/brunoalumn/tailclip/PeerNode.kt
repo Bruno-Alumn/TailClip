@@ -526,11 +526,10 @@ class PeerNode(
         if (r.file != null) Busy.during { store.awake { closingIfStuck(s) { moved ->
             r.file.inputStream().use { from ->
                 from.channel.position(r.from)
-                fun copy(to: OutputStream) {
+                if (packing) Chunks(out).let { packFile(from, it, moved = moved); it.end() } else {
                     val buf = ByteArray(64 * 1024)
-                    while (true) { val n = from.read(buf); if (n < 0) break; to.write(buf, 0, n); moved() }
+                    while (true) { val n = from.read(buf); if (n < 0) break; out.write(buf, 0, n); moved() }
                 }
-                if (packing) packed(Chunks(out), ::copy).end() else copy(out)
             }
             out.flush()
         } } } else out.write(json)
@@ -1322,6 +1321,111 @@ class PeerNode(
                 d.end()
             }
             return out
+        }
+
+        /**
+         * Packs a file on its way `to` another device, except where packing would only hold it up: then it
+         * goes into blocks that DEFLATE leaves as they are. Whoever unpacks it needn't know. `stores` says
+         * after each piece whether the next one is stored, see `Choice.after`.
+         */
+        internal fun packFile(from: InputStream, to: OutputStream, stores: (Int, Int, Long, Long) -> Boolean = Choice()::after, moved: () -> Unit = {}) {
+            val d = Deflater(Deflater.BEST_SPEED, true)
+            val piece = ByteArray(BLOCK_HEAD + 0xFFFF)
+            val room = ByteArray(32 * 1024)
+            var storing = false
+            var sent = 0
+            var waited = 0L
+            fun send(bytes: ByteArray, size: Int) {
+                val start = System.nanoTime()
+                if (size > 0) to.write(bytes, 0, size)
+                waited += System.nanoTime() - start
+                sent += size
+            }
+            fun squeeze(flush: Int) { do { val n = d.deflate(room, 0, room.size, flush).also { send(room, it) } } while (n == room.size) }
+            /** To start at a whole byte. */
+            fun store(size: Int, last: Boolean) {
+                for ((i, b) in intArrayOf(if (last) 1 else 0, size, size shr 8, size.inv(), size.inv() shr 8).withIndex()) piece[i] = b.toByte()
+                send(piece, BLOCK_HEAD + size)
+            }
+            try {
+                while (true) {
+                    val start = System.nanoTime()
+                    sent = 0
+                    waited = 0
+                    val n = from.read(piece, BLOCK_HEAD, 0xFFFF)
+                    if (n < 0) break
+                    if (storing) store(n, last = false) else { d.setInput(piece, BLOCK_HEAD, n); squeeze(Deflater.NO_FLUSH) }
+                    val was = storing
+                    storing = stores(n, sent, System.nanoTime() - start - waited, waited)
+                    if (storing && !was) {
+                        // Everything so far, up to a whole byte. What is stored passes by the packer, so
+                        // that has to start afresh after it.
+                        squeeze(Deflater.SYNC_FLUSH)
+                        d.reset()
+                    }
+                    moved()
+                }
+                if (storing) store(0, last = true) else { d.finish(); squeeze(Deflater.NO_FLUSH) }
+            } finally {
+                d.end()
+            }
+        }
+
+        /** What is in front of a stored block: whether it is the last, and its size, twice. */
+        private const val BLOCK_HEAD = 5
+
+        /**
+         * Whether the next piece of a file is packed or stored (docs/design/protocol.md, "Packed bodies").
+         * Goes by how long things took, so it does what is faster on this phone, to that device, right
+         * now, and packs if it makes little difference. Times are in nanoseconds.
+         */
+        internal class Choice {
+            private var storing = false
+            /** Since it was decided last. */
+            private var read = 0L
+            private var sent = 0L
+            private var busy = 0L
+            private var waited = 0L
+            /** How many bytes were packed in a nanosecond when that didn't have to wait. */
+            private var rate = 0.0
+            /** How much must have been sent without a wait before storing is tried. */
+            private var trial = SWALLOWED
+
+            /**
+             * `read` bytes of the file became `sent`, which took `busy`, and the connection didn't take them
+             * for as long as `waited`. Returns whether to store the next piece.
+             */
+            fun after(read: Int, sent: Int, busy: Long, waited: Long): Boolean {
+                this.read += read
+                this.sent += sent
+                this.busy += busy
+                this.waited += waited
+                if (storing) {
+                    val took = this.busy + this.waited
+                    if (took < WATCH) return true
+                    // Only worth its bytes if it is a good deal faster.
+                    storing = this.read.toDouble() / took >= 1.25 * rate
+                } else if (this.waited * 8 <= this.busy) {
+                    if (this.sent < trial) return false
+                    // The connection would take more. Whether it takes it all is only known by trying.
+                    rate = this.read.toDouble() / this.busy
+                    storing = true
+                    // Trying costs something on a connection that isn't that fast, so ever more rarely.
+                    trial *= 2
+                }
+                this.read = 0
+                this.sent = 0
+                this.busy = 0
+                this.waited = 0
+                return storing
+            }
+
+            private companion object {
+                /** What buffers may take in on the way, however slow the connection behind them is. */
+                const val SWALLOWED = 8_000_000L
+                /** How long storing is watched before it is judged, again and again. */
+                const val WATCH = 100_000_000L
+            }
         }
 
         /** JSON as it goes to a device that can unpack it, or null if it is better sent plain. */

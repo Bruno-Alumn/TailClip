@@ -1045,10 +1045,83 @@ class PeerNodeTest {
         assertTrue("$here bytes", here in packed.size..<data.size)
         assertArrayEquals("unpacked, for whichever device has the rest", data.copyOf(here), left.readBytes())
 
+        // The same in the middle of a part that was only stored.
+        left.delete()
+        val stored = ByteArrayOutputStream().also { PeerNode.packFile(data.inputStream(), it, { _, _, _, _ -> true }) }.toByteArray()
+        via(b, "a", scripted(chunks(stored.copyOf(stored.size / 2), "200 OK")).first)
+        assertNull(b.node.fetchBlob(clip))
+        assertTrue("${left.length()} bytes", left.length() in stored.size / 3..<data.size)
+        assertArrayEquals(data.copyOf(left.length().toInt()), left.readBytes())
+        left.writeBytes(data.copyOf(here))
+
         val (whole, second) = scripted(chunks(deflated(data.copyOfRange(here, data.size)), "206 Partial Content", "Content-Range: bytes $here-${data.size - 1}/${data.size}") + "0\r\n\r\n".toByteArray())
         via(b, "a", whole)
         assertArrayEquals(data, b.node.fetchBlob(clip)?.readBytes())
         assertEquals("bytes=$here-", second[0].header("Range"))
+    }
+
+    @Test fun `packed and stored blocks take turns`() {
+        // The same bytes in the tests of all three engines: packed, nothing, stored, and packed again
+        // from scratch. The last block is empty.
+        val mixed = "4a54c8c9cc4b55c84f534854c8c94fd70151c8025c00000000ffff001000efff73746f7265642061732069742069730a4a54c8c9cc4b55c84f534854c8c94fd70151c8025c00000000ffff010000ffff"
+        val text = "a line of a log, a line of a log\n"
+        assertEquals("${text}stored as it is\n$text", String(inflated(mixed.chunked(2).map { it.toInt(16).toByte() }.toByteArray())))
+
+        val piece = 0xFFFF
+        val data = "line after line of a log\n".repeat(20_000).toByteArray() + ByteArray(500_000).also { SecureRandom().nextBytes(it) }
+        // Changes at every piece, never, at once, and in between.
+        for (turns in listOf(listOf(true, false), listOf(false), listOf(true), listOf(false, false, true, true, true))) {
+            for (size in listOf(0, 1, piece - 1, piece, piece + 1, data.size)) {
+                val out = ByteArrayOutputStream()
+                var i = 0
+                PeerNode.packFile(data.inputStream(0, size), out, { _, _, _, _ -> turns[i++ % turns.size] })
+                assertTrue("$turns, $size: ${out.size()}", out.size() <= size + size / 8 + 64 * 1024)
+                assertArrayEquals("$turns, $size", data.copyOf(size), inflated(out.toByteArray()))
+            }
+        }
+    }
+
+    /**
+     * Sends 400 MB over a connection that takes `link` MB/s, and `buffer` MB at once, with a packer that
+     * does `pack` MB/s and makes a third of it. Returns the seconds and MB that took, and how often
+     * it changed its mind.
+     */
+    private fun sentOver(link: Double, buffer: Double, pack: Double, size: Int = 400): Triple<Double, Double, Int> {
+        val choice = PeerNode.Companion.Choice()
+        var storing = false
+        var turns = 0
+        var (time, sent, waiting) = listOf(0.0, 0.0, 0.0)
+        repeat(size * 20) {
+            val busy = 0.05 / if (storing) 3_000.0 else pack
+            val out = if (storing) 0.05 else 0.05 / 3
+            waiting = maxOf(0.0, waiting - link * busy) + out
+            val waited = maxOf(0.0, waiting - buffer) / link
+            waiting -= waited * link
+            time += busy + waited
+            sent += out
+            val next = choice.after(50_000, (out * 1e6).toInt(), (busy * 1e9).toLong(), (waited * 1e9).toLong())
+            if (next != storing) turns++
+            storing = next
+        }
+        return Triple(time + waiting / link, sent, turns)
+    }
+
+    @Test fun `a file is packed unless that holds it up`() {
+        for (buffer in listOf(0.2, 4.0)) for (pack in listOf(15.0, 30.0, 90.0)) {
+            for (link in listOf(0.5, 2.5, 0.8 * pack / 3)) {
+                val (time, sent, _) = sentOver(link, buffer, pack)
+                assertTrue("$buffer $pack $link: $time s, $sent MB", sent < 1.05 * 400 / 3 && time < 1.06 * 400 / 3 / link)
+            }
+            // Between the two, it makes little difference, but trying mustn't cost much, or go on.
+            for (part in listOf(0.4, 0.6, 0.8, 1.0, 1.2)) {
+                val (time, _, turns) = sentOver(part * pack, buffer, pack)
+                assertTrue("$buffer $pack $part: $time s, $turns turns", turns <= 10 && time < 1.07 * 400 / pack)
+            }
+            val (time, _, turns) = sentOver(1_000.0, buffer, pack)
+            assertTrue("$buffer $pack: $time s, $turns turns", turns == 1 && time < 0.25 * 400 / pack)
+        }
+        // Nothing is tried with a file that soon is through.
+        assertEquals(0, sentOver(1_000.0, 4.0, 60.0, size = 20).third)
     }
 
     @Test fun `what unpacks to too much or isn't packed is never kept`() {
