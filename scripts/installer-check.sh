@@ -1,8 +1,8 @@
 #!/bin/sh
 # Runs the installers of the hub's Mac and Windows agents, and the Linux packages' scripts, as
 # far as they go without the system's own services: in a made-up home, with stand-ins for curl,
-# launchctl and the firewalls. Changes nothing on this computer. The Windows part needs pwsh,
-# and is skipped without it.
+# launchctl, runuser and the firewalls. Changes nothing on this computer. The Windows part
+# needs pwsh, and is skipped without it.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
@@ -41,6 +41,8 @@ echo "Mac installer: ok"
 # Linux: the port is opened whatever language the firewall answers in, stays open during an
 # upgrade, and is closed when TailClip is removed.
 printf '#!/bin/sh\nexit 1\n' >"$work/bin/firewall-cmd"
+# As root, postinst would restart the TailClip of whoever is signed in.
+printf '#!/bin/sh\nexit 1\n' >"$work/bin/runuser"
 cat >"$work/bin/ufw" <<'U'
 #!/bin/sh
 case "$1" in
@@ -49,7 +51,7 @@ allow) touch "$WORK/open" ;;
 delete) rm -f "$WORK/open" ;;
 esac
 U
-chmod 755 "$work/bin/ufw" "$work/bin/firewall-cmd"
+chmod 755 "$work/bin/ufw" "$work/bin/firewall-cmd" "$work/bin/runuser"
 package() { s=$1; shift; WORK="$work" LANGUAGE=fr LANG=fr_FR.UTF-8 PATH="$work/bin:$PATH" sh "$root/packaging/linux/$s.sh" "$@"; }
 package postinst configure
 [ -e "$work/open" ] || die "the package doesn't open its port where ufw answers in French"
