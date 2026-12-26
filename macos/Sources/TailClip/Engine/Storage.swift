@@ -23,6 +23,11 @@ enum Storage {
         return d
     }
 
+    /// Deletes TailClip's own copies of what was copied and received, not what is in Downloads.
+    static func deleteBlobs() {
+        try? FileManager.default.removeItem(at: blobDir)
+    }
+
     /// Tests put a folder of their own here.
     static var downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
 
