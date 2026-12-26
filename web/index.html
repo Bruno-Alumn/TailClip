@@ -965,6 +965,7 @@ function reloadIfOld() {
   // An older hub that serves this file leaves the placeholder in.
   const mine = PAGE_VERSION.startsWith("__") ? state.info?.version : PAGE_VERSION;
   if (!hubVersion || !mine || hubVersion === mine) return false;
+  if (es?.readyState !== EventSource.OPEN) return false; // the hub is away: its next hello does this
   if ($("#draft").value.trim() || state.staged.length || state.sending.length || sends) return false;
   location.reload();
   return true;
@@ -1292,11 +1293,10 @@ async function boot() {
   connect();
   let ticked = Date.now();
   setInterval(() => {
-    // The draft that kept an old page may have been deleted since.
-    if (es && reloadIfOld()) return;
     // Much later than it should be: the computer slept. The connection can look open and be
     // dead then, and no more clips would come.
     if (Date.now() - ticked > 90000 && es) connect();
+    reloadIfOld(); // the draft that kept an old page may have been deleted since
     ticked = Date.now();
     refreshTimes(); // keeps "2 min ago" honest
   }, 30000);

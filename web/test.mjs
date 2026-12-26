@@ -21,13 +21,14 @@ function anything() {
 
 // Opens the page. `history` holds the answers still to be given to /api/history, in order.
 async function open({ pageVersion = "1.0.0", hubVersion = "1.0.0", items = [], storage = () => ({ getItem: () => null, setItem() {} }) } = {}) {
-  const page = { reloads: 0, history: [], sources: [], draft: { value: "", addEventListener() {}, focus() {} }, later: 0, answer: null };
+  const page = { reloads: 0, history: [], sources: [], draft: { value: "", addEventListener() {}, focus() {} }, later: 0, answer: null, on: {} };
   class EventSource {
+    static OPEN = 1;
     static CLOSED = 2;
-    constructor() { this.on = {}; page.sources.push(this); }
+    constructor() { this.on = {}; this.readyState = 0; page.sources.push(this); }
     addEventListener(name, f) { this.on[name] = f; }
     close() {}
-    say(name, data) { this.on[name]({ data: JSON.stringify(data) }); }
+    say(name, data) { this.readyState = 1; this.on[name]({ data: JSON.stringify(data) }); }
   }
   const reply = (body) => ({ status: 200, ok: true, json: async () => body });
   const elements = { "#draft": page.draft };
@@ -40,7 +41,7 @@ async function open({ pageVersion = "1.0.0", hubVersion = "1.0.0", items = [], s
     location: { reload() { page.reloads++; } },
     navigator: { userAgent: "Linux", maxTouchPoints: 0 },
     HTMLDialogElement: { prototype: { closedBy: "" } },
-    document: { querySelector: (s) => (elements[s] ??= anything()), querySelectorAll: () => [], addEventListener() {}, createElement: () => anything(), execCommand: () => true },
+    document: { querySelector: (s) => (elements[s] ??= anything()), querySelectorAll: () => [], addEventListener(name, f) { page.on[name] = f; }, createElement: () => anything(), execCommand: () => true },
     fetch: (path) => path === "/api/info"
       ? Promise.resolve(reply({ url: "", pair_url: "http://x/?token=t", peers: [], version: hubVersion }))
       : path === "/api/clip" ? new Promise((give) => { page.answer = () => give(reply({})); if (!page.slow) page.answer(); })
@@ -98,6 +99,25 @@ assert.equal(page.reloads, 0);
 page.draft.value = "";
 page.tick();
 assert.equal(page.reloads, 1, "the old page stayed after its draft was deleted");
+// But not while the hub is away: the browser's error page would take its place.
+page = await open();
+page.draft.value = "never mind";
+page.hub.say("hello", { version: "1.1.0", ids: [] });
+page.draft.value = "";
+page.hub.readyState = 0;
+page.tick();
+assert.equal(page.reloads, 0, "loaded again without a hub to load it from");
+page.hub.say("hello", { version: "1.1.0", ids: [] });
+assert.equal(page.reloads, 1);
+
+// The arrow keys scroll an open row. With Cmd they go to the end of the page, as everywhere.
+const line = { scrollTop: 0, clientHeight: 300 };
+const row = { closest: () => row, querySelector: () => line };
+const press = (more) => page.on.keydown({ target: row, key: "ArrowDown", preventDefault() {}, ...more });
+press({ metaKey: true });
+assert.equal(line.scrollTop, 0, "Cmd+Down scrolled the row");
+press();
+assert.equal(line.scrollTop, 40);
 
 // The computer slept: the old connection may be dead without a word. Otherwise it stays.
 page = await open();
