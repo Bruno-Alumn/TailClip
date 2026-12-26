@@ -343,7 +343,8 @@ final class SyncTests: XCTestCase {
             let calls: [(String, () async -> Void)] = [
                 ("push", { b.share(kind: "text", text: "hi \(saysHello)") }), ("catch up", { await b.catchUp() }), ("fetch", { _ = await b.fetchBlob(clip) }),
             ]
-            for (what, call) in calls {
+            // A push asks once more then, see below.
+            for (what, call) in calls where !saysHello || what != "push" {
                 b.learn(it, seen: true)
                 let before = o.requests.count, calling = Task { await call() }
                 await until { o.requests.count > before }
@@ -356,6 +357,44 @@ final class SyncTests: XCTestCase {
                 XCTAssertEqual(b.peers[0].online, saysHello, what)
             }
         }
+    }
+
+    func testAClipIsNotLostWhenItsPushFailsWhileTheDeviceCountsAsOnline() async throws {
+        let b = await device(.generate(), "B")
+        let old = Clip(id: "old", origin: "z", originName: "Z", stamp: 1, kind: "text", text: "old", size: 3, sha256: Data("old".utf8).sha256Hex, createdAt: "")
+        let me = PeerInfo(id: "other", name: "Other", platform: "linux", version: "1")
+        let hello = String(decoding: try jsonEncoder.encode(Hello(me: me, clock: 1, newest: old, peers: [])), as: UTF8.self)
+        let o = try await other(of: b, .late(60, 200), .status(200, hello), .status(200))
+        defer { o.stop() }
+        let it = try XCTUnwrap(b.peers.first).info
+        b.share(kind: "text", text: "new")
+        await until(30) { o.requests.count == 1 }
+        // The answer to an earlier clip comes while this one is on its way, and never gets there.
+        b.learn(it, seen: true)
+        await until(60) { o.requests.count == 3 }
+        XCTAssertEqual(o.requests.map { String($0.head.prefix { $0 != " " }) }, ["POST", "GET", "POST"])
+        XCTAssertEqual(try JSONDecoder().decode(Clip.self, from: XCTUnwrap(o.requests.last).body).text, "new")
+    }
+
+    func testAFileThatHasOnlyJustComeIsNotClearedOut() async throws {
+        let b = await device(.generate(), "B"), blobs = dirs.last!.appendingPathComponent("blobs")
+        func share(_ i: Int) throws -> URL {
+            let data = Data("file \(i)".utf8), file = blobs.appendingPathComponent(data.sha256Hex)
+            try data.write(to: file)
+            b.share(kind: "file", file: file, name: "f", mime: "x/y")
+            b.stop()  // Waits until what is too much has been deleted.
+            return file
+        }
+        for i in 0..<Storage.keepBlobs {
+            let file = try share(i)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: Double(i - 600) * 60)], ofItemAtPath: file.path)
+        }
+        // Written, but its clip isn't made yet, when another file comes and room is made.
+        let copied = blobs.appendingPathComponent("copied")
+        try Data("copied".utf8).write(to: copied)
+        _ = try share(Storage.keepBlobs)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copied.path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path).count, Storage.keepBlobs)
     }
 
     func testASizeThatCantBeIsHarmless() async throws {

@@ -1240,14 +1240,15 @@ impl Node {
     }
 
     /// Clears out `dir` after a file has come, but for that one, those of the newest clips, and
-    /// what was copied or received last: a file sent again is older than its last clip.
+    /// what was copied or received last: a file sent again is older than its last clip. Two places
+    /// go by age, for one that was written a moment ago and isn't among those yet.
     pub fn prune(&self, dir: &Path, sha: &str) {
         let mut keep: Vec<String> = {
             let st = self.state.lock().unwrap();
             st.newest.iter().chain(&st.behind).map(|c| c.sha256.clone()).chain([sha.into()]).collect()
         };
         for b in self.blobs.lock().unwrap().iter().rev() {
-            if keep.len() < KEEP_BLOBS && !keep.contains(&b.sha) {
+            if keep.len() < KEEP_BLOBS - 2 && !keep.contains(&b.sha) {
                 keep.push(b.sha.clone());
             }
         }
@@ -1547,7 +1548,7 @@ impl Node {
     }
 
     /// Sends a clip to one peer, see `send`. Returns whether it was news there.
-    fn push(&self, p: &PeerInfo, clip: &packed::Outgoing, early: Option<std::net::TcpStream>, connect: Duration) -> Result<bool, String> {
+    fn push(&self, p: &PeerInfo, clip: &packed::Outgoing, early: Option<std::net::TcpStream>, connect: Duration) -> Result<bool, CallError> {
         let reply = self
             .send(p, "/v1/clip", clip, early, connect)
             .and_then(|mut res| read_reply::<PushReply>(&mut res).map_err(CallError::Broken));
@@ -1559,7 +1560,19 @@ impl Node {
                 }
                 Ok(reply.accepted)
             }
-            Err(e) => Err(e.text()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Asks a device that couldn't be reached with a clip, but was heard from meanwhile. It counts as
+    /// online, so no round will look for it, and it may not have heard of that clip.
+    fn ask_again(&self, p: &PeerInfo) {
+        if !self.state.lock().unwrap().peers.get(&p.id).is_some_and(|p| p.online) {
+            return;
+        }
+        let asked = Instant::now();
+        if self.greet(&p.addr).is_err() {
+            self.mark_offline(&p.id, asked);
         }
     }
 
@@ -1920,7 +1933,11 @@ impl Node {
                     // it. Always a little: one that is back since then answers a new call at once.
                     let left = CONNECT.saturating_sub(t.elapsed()).max(Duration::from_millis(300));
                     let r = node.push(&p, &clip, early, left);
-                    (p.name, r, t.elapsed().as_millis())
+                    let took = t.elapsed().as_millis();
+                    if r.as_ref().is_err_and(CallError::is_offline) {
+                        node.ask_again(&p);
+                    }
+                    (p.name, r.map_err(CallError::text), took)
                 })
             })
             .collect();

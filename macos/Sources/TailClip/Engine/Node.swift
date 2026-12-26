@@ -473,16 +473,20 @@ final class Node {
     }
 
     /// A call to a device that was made at `asked` has failed. If the device was heard from since,
-    /// that is old news: it has come back while the call waited for it.
-    private func markOffline(_ id: String, asked: DispatchTime = .now()) {
-        let lost: Bool = q.sync {
-            guard let p = peerMap[id], p.online, (lastHeard[id] ?? asked) <= asked else { return false }
+    /// that is old news: it has come back while the call waited for it. Returns whether it still
+    /// counts as online because of that.
+    @discardableResult
+    private func markOffline(_ id: String, asked: DispatchTime = .now()) -> Bool {
+        let (lost, online): (Bool, Bool) = q.sync {
+            guard let p = peerMap[id], p.online else { return (false, false) }
+            guard (lastHeard[id] ?? asked) <= asked else { return (false, true) }
             peerMap[id]?.online = false
             peerMap[id]?.lost = Date()
             Log.info("lost \(p.info.name)")
-            return true
+            return (true, false)
         }
         if lost { changed() }
+        return online
     }
 
     func forgetAll() {
@@ -684,13 +688,13 @@ final class Node {
     func catchUp(onlyMissing: Bool = false) async {
         let all = q.sync { peerMap.values.filter { !$0.info.addr.isEmpty && !(onlyMissing && $0.online) } }
         await withTaskGroup(of: Void.self) { g in
-            for p in all {
-                g.addTask {
-                    let asked = DispatchTime.now()
-                    if !(await self.greet(p.info.addr)), !Task.isCancelled { self.markOffline(p.info.id, asked: asked) }
-                }
-            }
+            for p in all { g.addTask { await self.ask(p.info) } }
         }
+    }
+
+    private func ask(_ p: PeerInfo) async {
+        let asked = DispatchTime.now()
+        if !(await greet(p.addr)), !Task.isCancelled { markOffline(p.id, asked: asked) }
     }
 
     /// Asks the known peers again after each of `waits` (seconds), as long as none has answered.
@@ -838,7 +842,9 @@ final class Node {
         let targets = q.sync { peerMap.values.filter { !$0.info.addr.isEmpty }.map(\.info) }
         guard !targets.isEmpty, let body = Body(clip, for: targets.map { taken(by: $0.id) }, file: along(clip)) else { return }
         await withTaskGroup(of: Void.self) { g in
-            for p in targets { g.addTask { await self.push(body, to: p) } }
+            // One that was heard from while the clip didn't get through counts as online, so no round
+            // will look for it. It may not have heard of that clip.
+            for p in targets { g.addTask { if await self.push(body, to: p) { await self.ask(p) } } }
         }
     }
 
@@ -849,7 +855,9 @@ final class Node {
     /// How much longer the try after that has: what is left of the file may still be in front of it.
     private static let leftOver: TimeInterval = 10
 
-    private func push(_ clip: Body, to p: PeerInfo) async {
+    /// Returns whether the device couldn't be reached, but counts as online, see `markOffline`.
+    @discardableResult
+    private func push(_ clip: Body, to p: PeerInfo) async -> Bool {
         let started = Date(), called = DispatchTime.now()
         // Anything else has its answer within 5 s, or none.
         let awaited = clip.file != nil || clip.time > 0 ? awaiting(p) : nil
@@ -904,8 +912,7 @@ final class Node {
         }
         awaited?.end()
         guard let (data, resp) = answer else {
-            if !Task.isCancelled { markOffline(p.id, asked: called) }
-            return
+            return !Task.isCancelled && markOffline(p.id, asked: called)
         }
         awaited?.heard()
         switch resp.statusCode {
@@ -915,9 +922,10 @@ final class Node {
             if let reply = try? JSONDecoder().decode(PushReply.self, from: data), let newer = reply.newest {
                 accept(newer, how: "\(p.name) had newer")
             }
-        case 401: markOffline(p.id, asked: called)  // not in this group any more
+        case 401: return markOffline(p.id, asked: called)  // not in this group any more
         case let status: Log.info("\(p.name) turned the clip down (\(status))")
         }
+        return false
     }
 
     /// The image or file with this SHA-256, if this Mac has it: what was copied here, unless it
@@ -1207,8 +1215,9 @@ final class Node {
         unsent.formIntersection(blobs.map(\.sha))
         disk.async { [self] in
             // A file that was sent again is older than its last clip, so its age alone doesn't tell.
+            // Two places go by age, for one that was written a moment ago and isn't among these yet.
             var keep: Set<String?> = [sha, newest?.sha256]
-            for b in q.sync(execute: { blobs }).reversed() where keep.count < Storage.keepBlobs { keep.insert(b.sha) }
+            for b in q.sync(execute: { blobs }).reversed() where keep.count < Storage.keepBlobs - 2 { keep.insert(b.sha) }
             Storage.pruneBlobs(in: blobDir, keeping: keep)
         }
     }

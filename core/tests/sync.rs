@@ -533,10 +533,58 @@ async fn a_call_that_failed_is_old_news_once_the_device_was_heard_from() {
                 b.node.learn(info.clone(), true);
             }
             drop(waiting);
+            if says_hello && call == "push" {
+                // It is asked whether it has the clip.
+                use tokio::io::AsyncWriteExt;
+                let (mut s, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept()).await.expect("it is asked again").unwrap();
+                read_request(&mut s).await;
+                let hello = Hello { me: info.clone(), clock: 0, newest: None, peers: vec![] };
+                s.write_all(&answer("200 OK", &[], &serde_json::to_vec(&hello).unwrap())).await.unwrap();
+            }
             calling.await.unwrap();
             assert_eq!(online(), says_hello, "{call}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clip_is_not_lost_when_its_push_fails_while_the_device_counts_as_online() {
+    use tokio::io::AsyncWriteExt;
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let first = a.node.new_text_clip("first".into());
+    let listener = known(&a).await;
+    let info = a.node.state.lock().unwrap().peers.values().next().unwrap().info.clone();
+    let copying = a.copy("second");
+    let device = async {
+        // The answer to an earlier clip comes while this one is on its way, and then the connection is gone.
+        let (mut waiting, _) = listener.accept().await.unwrap();
+        read_request(&mut waiting).await;
+        a.node.learn(info.clone(), true);
+        drop(waiting);
+        let (mut s, _) = listener.accept().await.unwrap();
+        let (head, _) = read_request(&mut s).await;
+        assert!(head.starts_with("get /v1/hello"), "{head}");
+        let hello = Hello { me: info.clone(), clock: first.stamp, newest: Some(first.clone()), peers: vec![] };
+        s.write_all(&answer("200 OK", &[], &serde_json::to_vec(&hello).unwrap())).await.unwrap();
+        let (mut s, _) = listener.accept().await.unwrap();
+        let (_, body) = read_request(&mut s).await;
+        s.write_all(&answer("200 OK", &[], TAKEN)).await.unwrap();
+        serde_json::from_slice::<Clip>(&body).unwrap().text
+    };
+    let both = async { tokio::join!(copying, device) };
+    let (_, text) = tokio::time::timeout(Duration::from_secs(60), both).await.expect("nobody asked it again");
+    assert_eq!(text.as_deref(), Some("second"));
+
+    // And if it is gone by then, it doesn't go on counting as online.
+    let device = async {
+        let (mut waiting, _) = listener.accept().await.unwrap();
+        read_request(&mut waiting).await;
+        a.node.learn(info.clone(), true);
+        drop(waiting);
+        drop(listener.accept().await.unwrap());
+    };
+    tokio::join!(a.copy("third"), device);
+    assert!(a.node.state.lock().unwrap().peers.values().all(|p| !p.online));
 }
 
 /// A device that isn't one of ours: it answers each request with the next of `answers`, and
@@ -1497,6 +1545,39 @@ async fn a_file_that_is_sent_again_counts_as_new() {
     assert!(b.fetch(&next).await.is_some());
     assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), KEEP_BLOBS);
     assert!(had.exists(), "it is the last but one");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_copied_again_is_handed_out_as_long_as_a_new_one() {
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let clips: Vec<Clip> = (0..KEEP_BLOBS).map(|i| a.file(&format!("file {i}"), format!("file {i}").as_bytes())).collect();
+    assert!(a.fetch(&clips[0]).await.is_some());
+    a.file("next", b"next");
+    let answers = async |c: &Clip| ask(&a, &format!("GET /v1/blob/{}", c.sha256), &[], b"").await.0;
+    assert!(answers(&clips[0]).await.starts_with("http/1.1 200"), "it was copied again");
+    assert!(answers(&clips[1]).await.starts_with("http/1.1 404"), "it is the oldest");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_has_only_just_come_is_not_cleared_out() {
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let blobs = a.dir.join("blobs");
+    std::fs::create_dir_all(&blobs).unwrap();
+    for i in 0..KEEP_BLOBS {
+        let path = blobs.join(sha256_hex(&[i as u8]));
+        std::fs::write(&path, [i as u8]).unwrap();
+        a.node.new_file_clip("file", &path, "f".into(), String::new()).unwrap();
+        age(&path, 600 - i as u64);
+    }
+    // Written, but its clip isn't made yet, when another file comes and room is made.
+    let copied = blobs.join(sha256_hex(b"copied"));
+    let fetched = blobs.join(sha256_hex(b"fetched"));
+    std::fs::write(&fetched, "fetched").unwrap();
+    std::fs::write(&copied, "copied").unwrap();
+    a.node.prune(&blobs, &sha256_hex(b"fetched"));
+    assert!(fetched.exists());
+    assert!(copied.exists());
+    assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), KEEP_BLOBS);
 }
 
 #[tokio::test(flavor = "multi_thread")]
