@@ -426,7 +426,7 @@ details.more-info p { margin-top: 8px; }
     </section>
 
     <section id="earlierSection" aria-labelledby="earlierTitle" hidden>
-      <h2 class="section-title" id="earlierTitle">Earlier</h2>
+      <h2 class="section-title" id="earlierTitle">Recent</h2>
       <div class="card earlier" id="earlier"></div>
     </section>
 
@@ -565,7 +565,7 @@ let es = null, offlineTimer = null, seq = 0;
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function fmtSize(n) {
   const u = ["B", "KB", "MB", "GB"]; let i = 0; n = n || 0;
-  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; } // as the apps count, and most systems
   const num = new Intl.NumberFormat(undefined, { maximumFractionDigits: i && n < 10 ? 1 : 0 }).format(n);
   return `${num}\u00a0${u[i]}`;
 }
@@ -744,6 +744,21 @@ function rowHtml(it) {
   return `<li class="item${open ? " open" : ""}"><div class="row">${lead}<button class="row-main" type="button" data-act="toggle" data-id="${id}" aria-expanded="${open}"${open ? ` aria-controls="more-${id}"` : ""}>${line}${fromLine(it)}</button><div class="actions">${open ? "" : quickAction(it)}</div></div>${panel}</li>`;
 }
 
+// The same for the files that are added or on their way: without this, a keyboard or a screen
+// reader starts over at the top of the page. After the last one it goes to where text is typed,
+// or, where that opens a keyboard on the screen, to the button that adds files.
+function keepPlace(list, draw) {
+  const had = document.activeElement?.closest(`${list} button`);
+  const buttons = () => [...document.querySelectorAll(`${list} button`)];
+  const at = buttons().indexOf(had);
+  draw();
+  if (!had) return;
+  const { act, key } = had.dataset, now = buttons();
+  const next = now.find((b) => b.dataset.key === key && b.dataset.act === act) || now.find((b) => b.dataset.key === key)
+    || now[Math.min(at, now.length - 1)] || $(finePointer ? "#draft" : "#attachBtn");
+  next.focus({ preventScroll: true });
+}
+
 // Drawing the list again removes the button that has the focus. Gives the focus back to the
 // same button, or to one of the same clip, or to the row that took its place.
 function keepFocus(draw) {
@@ -754,8 +769,8 @@ function keepFocus(draw) {
   if (!had || had.isConnected) return;
   const { act, id } = had.dataset, own = id ? `[data-id="${CSS.escape(id)}"]` : "";
   const next = $(act ? `[data-act="${act}"]${own}` : `a[href="${CSS.escape(had.getAttribute("href"))}"]`)
-    || (own && $(`button${own}`)) || rows()[Math.min(Math.max(at, 0), rows().length - 1)] || (finePointer && $("#draft"));
-  if (next) next.focus({ preventScroll: true });
+    || (own && $(`button${own}`)) || rows()[Math.min(Math.max(at, 0), rows().length - 1)] || $(finePointer ? "#draft" : "#attachBtn");
+  next.focus({ preventScroll: true });
 }
 function renderItems() { keepFocus(drawItems); }
 function drawItems() {
@@ -873,7 +888,8 @@ async function installUpdate() {
   } catch { setUpdate({ ...(state.update || {}), error: "Couldn’t reach the hub." }); }
 }
 
-function renderStaged() {
+function renderStaged() { keepPlace("#staged", drawStaged); }
+function drawStaged() {
   const box = $("#staged");
   box.hidden = state.staged.length === 0;
   box.innerHTML = state.staged.map((s) => `
@@ -894,7 +910,8 @@ function showProgress(s) {
   $(".from", row).textContent = progressText(s);
   bar.setAttribute("aria-valuenow", percent(s)); bar.firstElementChild.style.width = `${percent(s)}%`;
 }
-function renderSending() {
+function renderSending() { keepPlace("#sendingList", drawSending); }
+function drawSending() {
   $("#sending").hidden = state.sending.length === 0;
   $("#sendingList").innerHTML = state.sending.map((s) => {
     const pct = percent(s);
@@ -1026,17 +1043,22 @@ function connect() {
 }
 
 // ---------- sending ----------
-function updateSend() { $("#sendBtn").disabled = !$("#draft").value.trim() && state.staged.length === 0; }
+function updateSend() {
+  const b = $("#sendBtn"), off = !$("#draft").value.trim() && state.staged.length === 0;
+  if (off && document.activeElement === b) $(finePointer ? "#draft" : "#attachBtn").focus(); // a disabled button can't keep it
+  b.disabled = off;
+}
 function showComposerError(msg) { const el = $("#composerError"); el.textContent = msg; el.hidden = !msg; }
 function stage(files) {
   const limitMb = state.info?.max_upload_mb || 250, max = limitMb * 1024 * 1024;
-  const tooBig = [];
+  const tooBig = [], empty = [];
   for (const file of files) {
     if (file.size > max) { tooBig.push(file.name); continue; }
-    if (!file.size) continue;
+    if (!file.size) { empty.push(file.name); continue; }
     state.staged.push({ key: ++seq, file, preview: /^image\//.test(file.type) ? URL.createObjectURL(file) : null });
   }
-  showComposerError(tooBig.length ? `${tooBig.join(", ")} ${tooBig.length > 1 ? "are" : "is"} larger than the hub accepts (${limitMb}\u00a0MB).` : "");
+  const are = (names, what) => names.length ? [`${names.map((n) => `“${n}”`).join(", ")} ${names.length > 1 ? "are" : "is"} ${what}.`] : [];
+  showComposerError([...are(tooBig, `larger than the hub accepts (${limitMb}\u00a0MB)`), ...are(empty, "empty")].join(" "));
   renderStaged();
   if (finePointer) $("#draft").focus();
 }

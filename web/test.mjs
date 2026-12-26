@@ -204,6 +204,36 @@ for (const [status, end] of [[500, "onload"], [401, "onload"], [413, "onload"], 
   assert.deepEqual(said, [`report.pdf: ${entry.error}`]);
 }
 
+// Each file that isn't added is named, and why. What was typed stays.
+page = await open();
+page.draft.value = "half a sentence";
+page.world.URL.createObjectURL = () => "";
+page.world.stage([{ name: "empty.txt", size: 0, type: "" }, { name: "film.mov", size: 1e9, type: "" }, { name: "ok.txt", size: 1500, type: "" }]);
+assert.equal(page.elements["#composerError"].textContent, "“film.mov” is larger than the hub accepts (250\u00a0MB). “empty.txt” is empty.");
+assert.deepEqual([...vm.runInContext("state.staged.map((s) => s.file.name)", page.world)], ["ok.txt"]);
+assert.equal(page.draft.value, "half a sentence");
+// Sizes count like those in the apps.
+assert.deepEqual([1500, 1_840_000_000].map((n) => page.world.fmtSize(n).replace("\u00a0", " ")), ["1.5 KB", "1.8 GB"]);
+
+// The list of files on their way is drawn anew: the keyboard stays on the same button, or the next one.
+{
+  const doc = page.world.document;
+  let buttons = [], focused = null;
+  const make = (act, key) => { const one = { dataset: { act, key }, closest: (s) => (s === "#sendingList button" ? one : null), focus() { focused = one; } }; return one; };
+  doc.querySelectorAll = (s) => (s === "#sendingList button" ? buttons : []);
+  page.draft.focus = () => { focused = "draft"; };
+  const redraw = (on, after) => { focused = null; doc.activeElement = on; page.world.keepPlace("#sendingList", () => { buttons = after; doc.activeElement = null; }); return focused; };
+  buttons = [make("cancel", "1"), make("cancel", "2")];
+  let after = [make("cancel", "1"), make("cancel", "2")];
+  assert.equal(redraw(buttons[1], after), after[1], "the focus left the button");
+  after = [make("retry", "1"), make("dismiss", "1"), make("cancel", "2")];
+  assert.equal(redraw(buttons[0], after), after[0], "it failed: from Stop to Try again");
+  after = [make("cancel", "2")];
+  assert.equal(redraw(buttons[1], after), after[0], "dismissed: on to the next file");
+  assert.equal(redraw(buttons[0], []), "draft", "the last one is gone");
+  assert.equal(redraw(null, [make("cancel", "3")]), null, "the focus was somewhere else");
+}
+
 // A name that no header can hold: that would throw, and the file would be gone without a word.
 let asked;
 page.world.XMLHttpRequest = class {
