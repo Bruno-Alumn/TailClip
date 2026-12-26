@@ -958,14 +958,14 @@ function setOnline(ok) {
   }, 4000);
 }
 
-let hubVersion;
+let hubVersion, sends = 0; // sends: how many are on their way, texts too
 // Whether this page is from another version of the hub, and is being loaded again. Not while
 // there is something in it that hasn't been sent: that would be gone. It goes on working.
 function reloadIfOld() {
   // An older hub that serves this file leaves the placeholder in.
   const mine = PAGE_VERSION.startsWith("__") ? state.info?.version : PAGE_VERSION;
   if (!hubVersion || !mine || hubVersion === mine) return false;
-  if ($("#draft").value.trim() || state.staged.length || state.sending.length) return false;
+  if ($("#draft").value.trim() || state.staged.length || state.sending.length || sends) return false;
   location.reload();
   return true;
 }
@@ -1068,6 +1068,7 @@ function upload(entry) {
 }
 
 async function send() {
+  sends++;
   const text = $("#draft").value;
   const files = state.staged.splice(0);
   showComposerError("");
@@ -1098,6 +1099,7 @@ async function send() {
     }
   }
   updateSend();
+  sends--;
   reloadIfOld();
 }
 
@@ -1290,6 +1292,8 @@ async function boot() {
   connect();
   let ticked = Date.now();
   setInterval(() => {
+    // The draft that kept an old page may have been deleted since.
+    if (es && reloadIfOld()) return;
     // Much later than it should be: the computer slept. The connection can look open and be
     // dead then, and no more clips would come.
     if (Date.now() - ticked > 90000 && es) connect();

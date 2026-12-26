@@ -21,7 +21,7 @@ function anything() {
 
 // Opens the page. `history` holds the answers still to be given to /api/history, in order.
 async function open({ pageVersion = "1.0.0", hubVersion = "1.0.0", items = [], storage = () => ({ getItem: () => null, setItem() {} }) } = {}) {
-  const page = { reloads: 0, history: [], sources: [], draft: { value: "", addEventListener() {}, focus() {} }, later: 0 };
+  const page = { reloads: 0, history: [], sources: [], draft: { value: "", addEventListener() {}, focus() {} }, later: 0, answer: null };
   class EventSource {
     static CLOSED = 2;
     constructor() { this.on = {}; page.sources.push(this); }
@@ -78,6 +78,26 @@ page.hub.say("hello", { version: "1.1.0", ids: [] });
 assert.deepEqual([page.reloads, page.draft.value], [0, "half a sentence"], "a draft was lost in an update");
 await page.send();
 assert.equal(page.reloads, 1);
+// Nor is a text that is on its way to the hub: loading the page again would stop it.
+page = await open();
+page.slow = true;
+page.draft.value = "on its way";
+const sent = page.send();
+await settle();
+page.hub.say("hello", { version: "1.1.0", ids: [] });
+assert.equal(page.reloads, 0, "a text was cut off while it was being sent");
+page.answer();
+await sent;
+assert.equal(page.reloads, 1);
+// A draft that is deleted, or a file that is no longer wanted, doesn't keep the old page for ever.
+page = await open();
+page.draft.value = "never mind";
+page.hub.say("hello", { version: "1.1.0", ids: [] });
+page.tick();
+assert.equal(page.reloads, 0);
+page.draft.value = "";
+page.tick();
+assert.equal(page.reloads, 1, "the old page stayed after its draft was deleted");
 
 // The computer slept: the old connection may be dead without a word. Otherwise it stays.
 page = await open();
@@ -100,6 +120,20 @@ page.elements["dialog[open]"] = { append() { inDialog++; } };
 assert.equal(await page.copy("curl"), true);
 assert.equal(inDialog, 1, "copied from behind the dialog");
 
+// A picture is handed over before it has arrived, but Chrome before 98 only takes one that has.
+for (const takesPromises of [true, false]) {
+  const copied = [];
+  page.world.ClipboardItem = class {
+    constructor(data) {
+      if (!takesPromises && typeof data["image/png"] !== "string") throw new TypeError("not a Blob");
+      this.data = data;
+    }
+  };
+  page.world.navigator.clipboard = { write: async ([item]) => { copied.push(await item.data["image/png"]); } };
+  await page.world.copyImage({ id: "a", mime: "image/png" });
+  assert.deepEqual(copied, ["picture"]);
+}
+
 // Safari 16 and Firefox 115 don't know it, and would show the page without any colours.
 assert.ok(!/light-dark\([^)]/.test(html));
 
@@ -120,20 +154,6 @@ await settle();
 assert.deepEqual(page.shown(), ["f", "e", "d", "a"], "a change was lost while the list was loading");
 page.hub.say("hello", { version: "1.0.0", ids: ["g", "f", "e", "d", "a"] });
 page.hub.say("clear", {});
-// A picture is handed over before it has arrived, but Chrome before 98 only takes one that has.
-for (const takesPromises of [true, false]) {
-  const copied = [];
-  page.world.ClipboardItem = class {
-    constructor(data) {
-      if (!takesPromises && typeof data["image/png"] !== "string") throw new TypeError("not a Blob");
-      this.data = data;
-    }
-  };
-  page.world.navigator.clipboard = { write: async ([item]) => { copied.push(await item.data["image/png"]); } };
-  await page.world.copyImage({ id: "a", mime: "image/png" });
-  assert.deepEqual(copied, ["picture"]);
-}
-
 page.hub.say("clip", clip("h"));
 page.history.shift()([clip("g"), clip("f")]);
 await settle();
