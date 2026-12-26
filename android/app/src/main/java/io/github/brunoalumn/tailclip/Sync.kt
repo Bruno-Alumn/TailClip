@@ -46,7 +46,8 @@ import kotlin.reflect.KMutableProperty0
 
 private const val TAG = "TailClip"
 
-enum class Conn { Idle, Connecting, Connected, Offline, Unauthorized }
+/** `NoneOnline`: every device was asked, and none answered. `Alone`: there are no others. */
+enum class Conn { Idle, Connecting, Connected, NoneOnline, Alone, Offline, Unauthorized }
 
 data class SyncStatus(
     val conn: Conn = Conn.Idle,
@@ -742,6 +743,8 @@ class SyncService : Service() {
             else -> getString(when {
                 Prefs(this).needsTailscale && P2P.tailscaleIp() == null -> R.string.status_tailscale_off
                 s.conn == Conn.Offline -> R.string.status_offline
+                s.conn == Conn.NoneOnline -> R.string.none_online
+                s.conn == Conn.Alone -> R.string.no_others
                 else -> R.string.status_connecting
             })
         }

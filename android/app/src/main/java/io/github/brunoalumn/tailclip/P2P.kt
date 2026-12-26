@@ -1,6 +1,8 @@
 package io.github.brunoalumn.tailclip
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
@@ -23,6 +25,15 @@ fun JSONObject.toClip(myId: String) = Clip(
     items = optInt("items"), html = optStringOrNull("html"),
 )
 
+/** What to say about the group. `looking` until every device has had the time to answer once. */
+fun groupState(online: Int, known: Int, onTailscale: Boolean, looking: Boolean) = when {
+    online > 0 -> Conn.Connected
+    !onTailscale -> Conn.Offline
+    looking -> Conn.Connecting
+    known == 0 -> Conn.Alone
+    else -> Conn.NoneOnline
+}
+
 /** The phone's single peer node, alive while the sync service runs, and its ties to Android. */
 object P2P {
     @Volatile var node: PeerNode? = null
@@ -40,6 +51,12 @@ object P2P {
     private var asked = 0L
     private var askedPhones = true
     private var targets: ShareTargets? = null
+    /** Nobody has had the time to answer yet since the phone is on Tailscale. */
+    @Volatile private var looking = true
+    /** That time is running. */
+    @Volatile private var waiting = false
+    private var prefs: Prefs? = null
+    private val main = Handler(Looper.getMainLooper())
 
     /** The images and files that other devices can fetch. */
     private fun blobs(ctx: Context) = File(ctx.cacheDir, "blobs")
@@ -67,6 +84,8 @@ object P2P {
     }
 
     private const val AWAKE_MS = 30 * 60_000L
+    /** How long a device may take to answer a hello. */
+    private const val ANSWER_MS = 10_000L
 
     /** Starts the node if this phone is in a group. Blocking; call off the main thread. */
     @Synchronized
@@ -89,7 +108,7 @@ object P2P {
             return null
         }
         val new = node == null
-        if (new) onItsWay = ConcurrentHashMap.newKeySet()
+        if (new) { onItsWay = ConcurrentHashMap.newKeySet(); looking = true; this.prefs = prefs }
         node = n
         n.listen()
         if (new) {
@@ -101,6 +120,7 @@ object P2P {
         asked = SystemClock.elapsedRealtime()
         askedPhones = true
         n.catchUp("start")
+        startWaiting(prefs)
         return n
     }
 
@@ -152,7 +172,20 @@ object P2P {
         if (soon && (askedPhones || onlyScreen)) return
         asked = now
         askedPhones = !onlyScreen
+        prefs?.let(::startWaiting)
         n.catchUp(reason, if (onlyScreen) PeerNode.Whom.ComputersFirst else if (soon) PeerNode.Whom.Phones else PeerNode.Whom.Everyone)
+    }
+
+    /** The devices were just asked: says so if none has answered in the time they get. */
+    private fun startWaiting(prefs: Prefs) {
+        if (!looking || waiting || tailscaleIp() == null) return
+        waiting = true
+        main.postDelayed({ stopWaiting(); looking = false; kotlin.concurrent.thread(name = "tailclip-looked") { publish(prefs) } }, ANSWER_MS)
+    }
+
+    private fun stopWaiting() {
+        main.removeCallbacksAndMessages(null)
+        waiting = false
     }
 
     /** The phone no longer pays for data: files too large for a mobile network can be fetched. */
@@ -160,6 +193,7 @@ object P2P {
 
     @Synchronized
     fun stop() {
+        stopWaiting()
         node?.stop()
         node = null
     }
@@ -228,9 +262,13 @@ object P2P {
         // One at a time: of two that overlap, the older view of the peers could be the one that stays.
         synchronized(publishing) {
             val n = node ?: return
-            val online = n.peers.value.values.filter { it.online }
+            val peers = n.peers.value.values
+            val online = peers.filter { it.online }
+            val onTailscale = tailscaleIp() != null
+            // Back on it, they are asked anew.
+            if (!onTailscale) { stopWaiting(); looking = true }
             SyncState.status.value = SyncState.status.value.copy(
-                conn = if (online.isNotEmpty()) Conn.Connected else if (tailscaleIp() == null) Conn.Offline else Conn.Connecting,
+                conn = groupState(online.size, peers.size, onTailscale, looking),
                 peers = online.map { Peer(it.info.name, it.info.platform, it.info.version) } +
                     Peer(prefs.deviceName, PLATFORM, BuildConfig.VERSION_NAME),
                 items = prefs.p2pId.let { me -> recent.clips.map { it.toClip(me).copy(pinned = recent.isPinned(it.optString("sha256"))) } },

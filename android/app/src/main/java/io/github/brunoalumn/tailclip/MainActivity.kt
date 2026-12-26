@@ -336,7 +336,7 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.app_name), fontWeight = FontWeight.SemiBold) },
+                title = { Text(stringResource(R.string.app_name), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 actions = {
                     StatusChip(status, prefs.deviceName)
                     IconButton(onClick = onSettings) { Icon(Icons.Outlined.Settings, stringResource(R.string.settings)) }
@@ -435,6 +435,8 @@ private fun StatusChip(s: SyncStatus, me: String) {
             if (others == 0) stringResource(R.string.chip_connected) else pluralStringResource(R.plurals.chip_devices, others, others)
         Conn.Unauthorized -> MaterialTheme.colorScheme.error to stringResource(R.string.chip_signed_out)
         Conn.Offline -> MaterialTheme.colorScheme.error to stringResource(R.string.chip_offline)
+        Conn.NoneOnline -> MaterialTheme.colorScheme.onSurfaceVariant to stringResource(R.string.none_online)
+        Conn.Alone -> MaterialTheme.colorScheme.onSurfaceVariant to stringResource(R.string.no_others)
         else -> MaterialTheme.colorScheme.onSurfaceVariant to stringResource(R.string.chip_connecting)
     }
     Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerLowest, modifier = Modifier.padding(end = 4.dp)) {
@@ -634,13 +636,18 @@ private fun Composer(typed: MutableState<String>, onSent: (String) -> Unit) {
 @Composable
 private fun EmptyState(conn: Conn) {
     Column(Modifier.fillMaxWidth().padding(vertical = 48.dp, horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        val (title, body) = when (conn) {
+            Conn.Offline -> R.string.empty_offline_title to R.string.empty_offline_body
+            Conn.NoneOnline, Conn.Alone -> R.string.empty_title to R.string.empty_none_online
+            else -> R.string.empty_title to R.string.empty_body
+        }
         Text(
-            stringResource(if (conn == Conn.Offline) R.string.empty_offline_title else R.string.empty_title),
+            stringResource(title),
             style = MaterialTheme.typography.titleMedium,
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            stringResource(if (conn == Conn.Offline) R.string.empty_offline_body else R.string.empty_body),
+            stringResource(body),
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
         )
