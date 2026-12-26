@@ -257,6 +257,12 @@ fn is_private() -> bool {
     false
 }
 
+/// Whether what was copied may be private, as far as that shows without opening the clipboard,
+/// which its app may still be filling. An empty one is no copy: password managers clear theirs.
+pub fn may_be_private() -> bool {
+    clipboard_win::count_formats().unwrap_or(0) == 0 || [PRIVATE, "Clipboard Viewer Ignore", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"].into_iter().any(format_present)
+}
+
 /// What was copied. Waits for the app it came from, so not for the UI thread.
 pub fn read() -> Option<Copied> {
     // Open from the check to the last read, so what is read is what was checked: `get` leaves

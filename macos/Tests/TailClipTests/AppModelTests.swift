@@ -1,5 +1,7 @@
 import Carbon.HIToolbox
 import AppKit
+import Network
+import SwiftUI
 import XCTest
 @testable import TailClip
 
@@ -117,6 +119,9 @@ final class AppModelTests: XCTestCase {
     func testAPictureThatComesAfterANewerCopyStaysOffTheClipboard() async throws {
         let file = dir.appendingPathComponent("photo.png")
         try Self.picture.write(to: file)
+        // Larger ones don't come with their clip.
+        mac.fetchesFiles = false
+        await mac.greet(phone.me.addr)
         let serve = phone.server.handler, served = expectation(description: "the picture was sent")
         phone.server.handler = { r in
             guard r.path.contains("/v1/blob/") else { return serve(r) }
@@ -132,6 +137,55 @@ final class AppModelTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(500))
         XCTAssertNil(pb.data(forType: .png), "an older picture landed on the clipboard")
         XCTAssertEqual(phone.newest?.text, "my own copy")
+    }
+
+    func testItConnectsWhileACopyIsReadUnlessTheAppIsTurnedOff() async throws {
+        let other = try NWListener(using: .tcp, on: .any)
+        var connections = 0
+        other.newConnectionHandler = { _ in connections += 1 }
+        other.start(queue: .main)
+        defer { other.cancel() }
+        await until { (other.port?.rawValue ?? 0) != 0 }
+        mac.learn(PeerInfo(id: "x", name: "X", platform: "linux", addr: "127.0.0.1:\(other.port!.rawValue)"), seen: true)
+        let chat = PasteboardWatcher.Source(id: "a.chat", name: "Chat")
+        app.setSends(false, from: chat)
+        defer { app.setSends(true, from: chat) }
+        // What was sent last isn't sent again, so all that connects is this.
+        front = chat
+        copy("start")
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(connections, 0)
+        front = PasteboardWatcher.Source(id: "a.mail", name: "Mail")
+        // Nor for a picture or file that won't be sent.
+        app.syncFiles = false
+        pb.clearContents()
+        pb.setData(Self.picture, forType: .png)
+        try await Task.sleep(for: .milliseconds(400))
+        pb.clearContents()
+        pb.writeObjects([dir as NSURL])
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(connections, 0)
+        app.syncFiles = true
+        copy("start")
+        await until { connections == 1 }
+        XCTAssertEqual(connections, 1)
+        app.paused = true
+        copy("start")
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(connections, 1)
+    }
+
+    func testASmallFileComesAlongOnlyWhileTheAppWouldFetchIt() {
+        XCTAssertTrue(mac.fetchesFiles)
+        app.paused = true
+        XCTAssertFalse(mac.fetchesFiles)
+        app.syncFiles = false
+        app.paused = false
+        XCTAssertFalse(mac.fetchesFiles)
+        app.connect(phone)
+        XCTAssertFalse(phone.fetchesFiles)
+        app.syncFiles = true
+        XCTAssertTrue(phone.fetchesFiles)
     }
 
     func testAPictureThatWasAFileCanBePastedAsOne() async throws {
@@ -376,6 +430,9 @@ final class AppModelTests: XCTestCase {
     func testAnOlderFileIsCopiedAgainOrSaidToBeGone() async throws {
         let file = dir.appendingPathComponent("notes.txt")
         try Data("notes".utf8).write(to: file)
+        // It would get the file along with the clip, and still have it later.
+        phone.fetchesFiles = false
+        await phone.greet(mac.me.addr)
         pb.clearContents()
         pb.writeObjects([file as NSURL])
         await until { self.phone.newest?.name == "notes.txt" }
@@ -452,6 +509,8 @@ final class AppModelTests: XCTestCase {
         let file = dir.appendingPathComponent("notes.txt")
         try Data("notes".utf8).write(to: file)
         mac.onReceived = { _ in }  // The app ends before it can do anything about it.
+        mac.fetchesFiles = false
+        await mac.greet(phone.me.addr)
         phone.share(kind: "file", file: file, name: "notes.txt", mime: "text/plain")
         await until { self.mac.newest?.name == "notes.txt" }
         try await Task.sleep(for: .milliseconds(100))
@@ -654,6 +713,49 @@ final class AppModelTests: XCTestCase {
         XCTAssertNotNil(after)
     }
 
+    func testASearchKeepsUpWithWhatIsCopied() async {
+        copy("apple one")
+        await until { self.app.newest?.text == "apple one" }
+        let list = QuickList(app)
+        list.search = "apple"
+        XCTAssertEqual(list.clips.map(\.line), ["apple one"])
+        phone.share(kind: "text", text: "apple two")
+        await until { self.app.newest?.text == "apple two" }
+        XCTAssertEqual(list.clips.map(\.line), ["apple two", "apple one"])
+        list.select(1)
+        XCTAssertTrue(list.pin())
+        await until { self.app.recent.first?.pinned == true }
+        XCTAssertEqual(list.clips.map(\.pinned), [false, true])
+        list.search = "apple t"
+        XCTAssertEqual(list.clips.map(\.line), ["apple two"])
+        list.search = ""
+        XCTAssertEqual(list.clips.map(\.line), ["apple two", "apple one", "start"])
+    }
+
+    /// The rows that aren't in view don't exist, and a list can't scroll to those by itself.
+    func testASearchStartsAtTheTopOfTheList() async throws {
+        for i in 0..<40 { mac.share(kind: "text", text: "clip \(i)") }
+        await until { self.app.recent.count == 40 }
+        let list = QuickList(app), view = NSHostingView(rootView: QuickView(list: list).environment(app))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.close() }
+        func scrolled(_ v: NSView) -> NSScrollView? { (v as? NSScrollView) ?? v.subviews.lazy.compactMap(scrolled).first }
+        view.layoutSubtreeIfNeeded()
+        let top = try XCTUnwrap(scrolled(view)).contentView
+        try? await Task.sleep(for: .milliseconds(200))
+        for _ in 0..<30 {
+            _ = list.press(kVK_DownArrow)
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        await until { top.bounds.minY > 500 }
+        XCTAssertGreaterThan(top.bounds.minY, 500)
+        list.search = "clip 1"
+        await until(2) { top.bounds.minY < 1 }
+        XCTAssertLessThan(top.bounds.minY, 1)
+    }
+
     func testAPinnedTextIsThereAfterARestart() async throws {
         copy("my address")
         await until { self.app.newest?.text == "my address" }
@@ -676,8 +778,9 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(phone.recent.first { phone.pinned.contains($0.sha256) })
         // Sent once more since: that is the clip that is left when the pinned one goes.
         phone.share(kind: "text", text: "my address")
-        phone.share(kind: "text", text: "something else")
-        await until { self.app.newest?.text == "something else" && self.app.recent.count == 1 }
+        let last = phone.share(kind: "text", text: "something else")
+        // By its ID: the same text was the newest one before.
+        await until { self.app.newest?.id == last?.id && self.app.recent.count == 1 }
         _ = list.pin()
         await until { self.app.recent.first?.pinned == false }
         XCTAssertEqual(list.selected, 1, "still the chosen one")

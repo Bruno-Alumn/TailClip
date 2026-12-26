@@ -114,10 +114,17 @@ final class QuickList {
         atFirst = model.recent.count + 1
     }
 
+    /// What was found last, and where: a key press asks for the list several times.
+    @ObservationIgnored private var found: (search: String, all: [AppModel.Recent], clips: [AppModel.Recent])?
+
     /// The latest clip and those before it, or the ones that were searched for.
     var clips: [AppModel.Recent] {
-        let all = (model.newest.map { [AppModel.Recent($0, pinned: model.newestPinned)] } ?? []) + model.recent
-        return search.allSatisfy(\.isWhitespace) ? all : model.find(search)
+        let all = (model.newestRow.map { [$0] } ?? []) + model.recent
+        if search.allSatisfy(\.isWhitespace) { return all }
+        if let found, found.search == search, found.all == all { return found.clips }
+        let clips = model.find(search)
+        found = (search, all, clips)
+        return clips
     }
 
     func select(_ i: Int) {
@@ -181,6 +188,10 @@ struct QuickView: View {
         AccessibilityNotification.Announcement(clip.map { "\($0.line), from \($0.from)" } ?? "Nothing found").post()
     }
 
+    /// Scrolls to a row, once the list has it: one that has just changed doesn't find a row that
+    /// wasn't in view.
+    private func show(_ clip: AppModel.Recent, in view: ScrollViewProxy) { DispatchQueue.main.async { view.scrollTo(clip.id) } }
+
     /// How many rows are in view. Half a row more shows that there are others below.
     private static let most = 9.5
 
@@ -198,7 +209,8 @@ struct QuickView: View {
                     if clips.isEmpty {
                         Text(list.search.isEmpty ? "Nothing copied yet" : "Nothing found").font(.system(size: 12.5)).foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: RecentRow.height)
                     }
-                    VStack(spacing: 0) {
+                    // Only the rows in view are made.
+                    LazyVStack(spacing: 0) {
                         ForEach(Array(clips.enumerated()), id: \.element.id) { i, clip in
                             RecentRow(clip: clip, fetching: model.fetching == clip.id, arriving: clip.id == model.newest?.id ? model.arriving : model.arrivingOlder[clip.id], selected: selected == i, pin: { model.togglePin(clip.id) }) { list.choose(i) }
                                 .onHover { if $0 { list.point(at: i) } }
@@ -210,7 +222,7 @@ struct QuickView: View {
                 .frame(height: RecentRow.height * min(CGFloat(list.atFirst), Self.most))
                 .onChange(of: selected) { _, i in
                     guard clips.indices.contains(i) else { return }
-                    view.scrollTo(clips[i].id)
+                    show(clips[i], in: view)
                     say(clips[i])
                 }
                 .onChange(of: list.search) { say(clips.isEmpty ? nil : clips[0]) }

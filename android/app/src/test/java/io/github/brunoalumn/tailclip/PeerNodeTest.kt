@@ -11,14 +11,19 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.Deflater
+import java.util.zip.Inflater
 import kotlin.concurrent.thread
 
 /** A device on 127.0.0.1 that remembers its state in memory, as Prefs does on a phone. */
@@ -27,14 +32,18 @@ class TestDevice(override val key: String, override val name: String) : PeerStor
     override var clock = 0L
     override var newest: String? = null
     override var peers: String? = null
+    override var lastApplied: String? = null
     override var removed = emptySet<String>()
     val dir: File = Files.createTempDirectory("tailclip-test").toFile()
     override val blobDir = File(dir, "blobs")
     override fun address(): InetAddress? = InetAddress.getByName("127.0.0.1")
     override var seed: String? = null
+    override var along = 0L
 
     /** What the app was told to put on the clipboard or save. */
     val applied = CopyOnWriteArrayList<JSONObject>()
+    /** The names of the images and files that were here by then. */
+    val complete = CopyOnWriteArrayList<String>()
     private var port = 0
     lateinit var node: PeerNode
 
@@ -45,7 +54,7 @@ class TestDevice(override val key: String, override val name: String) : PeerStor
 
     /** Starts the node, or starts it again from what was saved, at the same address. */
     fun wake(): TestDevice {
-        node = PeerNode(this, port, requestTimeoutMs = 500, onClip = { applied += it })
+        node = PeerNode(this, port, requestTimeoutMs = 500, onClip = { if (node.blob(it.optString("sha256")) != null) complete += it.getString("name"); applied += it })
         node.listen()
         port = addr.substringAfterLast(':').toInt()
         return this
@@ -60,6 +69,102 @@ fun newKey(): String = Base64.getUrlEncoder().withoutPadding().encodeToString(By
 fun until(what: String, done: () -> Boolean) {
     repeat(200) { if (done()) return; Thread.sleep(50) }
     throw AssertionError("never happened: $what")
+}
+
+/** Raw DEFLATE, as packed bodies travel. */
+fun deflated(data: ByteArray, level: Int = 6): ByteArray {
+    val d = Deflater(level, true).apply { setInput(data); finish() }
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(8192)
+    while (!d.finished()) out.write(buf, 0, d.deflate(buf))
+    return out.toByteArray()
+}
+
+fun inflated(data: ByteArray): ByteArray {
+    val i = Inflater(true).apply { setInput(data) }
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(8192)
+    while (!i.finished()) out.write(buf, 0, i.inflate(buf).also { check(it > 0 || i.finished()) { "cut off" } })
+    return out.toByteArray()
+}
+
+/** A request or an answer as it travelled. */
+class Message(raw: ByteArray) {
+    private val text = String(raw, Charsets.ISO_8859_1)
+    val head = text.substringBefore("\r\n\r\n")
+    /** Without the framing, still packed. */
+    val body: ByteArray
+    val size = raw.size
+
+    init {
+        var rest = text.substringAfter("\r\n\r\n", "")
+        if (header("Transfer-Encoding") == "chunked") {
+            val whole = StringBuilder()
+            while (true) {
+                val n = rest.substringBefore("\r\n").toInt(16)
+                rest = rest.substringAfter("\r\n")
+                if (n == 0) break
+                whole.append(rest, 0, n)
+                rest = rest.substring(n + 2)
+            }
+            rest = whole.toString()
+        }
+        body = rest.toByteArray(Charsets.ISO_8859_1)
+    }
+
+    val status get() = head.split(' ')[1].toInt()
+    fun header(name: String) = head.lines().find { it.startsWith("$name:", ignoreCase = true) }?.substringAfter(':')?.trim()
+    val packed get() = header("X-TailClip-Encoding") == "deflate"
+    /** The file after the JSON. */
+    val along get() = header("X-TailClip-File")?.let { body.copyOfRange(body.size - it.toInt(), body.size) }
+    val json get() = JSONObject(String(if (packed) inflated(body) else body.copyOf(body.size - (along?.size ?: 0))))
+}
+
+/** Stands in front of a device, passes everything on, and keeps what was said. */
+class Relay(private val to: String) : AutoCloseable {
+    private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+    val addr = "127.0.0.1:${server.localPort}"
+    private val done = CopyOnWriteArrayList<Pair<Message, Message>>()
+    private val open = AtomicInteger()
+    /** Every request with its answer. Whoever asked can be done before the connection is. */
+    val calls: List<Pair<Message, Message>> get() { until("all is passed on") { open.get() == 0 }; return done }
+    val last get() = calls.last()
+    fun forget() { calls; done.clear() }
+
+    init {
+        thread(isDaemon = true) {
+            while (true) {
+                val here = try { server.accept() } catch (_: java.io.IOException) { break }
+                open.incrementAndGet()
+                thread(isDaemon = true) {
+                    runCatching {
+                        Socket(to.substringBefore(':'), to.substringAfter(':').toInt()).use { there ->
+                            val asked = ByteArrayOutputStream()
+                            val asking = thread(isDaemon = true) { runCatching { pass(here, there, asked) } }
+                            val answer = ByteArrayOutputStream()
+                            pass(there, here, answer)
+                            asking.join(1_000)
+                            done += Message(asked.toByteArray()) to Message(answer.toByteArray())
+                        }
+                    }
+                    open.decrementAndGet()
+                }
+            }
+        }
+    }
+
+    private fun pass(from: Socket, to: Socket, kept: ByteArrayOutputStream) {
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            val n = from.getInputStream().read(buf)
+            if (n < 0) break
+            kept.write(buf, 0, n)
+            to.getOutputStream().write(buf, 0, n)
+        }
+        to.shutdownOutput()
+    }
+
+    override fun close() = server.close()
 }
 
 class PeerNodeTest {
@@ -743,5 +848,907 @@ class PeerNodeTest {
             assertTrue(Busy.now)
             until("let go") { !Busy.now }
         }
+    }
+
+    /** `on` reaches the other devices through `addr`. */
+    private fun via(on: TestDevice, id: String, addr: String) {
+        on.node.peers.value = mapOf(id to PeerNode.Peer(PeerNode.PeerInfo(id, id, "linux", addr), true))
+    }
+
+    /** Asks a device for something, header by header. */
+    private fun ask(d: TestDevice, line: String, vararg headers: String, body: ByteArray = ByteArray(0)): Message =
+        Socket("127.0.0.1", d.addr.substringAfter(':').toInt()).use { s ->
+            s.soTimeout = 10_000
+            val auth = "X-TailClip-Key: ${PeerNode.requestToken(Base64.getUrlDecoder().decode(key))}"
+            s.getOutputStream().write((listOf("$line HTTP/1.1", auth, "Content-Length: ${body.size}") + headers).joinToString("\r\n", postfix = "\r\n\r\n").toByteArray() + body)
+            Message(s.getInputStream().readBytes())
+        }
+
+    /** A device that answers one request after another as it is told to. */
+    private fun scripted(vararg answers: ByteArray): Pair<String, List<Message>> {
+        val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        val asked = CopyOnWriteArrayList<Message>()
+        thread(isDaemon = true) {
+            server.use {
+                for (a in answers) server.accept().use { s ->
+                    val got = ByteArrayOutputStream()
+                    fun whole() = String(got.toByteArray(), Charsets.ISO_8859_1).let { t ->
+                        val length = t.lines().find { it.startsWith("Content-Length:", ignoreCase = true) }?.substringAfter(':')?.trim()?.toInt() ?: 0
+                        "\r\n\r\n" in t && t.substringAfter("\r\n\r\n").length >= length
+                    }
+                    val buf = ByteArray(64 * 1024)
+                    while (!whole()) { val n = s.getInputStream().read(buf); if (n < 0) break; got.write(buf, 0, n) }
+                    asked += Message(got.toByteArray())
+                    s.getOutputStream().write(a)
+                }
+            }
+        }
+        return "127.0.0.1:${server.localPort}" to asked
+    }
+
+    private fun answer(status: String, body: ByteArray, vararg headers: String) =
+        (listOf("HTTP/1.1 $status", "Content-Length: ${body.size}", "Connection: close") + headers).joinToString("\r\n", postfix = "\r\n\r\n").toByteArray() + body
+
+    private val unpacks = "X-TailClip-Accept: deflate"
+    private val isPacked = "X-TailClip-Encoding: deflate"
+    private val took = JSONObject().put("accepted", true).put("newest", JSONObject.NULL).toString().toByteArray()
+    private val long = (1..2_000).joinToString("\n") { "line $it, ünïcode ✓" }
+
+    @Test fun `long texts travel packed both ways and short ones as they are`() {
+        val a = device("A"); val b = device("B")
+        Relay(b.addr).use { wire ->
+            via(a, "b", wire.addr)
+            assertTrue(a.node.sendText(long))
+            assertEquals("not before B has said that it can", false, wire.last.first.packed)
+            assertTrue(a.node.sendText("$long again", "<b>$long</b>"))
+            assertEquals("$long again", b.text)
+            assertEquals("<b>$long</b>", b.node.newest!!.getString("html"))
+            assertTrue(wire.last.first.packed)
+            assertTrue("${wire.last.first.size} bytes", wire.last.first.size < long.length / 2)
+            assertEquals(JSONObject(a.newest!!).toString(), wire.last.first.json.toString())
+            // It is packed in pieces, and one ends in the middle of a sign, whichever way they fall.
+            for (start in listOf("", "x")) {
+                assertTrue(a.node.sendText(start + "🙂".repeat(50_000)))
+                assertTrue(wire.last.first.packed)
+                assertEquals(start + "🙂".repeat(50_000), b.text)
+            }
+
+            // The answer to a hello.
+            a.node.stop()
+            assertFalse(b.node.sendText("$long from B"))
+            a.wake()
+            via(a, "b", wire.addr)
+            assertTrue(a.node.greet(wire.addr))
+            assertEquals("$long from B", a.text)
+            assertTrue(wire.last.second.packed)
+            assertTrue("${wire.last.second.size} bytes", wire.last.second.size < long.length / 2)
+
+            via(a, "b", wire.addr)
+            assertTrue(a.node.sendText("short"))
+            assertFalse(wire.last.first.packed)
+            assertEquals("short", b.text)
+            // Both say it every time.
+            for ((asked, answered) in wire.calls) for (m in listOf(asked, answered)) assertEquals("deflate", m.header("X-TailClip-Accept"))
+        }
+    }
+
+    @Test fun `a file that shrinks travels packed and others don't`() {
+        val (a, b) = pair()
+        val log = long.repeat(20).toByteArray()
+        val noise = ByteArray(300_000).also { java.util.Random(1).nextBytes(it) }
+        Relay(a.addr).use { wire ->
+            for ((data, packed) in listOf(log to true, noise to false, "short ".repeat(200).toByteArray() to false, ByteArray(0) to false)) {
+                a.node.sendFile(data.inputStream(), "x", "application/octet-stream")
+                via(b, "a", wire.addr)
+                assertArrayEquals(data, b.node.fetchBlob(b.applied.last())?.readBytes())
+                assertEquals(packed, wire.last.second.packed)
+                assertEquals(packed, wire.last.second.header("Content-Length") == null)
+                if (packed) assertTrue(wire.last.second.size < data.size / 2)
+
+                // The rest of it, packed by itself.
+                b.node.blob(PeerNode.sha256Hex(data))!!.delete()
+                if (data.size < 10) continue
+                val half = data.size / 2
+                File(b.blobDir, PeerNode.sha256Hex(data) + ".part").writeBytes(data.copyOf(half))
+                assertArrayEquals(data, b.node.fetchBlob(b.applied.last())?.readBytes())
+                val (asked, rest) = wire.last
+                assertEquals("bytes=$half-", asked.header("Range"))
+                assertEquals(206, rest.status)
+                assertEquals("bytes $half-${data.size - 1}/${data.size}", rest.header("Content-Range"))
+                assertArrayEquals(data.copyOfRange(half, data.size), if (rest.packed) inflated(rest.body) else rest.body)
+                assertEquals(packed, rest.packed)
+            }
+        }
+    }
+
+    @Test fun `a device from before packing gets and sends everything plain`() {
+        val (a, b) = pair()
+        a.node.sendText(long)
+        // It asks: as before, with nothing left out and its length in front.
+        for (path in listOf("/v1/hello", "/v1/newest")) {
+            val answer = ask(a, "GET $path")
+            assertFalse(answer.packed)
+            assertEquals(answer.body.size, answer.header("Content-Length")!!.toInt())
+            assertEquals(long, answer.json.let { it.optJSONObject("newest") ?: it }.getString("text"))
+        }
+        val (sha, _) = a.node.sendFile(long.byteInputStream(), "log.txt", "text/plain")
+        assertArrayEquals(long.toByteArray(), ask(a, "GET /v1/blob/$sha").also { assertFalse(it.packed); assertNotNull(it.header("Content-Length")) }.body)
+        // It is asked, and sent something, without a word that it can unpack. B could before.
+        val hello = JSONObject().put("me", b.node.me().json()).put("clock", 0).put("newest", JSONObject.NULL).put("peers", JSONArray())
+        val (addr, asked) = scripted(answer("200 OK", hello.toString().toByteArray()), answer("200 OK", took))
+        assertTrue(a.node.greet(addr))
+        via(a, "b", addr)
+        assertTrue(a.node.sendText("$long plain"))
+        assertFalse(asked.last().packed)
+        assertEquals("$long plain", asked.last().json.getString("text"))
+    }
+
+    @Test fun `a packed body that is turned down is sent once more as it is`() {
+        val (a, _) = pair()
+        fun sent(vararg answers: ByteArray): List<Message> {
+            val (addr, asked) = scripted(answer("200 OK", took, unpacks), *answers)
+            via(a, "b", addr)
+            a.node.sendText("short")
+            a.node.sendText(long)
+            return asked.drop(1)
+        }
+        var asked = sent(answer("400 Bad Request", "{}".toByteArray(), unpacks), answer("200 OK", took))
+        assertEquals(listOf(true, false), asked.map { it.packed })
+        assertEquals(asked[0].json.toString(), asked[1].json.toString())
+        assertTrue("it is still there", a.node.peers.value["b"]!!.online)
+        // Not when that wouldn't help, and only once.
+        assertEquals(listOf(true), sent(answer("413 Content Too Large", "{}".toByteArray(), unpacks), answer("200 OK", took)).map { it.packed })
+        assertEquals(listOf(true), sent(answer("401 Unauthorized", "{}".toByteArray(), unpacks), answer("200 OK", took)).map { it.packed })
+        asked = sent(answer("400 Bad Request", "{}".toByteArray(), unpacks), answer("400 Bad Request", "{}".toByteArray()), answer("200 OK", took))
+        assertEquals(listOf(true, false), asked.map { it.packed })
+    }
+
+    @Test fun `a packed file that was cut off goes on where it stopped`() {
+        val (a, b) = pair()
+        val data = long.repeat(40).toByteArray()
+        a.node.sendFile(data.inputStream(), "log.txt", "text/plain")
+        val clip = b.applied.last()
+        val left = File(b.blobDir, clip.getString("sha256") + ".part")
+        val chunked = arrayOf("Transfer-Encoding: chunked", isPacked, unpacks)
+        fun chunks(body: ByteArray, vararg headers: String) = (listOf("HTTP/1.1 ${headers[0]}") + headers.drop(1) + chunked).joinToString("\r\n", postfix = "\r\n\r\n").toByteArray() +
+            body.toList().chunked(5_000).map { "${it.size.toString(16)}\r\n".toByteArray() + it.toByteArray() + "\r\n".toByteArray() }.fold(ByteArray(0), ByteArray::plus)
+        val packed = deflated(data)
+
+        val (cut, first) = scripted(chunks(packed.copyOf(packed.size / 2), "200 OK"))
+        via(b, "a", cut)
+        assertNull(b.node.fetchBlob(clip))
+        assertNull(first[0].header("Range"))
+        assertFalse(b.node.peers.value["a"]!!.online)
+        val here = left.length().toInt()
+        assertTrue("$here bytes", here in packed.size..<data.size)
+        assertArrayEquals("unpacked, for whichever device has the rest", data.copyOf(here), left.readBytes())
+
+        val (whole, second) = scripted(chunks(deflated(data.copyOfRange(here, data.size)), "206 Partial Content", "Content-Range: bytes $here-${data.size - 1}/${data.size}") + "0\r\n\r\n".toByteArray())
+        via(b, "a", whole)
+        assertArrayEquals(data, b.node.fetchBlob(clip)?.readBytes())
+        assertEquals("bytes=$here-", second[0].header("Range"))
+    }
+
+    @Test fun `what unpacks to too much or isn't packed is never kept`() {
+        val (a, b) = pair()
+        // 32 MB in as many kilobytes, and twice what a device takes.
+        val zeros = ByteArray(32 * 1024 * 1024)
+        val bomb = deflated(zeros)
+        assertTrue(bomb.size < 100_000)
+        val clip = """{"id": "x", "stamp": ${Long.MAX_VALUE}, "origin": "x", "text": """" + "x".repeat(3_000) + "\"}"
+        for (path in listOf("clip", "give")) {
+            fun post(body: ByteArray, vararg headers: String) = ask(a, "POST /v1/$path", *headers, body = body).status
+            assertEquals(413, post(bomb, isPacked))
+            assertEquals(400, post("not packed at all".toByteArray(), isPacked))
+            assertEquals(400, post(deflated(clip.toByteArray()).let { it.copyOf(it.size / 2) }, isPacked))
+            assertEquals(400, post(deflated(clip.toByteArray()), "X-TailClip-Encoding: br"))
+        }
+        assertEquals("first", a.text)
+        // As an answer.
+        val (addr, _) = scripted(answer("200 OK", bomb, isPacked))
+        assertFalse(a.node.greet(addr))
+
+        val file = "x".repeat(5_000).toByteArray()
+        a.node.sendFile(file.inputStream(), "x.txt", "text/plain")
+        val want = b.applied.last()
+        for (body in listOf(bomb, "not packed at all".toByteArray(), deflated(file.copyOf(4_999) + 1))) {
+            via(b, "a", scripted(answer("200 OK", body, isPacked)).first)
+            assertNull(b.node.fetchBlob(want))
+            assertEquals(emptyList<String>(), b.blobDir.list()!!.toList())
+        }
+    }
+
+    @Test fun `a hello leaves out what the caller has`() {
+        val (a, b) = pair()
+        a.node.sendText(long, "<b>$long</b>")
+        val clip = JSONObject(a.newest!!)
+        fun newest(have: String?) = (if (have == null) ask(a, "GET /v1/hello") else ask(a, "GET /v1/hello", "X-TailClip-Have: $have")).json.getJSONObject("newest")
+        val (stamp, origin) = clip.getLong("stamp") to clip.getString("origin")
+        for (have in listOf("$stamp-$origin", "${stamp + 1}-", "$stamp-$origin-later")) {
+            val lean = newest(have)
+            assertEquals(have, clip.keys().asSequence().toSet() - setOf("text", "html"), lean.keys().asSequence().toSet())
+            for (k in lean.keys()) assertEquals(clip.get(k), lean.get(k))
+        }
+        // It has something older, or it isn't clear what.
+        for (have in listOf(null, "${stamp - 1}-z", "$stamp-", "$stamp", "-$origin", "x-$origin", "")) assertEquals("$have", clip.toString(), newest(have).toString())
+        assertEquals("and A still has it", long, a.text)
+
+        Relay(a.addr).use { wire ->
+            assertTrue(b.node.greet(wire.addr))
+            assertEquals("$stamp-$origin", wire.last.first.header("X-TailClip-Have"))
+            assertTrue("${wire.last.second.size} bytes", wire.last.second.size < 1_000)
+            assertEquals(long, b.text)
+            assertEquals(clip.toString(), JSONObject(b.newest!!).toString())
+
+            // One that has nothing says so by leaving the header out.
+            val c = device("C")
+            assertTrue(c.node.greet(wire.addr))
+            assertNull(wire.last.first.header("X-TailClip-Have"))
+            assertEquals(long, c.text)
+        }
+
+        // So does the answer to a clip that isn't news.
+        val again = ask(a, "POST /v1/clip", body = clip.toString().toByteArray()).json
+        assertFalse(again.getBoolean("accepted"))
+        assertEquals(clip.getString("id"), again.getJSONObject("newest").getString("id"))
+        assertTrue(again.getJSONObject("newest").isNull("text"))
+        val older = ask(a, "POST /v1/clip", body = JSONObject(clip.toString()).put("stamp", 1).toString().toByteArray()).json
+        assertEquals(long, older.getJSONObject("newest").getString("text"))
+    }
+
+    @Test fun `what was given to one device doesn't hide what the group has`() {
+        val (a, b) = pair()
+        b.sleep()
+        assertFalse(a.node.sendText("missed"))
+        b.wake()
+        // Newer than anything the group has, and only here.
+        a.node.sendText("for B", to = b.node.me())
+        assertEquals("for B", b.text)
+        assertTrue(b.node.greet(a.addr))
+        assertEquals("missed", JSONObject(b.newest!!).getString("text"))
+        assertEquals("for B", b.text)
+    }
+
+    @Test fun `a text without its text is never taken`() {
+        val (a, _) = pair()
+        val before = a.newest
+        val hollow = JSONObject().put("id", "x").put("origin", "z").put("origin_name", "Z").put("stamp", Long.MAX_VALUE - 1).put("kind", "text").put("size", 5).put("sha256", "x")
+        for (clip in listOf(hollow, JSONObject(hollow.toString()).put("text", JSONObject.NULL), JSONObject(hollow.toString()).apply { remove("kind") })) {
+            for (path in listOf("clip", "give")) assertEquals(400, ask(a, "POST /v1/$path", body = clip.toString().toByteArray()).status)
+            val hello = JSONObject().put("me", PeerNode.PeerInfo("z", "Z", "linux", "").json()).put("clock", 0).put("newest", clip).put("peers", JSONArray())
+            assertTrue(a.node.greet(scripted(answer("200 OK", hello.toString().toByteArray())).first))
+        }
+        assertEquals(before, a.newest)
+        assertEquals("first", a.text)
+        assertEquals(emptyList<JSONObject>(), a.applied)
+    }
+
+    @Test fun `a long text that several devices have comes from one of them`() {
+        val phone = device("Phone")
+        phone.node.sendText("old")
+        val pcs = listOf("X", "Y", "Z").map(::device)
+        for (d in pcs.drop(1)) pcs[0].node.greet(d.addr)
+        // Long on its way, too: it hardly shrinks.
+        val text = Base64.getEncoder().encodeToString(ByteArray(4_000_000).also { java.util.Random(1).nextBytes(it) })
+        assertTrue(pcs[0].node.sendText(text))
+        until("all have it") { pcs.all { it.text == text } }
+        val wires = pcs.map { Relay(it.addr) }
+        try {
+            phone.node.peers.value = pcs.zip(wires).associate { (d, w) -> d.id to PeerNode.Peer(PeerNode.PeerInfo(d.id, d.name, "linux", w.addr), true) }
+            phone.node.catchUp("test")
+            fun hellos() = wires.flatMap { it.calls }.map { it.second }
+            until("the others were asked again, and left it out") { hellos().count { it.size < 5_000 && it.json.getJSONObject("newest").isNull("text") } == 2 }
+            assertEquals(text, phone.text)
+            assertEquals(1, phone.applied.size)
+            assertEquals(1, hellos().count { it.size > 1_000_000 })
+            assertTrue(phone.node.peers.value.values.all { it.online })
+        } finally {
+            wires.forEach { it.close() }
+        }
+
+        // One that has begun to answer and doesn't go on isn't waited for.
+        val late = device("Late")
+        val head = "HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\n$unpacks\r\n\r\n".toByteArray()
+        ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { slow ->
+            val stuck = thread { late.node.greet("127.0.0.1:${slow.localPort}") }
+            slow.accept().use { s ->
+                s.getOutputStream().write(head)
+                Thread.sleep(200)
+                assertTrue(late.node.greet(pcs[0].addr))
+                assertEquals(text, late.text)
+                assertTrue(stuck.isAlive)
+            }
+            stuck.join(10_000)
+        }
+    }
+
+    @Test fun `a clip is on the clipboard before it is on the disk and the screen`() {
+        val saved = device("Saved")
+        val order = CopyOnWriteArrayList<String>()
+        val store = object : PeerStore by saved {
+            override var newest: String?
+                get() = saved.newest
+                set(v) { order += "disk"; saved.newest = v }
+        }
+        lateinit var node: PeerNode
+        var leave = false
+        node = PeerNode(store, 0, onClip = { order += "clipboard"; if (leave) { node.stop(); saved.newest = null } }, onChange = { order += "screen" })
+        node.listen()
+        val b = device("B")
+        try {
+            assertTrue(b.node.greet(node.me().addr))
+            b.node.sendText("first")
+            order.clear()
+            // The device is back, which is news for the screen as well.
+            node.peers.value = node.peers.value.mapValues { it.value.copy(online = false) }
+            b.node.sendText("second")
+            assertEquals(listOf("clipboard", "disk", "screen"), order.distinct())
+            assertEquals("second", JSONObject(saved.newest!!).getString("text"))
+            // Left the group at that very moment: nothing comes back.
+            leave = true
+            b.node.sendText("third")
+            assertNull(saved.newest)
+        } finally {
+            node.stop()
+        }
+    }
+
+    @Test fun `a clip for all is saved as one, whatever it says`() {
+        val (a, b) = pair()
+        val clip = JSONObject(b.newest!!).put("id", "x").put("stamp", b.node.newest!!.getLong("stamp") + 1).put("text", "for all").put("to", "someone")
+        assertEquals(200, ask(a, "POST /v1/clip", body = clip.toString().toByteArray()).status)
+        assertEquals("for all", JSONObject(a.newest!!).getString("text"))
+        assertFalse(JSONObject(a.newest!!).has("to"))
+    }
+
+    private fun TestDevice.send(data: ByteArray, name: String, to: TestDevice? = null) = node.sendFile(data.inputStream(), name, "image/png", to?.node?.me())
+    private fun some(bytes: Int, seed: Long) = ByteArray(bytes).also { java.util.Random(seed).nextBytes(it) }
+    private val TestDevice.files get() = blobDir.list()!!.toSet()
+
+    @Test fun `a small file comes with its clip`() {
+        val a = device("A"); val b = device("B").apply { along = 1_000_000 }
+        Relay(b.addr).use { wire ->
+            assertTrue(a.node.greet(wire.addr))
+            assertEquals("deflate, file=1000000", wire.last.second.header("X-TailClip-Accept"))
+            for ((name, to) in listOf("all.png" to null, "given.png" to b)) {
+                via(a, "b", wire.addr)
+                // The largest one, and through the peer that the wire leads to.
+                val data = some(1_000_000, name.length.toLong())
+                val (sha, reached) = a.node.sendFile(data.inputStream(), name, "image/png", to?.let { a.node.peers.value["b"]!!.info })
+                assertTrue(reached)
+                assertEquals(if (to == null) "POST /v1/clip HTTP/1.1" else "POST /v1/give HTTP/1.1", wire.last.first.head.lines()[0])
+                assertArrayEquals(data, wire.last.first.along)
+                assertEquals(name, b.applied.last().getString("name"))
+                assertEquals("before the app hears of it", name, b.complete.last())
+                assertArrayEquals(data, b.node.blob(sha)!!.readBytes())
+                assertArrayEquals(data, b.node.fetchBlob(b.applied.last())?.readBytes())
+            }
+            // Several files as one.
+            via(a, "b", wire.addr)
+            val sent = a.node.sendFiles(listOf("one", "two").map { n -> FileBundle.Source(n) { n.byteInputStream() } })!!
+            assertArrayEquals(sent.file.readBytes(), wire.last.first.along)
+            assertEquals(sent.packed.name, b.complete.last())
+            assertEquals("nothing was fetched", 0, wire.calls.count { "/v1/blob/" in it.first.head })
+        }
+        // They are cleared out like others.
+        b.blobDir.listFiles()!!.forEach { it.setLastModified(System.currentTimeMillis() - 3_600_000) }
+        a.node.greet(b.addr)
+        repeat(4) { a.send(some(100, 100L + it), "$it.png") }
+        assertEquals(5, b.files.size)
+        assertEquals("3.png", b.complete.last())
+    }
+
+    @Test fun `only a small file that is new goes along to who takes it`() {
+        val a = device("A"); val b = device("B").apply { along = 1_000 }
+        Relay(b.addr).use { wire ->
+            /** How many bytes went along. */
+            fun sent(data: ByteArray): Int? { via(a, "b", wire.addr); a.send(data, "x.png"); assertEquals("x.png", wire.last.first.json.getString("name")); return wire.last.first.along?.size }
+            assertNull("B hasn't said yet that it takes any", sent(some(1_000, 1)))
+            assertEquals(1_000, sent(some(1_000, 2)))
+            assertNull("sent before", sent(some(1_000, 2)))
+            a.node.drop(PeerNode.sha256Hex(some(1_000, 2)))
+            assertNull("sent before, and gone since", sent(some(1_000, 2)))
+            assertNull(sent(some(1_001, 3)))
+            assertNull(sent(ByteArray(0)))
+            b.node.greet(a.addr)
+            b.send(some(500, 4), "from B.png")
+            assertEquals("from B.png", a.applied.last().getString("name"))
+            assertNull("received before", sent(some(500, 4)))
+            assertEquals(1, sent(some(1, 5)))
+            // B doesn't want any now, as on a mobile network, and says so with its next answer.
+            b.along = 0
+            sent(some(10, 6))
+            assertNull(sent(some(10, 7)))
+        }
+        // Never more than a million, whatever the other takes.
+        b.along = 5_000_000
+        a.node.greet(b.addr)
+        a.send(some(1_000_001, 8), "large.png")
+        assertEquals("large.png", b.applied.last().getString("name"))
+        assertFalse("large.png" in b.complete)
+    }
+
+    @Test fun `a clip whose file isn't wanted after all goes without`() {
+        val takes = "X-TailClip-Accept: deflate, file=1000000"
+        val a = device("A")
+        var seed = 0L
+        /** The sizes of what went along with each try. */
+        fun tries(vararg answers: ByteArray): List<Int?> {
+            val (addr, asked) = scripted(answer("200 OK", took, takes), *answers)
+            via(a, "b", addr)
+            a.node.sendText("short ${seed++}")
+            a.send(some(5_000, seed), "x.png")
+            assertTrue(asked.drop(1).none { it.packed })
+            assertEquals(1, asked.drop(1).map { it.json.toString() }.toSet().size)
+            return asked.drop(1).map { it.along?.size }
+        }
+        val nothing = "{}".toByteArray()
+        for (first in listOf(answer("400 Bad Request", nothing, takes), answer("422 Unprocessable Content", nothing, takes), ByteArray(0))) {
+            assertEquals(listOf(5_000, null), tries(first, answer("200 OK", took)))
+            assertTrue("it is still there", a.node.peers.value["b"]!!.online)
+        }
+        // Only once, and not when that wouldn't help.
+        assertEquals(listOf(5_000, null), tries(answer("400 Bad Request", nothing, takes), answer("400 Bad Request", nothing), answer("200 OK", took)))
+        for (status in listOf("413 Content Too Large", "401 Unauthorized", "500 Internal Server Error")) assertEquals(status, listOf(5_000), tries(answer(status, nothing, takes), answer("200 OK", took)))
+
+        // The connection breaks off in the middle of the file.
+        ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { server ->
+            val addr = "127.0.0.1:${server.localPort}"
+            val asked = CopyOnWriteArrayList<String>()
+            fun one(work: (Socket) -> Unit) = server.accept().use { s ->
+                val input = s.getInputStream()
+                val head = StringBuilder()
+                while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
+                asked += head.toString()
+                work(s)
+            }
+            val b = thread {
+                one { it.getInputStream().readNBytes(10_000); it.setSoLinger(true, 0) }
+                one { s -> s.getInputStream().readNBytes(100); s.getOutputStream().write(answer("200 OK", took)) }
+            }
+            // It said before what it takes.
+            via(a, "b", scripted(answer("200 OK", took, takes)).first)
+            a.node.sendText("short")
+            via(a, "b", addr)
+            assertTrue(a.send(some(1_000_000, 99), "cut.png").second)
+            b.join(10_000)
+            assertEquals(listOf(true, false), asked.map { "X-TailClip-File: 1000000" in it })
+            assertTrue(a.node.peers.value["b"]!!.online)
+        }
+    }
+
+    @Test fun `a clip whose file takes too long goes without`() {
+        /** A device that takes a connection and does nothing with it, and the same `again` or an answer to the next, `afterMs`. Returns what each began with. */
+        fun slow(again: Boolean, afterMs: Long = 0): Pair<String, List<String>> {
+            val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+            val asked = CopyOnWriteArrayList<String>()
+            thread(isDaemon = true) {
+                val open = mutableListOf<Socket>()
+                while (true) {
+                    val s = server.accept().also { open += it }
+                    val head = StringBuilder()
+                    while (!head.endsWith("\r\n\r\n")) head.append(s.getInputStream().read().toChar())
+                    asked += head.toString()
+                    if (asked.size > 1 && !again) { s.getInputStream().readNBytes(100); if (asked.size == 2) Thread.sleep(afterMs); s.getOutputStream().write(answer("200 OK", took, "X-TailClip-Accept: deflate, file=1000000")); s.close() }
+                }
+            }
+            return "127.0.0.1:${server.localPort}" to asked
+        }
+        val failed = CopyOnWriteArrayList<Throwable>()
+        // More than fits on the way, so that writing it gets stuck, and less than that, for all and for one.
+        val all = listOf(1_000_000 to false, 1_000_000 to true, 1_000 to false, 1_000 to true).mapIndexed { i, (size, give) ->
+            val a = device("A$i")
+            thread {
+                runCatching {
+                    // The rest of a large one is still on its way when the clip goes again.
+                    val late = if (size > 100_000) 6_000L else 0
+                    val (addr, asked) = slow(again = false, late)
+                    via(a, "b", scripted(answer("200 OK", took, "X-TailClip-Accept: deflate, file=1000000")).first)
+                    a.node.sendText("short")
+                    via(a, "b", addr)
+                    val to = a.node.peers.value["b"]!!.info.takeIf { give }
+                    val started = System.nanoTime()
+                    assertTrue(a.node.sendFile(some(size, 1).inputStream(), "x.png", "image/png", to).second)
+                    assertTrue("nobody waits for long", (System.nanoTime() - started) / 1_000_000 < 9_000 + late)
+                    assertTrue(a.node.peers.value["b"]!!.online)
+                    // Nor does the next one go along.
+                    assertTrue(a.node.sendFile(some(1_000, 2).inputStream(), "y.png", "image/png", to).second)
+                    assertEquals(listOf(true, false, false), asked.map { "X-TailClip-File" in it })
+                }.onFailure { failed += it }
+            }
+        } + thread {
+            runCatching {
+                // One that doesn't take it either way is away.
+                val c = device("C")
+                val (addr, asked) = slow(again = true)
+                via(c, "b", scripted(answer("200 OK", took, "X-TailClip-Accept: deflate, file=1000000")).first)
+                c.node.sendText("short")
+                via(c, "b", addr)
+                assertFalse(c.send(some(1_000, 3), "silent.png").second)
+                assertFalse(c.node.peers.value["b"]!!.online)
+                assertEquals(listOf(true, false), asked.map { "X-TailClip-File" in it })
+            }.onFailure { failed += it }
+        }
+        all.forEach { it.join(30_000) }
+        failed.firstOrNull()?.let { throw it }
+    }
+
+    @Test fun `a file that comes along is kept only if all is right`() {
+        val (a, b) = pair()
+        b.along = 1_000
+        val data = some(500, 1)
+        val sha = PeerNode.sha256Hex(data)
+        var stamp = b.node.newest!!.getLong("stamp")
+        fun clip(change: JSONObject.() -> Unit = {}) = JSONObject().put("id", "id${++stamp}").put("origin", "a").put("origin_name", "A").put("stamp", stamp)
+            .put("kind", "image").put("name", "x.png").put("mime", "image/png").put("size", data.size).put("sha256", sha).apply(change)
+        fun post(clip: JSONObject, count: String = "${data.size}", vararg more: String, path: String = "clip", file: ByteArray = data) =
+            ask(b, "POST /v1/$path", "X-TailClip-File: $count", *more, body = clip.toString().toByteArray() + file)
+        for (path in listOf("clip", "give")) {
+            val before = b.node.newest.toString()
+            for (count in listOf("", "x", "-1", "+6", "6.0", "100000", "99999999999999999999999")) assertEquals(count, 400, post(clip(), count, path = path).status)
+            assertEquals(400, post(clip(), "${data.size}", isPacked, path = path).status)
+            assertEquals("nor is the JSON cut in the wrong place", 400, post(clip(), "${data.size + 1}", path = path).status)
+            assertEquals(before, b.node.newest.toString())
+            assertEquals(emptySet<String>(), b.files)
+
+            /** The clip is taken, and its file isn't. */
+            fun without(what: String, clip: JSONObject, file: ByteArray = data) {
+                assertEquals(what, 200, post(clip, "${file.size}", path = path, file = file).status)
+                assertEquals(what, clip.getString("id"), b.node.newest!!.getString("id"))
+                assertEquals(what, emptySet<String>(), b.files)
+            }
+            without("another file", clip(), data.reversedArray())
+            without("too short", clip(), data.copyOf(499))
+            without("none", clip(), ByteArray(0))
+            without("not a hash", clip { put("sha256", "../../../escaped") })
+            without("a text", clip { put("kind", "text").put("text", "x") })
+            for (most in listOf(499L, 0L)) { b.along = most; without("more than wanted", clip()) }
+            b.along = 1_000
+        }
+        assertEquals(emptyList<String>(), b.complete)
+        assertFalse(File(b.dir, "../escaped").exists())
+
+        // A clip that is late, or from a stranger, leaves nothing behind, and nothing has to go for it.
+        val long = System.currentTimeMillis() - 3_600_000
+        val here = (1..7).map { i -> some(9, i.toLong()).let { File(b.blobDir, PeerNode.sha256Hex(it)).apply { writeBytes(it); setLastModified(long + i * 1_000) } } }
+        assertFalse(post(clip { put("stamp", 1) }).json.getBoolean("accepted"))
+        assertEquals(here.map { it.name }.toSet(), b.files)
+        // The oldest is announced again: it stays, as the group's newest, when something is given to this phone.
+        assertEquals(200, post(clip { put("size", 9).put("sha256", here[0].name) }, "0", file = ByteArray(0)).status)
+        assertEquals(200, post(clip(), path = "give").status)
+        assertEquals((here.takeLast(3) + here[0]).map { it.name }.toSet() + sha, b.files)
+        b.blobDir.listFiles()!!.forEach { it.delete() }
+        runCatching { post(clip(), "${data.size}", "X-TailClip-Key: wrong") }
+        assertEquals(emptySet<String>(), b.files)
+        // Nor does one that breaks off in the file: it isn't taken either.
+        val cut = clip()
+        Socket("127.0.0.1", b.addr.substringAfter(':').toInt()).use { s ->
+            val body = cut.toString().toByteArray() + data
+            s.getOutputStream().write("POST /v1/clip HTTP/1.1\r\nX-TailClip-Key: ${PeerNode.requestToken(Base64.getUrlDecoder().decode(key))}\r\nX-TailClip-File: 500\r\nContent-Length: ${body.size}\r\n\r\n".toByteArray() + body.copyOf(body.size - 100))
+            until("B has begun with it") { b.files.isNotEmpty() }
+            s.shutdownOutput()
+            assertEquals(-1, s.getInputStream().read())
+        }
+        until("nothing is left") { b.files.isEmpty() }
+        assertFalse(b.node.newest!!.getString("id") == cut.getString("id"))
+
+        // With everything right it is there, and one that is here already is left alone.
+        assertTrue(post(clip()).json.getBoolean("accepted"))
+        assertEquals(setOf(sha), b.files)
+        assertEquals(200, post(clip()).status)
+        assertEquals(setOf(sha), b.files)
+        assertArrayEquals(data, b.node.blob(sha)!!.readBytes())
+        // Given twice, since the first answer got lost: taken once.
+        val twice = clip()
+        val heard = b.applied.size
+        repeat(2) { assertEquals(200, post(twice, path = "give").status) }
+        assertEquals(heard + 1, b.applied.size)
+    }
+
+    @Test fun `a connection opened early costs nothing if nobody uses it`() {
+        val (a, b) = pair()
+        val port = b.addr.substringAfterLast(':').toInt()
+        var changes = 0
+        val node = PeerNode(b, 0, requestTimeoutMs = 500, onChange = { changes++ })
+        node.listen()
+        try {
+            val there = node.me().addr.substringAfterLast(':').toInt()
+            Socket("127.0.0.1", there).close()
+            // Nor does one that says nothing for too long: it is closed without a word.
+            Socket("127.0.0.1", there).use { assertEquals(-1, it.getInputStream().read()) }
+            assertEquals(0, changes)
+        } finally {
+            node.stop()
+        }
+        // One that is used after a while is as good as any.
+        Socket("127.0.0.1", port).use { s ->
+            Thread.sleep(300)
+            s.getOutputStream().write("GET /v1/hello HTTP/1.1\r\nX-TailClip-Key: ${PeerNode.requestToken(Base64.getUrlDecoder().decode(key))}\r\n\r\n".toByteArray())
+            assertEquals("first", Message(s.getInputStream().readBytes()).json.getJSONObject("newest").getString("text"))
+        }
+        assertTrue(a.sees(b))
+    }
+
+    @Test fun `only its screen turned on, so a phone asks the computers first`() {
+        val phone = device("Phone"); val other = device("Other")
+        /** A computer that answers a hello after so long. */
+        fun computer(id: String, afterMs: Long, newest: JSONObject? = null): Pair<PeerNode.PeerInfo, AtomicInteger> {
+            val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+            val info = PeerNode.PeerInfo(id, id, "linux", "127.0.0.1:${server.localPort}")
+            val hello = JSONObject().put("me", info.json()).put("clock", 0).put("newest", newest ?: JSONObject.NULL).put("peers", JSONArray())
+            val asked = AtomicInteger()
+            thread(isDaemon = true) {
+                while (true) server.accept().use { s ->
+                    asked.incrementAndGet()
+                    val input = s.getInputStream().bufferedReader()
+                    while (input.readLine()?.isNotEmpty() == true) Unit
+                    Thread.sleep(afterMs)
+                    runCatching { s.getOutputStream().write(answer("200 OK", hello.toString().toByteArray())) }
+                }
+            }
+            return info to asked
+        }
+        Relay(other.addr).use { wire ->
+            val tablet = PeerNode.PeerInfo("other", "Other", "android", wire.addr)
+            fun knows(vararg all: PeerNode.PeerInfo) { phone.node.peers.value = all.associate { it.id to PeerNode.Peer(it, true) } }
+            fun screenOn() = phone.node.catchUp("screen on", PeerNode.Whom.ComputersFirst)
+
+            // One computer answers, if not both: the other phone sleeps on.
+            val (quick, asked) = computer("quick", 0)
+            val (slow, askedToo) = computer("slow", 2_500)
+            knows(quick, slow, tablet)
+            screenOn()
+            Thread.sleep(1_500)
+            assertEquals(listOf(1, 1, 0), listOf(asked.get(), askedToo.get(), wire.calls.size))
+            // Everything else asks everyone.
+            phone.node.catchUp("opened")
+            until("the other phone was asked") { wire.calls.size == 1 }
+
+            // No computer answers within a second, or one is gone, or has just woken as well and is behind, or has just joined.
+            phone.node.sendText("old")
+            val old = JSONObject(phone.newest!!)
+            phone.node.sendText("newer")
+            for (away in listOf(slow, computer("behind", 0, old).first, computer("empty", 0).first, PeerNode.PeerInfo("gone", "Gone", "linux", "127.0.0.1:1"))) {
+                val before = wire.calls.size
+                knows(away, tablet)
+                screenOn()
+                Thread.sleep(600)
+                assertEquals("not yet", before, wire.calls.size)
+                until("the other phone was asked") { wire.calls.size == before + 1 }
+            }
+            // One has begun with a long answer, and it breaks off.
+            ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { server ->
+                val before = wire.calls.size
+                knows(PeerNode.PeerInfo("cut", "Cut", "linux", "127.0.0.1:${server.localPort}"), tablet)
+                screenOn()
+                server.accept().use { s ->
+                    s.getInputStream().read(ByteArray(8_192))
+                    s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\n$unpacks\r\n\r\n{".toByteArray())
+                    Thread.sleep(1_300)
+                    assertEquals("not yet", before, wire.calls.size)
+                }
+                until("the other phone was asked") { wire.calls.size == before + 1 }
+            }
+            // There is none.
+            var before = wire.calls.size
+            knows(tablet)
+            screenOn()
+            Thread.sleep(600)
+            assertEquals(before + 1, wire.calls.size)
+
+            // The phone waits for a file from the other one, and for as long as it does.
+            knows(quick, tablet)
+            val clip = JSONObject().put("id", "x").put("origin", "other").put("stamp", Long.MAX_VALUE - 1).put("kind", "file").put("name", "x").put("size", 5).put("sha256", "0".repeat(64))
+            assertTrue(phone.node.accept(clip, "test"))
+            val waits = thread { phone.node.fetchBlob(clip, listOf(60_000L)) }
+            until("it has looked for the file once") { wire.calls.any { "/v1/blob/" in it.first.head } }
+            Thread.sleep(200)
+            fun hellos() = wire.calls.count { "/v1/hello" in it.first.head }
+            before = hellos()
+            knows(quick, tablet)
+            screenOn()
+            Thread.sleep(600)
+            assertEquals(before + 1, hellos())
+            phone.node.sendText("newer")
+            waits.join(10_000)
+            assertFalse(waits.isAlive)
+            before = hellos()
+            knows(computer("in step", 0, JSONObject(phone.newest!!)).first, tablet)
+            screenOn()
+            Thread.sleep(1_300)
+            assertEquals(before, hellos())
+        }
+    }
+
+    @Test fun `a long text is waited for as long as it comes fast enough`() {
+        val text = Base64.getEncoder().encodeToString(some(900_000, 1))
+        val pc = device("PC")
+        pc.node.sendText(text)
+        val body = JSONObject().put("me", PeerNode.PeerInfo("slow", "Slow", "linux", "").json()).put("clock", 0).put("newest", pc.node.newest).put("peers", JSONArray()).toString().toByteArray()
+        // A second is a fifth of the time a device gets to answer: 100 ms here.
+        for ((takesMs, asksTheOther) in listOf(900L to false, 6_000L to true)) {
+            val phone = device("Phone $takesMs")
+            ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { server ->
+                val slow = thread { phone.node.greet("127.0.0.1:${server.localPort}") }
+                val sends = thread {
+                    server.accept().use { s ->
+                        s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\n$unpacks\r\n\r\n".toByteArray())
+                        val pieces = 60
+                        val piece = body.size / pieces + 1
+                        for (i in 0 until pieces) {
+                            if (phone.text == text) break
+                            Thread.sleep(takesMs / pieces)
+                            s.getOutputStream().write(body, i * piece, minOf(piece, body.size - i * piece))
+                        }
+                    }
+                }
+                Thread.sleep(100)
+                Relay(pc.addr).use { wire ->
+                    assertTrue(phone.node.greet(wire.addr))
+                    assertEquals(text, phone.text)
+                    assertEquals("$takesMs ms", asksTheOther, wire.last.second.size > 100_000)
+                }
+                sends.join(10_000); slow.join(10_000)
+            }
+        }
+    }
+
+    @Test fun `packed pieces of nothing don't go on for ever`() {
+        val (a, b) = pair()
+        a.node.sendFile("x".repeat(5_000).byteInputStream(), "x.txt", "text/plain")
+        val clip = b.applied.last()
+        // An empty block, over and over: 40 MB of them, if nobody hangs up.
+        val nothing = ByteArray(100_000) { i -> if (i % 5 < 3) 0 else -1 }
+        for (what in listOf("file", "hello")) ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            var sent = 0L
+            val t = thread {
+                server.accept().use { s ->
+                    s.getInputStream().read(ByteArray(8_192))
+                    s.getOutputStream().write("HTTP/1.1 200 OK\r\n$isPacked\r\nConnection: close\r\n\r\n".toByteArray())
+                    runCatching { repeat(400) { s.getOutputStream().write(nothing); sent += nothing.size } }
+                }
+            }
+            val addr = "127.0.0.1:${server.localPort}"
+            if (what == "file") { via(b, "a", addr); assertNull(b.node.fetchBlob(clip)) } else assertFalse(b.node.greet(addr))
+            t.join(10_000)
+            assertTrue("$what: $sent bytes", sent < if (what == "file") 8_000_000 else 30_000_000)
+        }
+        assertEquals(emptyList<String>(), b.blobDir.list()!!.toList())
+        assertEquals("x.txt", b.node.newest!!.getString("name"))
+    }
+
+    @Test fun `a hello with the longest clip in it is read, and no longer one`() {
+        val (a, b) = pair()
+        fun hello(size: Int): ByteArray {
+            val clip = JSONObject().put("id", "x").put("origin", "z").put("origin_name", "Z").put("stamp", Long.MAX_VALUE - 1).put("kind", "text").put("size", 5).put("sha256", "x").put("text", "")
+            val rest = JSONObject().put("me", PeerNode.PeerInfo("z", "Z", "linux", "").json()).put("clock", 0).put("newest", clip).put("peers", JSONArray()).toString()
+            return rest.replace("\"text\":\"\"", "\"text\":\"" + "x".repeat(size - rest.length) + "\"").toByteArray()
+        }
+        // The clip alone can be as long as a body, 16 MiB.
+        val body = 16 * 1024 * 1024
+        for ((d, packed) in listOf(a to true, b to false)) {
+            fun answer(size: Int) = hello(size).let { if (packed) answer("200 OK", deflated(it), isPacked) else answer("200 OK", it) }
+            assertFalse(d.node.greet(scripted(answer(body + 70_000)).first))
+            assertEquals("first", d.text)
+            assertTrue(d.node.greet(scripted(answer(body + 60_000)).first))
+            assertTrue(d.text!!.length > body)
+        }
+
+        // One without an end: 60 MB, if nobody hangs up.
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            var sent = 0
+            val t = thread {
+                server.accept().use { s ->
+                    s.getInputStream().read(ByteArray(8_192))
+                    s.getOutputStream().write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"x\": \"".toByteArray())
+                    val piece = ByteArray(100_000) { 'x'.code.toByte() }
+                    runCatching { repeat(600) { s.getOutputStream().write(piece); sent += piece.size } }
+                }
+            }
+            assertFalse(a.node.greet("127.0.0.1:${server.localPort}"))
+            t.join(10_000)
+            assertTrue("$sent bytes", sent < 40_000_000)
+        }
+    }
+
+    @Test fun `nobody is sent on to another address`() {
+        val (a, b) = pair()
+        a.node.sendFile("hello".byteInputStream(), "report.pdf", "application/pdf")
+        val clip = b.applied.last()
+        ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { elsewhere ->
+            elsewhere.soTimeout = 200
+            for (status in listOf("301 Moved Permanently", "302 Found", "303 See Other", "307 Temporary Redirect", "308 Permanent Redirect")) {
+                fun sentOn() = scripted(answer(status, ByteArray(0), "Location: http://127.0.0.1:${elsewhere.localPort}/")).first.also { via(b, "a", it) }
+                assertFalse(b.node.greet(sentOn()))
+                sentOn(); assertNull(b.node.fetchBlob(clip))
+                sentOn(); assertFalse(b.node.sendText("for A $status"))
+                assertTrue(status, runCatching { elsewhere.accept() }.isFailure)
+            }
+        }
+    }
+
+    @Test fun `a clip that was applied isn't applied again after a restart`() {
+        val saved = device("Saved"); val b = device("B")
+        b.node.greet(saved.addr)
+        b.node.sendText("first")
+        saved.sleep()
+        var alive = true
+        val store = object : PeerStore by saved {
+            override var newest: String?
+                get() = saved.newest
+                set(v) { if (alive) saved.newest = v }
+        }
+        val applied = CopyOnWriteArrayList<String>()
+        fun start(onClip: (PeerNode) -> Unit = {}): PeerNode {
+            lateinit var node: PeerNode
+            node = PeerNode(store, 0, onClip = { applied += it.getString("text"); onClip(node) })
+            node.listen()
+            assertTrue(node.greet(b.addr))
+            return node
+        }
+        // Android ends the app when a text is on the clipboard, and not on the disk yet.
+        var node = start { alive = false }
+        b.node.sendText("second")
+        node.stop()
+        assertEquals("first", JSONObject(saved.newest!!).getString("text"))
+        alive = true
+        node = start()
+        assertEquals("second", node.newest!!.getString("text"))
+        assertEquals("second", JSONObject(saved.newest!!).getString("text"))
+        assertEquals(listOf("second"), applied)
+        // The same copied again is news.
+        b.node.sendText("second")
+        assertEquals(listOf("second", "second"), applied)
+        node.stop()
+
+        // The service ends at that moment: the clip is saved all the same.
+        node = start { it.stop() }
+        b.node.sendText("third")
+        assertEquals("third", applied.last())
+        assertEquals("third", JSONObject(saved.newest!!).getString("text"))
+        node.stop()
+    }
+
+    @Test fun `an origin that is too long for a header stays out of it`() {
+        val (a, b) = pair()
+        Relay(b.addr).use { wire ->
+            for ((i, length) in listOf(200, 201, 9_000).withIndex()) {
+                val clip = JSONObject(a.newest!!).put("id", "x$i").put("origin", "z".repeat(length)).put("stamp", a.node.newest!!.getLong("stamp") + 1)
+                assertTrue(a.node.accept(clip, "test"))
+                assertTrue("$length", a.node.greet(wire.addr))
+                assertEquals("$length", length <= 200, wire.calls.first { it.first.head.startsWith("GET") }.first.header("X-TailClip-Have") != null)
+                wire.forget()
+            }
+        }
+    }
+
+    @Test fun `a device that answers byte by byte isn't listened to for ever`() {
+        val (a, _) = pair()
+        fun watching() = Thread.getAllStackTraces().values.any { all -> all.any { "ScheduledThreadPoolExecutor" in it.className } }
+        val starts = listOf("HTTP/1.1 200 OK\r\nX: ", "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n{", "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n$isPacked\r\n\r\n")
+        val calls = starts.map { start ->
+            val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+            thread(isDaemon = true) {
+                runCatching {
+                    server.accept().use { s ->
+                        s.getInputStream().read(ByteArray(8_192))
+                        s.getOutputStream().write(start.toByteArray())
+                        // Empty blocks, where it is packed.
+                        repeat(60) { i -> Thread.sleep(500); s.getOutputStream().write(if (isPacked in start) (if (i % 5 < 3) 0 else 255) else ' '.code) }
+                    }
+                }
+            }
+            thread { assertFalse(a.node.greet("127.0.0.1:${server.localPort}")) }
+        }
+        val end = System.nanoTime() + 13_000_000_000
+        for ((start, call) in starts.zip(calls)) {
+            call.join(maxOf(1, (end - System.nanoTime()) / 1_000_000))
+            assertFalse(start, call.isAlive)
+        }
+        until("nobody watches them any more") { !watching() }
+    }
+
+    @Test fun `the bytes of a text are counted without making them`() {
+        for (s in listOf("", "plain", "ünïcode ✓", "🙂 and 請求書", "\u007f\u0080\u07ff\u0800\uffff")) assertEquals(s, s.toByteArray().size, utf8Size(s))
     }
 }

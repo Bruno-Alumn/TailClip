@@ -264,6 +264,8 @@ component RecentClips inherits VerticalLayout {
             alignment: start;
             for clip[i] in AppState.recent: row := PanelRow {
                 property <bool> wanted: root.at == i;
+                // The others have no text to measure: with 50 clips that took most of the time after a key.
+                property <bool> in-view: (i + 1) * root.row-height > -view.content-y && i * root.row-height < view.visible-height - view.content-y;
                 changed wanted => { if (self.wanted) { self.take-focus(); } }
                 label: "Copy " + clip.line + ", " + clip.meta;
                 height: root.row-height;
@@ -278,7 +280,7 @@ component RecentClips inherits VerticalLayout {
                     if (i * root.row-height < -view.content-y) { view.content-y = -i * root.row-height; }
                     if ((i + 1) * root.row-height > view.visible-height - view.content-y) { view.content-y = view.visible-height - (i + 1) * root.row-height; }
                 }
-                VerticalLayout {
+                if row.in-view: VerticalLayout {
                     padding-left: 12px;
                     padding-right: clip.can-pin ? 40px : 12px;
                     alignment: center;

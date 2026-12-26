@@ -39,8 +39,36 @@ struct Clip: Codable, Equatable, Identifiable {
     /// Newer means a later stamp; ties go to the higher origin ID.
     func isNewer(than other: Clip?) -> Bool {
         guard let o = other else { return true }
-        return stamp != o.stamp ? stamp > o.stamp : origin > o.origin
+        return place.isAfter(o.place)
     }
+
+    /// Where a clip stands among all others, as it goes in `X-TailClip-Have`.
+    struct Place {
+        var stamp: UInt64
+        var origin: String
+
+        func isAfter(_ o: Place) -> Bool { stamp != o.stamp ? stamp > o.stamp : origin > o.origin }
+
+        /// `<stamp>-<origin>`. Nil if the origin can't go in a header, or would make it so long that
+        /// others turn the request down: it comes from another device.
+        var header: String? { origin.utf8.count <= 200 && Self.isPlain(origin) ? "\(stamp)-\(origin)" : nil }
+
+        fileprivate static func isPlain(_ s: String) -> Bool { s.utf8.allSatisfy { (0x20...0x7E).contains($0) } }
+    }
+
+    var place: Place { Place(stamp: stamp, origin: origin) }
+
+    /// The clip for a device that has one at `theirs`: without what it wouldn't take anyway, if
+    /// this one isn't newer.
+    func forOne(at theirs: Place) -> Clip {
+        guard !place.isAfter(theirs) else { return self }
+        var c = self
+        (c.text, c.html) = (nil, nil)
+        return c
+    }
+
+    /// A text that came without its text says only which clip another device has.
+    var isWhole: Bool { !isText || text != nil }
 
     var isText: Bool { kind == "text" }
     var isImage: Bool { kind == "image" }
@@ -50,6 +78,15 @@ struct Clip: Codable, Equatable, Identifiable {
     /// travels as.
     var title: String? { items != nil && name?.hasSuffix(".zip") == true ? name.map { String($0.dropLast(4)) } : name }
     var created: Date { ISO8601DateFormatter.lenient(createdAt) ?? Date() }
+}
+
+extension Clip.Place {
+    init?(header: String) {
+        // The first dash: an ID may have more of them.
+        let parts = header.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[1].isEmpty, Self.isPlain(String(parts[1])), let stamp = UInt64(parts[0]) else { return nil }
+        self.init(stamp: stamp, origin: String(parts[1]))
+    }
 }
 
 struct PeerInfo: Codable, Equatable, Hashable {
@@ -175,19 +212,17 @@ extension Data {
 }
 
 extension ISO8601DateFormatter {
-    static func lenient(_ s: String) -> Date? {
+    // Making one takes longer than all else there is to do for a short clip.
+    private static let exact = with([.withInternetDateTime, .withFractionalSeconds]), plain = with([.withInternetDateTime])
+
+    private static func with(_ options: Options) -> ISO8601DateFormatter {
         let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f.date(from: s) { return d }
-        f.formatOptions = [.withInternetDateTime]
-        return f.date(from: s)
+        f.formatOptions = options
+        return f
     }
 
-    static func now() -> String {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.string(from: Date())
-    }
+    static func lenient(_ s: String) -> Date? { exact.date(from: s) ?? plain.date(from: s) }
+    static func now() -> String { exact.string(from: Date()) }
 }
 
 let jsonEncoder: JSONEncoder = {

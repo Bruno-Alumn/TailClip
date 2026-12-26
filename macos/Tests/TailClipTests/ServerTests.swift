@@ -111,6 +111,55 @@ final class ServerTests: XCTestCase {
         XCTAssertEqual(status(reply), "HTTP/1.1 413")
     }
 
+    func testAPackedBodyIsUnpackedUpToTheSameLimit() async throws {
+        var got: [Data] = []
+        let port = await serve { r in got.append(r.body); return .json(["ok": true]) }
+        func post(_ body: Data, _ encoding: String = "deflate") async -> String {
+            let c = connect(port)
+            c.send(content: Data("POST /v1/clip HTTP/1.1\r\nX-TailClip-Encoding: \(encoding)\r\nContent-Length: \(body.count)\r\n\r\n".utf8) + body, completion: .idempotent)
+            return status(await answer(on: c))
+        }
+        let most = 16 * 1024 * 1024, fits = Data(count: most), packed = try XCTUnwrap(Packing.pack(fits))
+        var reply = await post(packed)
+        XCTAssertEqual(reply, "HTTP/1.1 200")
+        XCTAssertEqual(got, [fits])
+        for size in [most + 1, 200_000_000] {
+            let bomb = try XCTUnwrap(Packing.pack(Data(count: size)))
+            reply = await post(bomb)
+            XCTAssertEqual(reply, "HTTP/1.1 413", "\(size)")
+        }
+        // Damaged, cut off, or packed some other way: a 4xx, after which it is sent plain.
+        for (body, encoding) in [(Data("hello there".utf8), "deflate"), (packed.dropLast(20), "deflate"), (Data(), "deflate"), (packed, "br")] {
+            reply = await post(body, encoding)
+            XCTAssertEqual(reply, "HTTP/1.1 400", encoding)
+        }
+        XCTAssertEqual(got.count, 1)
+    }
+
+    func testAFileAfterTheJSONIsSetApart() async {
+        var got: [(body: Data, file: Data?)] = []
+        let port = await serve { r in got.append((r.body, r.file)); return .json(["ok": true]) }
+        func post(_ size: String, _ more: String = "") async -> String {
+            status(await send("POST /v1/clip HTTP/1.1\r\nX-TailClip-File: \(size)\r\n\(more)Content-Length: 7\r\n\r\n{}right", to: port))
+        }
+        for (size, body, file) in [("5", "{}", "right"), ("0", "{}right", ""), ("7", "", "{}right")] {
+            let reply = await post(size)
+            XCTAssertEqual(reply, "HTTP/1.1 200", size)
+            XCTAssertEqual(got.last?.body, Data(body.utf8), size)
+            XCTAssertEqual(got.last?.file, Data(file.utf8), size)
+        }
+        let good = got.count
+        for size in ["", "x", "-1", "+5", "5.0", "5,5", "0x5", "٥", "8", "99999999999999999999"] {
+            let reply = await post(size)
+            XCTAssertEqual(reply, "HTTP/1.1 400", size)
+        }
+        for encoding in ["deflate", "br"] {
+            let reply = await post("5", "X-TailClip-Encoding: \(encoding)\r\n")
+            XCTAssertEqual(reply, "HTTP/1.1 400", encoding)
+        }
+        XCTAssertEqual(got.count, good)
+    }
+
     func testAFilesTypeCantAddAHeader() async {
         let port = await serve { _ in .init(status: 200, contentType: "image/png\r\nX-Extra: 1\r\n\r\nother", body: Data("body".utf8)) }
         let reply = await send("GET / HTTP/1.1\r\n\r\n", to: port)

@@ -20,6 +20,7 @@ all three.
     connection came from instead of the one claimed.
 - Requests and replies are JSON (`Content-Type: application/json`) except
   `/v1/blob`.
+- **Redirects:** never follow one. The key would go along, to wherever it points.
 - **Sizes:** a device sends text of at most 8,000,000 bytes (UTF-8), and accepts
   request bodies up to 16 MiB, enough for that text with every byte escaped. It
   answers 413 above that. It checks the key, then the declared length, before it
@@ -29,6 +30,56 @@ all three.
   it. Send small answers in one piece with `TCP_NODELAY` on, or their end waits
   a round trip for their start to be confirmed. A connection on which nothing
   moves for a while (15 s on computers) is closed.
+- **Connecting early:** as soon as something is copied, while it is still being read, a device may
+  connect to the peers that are online, and then send the clip's request on that connection.
+  - Not for a copy that won't be sent: first look whether it is private (see "Private content") or
+    from an app that is turned off.
+  - Use it only within 4 s, since phones hang up after 5 s of silence, and for one request like any other
+    connection. If it fails before an answer came, for whatever reason, send the request again on a new
+    one: a clip that arrives twice changes nothing. If there is nothing to send after all, close it.
+  - One for each peer is enough, however often something is copied. If it isn't up yet when the clip
+    is ready, go on waiting for it, within the usual time limit: a new one would have to start over.
+  - One that can't be made says nothing about the peer. The request itself decides whether it is offline.
+- **Packed bodies:** a device that can read them says `X-TailClip-Accept: deflate` on every
+  request and every answer. To such a device, a body may be sent packed, with
+  `X-TailClip-Encoding: deflate`: raw DEFLATE (RFC 1951, no zlib or gzip wrapper). The
+  header is TailClip's own because HTTP libraries unpack `Content-Encoding` by themselves,
+  and not all the same way. `X-TailClip-Accept` is a list with commas: skip words you don't know.
+  - Whether the other device can is known from the last request or answer that came from it, and
+    isn't saved. Without `X-TailClip-Accept` on that, or before there was one, send it plain. If a
+    device turns a packed request body down with a 4xx other than 401 and 413, send it once more, plain.
+  - Pack JSON of 2,000 bytes or more, if that makes it smaller. Pack an image or file only if a
+    sample of it shrinks to under 80%: photos, films and ZIP files of them don't. Use a fast
+    level: the others take several times as long to save a little more.
+  - The limits count unpacked bytes: stop unpacking JSON at 16 MiB (413), and a blob at its clip's `size`.
+    A request body that can't be unpacked is a 400. An answer to `/v1/hello` has more around its clip: read
+    64 KiB beyond the 16 MiB, packed or not.
+  - Limit the packed bytes as well, since blocks that unpack to nothing could go on for ever: those of a
+    blob to the bytes that are still missing, an eighth more and 64 KiB; those of JSON as if it weren't packed.
+    One that takes more is wrong, and what came of it is thrown away.
+  - Whoever has more to pack than it can do at once sends the rest plain.
+  - The declared length of a packed answer isn't known when it starts, so a packed blob is sent
+    chunked. `Range` and `Content-Range` count the bytes of the file, not the packed ones: the
+    answer to `bytes=<n>-` is what comes after the first `n` bytes, packed by itself.
+- **A small file with its clip:** a device that takes files along says how large, in bytes, in the
+  same list: `X-TailClip-Accept: deflate, file=1000000`. It says less on a network that is paid for
+  by the byte, and leaves `file` out where it wouldn't fetch images and files by itself. To such a device,
+  `POST /v1/clip` and `/v1/give` may carry the clip's image or file: the body is the JSON and right
+  after it the file's bytes, neither of them packed, with `X-TailClip-File: <number of the file's bytes>`.
+  - Only a file of at most that many bytes, and of at most 1,000,000, that this device didn't
+    send or receive before: the other device may have it then.
+  - The receiver keeps the bytes if there are as many as the clip's `size` says and their SHA-256 is
+    right, before it takes the clip. Otherwise it goes on without them and fetches the file as usual. That
+    goes for a file larger than it takes, too: it may have changed its mind. An `X-TailClip-File` that isn't
+    a number (digits only), is more than the body has, or comes with `X-TailClip-Encoding` is a 400.
+  - It keeps them only for a clip that it takes, and has them in place before the app hears of the clip.
+  - If the connection breaks off, no answer comes in time, or it is a 4xx other than 401 and 413,
+    send the clip once more without the file, before the peer counts as offline. If that was a
+    connection made early, this is also its second try: there is no third with the file.
+  - Wait for that answer as long as for one to a short text, 5 s, whatever the file's size: where it takes
+    longer, the clip would only wait for its file.
+  - If no answer came in time, what is left of the file may still be in front of the second try: give that
+    as much longer. For the next 10 minutes, that peer gets its clips without files.
 - **Only through Tailscale:** before a call to an address in 100.64.0.0/10, check
   that the system would send it from this device's own Tailscale address (connect
   a UDP socket and read its local address; that sends nothing). With Tailscale
@@ -187,6 +238,11 @@ and unpacks bundles; phones send files, but no folders.
 - **Catching up:** `GET /v1/hello` to every known peer on start, after sleep,
   when the network or the Tailscale address changes, when the user opens the
   app, and when the screen turns on (phones).
+  - When only its screen turned on, a phone asks the computers first, and the other phones only if no
+    computer answered within a second, if a computer's answer broke off, or if it still waits for a file
+    from one of them. Each screen would otherwise wake every other phone. A computer whose newest clip is
+    older than the phone's, or that has none while the phone does, doesn't count as an answer. A device that
+    was away says hello itself when it is back.
 - **Handing over:** the caller of `/v1/hello` compares the answer's `newest`
   with its own.
   - The peer's is newer: take it.
@@ -228,6 +284,19 @@ and unpacks bundles; phones send files, but no folders.
   - Windows: `ExcludeClipboardContentFromMonitorProcessing`;
   - Linux: `x-kde-passwordManagerHint`;
   - Android: `EXTRA_IS_SENSITIVE`.
+
+## Not sending what the other device has
+
+A `Hello` names the newest clip, and most of the time the caller has that already. So:
+
+- The caller of `/v1/hello` adds `X-TailClip-Have: <stamp>-<origin>`, for the clip it would name
+  as `newest` in a `Hello` of its own. Without a clip, it leaves the header out, and also if
+  the origin isn't printable ASCII or is longer than 200 characters. The stamp ends at the first `-`; an origin may have more.
+- If the answering device's newest clip isn't newer than that, it leaves `text` and `html` out of
+  `newest`, and nothing else. By the ordering, the caller doesn't take such a clip.
+- A `PushReply` leaves them out the same way if its `newest` isn't newer than the clip that was sent.
+- Never take or store a clip of kind `text` that comes without `text`.
+- A device that doesn't know the header sends everything, as before 0.28.
 
 ## Pairing
 

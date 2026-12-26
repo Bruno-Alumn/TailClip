@@ -51,7 +51,8 @@ CTL
     install -m755 "$here/postinst.sh" "$work/pkg/DEBIAN/postinst"
     install -m755 "$here/postrm.sh" "$work/pkg/DEBIAN/postrm"
     out="$root/dist/TailClip-$version-linux-$arch.deb"
-    dpkg-deb --root-owner-group --build "$work/pkg" "$out" >/dev/null
+    # xz: a tenth smaller than Ubuntu's zstd, and every Debian and Ubuntu reads it.
+    dpkg-deb --root-owner-group -Zxz -z6 --build "$work/pkg" "$out" >/dev/null
     ;;
 arch)
     stage "$work/files"
@@ -76,7 +77,12 @@ install=tailclip.install
 options=('!strip' '!debug')
 package() { cp -a "$work/files/." "\$pkgdir/"; }
 PKG
-    (cd "$work" && PKGDEST="$root/dist" makepkg --nodeps --noconfirm -f >/dev/null)
+    # makepkg packs for speed; this takes seconds longer and makes a sixth less to download.
+    cat > "$work/makepkg.conf" <<'CONF'
+. /etc/makepkg.conf
+COMPRESSZST=(zstd -c -T0 -19 -)
+CONF
+    (cd "$work" && PKGDEST="$root/dist" makepkg --config "$work/makepkg.conf" --nodeps --noconfirm -f >/dev/null)
     mv "$root/dist/tailclip-$version-1-$arch.pkg.tar.zst" "$root/dist/TailClip-$version-linux-$arch.pkg.tar.zst"
     out="$root/dist/TailClip-$version-linux-$arch.pkg.tar.zst"
     ;;
@@ -89,7 +95,7 @@ rpm)
 %global debug_package %{nil}
 %global _build_id_links none
 %global __os_install_post %{nil}
-%global _binary_payload w19.zstdio
+%global _binary_payload w6.xzdio
 Name: tailclip
 Version: $version
 Release: 1

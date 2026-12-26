@@ -25,12 +25,15 @@ final class Node {
     private let session: URLSession
     /// For images and files.
     private let files: URLSession
+    private let early = Early()
     private var monitor: NWPathMonitor?
     private var timer: DispatchSourceTimer?
     private var networkChange: DispatchWorkItem?
     /// The round that is under way. A new one takes its place.
     private var asking: Task<Void, Never>?
     var lastLook = Date.distantPast
+    /// When Tailscale was last asked who is there.
+    var lastScan = Date.distantPast
 
     /// This Mac as other devices know it. The app reads it on the main thread while the
     /// address changes on the node's queue, so everyone outside that queue asks through it.
@@ -51,8 +54,21 @@ final class Node {
     /// IDs of the devices taken off the list, see `remove`.
     private var removed: Set<String> = []
     private var notTailClip: [String: Date] = [:]
+    /// What each device can take, by its ID, going by what came from it last.
+    private var takes: [String: Accepts] = [:]
+    /// Until when a device gets no files along with clips, by its ID: one took too long.
+    private var withoutFiles: [String: Date] = [:]
+    /// Whether an image or file is fetched here without anyone asking for it. A small one can then
+    /// come along with its clip.
+    var fetchesFiles: Bool {
+        get { q.sync { fetching } }
+        set { q.sync { fetching = newValue } }
+    }
+    private var fetching = true
     /// Images and files this Mac can hand out, newest last.
     private var blobs: [Storage.Blob] = []
+    /// The SHA-256 of those that were copied here and that no other device can have yet.
+    private var unsent: Set<String> = []
     /// Those of them that have other contents by now, as they were when that was noticed.
     private var edited: [String: Storage.Blob] = [:]
     /// The 0.x hub this Mac passes clips to and from, if it's paired with one.
@@ -100,14 +116,15 @@ final class Node {
         cfg.waitsForConnectivity = false
         // Straight to the device: a proxy set for the web can't reach the tailnet.
         cfg.connectionProxyDictionary = [:]
-        session = URLSession(configuration: cfg)
+        session = URLSession(configuration: cfg, delegate: StayingThere(), delegateQueue: nil)
         // A large file on a slow link may take its time, as long as it keeps coming.
         cfg.timeoutIntervalForResource = 86_400
-        files = URLSession(configuration: cfg)
+        files = URLSession(configuration: cfg, delegate: StayingThere(), delegateQueue: nil)
         server.allows = { [weak self] headers in self?.holdsKey(headers) ?? false }
+        server.accepts = { [weak self] in self?.accepts ?? Accepts() }
         server.handler = { [weak self] r in self?.handle(r) ?? .notFound }
         server.onFailure = { [weak self] in self?.changed() }
-        Storage.pruneBlobs(in: blobDir, newest: newestClip?.sha256)
+        Storage.pruneBlobs(in: blobDir, keeping: [newestClip?.sha256])
         save()
     }
 
@@ -165,18 +182,23 @@ final class Node {
             if Tailnet.localIP() != server.boundIP { return askEveryone() }
             guard isRoundDue(at: Date()) else { return }
             lastLook = Date()
-            Task.detached { await self.discover() }
+            let scan = isScanDue(at: Date())
+            Task.detached { if scan { await self.discover() } else { await self.catchUp(onlyMissing: true) } }
         }
         t.resume()
         timer = t
     }
 
-    /// Each round starts Tailscale's command line tool, so they are rare unless there is someone
-    /// to look for: a device that went missing within the last hour, or the first one.
+    /// Rounds are rare unless there is someone to look for: a device that went missing within the
+    /// last hour, or the first one.
     func isRoundDue(at now: Date) -> Bool {
         let looking = peerMap.isEmpty || peerMap.values.contains { p in !p.online && p.lost.map { now.timeIntervalSince($0) < 3600 } ?? false }
         return looking || now.timeIntervalSince(lastLook) >= 300 - 15
     }
+
+    /// Whether a round is to ask Tailscale who is there. That starts its command line tool, which
+    /// takes more than all else this Mac does at rest; a device that is known can be asked itself.
+    func isScanDue(at now: Date) -> Bool { peerMap.isEmpty || now.timeIntervalSince(lastScan) >= 300 - 15 }
 
     /// Asks every device for news: on start, after sleep or a network change, and when the user
     /// opens the panel. What we last heard about who is online means nothing then.
@@ -212,6 +234,7 @@ final class Node {
         // A network change that is still settling would start listening again.
         q.sync { networkChange?.cancel(); asking?.cancel() }
         server.stop()
+        early.closeAll()
         disk.sync {}
     }
 
@@ -275,18 +298,26 @@ final class Node {
         if let h = r.headers["x-tailclip-peer"], let d = Data(base64urlNoPad: h), var info = try? JSONDecoder().decode(PeerInfo.self, from: d) {
             if let ip = r.remoteIP, !ip.hasPrefix("127.") { info.addr = "\(ip):\(peerPort)" }
             if !info.addr.isEmpty { learn(info, seen: true) }
+            heard(from: info.id, r.headers[Packing.accept.lowercased()])
         }
         let path = r.path.split(separator: "?").first.map(String.init) ?? r.path
         switch (r.method, path) {
-        case ("GET", "/v1/hello"): return .json(hello())
+        case ("GET", "/v1/hello"):
+            var h = hello()
+            if let theirs = r.headers["x-tailclip-have"].flatMap(Clip.Place.init(header:)) { h.newest = h.newest?.forOne(at: theirs) }
+            return .json(h)
         case ("GET", "/v1/newest"): return .json(hello().newest)
         case ("POST", "/v1/clip"):
             guard let clip = try? JSONDecoder().decode(Clip.self, from: r.body) else { return HTTPServer.Response(status: 400) }
-            let accepted = accept(clip, how: "received")
-            return .json(PushReply(accepted: accepted, newest: accepted ? nil : hello().newest))
+            let file = stage(clip, r.file)
+            defer { drop(file) }
+            let accepted = accept(clip, how: "received", file: file)
+            return .json(PushReply(accepted: accepted, newest: accepted ? nil : hello().newest?.forOne(at: clip.place)))
         case ("POST", "/v1/give"):
             guard let clip = try? JSONDecoder().decode(Clip.self, from: r.body) else { return HTTPServer.Response(status: 400) }
-            acceptGiven(clip)
+            let file = stage(clip, r.file)
+            defer { drop(file) }
+            acceptGiven(clip, file: file)
             return .json(PushReply(accepted: true, newest: nil))
         case ("GET", _) where path.hasPrefix("/v1/blob/"):
             let sha = String(path.dropFirst("/v1/blob/".count))
@@ -303,6 +334,38 @@ final class Node {
         }
     }
 
+    /// What this Mac can take.
+    private var accepts: Accepts { Accepts(deflate: true, file: fetchesFiles ? Accepts.mostAlong : 0) }
+
+    /// Remembers what a device can take, by the `X-TailClip-Accept` it sent last.
+    private func heard(from id: String, _ accept: String?) { q.sync { takes[id] = Accepts(accept) } }
+
+    /// What a device can take, as far as is known.
+    func taken(by id: String) -> Accepts {
+        q.sync {
+            var all = takes[id] ?? Accepts()
+            if let until = withoutFiles[id], until > Date() { all.file = 0 }
+            return all
+        }
+    }
+
+    /// Writes the file that came along with a clip next to where it belongs, if it is wanted and
+    /// the right one. `settle` puts it there once the clip is taken.
+    private func stage(_ clip: Clip, _ file: Data?) -> URL? {
+        guard let file, !clip.isText, file.count <= accepts.file, UInt64(file.count) == clip.size, file.sha256Hex == clip.sha256 else { return nil }
+        let part = blobDir.appendingPathComponent("\(clip.sha256).\(UUID().uuidString).part")
+        return (try? file.write(to: part)) == nil ? nil : part
+    }
+
+    /// To call on `q`.
+    private func settle(_ clip: Clip, _ part: URL?) {
+        let file = blobDir.appendingPathComponent(clip.sha256)
+        if let part, Darwin.rename(part.path, file.path) == 0 { hold(clip.sha256, file) }
+    }
+
+    /// Its clip wasn't taken, or it is in its place by now.
+    private func drop(_ part: URL?) { if let part { unlink(part.path) } }
+
     private func hello() -> Hello {
         q.sync { Hello(me: myself, clock: clock, newest: sharedClip, peers: peerMap.values.map(\.info)) }
     }
@@ -313,13 +376,15 @@ final class Node {
     /// A device that has never held a clip (just joined) takes what it catches up on as
     /// its starting point instead of pasting it: it isn't news to anyone.
     @discardableResult
-    func accept(_ clip: Clip, how: String) -> Bool {
+    func accept(_ clip: Clip, how: String, file: URL? = nil) -> Bool {
         var clip = clip
         clip.to = nil
         let (isNew, firstEver, late): (Bool, Bool, Bool) = q.sync {
             guard !left else { return (false, false, false) }
             clock = max(clock, clip.stamp)
-            guard clip.isNewer(than: sharedClip) else { return (false, false, false) }
+            guard clip.isWhole, clip.isNewer(than: sharedClip) else { return (false, false, false) }
+            // It has to be there once the app hears of the clip.
+            settle(clip, file)
             let first = sharedClip == nil
             recents.add(clip)
             // Something was given to this Mac since: that stays on the clipboard.
@@ -342,10 +407,11 @@ final class Node {
     }
 
     /// Takes a clip that another device gave to this Mac only.
-    func acceptGiven(_ clip: Clip) {
+    func acceptGiven(_ clip: Clip, file: URL? = nil) {
         let given: Clip? = q.sync {
             // The sender didn't hear that it had arrived, and tried again.
-            guard !left, !recents.had(clip.id) else { return nil }
+            guard !left, clip.isWhole, !recents.had(clip.id) else { return nil }
+            settle(clip, file)
             clock = max(clip.stamp, clock + 1)
             var c = clip
             (c.stamp, c.to) = (clock, myself.id)
@@ -375,13 +441,14 @@ final class Node {
     func learn(_ info: PeerInfo, seen: Bool) {
         let mine = me
         guard !info.id.isEmpty, info.id != mine.id, info.addr.isEmpty || info.addr != mine.addr else { return }
+        var unsaved = false
         let changedAny: Bool = q.sync {
             guard !left else { return false }
-            if seen { removed.remove(info.id) } else if removed.contains(info.id) { return false }
+            if seen { unsaved = removed.remove(info.id) != nil } else if removed.contains(info.id) { return false }
             // One address is one device: a device seen at an address replaces any older
             // identity there (an app reinstalled, or a test daemon replaced by the app).
             if seen, !info.addr.isEmpty {
-                for (id, p) in peerMap where id != info.id && p.info.addr == info.addr { peerMap[id] = nil }
+                for (id, p) in peerMap where id != info.id && p.info.addr == info.addr { (peerMap[id], unsaved) = (nil, true) }
             } else if !info.addr.isEmpty, peerMap[info.id] == nil, peerMap.values.contains(where: { $0.info.addr == info.addr }) {
                 return false
             }
@@ -390,12 +457,16 @@ final class Node {
             if merged.info.addr.isEmpty { merged.info.addr = old?.info.addr ?? "" }
             if merged.info.version.isEmpty { merged.info.version = old?.info.version ?? "" }
             if old == merged { return false }
+            // Whether it is online isn't saved. With a long text as the newest clip, that would be
+            // megabytes written each time a device comes back.
+            if old?.info != merged.info { unsaved = true }
             if old == nil, seen { Log.info("found \(info.name) (\(info.platform)) at \(info.addr)") }
             peerMap[info.id] = merged
             if seen, old?.online != true { stir() }
             return true
         }
-        if changedAny { save(); changed() }
+        if unsaved { save() }
+        if changedAny { changed() }
     }
 
     private func markOffline(_ id: String) {
@@ -412,6 +483,7 @@ final class Node {
 
     func forgetAll() {
         q.sync { left = true; peerMap = [:]; removed = []; newestClip = nil; behind = nil; recents = RecentClips(); clock = 0; blobs = []; stir() }
+        early.closeAll()
         save()
         changed()
     }
@@ -426,31 +498,81 @@ final class Node {
         r.httpMethod = method
         r.setValue(token, forHTTPHeaderField: "X-TailClip-Key")
         r.setValue((try? jsonEncoder.encode(me))?.base64urlNoPad, forHTTPHeaderField: "X-TailClip-Peer")
+        r.setValue(accepts.header, forHTTPHeaderField: Packing.accept)
         if let body { r.httpBody = body; r.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         return r
+    }
+
+    /// Follows no redirect: the group's key would go along to wherever it leads.
+    private final class StayingThere: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    /// Collects an answer, if it isn't longer than one can be. It could go on for ever.
+    private final class Answer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        // Only on the session's queue, one call after another.
+        private var all = Data()
+        private var tooLong = false
+        private let ending = Ending<Result<(Data, URLResponse), Error>>()
+
+        func to(_ r: URLRequest, _ session: URLSession) async throws -> (Data, URLResponse) {
+            let task = session.dataTask(with: r)
+            task.delegate = self
+            return try await withTaskCancellationHandler {
+                task.resume()
+                return await ending.wait()
+            } onCancel: { task.cancel() }.get()
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            tooLong = tooLong || all.count + data.count > HTTPServer.maxAnswer
+            if tooLong { dataTask.cancel() } else { all += data }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let response = task.response, error == nil, !tooLong {
+                ending.come(.success((all, response)))
+            } else {
+                ending.come(.failure(tooLong ? URLError(.dataLengthExceedsMaximum) : error ?? URLError(.badServerResponse)))
+            }
+        }
+    }
+
+    /// The answer to a request, unpacked if it came packed. Nothing if it can't be.
+    private func ask(_ r: URLRequest, on connection: Connection? = nil, within all: TimeInterval = .infinity) async throws -> (Data, HTTPURLResponse) {
+        let (data, resp) = if let connection { try await connection.send(r, within: all) } else { try await Answer().to(r, session) }
+        guard let resp = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard let packed = resp.value(forHTTPHeaderField: Packing.encoding) else { return (data, resp) }
+        return (packed.lowercased() == Packing.name ? (try? Packing.unpack(data, atMost: HTTPServer.maxAnswer)) ?? Data() : Data(), resp)
     }
 
     /// Says hello: learns the peer and those it knows, and whichever of the two has the
     /// older clip gets the newer one.
     @discardableResult
     func greet(_ addr: String) async -> Bool {
-        guard let (data, resp) = try? await session.data(for: request(addr, "/v1/hello")),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
+        guard var r = try? request(addr, "/v1/hello") else { return false }
+        // It needn't send a text that this Mac has or wouldn't take.
+        r.setValue(hello().newest?.place.header, forHTTPHeaderField: "X-TailClip-Have")
+        guard let (data, resp) = try? await ask(r), resp.statusCode == 200,
               let h = try? JSONDecoder().decode(Hello.self, from: data) else { return false }
         var info = h.me
         if info.addr.isEmpty { info.addr = addr }
         learn(info, seen: true)
+        heard(from: info.id, resp.value(forHTTPHeaderField: Packing.accept))
         for p in h.peers { learn(p, seen: false) }
         q.sync { clock = max(clock, h.clock) }
         if let c = h.newest { accept(c, how: "caught up from \(info.name)") }
         // It was away when we sent our newest clip. A device without any clip has only just
         // joined: it takes its first one as a starting point, from its own hello.
-        if let theirs = h.newest, let mine = hello().newest, mine.isNewer(than: theirs), let json = try? jsonEncoder.encode(mine) { await push(json, to: info) }
+        if let theirs = h.newest, let mine = hello().newest, mine.isNewer(than: theirs), let body = Body(mine, for: [taken(by: info.id)]) { await push(body, to: info) }
         return true
     }
 
     /// One discovery round: greet online Tailscale devices we haven't heard from.
     func discover() async {
+        q.sync { lastScan = Date() }
         guard let net = Tailnet.status() else { await catchUp(onlyMissing: true); return }
         let online = Set(net.online.map(\.0))
         let (candidates, gone): ([String], [String]) = q.sync {
@@ -503,12 +625,15 @@ final class Node {
     struct Contents {
         let sha: String
         let size: UInt64
+        /// The file they were read from, as it was before.
+        let from: Storage.Blob?
 
         /// What a clip we have already says about itself.
-        init(_ c: Clip) { sha = c.sha256; size = c.size }
-        init(_ d: Data) { sha = d.sha256Hex; size = UInt64(d.count) }
+        init(_ c: Clip) { (sha, size, from) = (c.sha256, c.size, nil) }
+        init(_ d: Data) { (sha, size, from) = (d.sha256Hex, UInt64(d.count), nil) }
         init(_ text: String) { self.init(Data(text.utf8)) }
         init?(_ file: URL) {
+            var found = Storage.Blob(sha: "", path: file.path)
             // Piece by piece: a file can be 2 GB, on a disk that is pulled out meanwhile.
             guard let from = try? FileHandle(forReadingFrom: file) else { return nil }
             defer { try? from.close() }
@@ -527,7 +652,8 @@ final class Node {
             // Changed meanwhile: these would be the contents of something that never was.
             fstat(from.fileDescriptor, &after)
             guard after.st_size == before.st_size, after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec, after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec else { return nil }
-            (sha, self.size) = (Data(hash.finalize()).hex, UInt64(size))
+            found.sha = Data(hash.finalize()).hex
+            (sha, self.size, self.from) = (found.sha, UInt64(size), found)
         }
     }
 
@@ -540,6 +666,15 @@ final class Node {
         }
     }
 
+    /// Something was copied, and is about to be read and shared: connects to the devices that are
+    /// online, so that the clip needn't wait for that. Returns at once. Not for a copy that is
+    /// private or won't be sent.
+    func getReady() {
+        q.async { [self] in
+            for p in peerMap.values where p.online && !p.info.addr.isEmpty { early.open(p.info.addr) }
+        }
+    }
+
     /// Makes a clip from something copied on this Mac and pushes it to every peer. Quick if
     /// `contents` is known already. Nil if another device's clip has come after `copied`: then
     /// it is only listed among the recent ones. If that one was for this Mac only, the others still
@@ -548,7 +683,7 @@ final class Node {
     func share(kind: String, text: String? = nil, html: String? = nil, file: URL? = nil, name: String? = nil, mime: String? = nil, contents: Contents? = nil, items: UInt32? = nil, copied: UInt64? = nil) -> Clip? {
         guard let contents = contents ?? text.map(Contents.init) ?? file.flatMap(Contents.init) else { return nil }
         let (sha, size) = (contents.sha, contents.size)
-        if let file { keepBlob(sha, file) }
+        if let file { keepBlob(sha, file, contents.from, copied: true) }
         var unseen: Clip?
         let made: Clip? = q.sync {
             guard !left else { return nil }
@@ -572,22 +707,103 @@ final class Node {
         return made
     }
 
-    private func push(_ clip: Clip) async {
-        let targets = q.sync { peerMap.values.filter { !$0.info.addr.isEmpty }.map(\.info) }
-        guard !targets.isEmpty, let json = try? jsonEncoder.encode(clip) else { return }
-        await withTaskGroup(of: Void.self) { g in
-            for p in targets { g.addTask { await self.push(json, to: p) } }
+    /// A clip on its way to several devices, in each form that one of them can take. It is packed
+    /// once for all of them, aside: those that can't unpack don't wait for it.
+    private struct Body {
+        struct Form {
+            let body: Data
+            /// Says what the body is, if it isn't just the clip.
+            var header: (name: String, value: String)?
+            var hasFile: Bool { header?.name == Packing.file }
+        }
+
+        let plain: Form
+        let packed: Task<Data?, Never>?
+        let file: Data?
+
+        init?(_ clip: Clip, for takers: [Accepts], file: Data? = nil) {
+            guard let json = try? jsonEncoder.encode(clip) else { return nil }
+            plain = Form(body: json)
+            self.file = file
+            packed = json.count >= Packing.least && takers.contains(where: \.deflate) ? Task { Packing.pack(json) } : nil
+        }
+
+        /// The form that serves a device best.
+        func best(for taker: Accepts) async -> Form {
+            if let file, file.count <= taker.file { return Form(body: plain.body + file, header: (Packing.file, "\(file.count)")) }
+            if taker.deflate, let packed = await packed?.value { return Form(body: packed, header: (Packing.encoding, Packing.name)) }
+            return plain
         }
     }
 
-    private func push(_ clip: Data, to p: PeerInfo) async {
+    /// The bytes of a clip's file, if they can go along with it: it is small, and no other device
+    /// has it yet. Only the first time; after that, they may.
+    private func along(_ clip: Clip) -> Data? {
+        guard let blob = q.sync(execute: { unsent.remove(clip.sha256) == nil ? nil : blobs.last { $0.sha == clip.sha256 } }),
+              !clip.isText, (1...UInt64(Accepts.mostAlong)).contains(clip.size),
+              // Changed since, it would be turned down.
+              blob == Storage.Blob(sha: blob.sha, path: blob.path),
+              let file = try? Data(contentsOf: URL(fileURLWithPath: blob.path)), UInt64(file.count) == clip.size else { return nil }
+        return file
+    }
+
+    private func push(_ clip: Clip) async {
+        let targets = q.sync { peerMap.values.filter { !$0.info.addr.isEmpty }.map(\.info) }
+        guard !targets.isEmpty, let body = Body(clip, for: targets.map { taken(by: $0.id) }, file: along(clip)) else { return }
+        await withTaskGroup(of: Void.self) { g in
+            for p in targets { g.addTask { await self.push(body, to: p) } }
+        }
+    }
+
+    /// How long a try with a file may take to be sent and answered. Where that isn't enough, the
+    /// clip would only wait for its file.
+    private static let withFile: TimeInterval = 5
+
+    private func push(_ clip: Body, to p: PeerInfo) async {
         let started = Date()
-        // A long text on a slow connection is still on its way after it has been handed over.
-        guard let (data, resp) = try? await session.data(for: request(p.addr, "/v1/clip", method: "POST", body: clip, timeout: 3 + Double(clip.count) / 100_000)) else {
+        /// How much an earlier try may have left on the way.
+        var before = 0
+        func send(_ form: Body.Form, on early: Connection?) async throws -> (Data, HTTPURLResponse) {
+            // A long text on a slow connection is still on its way after it has been handed over.
+            var r = try request(p.addr, "/v1/clip", method: "POST", body: form.body, timeout: 3 + Double(before + form.body.count) / 100_000)
+            if let (name, value) = form.header { r.setValue(value, forHTTPHeaderField: name) }
+            var connection = early
+            // For a time limit of its own: a device that is asleep needn't be waited for as long.
+            if form.hasFile, early == nil { connection = try await Connection(to: p.addr) }
+            let answer = try await ask(r, on: connection, within: form.hasFile ? Self.withFile : .infinity)
+            heard(from: p.id, answer.1.value(forHTTPHeaderField: Packing.accept))
+            return answer
+        }
+        var answer: (Data, HTTPURLResponse)?
+        var form = await clip.best(for: taken(by: p.id)), connection = await early.take(p.addr)
+        while true {
+            let early = connection
+            connection = nil
+            do {
+                answer = try await send(form, on: early)
+                // Another TailClip runs there by now, or something is wrong with the packing or the file.
+                guard form.header != nil, let status = answer?.1.statusCode, (400..<500).contains(status), status != 401, status != 413 else { break }
+                form = clip.plain
+            } catch {
+                answer = nil
+                // An early connection that fails says nothing about the device, and a clip that
+                // arrives twice changes nothing. With a file, that can be what is wrong, unless
+                // the device wasn't even reached.
+                let code = (error as? URLError)?.code
+                guard early != nil || form.hasFile && code != .cannotConnectToHost else { break }
+                guard form.hasFile else { continue }
+                if code == .timedOut {
+                    before = form.body.count
+                    q.sync { withoutFiles[p.id] = Date() + 600 }
+                }
+                form = clip.plain
+            }
+        }
+        guard let (data, resp) = answer else {
             if !Task.isCancelled { markOffline(p.id) }
             return
         }
-        switch (resp as? HTTPURLResponse)?.statusCode {
+        switch resp.statusCode {
         case 200:
             learn(PeerInfo(id: p.id, name: p.name, platform: p.platform, addr: p.addr), seen: true)
             Log.info("sent to \(p.name) in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
@@ -595,16 +811,18 @@ final class Node {
                 accept(newer, how: "\(p.name) had newer")
             }
         case 401: markOffline(p.id)  // not in this group any more
-        case let status: Log.info("\(p.name) turned the clip down (\(status ?? 0))")
+        case let status: Log.info("\(p.name) turned the clip down (\(status))")
         }
     }
 
     /// The image or file with this SHA-256, if this Mac has it: what was copied here, unless it
     /// changed since, or what another device sent.
-    func heldFile(_ sha: String) -> URL? {
+    func heldFile(_ sha: String) -> URL? { held(sha).map { URL(fileURLWithPath: $0.path) } }
+
+    private func held(_ sha: String) -> Storage.Blob? {
         guard isSha256(sha) else { return nil }
         let copied = q.sync { blobs.last { $0.sha == sha } }.map { URL(fileURLWithPath: $0.path) }
-        return [copied, blobDir.appendingPathComponent(sha)].compactMap { $0 }.first { Contents($0)?.sha == sha }
+        return [copied, blobDir.appendingPathComponent(sha)].compactMap { $0 }.lazy.compactMap { Contents($0) }.first { $0.sha == sha }?.from
     }
 
     /// Where the bytes with this SHA-256 are, unless the file was edited since: the other device
@@ -638,9 +856,10 @@ final class Node {
         q.sync { fetches += 1 }
         defer { q.sync { fetches -= 1 } }
         guard isSha256(clip.sha256) else { return nil }
-        if let here = heldFile(clip.sha256) {
-            keepBlob(clip.sha256, here)
-            return here
+        if let here = held(clip.sha256) {
+            let file = URL(fileURLWithPath: here.path)
+            keepBlob(clip.sha256, file, here)
+            return file
         }
         let dest = blobDir.appendingPathComponent(clip.sha256)
         let sources = q.sync { () -> [PeerInfo] in
@@ -693,7 +912,9 @@ final class Node {
         guard var r = try? request(p.addr, "/v1/blob/\(clip.sha256)", timeout: 30) else { return false }
         if here > 0 { r.setValue("bytes=\(here)-", forHTTPHeaderField: "Range") }
         let arrival = Arrival(into: part, here: here, size: clip.size) { [weak self] in self?.hasArrived(clip, $0) }
-        switch await arrival.run(files.dataTask(with: r)) {
+        let end = await arrival.run(files.dataTask(with: r))
+        if let answer = arrival.answer { heard(from: p.id, answer.value(forHTTPHeaderField: Packing.accept)) }
+        switch end {
         case .broken(let e):
             // So that its next hello counts as coming back.
             if [.cannotConnectToHost, .timedOut, .networkConnectionLost, .notConnectedToInternet].contains(e?.code) { markOffline(p.id) }
@@ -738,8 +959,15 @@ final class Node {
         // Only on the session's queue, one call after another.
         private var here: UInt64
         private var out: FileHandle?
+        /// If it comes packed.
+        private var unpacker: Unpacker?
+        /// How much may come of that. What packs worse than this isn't sent packed, and packed
+        /// nothing could go on for ever.
+        private var packedLeft: UInt64 = 0
+        /// To read once it has ended.
+        private(set) var answer: HTTPURLResponse?
         private var end: End?
-        private var done: CheckedContinuation<End, Never>?
+        private let ending = Ending<End>()
 
         init(into part: URL, here: UInt64, size: UInt64, progress: @escaping (UInt64) -> Void) {
             (self.part, self.here, self.size, self.progress) = (part, here, size, progress)
@@ -748,12 +976,14 @@ final class Node {
         func run(_ task: URLSessionDataTask) async -> End {
             task.delegate = self
             return await withTaskCancellationHandler {
-                await withCheckedContinuation { done = $0; task.resume() }
+                task.resume()
+                return await ending.wait()
             } onCancel: { task.cancel() }
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
             let r = response as? HTTPURLResponse
+            answer = r
             switch r?.statusCode {
             case 206 where here > 0 && r?.value(forHTTPHeaderField: "Content-Range")?.hasPrefix("bytes \(here)-") == true:
                 out = try? FileHandle(forWritingTo: part)
@@ -767,23 +997,43 @@ final class Node {
             default: end = .refused
             }
             if out == nil, end == nil { end = .refused }
+            if end == nil, let packed = r?.value(forHTTPHeaderField: Packing.encoding) {
+                unpacker = packed.lowercased() == Packing.name ? try? Unpacker() : nil
+                packedLeft = size + size / 8 + 64 * 1024
+                if unpacker == nil { end = .refused }
+            }
             completionHandler(end == nil ? .allow : .cancel)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
             guard end == nil else { return }
-            guard here + UInt64(data.count) <= size, let out, (try? out.write(contentsOf: data)) != nil else {
+            do {
+                if let unpacker {
+                    guard data.count <= packedLeft else { throw Packing.TooMuch() }
+                    packedLeft -= UInt64(data.count)
+                    try unpacker.feed(data) { try write(Data($0)) }
+                } else {
+                    try write(data)
+                }
+            } catch {
                 end = .useless
                 return dataTask.cancel()
             }
-            here += UInt64(data.count)
             progress(here)
+        }
+
+        /// Never more than the clip says there is: a few kB can unpack to gigabytes.
+        private func write(_ d: Data) throws {
+            guard here + UInt64(d.count) <= size, let out else { throw Packing.TooMuch() }
+            try out.write(contentsOf: d)
+            here += UInt64(d.count)
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             try? out?.close()
-            done?.resume(returning: end ?? (error == nil && here == size ? .complete : .broken(error as? URLError)))
-            done = nil
+            // Packed bytes that stop too early are a broken connection, whatever the system says.
+            let cut = unpacker?.ended == false
+            ending.come(end ?? (error == nil && here == size && !cut ? .complete : .broken(error as? URLError ?? (cut ? URLError(.networkConnectionLost) : nil))))
         }
     }
 
@@ -819,13 +1069,47 @@ final class Node {
     }
 
     /// Makes an image or file available to other devices, in place of the oldest one.
-    private func keepBlob(_ sha: String, _ file: URL) {
-        q.sync {
-            blobs.removeAll { $0.sha == sha }
-            blobs.append(Storage.Blob(sha: sha, path: file.path))
-            blobs = blobs.suffix(Storage.keepBlobs)
+    /// `read` is how it was when its contents were read: it may have been edited since.
+    private func keepBlob(_ sha: String, _ file: URL, _ read: Storage.Blob? = nil, copied: Bool = false) {
+        q.sync { hold(sha, file, read, copied: copied) }
+    }
+
+    /// The same, to call on `q`.
+    private func hold(_ sha: String, _ file: URL, _ read: Storage.Blob? = nil, copied: Bool = false) {
+        if copied, !blobs.contains(where: { $0.sha == sha }) { unsent.insert(sha) }
+        blobs.removeAll { $0.sha == sha }
+        blobs.append(read.flatMap { $0.sha == sha && $0.path == file.path ? $0 : nil } ?? Storage.Blob(sha: sha, path: file.path))
+        blobs = blobs.suffix(Storage.keepBlobs)
+        unsent.formIntersection(blobs.map(\.sha))
+        disk.async { Storage.pruneBlobs(in: self.blobDir, keeping: [sha, self.newest?.sha256]) }
+    }
+}
+
+/// How something ended, for the one who waits for it. That can be known before anyone waits: a
+/// request of a task that was cancelled ends at once.
+final class Ending<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var known: T?
+    private var waiter: CheckedContinuation<T, Never>?
+
+    /// To call once.
+    func come(_ end: T) {
+        let waiter = lock.withLock {
+            known = end
+            return self.waiter
         }
-        disk.async { Storage.pruneBlobs(in: self.blobDir, newest: sha) }
+        waiter?.resume(returning: end)
+    }
+
+    /// To call once.
+    func wait() async -> T {
+        await withCheckedContinuation { c in
+            let end = lock.withLock {
+                if known == nil { waiter = c }
+                return known
+            }
+            if let end { c.resume(returning: end) }
+        }
     }
 }
 

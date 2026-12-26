@@ -16,6 +16,7 @@ path = "src/main.rs"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util = { version = "0.3", default-features = false }
 hex = "0.4"
 hmac = "0.13"

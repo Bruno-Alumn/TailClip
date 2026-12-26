@@ -4,6 +4,8 @@
 //! like any other file.
 
 use crate::{safe_file_name, sha256_file};
+use flate2::Crc;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -46,7 +48,7 @@ pub fn pack(paths: &[PathBuf], dir: &Path) -> io::Result<Option<Packed>> {
     }
     fs::create_dir_all(dir)?;
     let part = dir.join(format!("{}.part", uuid::Uuid::new_v4().simple()));
-    let made = write_zip(&part, &entries).and_then(|()| sha256_file(&part)).and_then(|(sha256, size)| {
+    let made = write_zip(&part, &entries).and_then(|(sha256, size)| {
         let path = dir.join(&sha256);
         fs::rename(&part, &path)?;
         Ok(Packed { path, sha256, size, name: format!("{}.zip", title(&names)), items: names.len() as u32, unreadable })
@@ -182,9 +184,21 @@ fn numbered(name: &str, n: u32, folder: bool) -> String {
     if n == 1 { name.into() } else { format!("{} ({n}){}", &name[..dot], &name[dot..]) }
 }
 
-fn write_zip(to: &Path, entries: &[Source]) -> io::Result<()> {
-    let mut out = BufWriter::new(File::create_new(to)?);
-    let (mut at, mut list) = (0u64, Vec::new());
+/// How much of a file is read at once. One that fits is written in one go, and read once.
+const PIECE: usize = 1 << 18;
+
+/// Writes the ZIP file and returns its SHA-256 and size.
+fn write_zip(to: &Path, entries: &[Source]) -> io::Result<(String, u64)> {
+    let mut out = BufWriter::with_capacity(PIECE, File::create_new(to)?);
+    // Of what has been written so far, as long as nothing in it had to be changed.
+    let mut hasher = Some(Sha256::new());
+    let put = |out: &mut BufWriter<File>, hasher: &mut Option<Sha256>, bytes: &[u8]| {
+        if let Some(h) = hasher {
+            h.update(bytes);
+        }
+        out.write_all(bytes)
+    };
+    let (mut at, mut list, mut buf) = (0u64, Vec::new(), vec![0u8; PIECE]);
     for (e, path) in entries {
         let name = if e.folder { format!("{}/", e.name) } else { e.name.clone() };
         let head = |crc: u32, size: u32| {
@@ -200,15 +214,20 @@ fn write_zip(to: &Path, entries: &[Source]) -> io::Result<()> {
             h.extend(0u16.to_le_bytes());
             h
         };
-        out.write_all(b"PK\x03\x04")?;
-        out.write_all(&head(0, 0))?;
-        out.write_all(name.as_bytes())?;
-        let (mut crc, mut size) = (Crc::new(), 0u64);
-        if !e.folder {
-            let mut from = File::open(path)?;
-            let mut buf = vec![0u8; 1 << 16];
+        let mut from = if e.folder { None } else { Some(File::open(path)?) };
+        let mut n = from.as_mut().map_or(Ok(0), |f| fill(f, &mut buf))?;
+        let (mut crc, mut size) = (Crc::new(), n as u64);
+        crc.update(&buf[..n]);
+        // The checksum comes before the bytes: that of a longer file is filled in afterwards.
+        let whole = n < buf.len();
+        put(&mut out, &mut hasher, b"PK\x03\x04")?;
+        put(&mut out, &mut hasher, &if whole { head(crc.sum(), size as u32) } else { head(0, 0) })?;
+        put(&mut out, &mut hasher, name.as_bytes())?;
+        put(&mut out, &mut hasher, &buf[..n])?;
+        if let Some(from) = from.as_mut().filter(|_| !whole) {
+            hasher = None;
             loop {
-                let n = from.read(&mut buf)?;
+                n = from.read(&mut buf)?;
                 if n == 0 {
                     break;
                 }
@@ -216,16 +235,16 @@ fn write_zip(to: &Path, entries: &[Source]) -> io::Result<()> {
                 if size > MAX_BYTES {
                     return Err(io::Error::other("a file grew while it was packed"));
                 }
-                crc.add(&buf[..n]);
+                crc.update(&buf[..n]);
                 out.write_all(&buf[..n])?;
             }
             out.seek(SeekFrom::Start(at + 4))?;
-            out.write_all(&head(crc.value(), size as u32))?;
+            out.write_all(&head(crc.sum(), size as u32))?;
             out.seek(SeekFrom::End(0))?;
         }
         list.extend(b"PK\x01\x02");
         list.extend(0x0314u16.to_le_bytes()); // Made on a Unix system, for the modes below.
-        list.extend(head(crc.value(), size as u32));
+        list.extend(head(crc.sum(), size as u32));
         list.extend([0u8; 6]);
         let mode: u32 = if e.folder { 0o40755 << 16 | 0x10 } else { 0o100644 << 16 };
         list.extend(mode.to_le_bytes());
@@ -233,15 +252,32 @@ fn write_zip(to: &Path, entries: &[Source]) -> io::Result<()> {
         list.extend(name.as_bytes());
         at += 30 + name.len() as u64 + size;
     }
-    out.write_all(&list)?;
-    out.write_all(b"PK\x05\x06\0\0\0\0")?;
+    let long = list.len() as u32;
+    list.extend(b"PK\x05\x06\0\0\0\0");
     for _ in 0..2 {
-        out.write_all(&(entries.len() as u16).to_le_bytes())?;
+        list.extend((entries.len() as u16).to_le_bytes());
     }
-    out.write_all(&(list.len() as u32).to_le_bytes())?;
-    out.write_all(&(at as u32).to_le_bytes())?;
-    out.write_all(&[0, 0])?;
-    out.flush()
+    list.extend(long.to_le_bytes());
+    list.extend((at as u32).to_le_bytes());
+    list.extend([0, 0]);
+    put(&mut out, &mut hasher, &list)?;
+    out.flush()?;
+    match hasher {
+        Some(h) => Ok((hex::encode(h.finalize()), at + list.len() as u64)),
+        None => sha256_file(to),
+    }
+}
+
+/// Reads until `buf` is full or the file ends. Returns how much there was.
+fn fill(from: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match from.read(&mut buf[n..])? {
+            0 => break,
+            more => n += more,
+        }
+    }
+    Ok(n)
 }
 
 /// A bundle's files and folders, with where each one's bytes start and their checksum. None
@@ -390,15 +426,15 @@ pub fn tidy(dir: &Path) {
 fn copy_out(zip: &mut (impl Read + Seek), at: u64, size: u64, crc: u32, to: &Path) -> Option<()> {
     zip.seek(SeekFrom::Start(at)).ok()?;
     let mut out = File::create_new(to).ok()?;
-    let (mut left, mut sum, mut buf) = (size, Crc::new(), vec![0u8; 1 << 16]);
+    let (mut left, mut sum, mut buf) = (size, Crc::new(), vec![0u8; size.min(PIECE as u64) as usize]);
     while left > 0 {
         let n = left.min(buf.len() as u64) as usize;
         zip.read_exact(&mut buf[..n]).ok()?;
-        sum.add(&buf[..n]);
+        sum.update(&buf[..n]);
         out.write_all(&buf[..n]).ok()?;
         left -= n as u64;
     }
-    (sum.value() == crc).then_some(())
+    (sum.sum() == crc).then_some(())
 }
 
 /// Whether a file or folder is just what the bundle holds under this name.
@@ -419,40 +455,9 @@ fn crc_of(path: &Path) -> io::Result<u32> {
     let (mut from, mut crc, mut buf) = (File::open(path)?, Crc::new(), vec![0u8; 1 << 16]);
     loop {
         match from.read(&mut buf)? {
-            0 => return Ok(crc.value()),
-            n => crc.add(&buf[..n]),
+            0 => return Ok(crc.sum()),
+            n => crc.update(&buf[..n]),
         }
-    }
-}
-
-/// The checksum ZIP files use.
-struct Crc(u32);
-
-impl Crc {
-    const TABLE: [u32; 256] = {
-        let (mut table, mut i) = ([0u32; 256], 0);
-        while i < 256 {
-            let (mut c, mut bit) = (i as u32, 0);
-            while bit < 8 {
-                c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-                bit += 1;
-            }
-            table[i] = c;
-            i += 1;
-        }
-        table
-    };
-
-    fn new() -> Self {
-        Self(!0)
-    }
-
-    fn add(&mut self, bytes: &[u8]) {
-        self.0 = bytes.iter().fold(self.0, |c, b| Self::TABLE[((c ^ u32::from(*b)) & 0xFF) as usize] ^ (c >> 8));
-    }
-
-    fn value(&self) -> u32 {
-        !self.0
     }
 }
 
@@ -522,6 +527,22 @@ mod tests {
         let p = pack(&files, &to.0).unwrap().unwrap();
         // Android's test has the same files and the same SHA-256.
         assert_eq!((p.name.as_str(), p.sha256.as_str()), ("ä.txt and 2 more.zip", "91396efce6ab838cf24081ac3b987e19f2d9974e1eed0f5fc0f6f4004eede494"));
+    }
+
+    #[test]
+    fn long_and_short_files_together_are_packed_right() {
+        let (from, to, out) = (Dir::new(), Dir::new(), Dir::new());
+        let bytes = |n: usize| (0..n).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let files = [("a", 10), ("b", PIECE - 1), ("c", PIECE), ("d", PIECE + 1), ("e", 3 * PIECE + 5), ("f", 0)];
+        for part in [&files[..2], &files[..]] {
+            let paths: Vec<_> = part.iter().map(|(name, n)| from.put(name, &bytes(*n))).collect();
+            let p = pack(&paths, &to.0).unwrap().unwrap();
+            assert_eq!((p.sha256.clone(), p.size), sha256_file(&p.path).unwrap());
+            unpack(&p.path, &out.0, true).unwrap();
+            for (name, n) in part {
+                assert!(fs::read(out.0.join(name)).unwrap() == bytes(*n), "{name}");
+            }
+        }
     }
 
     #[test]

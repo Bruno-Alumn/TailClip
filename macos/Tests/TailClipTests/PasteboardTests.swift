@@ -20,7 +20,7 @@ final class PasteboardTests: XCTestCase {
     }
 
     private func watch(idle: TimeInterval = 0) {
-        watcher = PasteboardWatcher(pb, idle: { idle })
+        watcher = PasteboardWatcher(pb, idle: { idle }, mayCopy: { false })
         watcher.onCopy = { [unowned self] in copied.append($0) }
         watcher.start()
     }
@@ -49,12 +49,65 @@ final class PasteboardTests: XCTestCase {
         XCTAssertEqual(texts, (0..<5).map { "copy \($0)" })
     }
 
+    func testWhatIsAboutToBeReadIsSaidUnlessItStaysHere() async {
+        let front = PasteboardWatcher.Source(id: "a.b", name: "AB")
+        var said: [PasteboardWatcher.Source?] = [], texts: [Bool] = []
+        watcher = PasteboardWatcher(pb, idle: { 0 }, inFront: { front })
+        watcher.onCopy = { [unowned self] in copied.append($0) }
+        watcher.willRead = { [unowned self] in XCTAssertTrue(copied.isEmpty); said.append($0); texts.append($1) }
+        watcher.start()
+        func copy(_ type: String?, _ value: String = "") async {
+            copied = []
+            pb.clearContents()
+            pb.setString("text", forType: .string)
+            if let type { pb.setString(value, forType: .init(type)) }
+            XCTAssertTrue(watcher.isBehind())
+            await until(0.3) { !watcher.isBehind() }
+        }
+        await copy(nil)
+        XCTAssertEqual(said, [front])
+        XCTAssertEqual(self.texts, ["text"])
+        await copy("com.apple.is-remote-clipboard")
+        XCTAssertEqual(said, [front, nil], "from another device, whatever is in front here")
+        for type in PasteboardWatcher.privateTypes { await copy(type) }
+        await copy("org.nspasteboard.source", "c.d")
+        XCTAssertEqual(texts, [true, true])
+        for type in ["public.png", "public.tiff", "public.jpeg"] { await copy(type) }
+        await copy("public.file-url", "file:///tmp/a")
+        await copy("public.html", "<b>text</b>")
+        XCTAssertEqual(texts.dropFirst(2), [false, false, false, false, true])
+        watcher.write(text: "from another device")
+        watcher.paused = true
+        pb.clearContents()
+        pb.setString("while paused", forType: .string)
+        XCTAssertFalse(watcher.isBehind())
+        XCTAssertEqual(said.count, 7)
+    }
+
     func testACopyIsNoticedWhileNobodyTouchesTheMac() async {
         watch(idle: 3600)
         pb.clearContents()
         pb.setString("from a script", forType: .string)
         await until { !texts.isEmpty }
         XCTAssertEqual(texts, ["from a script"])
+    }
+
+    func testItLooksMostOftenWhenSomethingMayBeCopied() {
+        var idle: TimeInterval = 0, held = false
+        watcher = PasteboardWatcher(pb, idle: { idle }, mayCopy: { held })
+        let now = Date()
+        XCTAssertEqual(watcher.pause(at: now), PasteboardWatcher.busy)
+        held = true
+        XCTAssertEqual(watcher.pause(at: now), PasteboardWatcher.copying)
+        // ⌘ is let go before a slow app has copied.
+        held = false
+        XCTAssertEqual(watcher.pause(at: now + 0.4), PasteboardWatcher.copying)
+        XCTAssertEqual(watcher.pause(at: now + 0.6), PasteboardWatcher.busy)
+        // Not for ever, if a key is stuck.
+        (idle, held) = (60, true)
+        XCTAssertEqual(watcher.pause(at: now + 60), PasteboardWatcher.quiet)
+        idle = 3600
+        XCTAssertEqual(watcher.pause(at: now + 3600), PasteboardWatcher.quiet)
     }
 
     func testTheMacsOwnIdleClockWorks() async {

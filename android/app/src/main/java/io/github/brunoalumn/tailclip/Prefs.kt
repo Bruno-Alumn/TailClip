@@ -132,12 +132,22 @@ class Prefs(context: Context) {
             ?: sp.getString("p2p_newest", null)?.also { p2pNewest = it }
         set(v) {
             try {
-                if (v == null) newestFile.delete() else File(newestFile.path + ".tmp").let { it.writeBytes(v.toByteArray()); it.renameTo(newestFile) }
+                if (v == null) newestFile.delete() else File(newestFile.path + ".tmp").let { it.writeText(v); it.renameTo(newestFile) }
             } catch (_: IOException) {
                 // Storage is full. After a restart the phone gets this clip from its peers again.
             }
             if (sp.contains("p2p_newest")) sp.edit().remove("p2p_newest").apply()
         }
+
+    /** In a file as well: what goes to the preferences is only on the disk a while later. */
+    private val lastAppliedFile by lazy { File(app.noBackupFilesDir, "p2p-last-applied") }
+    var p2pLastApplied: String?
+        get() = runCatching { lastAppliedFile.readText() }.getOrNull()
+        set(v) {
+            // If storage is full, so be it.
+            runCatching { if (v == null) lastAppliedFile.delete() else lastAppliedFile.writeText(v) }
+        }
+
     /** The pinned texts, a JSON array. In a file of its own for the same reasons. */
     private val pinnedFile by lazy { File(app.noBackupFilesDir, "p2p-pinned.json") }
     var p2pPinned: List<JSONObject>
@@ -160,6 +170,7 @@ class Prefs(context: Context) {
     fun leaveP2P() {
         sp.edit().remove("p2p_key").remove("p2p_seed").remove("p2p_clock").remove("p2p_newest").remove("p2p_peers").remove("p2p_removed").apply()
         p2pNewest = null
+        p2pLastApplied = null
         p2pPinned = emptyList()
     }
 

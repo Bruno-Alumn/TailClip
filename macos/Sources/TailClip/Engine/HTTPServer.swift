@@ -2,13 +2,15 @@ import Foundation
 import Network
 
 /// A deliberately small HTTP/1.1 server for the peer protocol: one request per
-/// connection, bodies up to `maxBody`, nothing else.
+/// connection, bodies up to `maxBody`, packed or not, nothing else.
 final class HTTPServer {
     struct Request {
         var method: String
         var path: String
         var headers: [String: String]
         var body: Data
+        /// The file that came after the JSON in the body, if one did.
+        var file: Data?
         var remoteIP: String?
     }
 
@@ -27,12 +29,16 @@ final class HTTPServer {
         static func refusal(_ status: Int) -> Response { Response(status: status, body: Data("{}".utf8)) }
     }
 
-    private let maxBody = 16 * 1024 * 1024
+    static let maxBody = 16 * 1024 * 1024
+    /// An answer can have the longest clip in it, and more.
+    static let maxAnswer = maxBody + 64 * 1024
     /// A request's first line and headers together. Ours take a few hundred bytes.
     private let maxHead = 64 * 1024
     /// A connection that makes no progress for this long is closed.
     private let patience: TimeInterval
     private let queue = DispatchQueue(label: "tailclip.http")
+    /// Where files are packed that are on their way.
+    private let packing = DispatchQueue(label: "tailclip.packing", qos: .userInitiated, attributes: .concurrent)
     /// Guards `listener` and `ip`: the app asks from the main thread, the node moves the
     /// listener from its own queue, and a failure arrives on ours.
     private let lock = NSLock()
@@ -45,6 +51,8 @@ final class HTTPServer {
     /// Asked once a request's headers are in, before its body is read: whether the sender
     /// holds the group's key. Anyone on the tailnet can connect; only the group gets a body read.
     var allows: ([String: String]) -> Bool = { _ in true }
+    /// What this device takes, said with every answer.
+    var accepts: () -> Accepts = { Accepts(deflate: true) }
     /// Called when the listener gave up by itself (its address went away, or the port is taken).
     var onFailure: () -> Void = {}
     /// Connections that haven't sent a whole request yet, oldest first (only on `queue`).
@@ -142,7 +150,7 @@ final class HTTPServer {
                         // Before the body is read, so only the group can make this Mac hold one,
                         // and none longer than a clip can be.
                         guard self.allows(h.request.headers) else { return self.send(.unauthorized, on: c, watchdog) }
-                        guard h.length <= self.maxBody else { return self.send(.refusal(413), on: c, watchdog) }
+                        guard h.length <= Self.maxBody else { return self.send(.refusal(413), on: c, watchdog) }
                         buf.reserveCapacity(h.bodyStart + h.length)
                         head = h
                     }
@@ -150,7 +158,20 @@ final class HTTPServer {
                 if var h = head, buf.count - h.bodyStart >= h.length {
                     h.request.body = buf.subdata(in: h.bodyStart..<(h.bodyStart + h.length))
                     buf = Data()
-                    self.send(self.handler(h.request), on: c, watchdog)
+                    if let stated = h.request.headers[Packing.file.lowercased()] {
+                        let body = h.request.body
+                        // Digits only: `Int` takes a sign as well.
+                        guard stated.utf8.allSatisfy({ (0x30...0x39).contains($0) }), let count = Int(stated), count <= body.count,
+                              h.request.headers[Packing.encoding.lowercased()] == nil else { return self.send(.refusal(400), on: c, watchdog) }
+                        (h.request.body, h.request.file) = (body.dropLast(count), body.suffix(count))
+                    }
+                    if let packed = h.request.headers[Packing.encoding.lowercased()] {
+                        do {
+                            guard packed.lowercased() == Packing.name else { throw Packing.Damaged() }
+                            h.request.body = try Packing.unpack(h.request.body, atMost: Self.maxBody)
+                        } catch { return self.send(.refusal(error is Packing.TooMuch ? 413 : 400), on: c, watchdog) }
+                    }
+                    self.send(self.handler(h.request), packed: Accepts(h.request.headers[Packing.accept.lowercased()]).deflate, on: c, watchdog)
                 } else if done || err != nil {
                     c.cancel()
                 } else {
@@ -220,24 +241,67 @@ final class HTTPServer {
         return .head(Head(request: request, bodyStart: end.upperBound, length: length))
     }
 
-    private func send(_ r: Response, on c: NWConnection, _ watchdog: Watchdog) {
+    /// `packed`: the other device can unpack, so what gets smaller that way is sent packed.
+    private func send(_ r: Response, packed: Bool = false, on c: NWConnection, _ watchdog: Watchdog) {
         let reasons = [200: "OK", 206: "Partial Content", 416: "Range Not Satisfiable", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 413: "Content Too Large", 431: "Request Header Fields Too Large"]
         // A file's type comes from the device it was copied on. Nothing in it may start a line of its own.
         let type = r.contentType.filter { ($0.asciiValue ?? 0) >= 0x20 && $0.asciiValue != 0x7F }
-        let head = Data("HTTP/1.1 \(r.status) \(reasons[r.status] ?? "Error")\r\nContent-Type: \(type.isEmpty ? "application/octet-stream" : type)\r\nContent-Length: \(r.file?.count ?? r.body.count)\(r.range.map { "\r\nContent-Range: \($0)" } ?? "")\r\nConnection: close\r\n\r\n".utf8)
+        let accepts = self.accepts().header
+        func head(_ length: String, packed: Bool) -> Data {
+            Data("HTTP/1.1 \(r.status) \(reasons[r.status] ?? "Error")\r\nContent-Type: \(type.isEmpty ? "application/octet-stream" : type)\r\n\(length)\(r.range.map { "\r\nContent-Range: \($0)" } ?? "")\(packed ? "\r\n\(Packing.encoding): \(Packing.name)" : "")\r\n\(Packing.accept): \(accepts)\r\nConnection: close\r\n\r\n".utf8)
+        }
+        if packed, let file = r.file, Packing.pays(file.handle, file.count) {
+            return sendPacked(file, through: Packer(), after: head("Transfer-Encoding: chunked", packed: true), on: c, watchdog)
+        }
+        let small = packed && r.file == nil ? Packing.pack(r.body) : nil, body = small ?? r.body
         // Piece by piece: a file can be 2 GB, and each piece that is through shows the watchdog
         // that the other end is there. If a file has become shorter meanwhile, or its disk is
         // gone, the other device notices that some of it is missing.
         func send(_ head: Data, left: Int) {
-            let most = min(left, 256 * 1024)
-            let piece = r.file.map { (try? $0.handle.read(upToCount: most)) ?? Data() } ?? Data(r.body.suffix(left).prefix(most))
+            let most = min(left, Self.piece)
+            let piece = r.file.map { (try? $0.handle.read(upToCount: most)) ?? Data() } ?? Data(body.suffix(left).prefix(most))
             guard !piece.isEmpty || left == 0 else { return c.cancel() }
             c.send(content: head + piece, completion: .contentProcessed { err in
                 watchdog.progress()
                 if err != nil || piece.count == left { c.cancel() } else { send(Data(), left: left - piece.count) }
             })
         }
-        send(head, left: r.file?.count ?? r.body.count)
+        let length = r.file?.count ?? body.count
+        send(head("Content-Length: \(length)", packed: small != nil), left: length)
+    }
+
+    private static let piece = 256 * 1024
+
+    /// Sends a file packed. How long that gets isn't known before, so it goes in chunks that each
+    /// say their own length. Without the empty one at the end, the other device knows that some
+    /// of it is missing.
+    private func sendPacked(_ file: (handle: FileHandle, count: Int), through packer: Packer, after head: Data, on c: NWConnection, _ watchdog: Watchdog) {
+        func next(_ head: Data, left: Int) {
+            // Aside: packing takes a while, and other devices want their answers meanwhile.
+            packing.async {
+                var out = head, left = left
+                do {
+                    // What packs well fills no packet for a while.
+                    while left > 0, out.count < 64 * 1024 {
+                        try autoreleasepool {
+                            let piece = try file.handle.read(upToCount: min(left, Self.piece)) ?? Data()
+                            guard !piece.isEmpty else { throw Packing.Damaged() }
+                            left -= piece.count
+                            var small = Data()
+                            try packer.feed(piece, last: left == 0) { small.append(contentsOf: $0) }
+                            // An empty chunk would be the end.
+                            if !small.isEmpty { out += Data("\(String(small.count, radix: 16))\r\n".utf8) + small + Data("\r\n".utf8) }
+                        }
+                    }
+                } catch { return c.cancel() }
+                if left == 0 { out += Data("0\r\n\r\n".utf8) }
+                c.send(content: out, completion: .contentProcessed { err in
+                    watchdog.progress()
+                    if err != nil || left == 0 { c.cancel() } else { next(Data(), left: left) }
+                })
+            }
+        }
+        next(head, left: file.count)
     }
 }
 

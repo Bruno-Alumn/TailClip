@@ -38,6 +38,7 @@ object P2P {
     /** Outlives the node, which goes when the sync service restarts. */
     private val recent = Recent()
     private var asked = 0L
+    private var askedPhones = true
     private var targets: ShareTargets? = null
 
     private class Store(private val ctx: Context, private val prefs: Prefs) : PeerStore {
@@ -47,10 +48,12 @@ object P2P {
         override var clock by prefs::p2pClock
         override var newest by prefs::p2pNewest
         override var peers by prefs::p2pPeers
+        override var lastApplied by prefs::p2pLastApplied
         override var removed by prefs::p2pRemoved
         override val blobDir = File(ctx.cacheDir, "blobs")
         override fun address() = tailscaleIp()
         override val seed get() = prefs.p2pSeed
+        override val along get() = Incoming.along(ctx)
 
         /** With the screen off, the phone falls asleep in the middle of a large file otherwise. */
         override fun <T> awake(work: () -> T): T {
@@ -93,6 +96,7 @@ object P2P {
             n.newest?.takeIf { prefs.awaited.isNotEmpty() && prefs.awaited in listOf(it.optString("sha256"), it.optString("id")) }?.let { take(ctx, prefs, it, again = true) }
         }
         asked = SystemClock.elapsedRealtime()
+        askedPhones = true
         n.catchUp("start")
         return n
     }
@@ -131,15 +135,19 @@ object P2P {
      * Waking the phone with the app in front asks for this twice in the same moment. The
      * second time would only fetch the same answers, so it waits out a few seconds, unless
      * the network has just changed and the earlier answers no longer count (`always`).
+     *
+     * If `onlyScreen` turned on, other phones are left to sleep, as long as a computer answers.
      */
     @Synchronized
-    fun catchUp(reason: String, always: Boolean = false) {
+    fun catchUp(reason: String, always: Boolean = false, onlyScreen: Boolean = false) {
         val n = node ?: return
         n.listen()
         val now = SystemClock.elapsedRealtime()
-        if (!always && now - asked < 3_000) return
+        val soon = !always && now - asked < 3_000
+        if (soon && (askedPhones || onlyScreen)) return
         asked = now
-        n.catchUp(reason)
+        askedPhones = !onlyScreen
+        n.catchUp(reason, if (onlyScreen) PeerNode.Whom.ComputersFirst else if (soon) PeerNode.Whom.Phones else PeerNode.Whom.Everyone)
     }
 
     /** The phone no longer pays for data: files too large for a mobile network can be fetched. */
@@ -228,7 +236,7 @@ object P2P {
      */
     fun tailscaleIp(): InetAddress? = runCatching {
         NetworkInterface.getNetworkInterfaces().toList()
-            .filter { it.isUp && it.name.startsWith("tun") }
+            .filter { it.name.startsWith("tun") && it.isUp }
             .flatMap { it.inetAddresses.toList() }
             .firstOrNull { a -> a is Inet4Address && a.address[0].toInt() and 0xff == 100 && (a.address[1].toInt() and 0xc0) == 64 }
     }.getOrNull()

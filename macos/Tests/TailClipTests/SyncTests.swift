@@ -109,6 +109,9 @@ final class SyncTests: XCTestCase {
 
     func testAFileIsFetchedOnceItsDeviceIsBack() async throws {
         let (a, b) = await pair(.generate())
+        // Or it would come along with its clip.
+        b.fetchesFiles = false
+        await b.greet(a.me.addr)
         let file = tempDir().appendingPathComponent("report.pdf")
         try Data("hello".utf8).write(to: file)
         let clip = try XCTUnwrap(a.share(kind: "file", file: file, name: "report.pdf", mime: "application/pdf"))
@@ -277,7 +280,7 @@ final class SyncTests: XCTestCase {
             try Data("x".utf8).write(to: f)
             try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600 * hours)], ofItemAtPath: f.path)
         }
-        Storage.pruneBlobs(in: dir, newest: "clip29")
+        Storage.pruneBlobs(in: dir, keeping: ["clip29"])
         let left = Set(try FileManager.default.contentsOfDirectory(atPath: dir.path))
         XCTAssertEqual(left, Set((0...18).map { "clip\($0)" } + ["clip29", "running.part"]))
     }
@@ -415,6 +418,44 @@ final class SyncTests: XCTestCase {
         XCTAssertFalse(a.isRoundDue(at: now.addingTimeInterval(3760)), "B isn't coming back soon")
     }
 
+    func testTailscaleIsAskedLessOftenThanKnownDevices() async {
+        let (a, b) = await pair(.generate())
+        let now = Date()
+        a.lastScan = now
+        _ = await sleep(b)
+        await a.catchUp()
+        XCTAssertTrue(a.isRoundDue(at: now.addingTimeInterval(60)), "B is missing")
+        XCTAssertFalse(a.isScanDue(at: now.addingTimeInterval(60)), "but known")
+        XCTAssertTrue(a.isScanDue(at: now.addingTimeInterval(300)))
+        let alone = await device(.generate(), "Alone")
+        alone.lastScan = now
+        XCTAssertTrue(alone.isScanDue(at: now.addingTimeInterval(60)), "nobody is known yet")
+    }
+
+    func testADeviceThatComesAndGoesWritesNothing() async throws {
+        let key = GroupKey.generate(), dir = tempDir(), a = Node(key: key, name: "A", dir: dir), b = await device(key, "B")
+        await a.startLocal()
+        await a.greet(b.me.addr)
+        b.share(kind: "text", text: "first")
+        await until { a.newest != nil }
+        // Written as a new file each time.
+        func written() throws -> Int? { try FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent("state.json").path)[.systemFileNumber] as? Int }
+        await until { Storage.loadState(from: dir)?.newest != nil }
+        let before = try written()
+        let port = await sleep(b)
+        await a.catchUp()
+        XCTAssertFalse(sees(a, b))
+        await b.startLocal(port: port)
+        await a.catchUp()
+        XCTAssertTrue(sees(a, b))
+        XCTAssertEqual(try written(), before)
+        var renamed = b.me
+        renamed.name = "New name"
+        a.learn(renamed, seen: true)
+        XCTAssertNotEqual(try written(), before)
+        XCTAssertEqual(Storage.loadState(from: dir)?.peers.map(\.name), ["New name"])
+    }
+
     func testRecentClipsAreBothSentAndReceivedAndNeverSaved() async throws {
         let key = GroupKey.generate(), dir = tempDir()
         let a = Node(key: key, name: "A", dir: dir), b = await device(key, "B")
@@ -535,5 +576,810 @@ final class SyncTests: XCTestCase {
         XCTAssertNil(a.heldFile(clip.sha256))
         let none = await a.fetchBlob(clip)
         XCTAssertNil(none)
+    }
+
+    // MARK: packed bodies, and hellos without what the other device has
+
+    /// Writes down the headers of every request a node gets.
+    private final class Heard: @unchecked Sendable {
+        private let lock = NSLock()
+        private var all: [[String: String]] = []
+        init(_ n: Node) {
+            let allows = n.server.allows
+            n.server.allows = { h in self.lock.withLock { self.all.append(h) }; return allows(h) }
+        }
+        var requests: [[String: String]] { lock.withLock { all } }
+        var last: [String: String] { requests.last ?? [:] }
+    }
+
+    private func get(_ n: Node, _ path: String, _ headers: [String: String] = [:], _ body: Data? = nil) async throws -> (HTTPURLResponse, Data) {
+        var r = URLRequest(url: URL(string: "http://\(n.me.addr)\(path)")!)
+        r.setValue(n.key.requestToken, forHTTPHeaderField: "X-TailClip-Key")
+        for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
+        if let body { r.httpMethod = "POST"; r.httpBody = body }
+        let (d, resp) = try await URLSession(configuration: .ephemeral).data(for: r)
+        return (resp as! HTTPURLResponse, d)
+    }
+
+    private let deflate = ["X-TailClip-Accept": "deflate"]
+    /// Text that packs about as well as writing does.
+    private let long = (0..<5_000).map { "line \($0 &* 7919 % 10_007), ünïcode ✓\n" }.joined()
+
+    func testLongTextTravelsPackedBetweenDevicesThatCanUnpack() async throws {
+        let (a, b) = await pair(.generate())
+        let heard = Heard(b)
+        XCTAssertTrue(a.taken(by: b.me.id).deflate && b.taken(by: a.me.id).deflate)
+        a.share(kind: "text", text: long, html: "<b>\(long)</b>")
+        await until { b.newest?.text == long }
+        XCTAssertEqual(b.newest, a.newest)
+        XCTAssertEqual(heard.last["x-tailclip-encoding"], "deflate")
+        XCTAssertLessThan(Int(heard.last["content-length"] ?? "") ?? .max, long.utf8.count)
+        a.share(kind: "text", text: "short")
+        await until { b.newest?.text == "short" }
+        XCTAssertNil(heard.last["x-tailclip-encoding"])
+        XCTAssertEqual(heard.last["x-tailclip-accept"], "deflate, file=1000000")
+
+        // The same for answers, if the device that asks can unpack them.
+        a.share(kind: "text", text: long)
+        await until { b.newest?.text == long }
+        let (packed, small) = try await get(b, "/v1/hello", deflate), (plain, whole) = try await get(b, "/v1/hello")
+        XCTAssertEqual(packed.value(forHTTPHeaderField: "X-TailClip-Encoding"), "deflate")
+        XCTAssertEqual(packed.expectedContentLength, Int64(small.count))
+        XCTAssertEqual(try JSONDecoder().decode(Hello.self, from: Packing.unpack(small, atMost: 1_000_000)).newest, a.newest)
+        XCTAssertNil(plain.value(forHTTPHeaderField: "X-TailClip-Encoding"))
+        XCTAssertEqual(plain.value(forHTTPHeaderField: "X-TailClip-Accept"), "deflate, file=1000000")
+        XCTAssertEqual(try JSONDecoder().decode(Hello.self, from: whole).newest, a.newest)
+        let c = await device(a.key, "C")
+        await c.greet(b.me.addr)
+        XCTAssertEqual(c.newest, a.newest)
+    }
+
+    func testADeviceThatDoesntSayItCanUnpackGetsItPlain() async throws {
+        let reply = "HTTP/1.1 200 OK\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"accepted\":true,\"newest\":null}"
+        let a = await device(.generate(), "A")
+        let old = try await answering(Data(reply.utf8)), info = PeerInfo(id: "old", name: "Old", platform: "linux", addr: old.addr)
+        a.learn(info, seen: true)
+        a.share(kind: "text", text: long)
+        let asked = await old.asked()
+        XCTAssertTrue(asked.contains("X-TailClip-Accept: deflate, file=1000000\r\n"), asked)
+        XCTAssertFalse(asked.contains("X-TailClip-Encoding"), asked)
+
+        // It could the last time, but has gone back to an older version since. That is what counts.
+        let peer = Data(#"{"id":"old","name":"Old","platform":"linux","addr":"\#(old.addr)"}"#.utf8).base64urlNoPad
+        _ = try await get(a, "/v1/newest", ["X-TailClip-Peer": peer].merging(deflate) { $1 })
+        XCTAssertTrue(a.taken(by: "old").deflate)
+        _ = try await get(a, "/v1/newest", ["X-TailClip-Peer": peer])
+        XCTAssertFalse(a.taken(by: "old").deflate)
+    }
+
+    func testWhatIsTurnedDownPackedIsSentOnceMorePlain() async throws {
+        for (status, tries) in [(400, ["deflate", nil]), (415, ["deflate", nil]), (413, ["deflate"]), (401, ["deflate"]), (500, ["deflate"])] as [(Int, [String?])] {
+            let a = await device(.generate(), "A"), other = HTTPServer()
+            var got: [String?] = [], text: String?
+            let long = long
+            other.listen(on: "127.0.0.1", port: 0)
+            await until { (other.port ?? 0) != 0 }
+            defer { other.stop() }
+            let info = PeerInfo(id: "x", name: "X", platform: "linux", addr: "127.0.0.1:\(other.port!)")
+            other.handler = { r in
+                if r.path == "/v1/hello" { return .json(Hello(me: info, clock: 0, newest: nil, peers: [])) }
+                got.append(r.headers["x-tailclip-encoding"])
+                if got.last != .some(nil) { return .refusal(status) }
+                text = try? JSONDecoder().decode(Clip.self, from: r.body).text
+                return .json(PushReply(accepted: true, newest: nil))
+            }
+            await a.greet(info.addr)
+            a.share(kind: "text", text: long)
+            await until { got.count == tries.count }
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertEqual(got, tries, "\(status)")
+            XCTAssertEqual(text == long, tries.count == 2, "\(status)")
+            XCTAssertEqual(a.peers.map(\.online), [status != 401], "\(status)")
+        }
+    }
+
+    /// The text of a blob's answer as it goes over the wire, and what is in its chunks.
+    private func wire(_ n: Node, _ sha: String, _ more: String = "") async -> (head: String, body: Data) {
+        let all = await read(from: n.server.port!, sending: "GET /v1/blob/\(sha) HTTP/1.1\r\nX-TailClip-Key: \(n.key.requestToken)\r\n\(more)\r\n", pause: .zero)
+        let end = all.range(of: Data("\r\n\r\n".utf8))!
+        let head = String(decoding: all[..<end.lowerBound], as: UTF8.self)
+        guard head.contains("chunked") else { return (head, Data(all[end.upperBound...])) }
+        var body = Data(), at = end.upperBound
+        while let line = all[at...].range(of: Data("\r\n".utf8)), let n = Int(String(decoding: all[at..<line.lowerBound], as: UTF8.self), radix: 16) {
+            body += all[line.upperBound..<line.upperBound + n]
+            at = line.upperBound + n + 2
+            if n == 0 { XCTAssertEqual(at, all.endIndex, "nothing after the last chunk"); return (head, body) }
+        }
+        XCTFail("the last chunk is missing")
+        return (head, body)
+    }
+
+    func testFilesThatShrinkTravelPacked() async throws {
+        let (a, b) = await pair(.generate())
+        var random = SystemRandomNumberGenerator()
+        let noise = Data((0..<250_000).flatMap { _ in withUnsafeBytes(of: random.next() as UInt64) { Array($0) } })
+        // Long stretches of nothing too: whole pieces of them pack to no bytes at all at first.
+        for (name, data, packs) in [("log.txt", Data(String(repeating: long, count: 20).utf8), true), ("empty.bin", Data(count: 6_000_000), true), ("photo.jpg", noise, false), ("tiny", Data("tiny".utf8), false)] {
+            let file = tempDir().appendingPathComponent(name)
+            try data.write(to: file)
+            let clip = try XCTUnwrap(a.share(kind: "file", file: file, name: name, mime: "text/plain"))
+            await until { b.newest == clip }
+            let (head, body) = await wire(a, clip.sha256, "X-TailClip-Accept: deflate\r\n")
+            XCTAssertEqual(head.contains("X-TailClip-Encoding: deflate"), packs, name)
+            XCTAssertEqual(head.contains("Content-Length"), !packs, name)
+            XCTAssertEqual(packs ? try Packing.unpack(body, atMost: data.count) : body, data, name)
+            let plain = await wire(a, clip.sha256)
+            XCTAssertFalse(plain.head.contains("Encoding"), name)
+            XCTAssertEqual(plain.body, data, name)
+            let got = await b.fetchBlob(clip)
+            XCTAssertEqual(try Data(contentsOf: XCTUnwrap(got)), data, name)
+
+            // The rest of it, packed by itself.
+            guard packs else { continue }
+            let rest = await wire(a, clip.sha256, "X-TailClip-Accept: deflate\r\nRange: bytes=1000001-\r\n")
+            XCTAssertTrue(rest.head.hasPrefix("HTTP/1.1 206") && rest.head.contains("Content-Range: bytes 1000001-\(data.count - 1)/\(data.count)\r\n"), rest.head)
+            XCTAssertEqual(try Packing.unpack(rest.body, atMost: data.count), data[1_000_001...])
+        }
+    }
+
+    /// An answer with a file packed, in one chunk; without the end if it is `cut`.
+    private func packedAnswer(_ packed: Data, cut: Bool = false, status: String = "200 OK") -> Data {
+        Data("HTTP/1.1 \(status)\r\nTransfer-Encoding: chunked\r\nX-TailClip-Encoding: deflate\r\nConnection: close\r\n\r\n\(String(packed.count, radix: 16))\r\n".utf8) + packed + Data((cut ? "\r\n" : "\r\n0\r\n\r\n").utf8)
+    }
+
+    func testAPackedFileThatWasCutOffGoesOnWhereItStopped() async throws {
+        let key = GroupKey.generate(), a = await device(key, "A")
+        let data = Data((0..<60_000).map { "\($0 &* 7919 % 100_003) of it\n" }.joined().utf8), whole = try XCTUnwrap(Packing.pack(data))
+        let file = tempDir().appendingPathComponent("log.txt")
+        try data.write(to: file)
+        let clip = try XCTUnwrap(a.share(kind: "file", file: file, name: "log.txt", mime: "text/plain"))
+        // Cut in the middle of a chunk, between two, and by a device that says that this was all.
+        let half = whole.prefix(whole.count / 2)
+        for answer in [packedAnswer(whole).prefix(whole.count / 2), packedAnswer(half, cut: true), packedAnswer(half)] {
+            let dir = tempDir(), left = dir.appendingPathComponent("blobs/\(clip.sha256).part")
+            // Hangs up once half of it is on the disk: what comes together with the end can get lost.
+            let device = try await answering(Data(answer)) {
+                let parts = (try? FileManager.default.contentsOfDirectory(at: left.deletingLastPathComponent(), includingPropertiesForKeys: nil)) ?? []
+                return parts.contains { ((try? Data(contentsOf: $0))?.count ?? 0) > 100_000 }
+            }
+            let b = Node(key: key, name: "B", dir: dir)
+            b.learn(PeerInfo(id: "half", name: "Half", platform: "linux", addr: device.addr), seen: true)
+            let nothing = await b.fetchBlob(clip)
+            XCTAssertNil(nothing)
+            _ = await device.asked()
+            XCTAssertEqual(b.peers.map(\.online), [false], "so that its next hello counts as coming back")
+            let here = try Data(contentsOf: left)
+            XCTAssertGreaterThan(here.count, 100_000)
+            XCTAssertEqual(here, data.prefix(here.count), "unpacked")
+
+            let heard = Heard(a)
+            b.learn(a.me, seen: true)
+            let got = await b.fetchBlob(clip)
+            XCTAssertEqual(try Data(contentsOf: XCTUnwrap(got)), data)
+            XCTAssertEqual(heard.last["range"], "bytes=\(here.count)-", "it counts the file's bytes, not the packed ones")
+        }
+    }
+
+    func testWhatUnpacksToMoreThanItMayIsntTaken() async throws {
+        let bomb = try XCTUnwrap(Packing.pack(Data(count: 60_000_000)))
+        XCTAssertLessThan(bomb.count, 300_000)
+        let a = await device(.generate(), "A")
+        let clip = Clip(id: "c", origin: "x", originName: "X", stamp: 5, kind: "file", name: "f", size: 100_000, sha256: Data(count: 100_000).sha256Hex, createdAt: "")
+        let device = try await answering(packedAnswer(bomb))
+        let info = PeerInfo(id: "x", name: "X", platform: "linux", addr: device.addr)
+        a.learn(info, seen: true)
+        let nothing = await a.fetchBlob(clip)
+        XCTAssertNil(nothing)
+        _ = await device.asked()
+        XCTAssertTrue(a.peers[0].online)
+        let kept = try FileManager.default.contentsOfDirectory(atPath: XCTUnwrap(dirs.last).appendingPathComponent("blobs").path)
+        XCTAssertEqual(kept, [], "it can't be the start of this file")
+        let hello = try await answering(Data("HTTP/1.1 200 OK\r\nContent-Length: \(bomb.count)\r\nX-TailClip-Encoding: deflate\r\nConnection: close\r\n\r\n".utf8) + bomb)
+        let answered = await a.greet(hello.addr)
+        XCTAssertFalse(answered)
+        _ = await hello.asked()
+    }
+
+    func testAHelloLeavesOutWhatTheOtherDeviceHas() async throws {
+        let (a, b) = await pair(.generate())
+        a.share(kind: "text", text: "secret plans", html: "<b>secret plans</b>")
+        await until { b.newest?.html != nil }
+        let clip = try XCTUnwrap(b.newest)
+        func hello(_ have: String?) async throws -> Clip? { try await JSONDecoder().decode(Hello.self, from: get(b, "/v1/hello", have.map { ["X-TailClip-Have": $0] } ?? [:]).1).newest }
+        var bare = clip
+        (bare.text, bare.html) = (nil, nil)
+        // The same clip, a later one, and one made at the same moment by a "greater" device.
+        for have in [try XCTUnwrap(clip.place.header), "\(clip.stamp + 1)-a", "\(clip.stamp)-zz-top"] {
+            let newest = try await hello(have)
+            XCTAssertEqual(newest, bare, have)
+        }
+        for have in [nil, "\(clip.stamp - 1)-zz", "\(clip.stamp)-0", "nonsense", "-5-a", "", "\(clip.stamp + 1)"] {
+            let newest = try await hello(have)
+            XCTAssertEqual(newest, clip, have ?? "no header")
+        }
+        let newest = try await get(b, "/v1/newest", ["X-TailClip-Have": try XCTUnwrap(clip.place.header)]).1
+        XCTAssertEqual(try JSONDecoder().decode(Clip.self, from: newest), clip)
+
+        // Turned down: with the newer clip, but only the name of the one that was sent.
+        for (stamp, answer) in [(clip.stamp, bare), (1, clip)] {
+            var sent = clip
+            (sent.stamp, sent.text) = (stamp, "other")
+            let reply = try await JSONDecoder().decode(PushReply.self, from: get(b, "/v1/clip", [:], jsonEncoder.encode(sent)).1)
+            XCTAssertFalse(reply.accepted)
+            XCTAssertEqual(reply.newest, answer)
+        }
+
+        // This Mac says what it has, and only that.
+        let heard = Heard(b)
+        await a.greet(b.me.addr)
+        XCTAssertEqual(heard.last["x-tailclip-have"], clip.place.header)
+        XCTAssertEqual(a.newest, clip)
+        let c = await device(a.key, "C")
+        await c.greet(b.me.addr)
+        XCTAssertNil(heard.last["x-tailclip-have"])
+        XCTAssertEqual(c.newest, clip)
+    }
+
+    func testATextWithoutItsTextIsNeverTaken() async throws {
+        let (a, _) = await pair(.generate())
+        var bare = try XCTUnwrap(a.newest)
+        (bare.id, bare.stamp, bare.text) = ("bare", bare.stamp + 1_000, nil)
+        XCTAssertFalse(a.accept(bare, how: "received"))
+        a.acceptGiven(bare)
+        XCTAssertEqual(a.newest?.text, "first")
+        XCTAssertEqual(a.recent.compactMap(\.text), ["first"])
+    }
+
+    // MARK: a small file with its clip
+
+    /// Another device that does as it is told: each connection gets the next of `answers`, and
+    /// those after them the last.
+    private final class Other: @unchecked Sendable {
+        enum Answer {
+            case status(Int, String = "{\"accepted\":true,\"newest\":null}")
+            /// Just this, and the end of the connection.
+            case bytes(Data)
+            /// The same byte by byte.
+            case slowly(Data)
+            /// This over and over, after the first.
+            case forever(Data, Data)
+            /// Nothing, and the connection stays open.
+            case silence
+            /// An answer after that many seconds.
+            case late(TimeInterval, Int)
+        }
+
+        struct Request { var head: String, body: Data
+            /// The bytes of a file it says it has.
+            var file: Int? { head.components(separatedBy: "X-TailClip-File: ").dropFirst().first.flatMap { Int($0.prefix { !$0.isNewline }) } }
+        }
+
+        private let l = try! NWListener(using: .tcp, on: .any), queue = DispatchQueue(label: "other")
+        private var answers: [Answer], open: [NWConnection] = [], got: [Request] = [], made = 0, left = 0
+        var accepts = "deflate, file=1000000"
+        /// Reads 3 kB every 50 ms.
+        var slowly = false
+
+        init(_ answers: [Answer]) {
+            self.answers = answers
+            l.newConnectionHandler = { [weak self] c in self?.accept(c) }
+            l.start(queue: queue)
+        }
+
+        var port: UInt16 { queue.sync { l.port?.rawValue ?? 0 } }
+        var requests: [Request] { queue.sync { got } }
+        var connections: Int { queue.sync { made } }
+        /// Those of them that ended without a request.
+        var unused: Int { queue.sync { left } }
+        func stop() { queue.sync { l.cancel(); open.forEach { $0.cancel() } } }
+
+        private func accept(_ c: NWConnection) {
+            made += 1
+            open.append(c)
+            c.start(queue: queue)
+            var all = Data()
+            func more() {
+                c.receive(minimumIncompleteLength: 1, maximumLength: self.slowly ? 3_000 : 1 << 20) { d, _, done, e in
+                    all += d ?? Data()
+                    if let end = all.range(of: Data("\r\n\r\n".utf8)) {
+                        let head = String(decoding: all[..<end.lowerBound], as: UTF8.self) + "\r\n", body = all[end.upperBound...]
+                        let length = head.lowercased().components(separatedBy: "content-length: ").dropFirst().first.flatMap { Int($0.prefix { !$0.isNewline }) }
+                        if body.count >= length ?? 0 { return self.answer(Request(head: head, body: Data(body)), on: c) }
+                    }
+                    if done || e != nil { self.left += 1; c.cancel() } else if self.slowly { self.queue.asyncAfter(deadline: .now() + 0.05, execute: more) } else { more() }
+                }
+            }
+            more()
+        }
+
+        private func answer(_ r: Request, on c: NWConnection) {
+            got.append(r)
+            switch answers.count > 1 ? answers.removeFirst() : answers[0] {
+            case .status(let status, let body):
+                let text = "HTTP/1.1 \(status) Whatever\r\nX-TailClip-Accept: \(accepts)\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+                c.send(content: Data(text.utf8), completion: .contentProcessed { _ in c.cancel() })
+            case .bytes(let d):
+                c.send(content: d, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in c.cancel() })
+            case .slowly(let d):
+                func next(_ d: Data) {
+                    guard let byte = d.first else { return c.cancel() }
+                    c.send(content: Data([byte]), completion: .contentProcessed { _ in self.queue.asyncAfter(deadline: .now() + 0.002) { next(d.dropFirst()) } })
+                }
+                next(d)
+            case .forever(let head, let more):
+                func next(_ d: Data) { c.send(content: d, completion: .contentProcessed { if $0 == nil { next(more) } }) }
+                next(head)
+            case .silence: break
+            case .late(let seconds, let status):
+                queue.asyncAfter(deadline: .now() + seconds) { c.send(content: Data("HTTP/1.1 \(status) Whatever\r\nContent-Length: 2\r\n\r\n{}".utf8), completion: .contentProcessed { _ in c.cancel() }) }
+            }
+        }
+
+        /// Makes it known to `n`, with what it accepts.
+        func join(_ n: Node, _ get: (Node, String, [String: String]) async throws -> Void) async throws {
+            while port == 0 { try await Task.sleep(for: .milliseconds(5)) }
+            let peer = Data(#"{"id":"other","name":"Other","platform":"linux","addr":"127.0.0.1:\#(port)"}"#.utf8).base64urlNoPad
+            try await get(n, "/v1/newest", ["X-TailClip-Peer": peer, "X-TailClip-Accept": accepts])
+        }
+    }
+
+    private func other(of n: Node, accepts: String? = nil, _ answers: Other.Answer...) async throws -> Other {
+        let o = Other(answers)
+        if let accepts { o.accepts = accepts }
+        try await o.join(n) { _ = try await self.get($0, $1, $2) }
+        return o
+    }
+
+    private func file(_ bytes: Int, _ first: UInt8 = 0) throws -> (url: URL, data: Data) {
+        let url = tempDir().appendingPathComponent("a file"), data = Data([first]) + Data((0..<max(0, bytes - 1)).map { _ in UInt8.random(in: 0...255) })
+        try data.prefix(bytes).write(to: url)
+        return (url, data.prefix(bytes))
+    }
+
+    func testASmallFileComesWithItsClip() async throws {
+        let (a, b) = await pair(.generate())
+        let toA = Heard(a), toB = Heard(b)
+        // More than are kept, so that room is made as well.
+        for i in 0..<UInt8(Storage.keepBlobs + 3) {
+            let (url, data) = try file(30_000, i)
+            var there: Data?
+            b.onReceived = { c in there = b.heldFile(c.sha256).flatMap { try? Data(contentsOf: $0) } }
+            a.share(kind: "image", file: url, name: "a.png", mime: "image/png")
+            await until { there != nil }
+            XCTAssertEqual(there, data, "there as soon as the app hears of it")
+        }
+        XCTAssertEqual(toB.last["x-tailclip-file"], "30000")
+        XCTAssertEqual(toA.requests.count, 0, "nothing was asked for")
+        let blobs = try XCTUnwrap(b.heldFile(b.newest?.sha256 ?? "")).deletingLastPathComponent()
+        await until { try! FileManager.default.contentsOfDirectory(atPath: blobs.path).count == Storage.keepBlobs }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path).count, Storage.keepBlobs)
+
+        // Others get it from here, too, and whoever sent it has it.
+        let (r, _) = try await get(b, "/v1/blob/\(a.newest!.sha256)")
+        XCTAssertEqual(r.statusCode, 200)
+        b.share(kind: "text", text: "between")
+        await until { a.newest?.text == "between" }
+        b.share(kind: "image", file: b.heldFile(b.recent[1].sha256)!, name: "a.png", mime: "image/png")
+        await until { a.newest?.kind == "image" }
+        XCTAssertEqual(a.newest?.kind, "image")
+        XCTAssertNil(toA.last["x-tailclip-file"])
+    }
+
+    func testOnlyASmallNewFileGoesAlongToWhoTakesIt() async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, accepts: "deflate, file=1000", .status(200))
+        defer { o.stop() }
+        func share(_ f: (url: URL, data: Data), _ change: Bool = false) async -> Int? {
+            let before = o.requests.count, contents = Node.Contents(f.url)
+            a.share(kind: "file", file: f.url, name: "f", mime: "x/y", contents: contents)
+            await until { o.requests.count > before }
+            XCTAssertEqual(o.requests.count, before + 1)
+            guard let r = o.requests.last else { return nil }
+            let clip = try? JSONDecoder().decode(Clip.self, from: r.body.dropLast(r.file ?? 0))
+            XCTAssertEqual(clip?.sha256, contents?.sha)
+            if let n = r.file { XCTAssertEqual(r.body.suffix(n), f.data) }
+            return r.file
+        }
+        let fits = try file(1000)
+        var sent = await share(fits)
+        XCTAssertEqual(sent, 1000)
+        sent = await share(fits)
+        XCTAssertNil(sent, "it may be there by now")
+        sent = await share(try file(1001))
+        XCTAssertNil(sent, "more than it takes")
+        sent = await share(try file(0))
+        XCTAssertNil(sent, "empty")
+        sent = await share(try file(1))
+        XCTAssertEqual(sent, 1)
+
+        // Received before.
+        let came = try file(500), sha = came.data.sha256Hex
+        let clip = Clip(id: "c", origin: "z", originName: "Z", stamp: a.stampNow() + 1, kind: "file", text: nil, name: "f", mime: "x/y", size: 500, sha256: sha, createdAt: "")
+        _ = try await get(a, "/v1/clip", ["X-TailClip-File": "500"], jsonEncoder.encode(clip) + came.data)
+        XCTAssertNotNil(a.heldFile(sha))
+        sent = await share(came)
+        XCTAssertNil(sent)
+
+        // Whatever a device says, no more than the protocol allows.
+        o.accepts = "file=5000000"
+        try await o.join(a) { _ = try await self.get($0, $1, $2) }
+        sent = await share(try file(1_000_001))
+        XCTAssertNil(sent)
+        sent = await share(try file(1_000_000))
+        XCTAssertEqual(sent, 1_000_000)
+        o.accepts = "deflate"
+        try await o.join(a) { _ = try await self.get($0, $1, $2) }
+        sent = await share(try file(10))
+        XCTAssertNil(sent)
+    }
+
+    func testAClipWhoseFileIsntWantedAfterAllGoesWithoutIt() async throws {
+        let refused: [(Other.Answer, again: Bool, online: Bool)] = [
+            (.status(400), true, true), (.status(422), true, true), (.bytes(Data()), true, true), (.bytes(Data("HTTP/1.1 20".utf8)), true, true),
+            (.status(413), false, true), (.status(500), false, true), (.status(401), false, false),
+        ]
+        for (answer, again, online) in refused {
+            let a = await device(.generate(), "A"), o = try await other(of: a, answer, .status(200))
+            defer { o.stop() }
+            a.share(kind: "file", file: try file(700).url, name: "f", mime: "x/y")
+            await until { o.requests.count == (again ? 2 : 1) }
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(o.requests.map(\.file), again ? [700, nil] : [700], "\(answer)")
+            XCTAssertEqual(a.peers.map(\.online), [online], "\(answer)")
+        }
+    }
+
+    func testAFileThatComesAlongIsKeptOnlyIfAllIsRight() async throws {
+        let b = await device(.generate(), "B")
+        let blobs = dirs.last!.appendingPathComponent("blobs"), right = Data("right".utf8), wrong = Data("wrong".utf8)
+        var heard: [String] = [], stamp = b.stampNow() + 100
+        b.onReceived = { heard.append($0.id) }
+        func clip(_ sha: String = right.sha256Hex, _ size: UInt64 = 5, kind: String = "file", stamp: UInt64) -> Clip {
+            Clip(id: "\(stamp)", origin: "z", originName: "Z", stamp: stamp, kind: kind, text: kind == "text" ? "right" : nil, name: "f", mime: "x/y", size: size, sha256: sha, createdAt: "")
+        }
+        func post(_ c: Clip, _ file: Data, _ path: String = "/v1/clip", key: Bool = true) async throws -> Int {
+            try await get(b, path, ["X-TailClip-File": "\(file.count)"].merging(key ? [:] : ["X-TailClip-Key": "x"]) { $1 }, jsonEncoder.encode(c) + file).0.statusCode
+        }
+        func here() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: blobs.path) }
+
+        // The clip counts all the same; its file can still be fetched.
+        for (c, file) in [(clip(stamp: stamp), wrong), (clip(right.sha256Hex, 6, stamp: stamp + 1), right), (clip("../../../escaped", stamp: stamp + 2), right),
+                          (clip(right.sha256Hex.uppercased(), stamp: stamp + 3), right), (clip(kind: "text", stamp: stamp + 4), right)] {
+            let status = try await post(c, file)
+            XCTAssertEqual(status, 200)
+            XCTAssertEqual(b.newest?.id, c.id)
+            XCTAssertEqual(try here(), [], c.id)
+        }
+        stamp += 10
+        // Not wanted here, whatever the other device thinks.
+        b.fetchesFiles = false
+        var status = try await post(clip(stamp: stamp), right)
+        XCTAssertEqual(status, 200)
+        XCTAssertEqual(b.newest?.id, "\(stamp)")
+        XCTAssertEqual(try here(), [])
+        let (r, _) = try await get(b, "/v1/hello")
+        XCTAssertEqual(r.value(forHTTPHeaderField: "X-TailClip-Accept"), "deflate")
+        b.fetchesFiles = true
+        // Too late, or from a stranger.
+        status = try await post(clip(stamp: 1), right)
+        XCTAssertEqual(status, 200)
+        XCTAssertEqual(try here(), [])
+        status = try await post(clip(stamp: stamp + 1), right, key: false)
+        XCTAssertEqual(status, 401)
+        XCTAssertEqual(try here(), [])
+        XCTAssertNil(b.heldFile(right.sha256Hex))
+
+        for (path, data) in [("/v1/clip", right), ("/v1/give", wrong)] {
+            stamp += 5
+            status = try await post(clip(data.sha256Hex, stamp: stamp), data, path)
+            XCTAssertEqual(status, 200)
+            XCTAssertEqual(try b.heldFile(data.sha256Hex).map { try Data(contentsOf: $0) }, data)
+        }
+        XCTAssertEqual(try Set(here()), [right.sha256Hex, wrong.sha256Hex])
+        await until { heard.last == "\(stamp)" }
+        XCTAssertEqual(heard.last, "\(stamp)")
+    }
+
+    func testAFileThatTakesTooLongIsLeftOutForAWhile() async throws {
+        for early in [false, true] {
+            let a = await device(.generate(), "A"), o = try await other(of: a, .silence, .status(200))
+            defer { o.stop() }
+            if early {
+                a.getReady()
+                await until { o.connections == 1 }
+            }
+            let url = try file(1_000_000).url, started = Date()
+            a.share(kind: "file", file: url, name: "f", mime: "x/y")
+            await until { o.requests.count == 1 }
+            await until { a.taken(by: "other").file == 0 }
+            let took = Date().timeIntervalSince(started)
+            XCTAssertTrue((4.8..<8).contains(took), "\(took) s")
+            await until { o.requests.count == 2 }
+            XCTAssertEqual(o.requests.map(\.file), [1_000_000, nil])
+            a.share(kind: "file", file: try file(600).url, name: "f", mime: "x/y")
+            await until { o.requests.count == 3 }
+            XCTAssertEqual(o.requests.map(\.file), [1_000_000, nil, nil])
+            XCTAssertEqual(a.peers.map(\.online), [true])
+        }
+    }
+
+    func testAFileThatMovesSlowlyHasNoMoreTime() async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .status(200))
+        defer { o.stop() }
+        // 60 kB/s, in steps that are far shorter than any limit.
+        o.slowly = true
+        let url = try file(1_000_000).url, started = Date()
+        a.share(kind: "file", file: url, name: "f", mime: "x/y")
+        await until(10) { a.taken(by: "other").file == 0 }
+        let took = Date().timeIntervalSince(started)
+        XCTAssertTrue((4.8..<8).contains(took), "\(took) s")
+        await until { o.requests.count == 1 }
+        XCTAssertEqual(o.requests.map(\.file), [nil])
+        XCTAssertEqual(a.peers.map(\.online), [true])
+    }
+
+    func testTheTryAfterAFileThatTookTooLongHasMoreTime() async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .silence, .late(5, 200))
+        defer { o.stop() }
+        a.share(kind: "file", file: try file(500_000).url, name: "f", mime: "x/y")
+        await until(6) { a.taken(by: "other").file == 0 }
+        XCTAssertEqual(a.taken(by: "other").file, 0, "whatever comes of the second try")
+        await until { o.requests.count == 2 }
+        // 3 s would be the limit for so short a request, and 5 more are for what is in front of it.
+        try await Task.sleep(for: .seconds(5.5))
+        XCTAssertEqual(a.peers.map(\.online), [true])
+        XCTAssertEqual(o.requests.count, 2)
+    }
+
+    func testADeviceThatIsAsleepIsntWaitedForAsLongAsItsFileWouldTake() async throws {
+        let a = await device(.generate(), "A")
+        // macOS answers for no address of this kind but 127.0.0.1: connecting neither works nor fails.
+        let peer = Data(#"{"id":"other","name":"Other","platform":"linux","addr":"127.0.0.77:8788"}"#.utf8).base64urlNoPad
+        _ = try await get(a, "/v1/newest", ["X-TailClip-Peer": peer, "X-TailClip-Accept": "file=1000000"])
+        let url = try file(1_000_000).url, started = Date()
+        a.share(kind: "file", file: url, name: "f", mime: "x/y")
+        await until(20) { !a.peers.contains(where: \.online) }
+        let took = Date().timeIntervalSince(started)
+        XCTAssertTrue((2.8..<8).contains(took), "\(took) s")
+        XCTAssertEqual(a.taken(by: "other").file, 1_000_000, "not because of the file")
+    }
+
+    func testAnEndBeforeAnyoneWaitsForItIsntLost() async {
+        // As with a request of a task that was cancelled already.
+        let early = Ending<Int>(), late = Ending<Int>()
+        early.come(1)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { late.come(2) }
+        var ends: [Int] = []
+        Task { ends.append(await late.wait()) }
+        Task { ends.append(await early.wait()) }
+        await until(2) { ends.count == 2 }
+        XCTAssertEqual(ends, [1, 2])
+
+        let (a, b) = await pair(.generate())
+        let asking = Task { await b.greet(a.me.addr) }
+        asking.cancel()
+        let answered = await asking.value
+        XCTAssertFalse(answered)
+    }
+
+    func testAFileEditedWhileItIsSharedIsntTrusted() async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .status(200)), f = try file(700)
+        defer { o.stop() }
+        let contents = try XCTUnwrap(Node.Contents(f.url))
+        try Data(count: 700).write(to: f.url)
+        a.share(kind: "file", file: f.url, name: "f", mime: "x/y", contents: contents)
+        await until { o.requests.count == 1 }
+        XCTAssertEqual(o.requests.map(\.file), [nil])
+        let (r, _) = try await get(a, "/v1/blob/\(contents.sha)")
+        XCTAssertEqual(r.statusCode, 404)
+    }
+
+    func testTheNewestClipsFileStaysWhateverElseComes() async throws {
+        let b = await device(.generate(), "B"), blobs = dirs.last!.appendingPathComponent("blobs")
+        func post(_ path: String, _ stamp: UInt64, _ text: String) async throws -> String {
+            let d = Data(text.utf8)
+            let c = Clip(id: text, origin: "z", originName: "Z", stamp: stamp, kind: "file", text: nil, name: "f", mime: "x/y", size: UInt64(d.count), sha256: d.sha256Hex, createdAt: "")
+            _ = try await get(b, path, ["X-TailClip-File": "\(d.count)"], jsonEncoder.encode(c) + d)
+            return c.sha256
+        }
+        let now = b.stampNow(), given = try await post("/v1/give", now + 1000, "for this Mac")
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -1000)], ofItemAtPath: blobs.appendingPathComponent(given).path)
+        for i in 1...UInt64(Storage.keepBlobs + 2) { _ = try await post("/v1/clip", now + i, "clip \(i)") }
+        b.stop()  // Waits until all is written.
+        XCTAssertEqual(b.newest?.sha256, given)
+        XCTAssertNotNil(b.heldFile(given))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path).count, Storage.keepBlobs)
+    }
+
+    func testPackedNothingComesToAnEnd() async throws {
+        let a = await device(.generate(), "A")
+        // A block of DEFLATE with nothing in it, and not the last one.
+        let nothing = Data((0..<10_000).flatMap { _ in [0, 0, 0, 0xFF, 0xFF] as [UInt8] })
+        let o = try await other(of: a, .forever(Data("HTTP/1.1 200 OK\r\nX-TailClip-Encoding: deflate\r\n\r\n".utf8), nothing))
+        defer { o.stop() }
+        let sha = Data("x".utf8).sha256Hex
+        let clip = Clip(id: "c", origin: "other", originName: "O", stamp: 1, kind: "file", text: nil, name: "f", mime: "x/y", size: 1000, sha256: sha, createdAt: "")
+        var ended = false
+        Task { _ = await a.fetchBlob(clip); ended = true }
+        await until { ended }
+        XCTAssertTrue(ended)
+    }
+
+    func testAnAnswerThatGoesOnForEverComesToAnEnd() async throws {
+        let nothing = Data((0..<20_000).flatMap { _ in [0, 0, 0, 0xFF, 0xFF] as [UInt8] })
+        for (header, more) in [("", Data(count: 100_000)), ("X-TailClip-Encoding: deflate\r\n", nothing)] {
+            let a = await device(.generate(), "A"), o = try await other(of: a, .forever(Data("HTTP/1.1 200 OK\r\n\(header)\r\n".utf8), more))
+            defer { o.stop() }
+            var ended = false
+            Task { _ = await a.greet("127.0.0.1:\(o.port)"); ended = true }
+            await until { ended }
+            XCTAssertTrue(ended, "a hello, \(header)")
+            a.share(kind: "text", text: "hi")
+            await until { a.peers.map(\.online) == [false] }
+            XCTAssertEqual(a.peers.map(\.online), [false], "a clip, \(header)")
+        }
+    }
+
+    func testAHelloWithTheLongestClipIsReadPackedToo() async throws {
+        let (a, b) = await pair(.generate())
+        var clip = Clip(id: "long", origin: "z", originName: "Z", stamp: a.stampNow() + 1000, kind: "text", text: "", name: nil, mime: nil, size: 0, sha256: "", createdAt: "")
+        clip.text = String(repeating: "a", count: HTTPServer.maxBody - (try jsonEncoder.encode(clip).count))
+        XCTAssertEqual(try jsonEncoder.encode(clip).count, HTTPServer.maxBody)
+        a.accept(clip, how: "test")
+        await b.greet(a.me.addr)
+        XCTAssertEqual(b.newest?.id, "long")
+    }
+
+    func testNoRedirectIsFollowed() async throws {
+        let a = await device(.generate(), "A"), elsewhere = try await other(of: device(.generate(), "B"), .status(200))
+        let o = try await other(of: a, .bytes(Data("HTTP/1.1 307 Over there\r\nLocation: http://127.0.0.1:\(elsewhere.port)/x\r\nContent-Length: 0\r\n\r\n".utf8)))
+        defer { o.stop(); elsewhere.stop() }
+        let greeted = await a.greet("127.0.0.1:\(o.port)")
+        XCTAssertFalse(greeted)
+        let sha = Data("x".utf8).sha256Hex
+        let got = await a.fetchBlob(Clip(id: "c", origin: "other", originName: "O", stamp: 1, kind: "file", text: nil, name: "f", mime: "x/y", size: 1, sha256: sha, createdAt: ""))
+        XCTAssertNil(got)
+        a.share(kind: "text", text: "secret")
+        await until { o.requests.count == 3 }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(o.requests.count, 3)
+        XCTAssertEqual(elsewhere.connections, 0, "it would have got the group's key")
+    }
+
+    func testManySlowReadersHoldUpNobody() async throws {
+        let (a, b) = await pair(.generate())
+        let url = tempDir().appendingPathComponent("log"), log = Data((0..<8).map { "\($0)\(long)" }.joined().utf8)
+        try log.write(to: url)
+        let clip = try XCTUnwrap(a.share(kind: "file", file: url, name: "log", mime: "text/plain"))
+        // They ask, and read nothing of it.
+        let slow = (0..<100).map { _ in NWConnection(host: "127.0.0.1", port: .init(rawValue: a.server.port!)!, using: .tcp) }
+        defer { slow.forEach { $0.cancel() } }
+        for c in slow {
+            c.start(queue: .global())
+            c.send(content: Data("GET /v1/blob/\(clip.sha256) HTTP/1.1\r\nX-TailClip-Key: \(a.key.requestToken)\r\nX-TailClip-Accept: deflate\r\n\r\n".utf8), completion: .idempotent)
+        }
+        try await Task.sleep(for: .milliseconds(500))
+        let started = Date(), got = await b.fetchBlob(clip)
+        XCTAssertEqual(try got.map { try Data(contentsOf: $0) }, log)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+    }
+
+    // MARK: connecting early
+
+    func testAClipGoesOverTheConnectionThatWasMadeForIt() async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .status(200))
+        defer { o.stop() }
+        for _ in 0..<50 { a.getReady() }
+        await until { o.connections > 0 }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(o.connections, 1, "one is enough")
+        a.share(kind: "text", text: "first \(long)")
+        await until { o.requests.count == 1 }
+        a.share(kind: "text", text: "second")
+        await until { o.requests.count == 2 }
+        XCTAssertEqual(o.connections, 2, "it is for one request")
+        XCTAssertTrue(o.requests[0].head.hasPrefix("POST /v1/clip HTTP/1.1\r\n"), o.requests[0].head)
+        XCTAssertTrue(o.requests[0].head.contains("X-TailClip-Encoding: deflate\r\n"))
+        XCTAssertEqual(try JSONDecoder().decode(Clip.self, from: Packing.unpack(o.requests[0].body, atMost: 1_000_000)).text, "first \(long)")
+
+        // Ready again, and then nothing to send: closed before a phone would hang up.
+        a.getReady()
+        await until { o.connections == 3 }
+        try await Task.sleep(for: .seconds(3))
+        XCTAssertEqual(o.unused, 0)
+        await until(1.9) { o.unused == 1 }
+        XCTAssertEqual(o.unused, 1)
+        // None are left behind either.
+        a.getReady()
+        await until { o.connections == 4 }
+        a.stop()
+        await until(1) { o.unused == 2 }
+        XCTAssertEqual(o.unused, 2)
+    }
+
+    func testAnAnswerOnAnEarlyConnectionIsReadHoweverItComes() async throws {
+        let a = await device(.generate(), "A")
+        let newer = Clip(id: "newer", origin: "z", originName: "Z", stamp: a.stampNow() + 1_000_000, kind: "text", text: "newer", name: nil, mime: nil, size: 5, sha256: "", createdAt: "")
+        let reply = try jsonEncoder.encode(PushReply(accepted: false, newest: newer))
+        let o = try await other(of: a, .slowly(Data("HTTP/1.1 200 OK\r\ncontent-length: \(reply.count)\r\nx-tailclip-accept: file=7\r\n\r\n".utf8) + reply))
+        defer { o.stop() }
+        a.getReady()
+        a.share(kind: "text", text: "older")
+        await until { a.newest?.id == "newer" }
+        XCTAssertEqual(a.newest?.text, "newer")
+        XCTAssertEqual(a.taken(by: "other"), Accepts(file: 7))
+        XCTAssertEqual([o.connections, o.requests.count], [1, 1])
+    }
+
+    func testAClipIsSentAgainIfTheEarlyConnectionFails() async throws {
+        func bytes(_ s: String) -> Other.Answer { .bytes(Data(s.utf8)) }
+        let ok = "HTTP/1.1 200 OK\r\n", most = HTTPServer.maxAnswer
+        let answers: [(Other.Answer, again: Bool)] = [
+            (bytes(""), true), (bytes("HTTP/1.1 20"), true), (bytes("\(ok)Content-Length: 50\r\n\r\nabc"), true), (bytes("SSH-2.0-x\r\n\r\n"), true),
+            (bytes("\(ok)\r\nabc"), true), (bytes("\(ok)Content-Length: -5\r\n\r\n"), true), (bytes("\(ok)Content-Length: \(most + 1)\r\n\r\n"), true),
+            (.forever(Data(ok.utf8), Data("X: \(String(repeating: "x", count: 10_000))\r\n".utf8)), true), (.silence, true), (.status(500), false),
+        ]
+        for (answer, again) in answers {
+            for hasFile in [false, true] {
+                if hasFile, case .silence = answer { continue }  // It takes 3 seconds.
+                let a = await device(.generate(), "A"), o = try await other(of: a, answer, .status(200))
+                defer { o.stop() }
+                a.getReady()
+                await until { o.connections == 1 }
+                if hasFile { a.share(kind: "file", file: try file(700).url, name: "f", mime: "x/y") } else { a.share(kind: "text", text: "hi") }
+                await until { o.requests.count == (again ? 2 : 1) }
+                try await Task.sleep(for: .milliseconds(50))
+                XCTAssertEqual(o.requests.count, again ? 2 : 1, "\(answer)")
+                XCTAssertEqual(o.connections, o.requests.count, "\(answer)")
+                if hasFile {
+                    XCTAssertEqual(o.requests.map(\.file), again ? [700, nil] : [700], "\(answer)")
+                    if again { XCTAssertEqual(a.taken(by: "other").file, 1_000_000, "not because of the file") }
+                }
+                XCTAssertEqual(a.peers.map(\.online), [true], "\(answer)")
+            }
+        }
+    }
+
+    func testGettingReadyForADeviceThatIsGoneChangesNothing() async throws {
+        let a = await device(.generate(), "A"), gone = try await other(of: a, .status(200)), away = Other([.status(200)])
+        defer { away.stop() }
+        await until { away.port != 0 }
+        a.learn(PeerInfo(id: "away", name: "Away", platform: "linux", addr: "127.0.0.1:\(away.port)"), seen: false)
+        gone.stop()
+        a.getReady()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(away.connections, 0, "it is offline")
+        XCTAssertEqual(a.peers.filter(\.online).map(\.info.id), ["other"], "that says nothing about it")
+        a.share(kind: "text", text: "hi")
+        await until { !a.peers.contains(where: \.online) || away.requests.count == 1 }
+        await until { a.peers.first { $0.info.id == "other" }?.online == false }
+        XCTAssertEqual(a.peers.first { $0.info.id == "other" }?.online, false, "but this does")
+    }
+
+    func testAClipWaitsForTheConnectionThatIsBeingMade() async {
+        let early = Early(), started = Date()
+        let none = await early.take("127.0.0.1:1")
+        XCTAssertNil(none)
+        let l = Other([.status(200)])
+        defer { l.stop() }
+        await until { l.port != 0 }
+        let addr = "127.0.0.1:\(l.port)"
+        for works in [true, false, true] {
+            early.open(addr) { addr in
+                try? await Task.sleep(for: .milliseconds(200))
+                return works ? try? await Connection(to: addr) : nil
+            }
+            early.open(addr) { _ in XCTFail("one is on its way"); return nil }
+            let before = Date(), got = await early.take(addr)
+            XCTAssertEqual(got != nil, works)
+            XCTAssertGreaterThan(Date().timeIntervalSince(before), 0.15)
+            let again = await early.take(addr)
+            XCTAssertNil(again, "it is for one request")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 3)
+        // Only addresses, and nothing that asks for names.
+        for bad in ["localhost:80", "1.2.3:80", "127.0.0.1", "127.0.0.1:x", "127.0.0.1:99999", ""] {
+            let made = try? await Connection(to: bad)
+            XCTAssertNil(made, bad)
+        }
     }
 }

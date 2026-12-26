@@ -66,8 +66,21 @@ extension Clip {
     /// Whether every one of these words is in the text or the file's name, whatever its case.
     /// Only looks at the start of a long text.
     func has(_ words: String) -> Bool {
-        let inside = (isText ? Self.start(of: text ?? "", 10_000) : title ?? "").lowercased()
-        return words.lowercased().split(whereSeparator: \.isWhitespace).allSatisfy { inside.contains($0) }
+        var inside = isText ? Self.start(of: text ?? "", 10_000) : title ?? ""
+        lazy var lowered = inside.lowercased()
+        return words.lowercased().split(whereSeparator: \.isWhitespace).allSatisfy { word in
+            word.utf8.allSatisfy { $0 < 0x80 } ? Self.contains(&inside, Array(word.utf8)) : lowered.contains(word)
+        }
+    }
+
+    /// Whether a word in lowercase ASCII is in a text. Goes by the bytes: this runs over every
+    /// clip at each key that is pressed, and Swift's own way takes many times as long.
+    private static func contains(_ s: inout String, _ word: [UInt8]) -> Bool {
+        s.withUTF8 { b in
+            func lower(_ i: Int) -> UInt8 { (0x41...0x5A).contains(b[i]) ? b[i] | 0x20 : b[i] }
+            guard b.count >= word.count else { return false }
+            return (0...b.count - word.count).contains { at in word.indices.allSatisfy { lower(at + $0) == word[$0] } }
+        }
     }
 
     /// The clip in one line, for a list. Looks only at the start: a text can be megabytes long,
@@ -87,5 +100,8 @@ extension Clip {
         return URL(string: s)
     }
 
-    static func start(of s: String, _ count: Int) -> String { String(String.UnicodeScalarView(s.unicodeScalars.prefix(count))) }
+    static func start(of s: String, _ count: Int) -> String {
+        let all = s.unicodeScalars
+        return String(all[..<(all.index(all.startIndex, offsetBy: count, limitedBy: all.endIndex) ?? all.endIndex)])
+    }
 }

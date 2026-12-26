@@ -483,6 +483,8 @@ details.more-info p { margin-top: 8px; }
 
 <script>
 "use strict";
+// The hub this page came with; the hub fills it in.
+const PAGE_VERSION = "__HUB_VERSION__";
 const $ = (s, r = document) => r.querySelector(s);
 
 // ---------- icons ----------
@@ -555,6 +557,7 @@ function dayLabel(iso) {
 const ext = (name) => { const m = /\.([a-z0-9]{1,5})$/i.exec(name || ""); return m ? m[1].toUpperCase() : "FILE"; };
 const isImage = (it) => it.kind === "image" && /^image\//.test(it.mime || "") && it.mime !== "image/svg+xml";
 const fileUrl = (it, inline) => `/api/files/${encodeURIComponent(it.id)}${inline ? "?inline=1" : ""}`;
+const thumbUrl = (it) => `${fileUrl(it, true)}&thumb=1`; // the size of a tile, not of a screenshot
 function singleUrl(text) {
   const t = (text || "").trim();
   if (!/^https?:\/\/\S+$/i.test(t)) return null;
@@ -627,6 +630,9 @@ function quickAction(it) {
   return `<a class="btn icon quiet" href="${fileUrl(it)}" download="${esc(it.filename || "")}" aria-label="${isImage(it) ? "Save" : "Download"} ${esc(it.filename || "file")}">${icon("download")}</a>`;
 }
 
+// More than ten lines hold on any screen. Laying out all of a long log takes seconds, so
+// the rest of it is only put on the page by "Show all".
+const LATEST_CHARS = 5000;
 function renderLatest(it) {
   const el = $("#latest");
   let body;
@@ -634,7 +640,7 @@ function renderLatest(it) {
     const url = singleUrl(it.text);
     body = url
       ? `<a class="link" href="${esc(url.href)}" target="_blank" rel="noopener noreferrer">${esc(it.text.trim())}</a>`
-      : `<p class="text" id="latestText">${esc(it.text)}</p><button class="more" type="button" data-act="expand" hidden>Show all</button>`;
+      : `<p class="text" id="latestText">${esc(it.text.slice(0, LATEST_CHARS))}</p><button class="more" type="button" data-act="expand" hidden>Show all</button>`;
   } else if (isImage(it)) {
     body = `<a class="media" href="${fileUrl(it, true)}" target="_blank" rel="noopener" aria-label="Open ${esc(it.filename || "image")} full size"><img src="${fileUrl(it, true)}" alt="${esc(it.filename || "Image")}" decoding="async"></a>`;
   } else {
@@ -643,7 +649,7 @@ function renderLatest(it) {
   el.dataset.id = it.id;
   el.innerHTML = `${body}<footer>${fromLine(it, { size: false })}<div class="actions">${delButton(it, false)}${actionButtons(it).join("")}</div></footer>`;
   const t = $("#latestText");
-  if (t) requestAnimationFrame(() => { el.querySelector(".more").hidden = t.scrollHeight <= t.clientHeight + 2; });
+  if (t) requestAnimationFrame(() => { el.querySelector(".more").hidden = it.text.length <= LATEST_CHARS && t.scrollHeight <= t.clientHeight + 2; });
 }
 
 const expanded = new Set();
@@ -671,7 +677,7 @@ function rowHtml(it) {
     lead = `<span class="tile" aria-hidden="true">${icon("text")}</span>`;
     line = `<span class="line">${esc(open ? it.text : it.preview || it.text)}</span>`;
   } else if (isImage(it)) {
-    lead = `<img class="tile" src="${fileUrl(it, true)}" width="44" height="44" alt="" loading="lazy" decoding="async">`;
+    lead = `<img class="tile" src="${thumbUrl(it)}" width="44" height="44" alt="" loading="lazy" decoding="async">`;
     line = `<span class="line name">${esc(it.filename || "Image")}</span>`;
     if (open) more = `<a href="${fileUrl(it, true)}" target="_blank" rel="noopener" aria-label="Open ${esc(it.filename || "image")} full size"><img src="${fileUrl(it, true)}" alt="${esc(it.filename || "Image")}"></a>`;
   } else {
@@ -849,15 +855,24 @@ function renderSetup() {
 }
 
 // ---------- data ----------
-let loadedAt = 0;
-async function loadHistory() {
-  const d = await (await api("/api/history")).json();
-  state.items = d.items || [];
-  if (d.peers) state.peers = d.peers;
+const loading = new Set(); // for each list on its way: the changes since it was asked for
+async function loadHistory(asked = api("/api/history")) {
+  const since = [];
+  loading.add(since);
+  try {
+    const d = await (await asked).json();
+    // The list may be from before those changes; one that has them already stays the same.
+    state.items = since.reduce((items, how) => how(items), d.items || []);
+    if (d.peers) state.peers = d.peers;
+  } finally { loading.delete(since); }
   state.loaded = true;
-  loadedAt = Date.now();
   $("#latest").dataset.id = "";
   renderItems(); renderPeers();
+}
+function change(how) {
+  for (const since of loading) since.push(how);
+  state.items = how(state.items);
+  renderItems();
 }
 
 function setOnline(ok) {
@@ -877,7 +892,7 @@ let retryTimer = null;
 function connect() {
   clearTimeout(retryTimer);
   if (es) es.close();
-  es = new EventSource(`/api/events?device=${encodeURIComponent(myName)}&platform=${MY_PLATFORM}`);
+  es = new EventSource(`/api/events?device=${encodeURIComponent(myName)}&platform=${MY_PLATFORM}&ids=1`);
   const mine = es;
   es.onopen = () => setOnline(true);
   es.onerror = () => {
@@ -888,27 +903,30 @@ function connect() {
     api("/api/info").catch(() => {}); // the token may have changed: this shows the sign-in
     retryTimer = setTimeout(connect, 5000);
   };
-  // Sent on every (re)connect: reload so nothing that happened while away stays missing.
+  // Sent on every (re)connect, with the ids of all clips: load the list again if there is
+  // one this page doesn't have, and drop those that were deleted while it was away.
   es.addEventListener("hello", (e) => {
     const h = JSON.parse(e.data || "{}");
-    // The hub was updated while this page was open: load the new web app.
-    if (h.version && state.info?.version && h.version !== state.info.version) { location.reload(); return; }
+    // The hub was updated while this page was open, or the browser kept the page from
+    // before that: load the new web app.
+    if (h.version && h.version !== PAGE_VERSION) { location.reload(); return; }
     setUpdate(h.update);
     setOnline(true);
-    // Not needed right after the page loaded the list itself, when its newest clip is still the hub's.
-    const current = Date.now() - loadedAt < 3000 && (h.latest?.id ?? null) === (state.items[0]?.id ?? null);
-    if (!current) loadHistory().catch(() => {});
+    const have = new Map(state.items.map((x) => [x.id, x]));
+    if (!state.loaded || !h.ids?.every((id) => have.has(id))) { loadHistory().catch(() => {}); return; }
+    if (h.ids.join() === [...have.keys()].join()) return;
+    state.items = h.ids.map((id) => have.get(id));
+    renderItems();
   });
   es.addEventListener("update", (e) => setUpdate(JSON.parse(e.data)));
   es.addEventListener("peers", (e) => { state.peers = JSON.parse(e.data); renderPeers(); });
   es.addEventListener("clip", (e) => {
     const it = JSON.parse(e.data);
-    state.items = [it, ...state.items.filter((x) => x.id !== it.id)].slice(0, 50);
-    renderItems();
+    change((items) => [it, ...items.filter((x) => x.id !== it.id)].slice(0, 50));
     if (it.device !== myName) announce(`New ${it.kind} from ${it.device}`);
   });
-  es.addEventListener("delete", (e) => { const { id } = JSON.parse(e.data); clearTimeout(deleting.get(id)); deleting.delete(id); state.items = state.items.filter((x) => x.id !== id); renderItems(); });
-  es.addEventListener("clear", () => { state.items = []; renderItems(); });
+  es.addEventListener("delete", (e) => { const { id } = JSON.parse(e.data); clearTimeout(deleting.get(id)); deleting.delete(id); change((items) => items.filter((x) => x.id !== id)); });
+  es.addEventListener("clear", () => change(() => []));
 }
 
 // ---------- sending ----------
@@ -1048,7 +1066,7 @@ document.addEventListener("click", async (e) => {
     renderItems();
     document.querySelector(`[data-act="toggle"][data-id="${CSS.escape(id)}"]`)?.focus();
   }
-  else if (act === "expand") { const t = $("#latestText"); const open = t.classList.toggle("open"); b.textContent = open ? "Show less" : "Show all"; }
+  else if (act === "expand") { const t = $("#latestText"); const open = t.classList.toggle("open"); const { text } = state.items.find((x) => x.id === $("#latest").dataset.id); t.textContent = open ? text : text.slice(0, LATEST_CHARS); b.textContent = open ? "Show less" : "Show all"; }
   else if (act === "delete" && it) {
     expanded.delete(id);
     deleting.set(id, setTimeout(() => commitDelete(id), UNDO_MS));
@@ -1161,7 +1179,10 @@ $("#loginForm").addEventListener("submit", async (e) => {
 
 // ---------- start ----------
 async function boot() {
-  const r = await fetch("/api/info");
+  // Both at once: one after the other is another trip to the hub before the list shows.
+  const info = fetch("/api/info"), history = fetch("/api/history");
+  history.catch(() => {}); // info fails as well then, or it is tried again once connected
+  const r = await info;
   if (r.status === 401) { showLogin(); return; }
   state.info = await r.json();
   state.peers = state.info.peers || [];
@@ -1170,7 +1191,7 @@ async function boot() {
   renderUpdate();
   if (!finePointer) $("#draft").setAttribute("enterkeyhint", "enter");
   renderPeers();
-  await loadHistory().catch(() => {});
+  await loadHistory(history).catch(() => {});
   connect();
   setInterval(refreshTimes, 30000); // keeps "2 min ago" honest
 }
@@ -1185,6 +1206,8 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) { hiddenAt = Date.now(); return; }
   if (MY_PLATFORM !== "web" && es && hiddenAt && Date.now() - hiddenAt > 30000) connect();
 });
+// The browser's Back button can bring the page back as it was left, without its connection.
+addEventListener("pageshow", (e) => { if (e.persisted && es) connect(); });
 </script>
 </body>
 </html>

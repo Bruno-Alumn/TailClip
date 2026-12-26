@@ -103,10 +103,12 @@ enum FileBundle {
 
     /// Nil for what is neither a file nor a folder: a link, for one.
     private static func kind(of url: URL) -> (folder: Bool, size: UInt64)? {
-        guard let a = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
-        switch a[.type] as? FileAttributeType {
-        case .typeDirectory: return (true, 0)
-        case .typeRegular: return (false, (a[.size] as? NSNumber)?.uint64Value ?? 0)
+        // Asked of the system itself: FileManager looks up a lot more, for each of 2,000 files.
+        var s = stat()
+        guard lstat(url.path, &s) == 0 else { return nil }
+        switch s.st_mode & S_IFMT {
+        case S_IFDIR: return (true, 0)
+        case S_IFREG: return (false, UInt64(s.st_size))
         default: return nil
         }
     }

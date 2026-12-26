@@ -164,6 +164,55 @@ def osascript_jxa(script: str, *args) -> str:
     return r.stdout.strip()
 
 
+def pasteboard_counter(name: str = ""):
+    """Returns a function that reads the clipboard's change counter inside this process.
+    Starting osascript for it twice a second kept a core several percent busy all day."""
+    # Here, where a failure is caught: not every Python has a ctypes that works.
+    import ctypes
+    ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+    objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+    objc.objc_getClass.restype = objc.sel_registerName.restype = ctypes.c_void_p
+    objc.objc_getClass.argtypes = objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    objc.objc_autoreleasePoolPush.restype = ctypes.c_void_p
+    objc.objc_autoreleasePoolPop.argtypes = [ctypes.c_void_p]
+
+    def send(result, *args):
+        types = [ctypes.c_void_p, ctypes.c_void_p] + [type(a) for a in args]
+        call = ctypes.CFUNCTYPE(result, *types)(("objc_msgSend", objc))
+        return lambda to, what: call(to, objc.sel_registerName(what), *args)
+
+    get = send(ctypes.c_void_p)
+    if name:  # for tests, which leave the real clipboard alone
+        text = send(ctypes.c_void_p, ctypes.c_char_p(name.encode()))(objc.objc_getClass(b"NSString"), b"stringWithUTF8String:")
+        board = send(ctypes.c_void_p, ctypes.c_void_p(text))(objc.objc_getClass(b"NSPasteboard"), b"pasteboardWithName:")
+    else:
+        board = get(objc.objc_getClass(b"NSPasteboard"), b"generalPasteboard")
+    if not board:
+        raise OSError("no pasteboard")
+    board = get(board, b"retain")
+    count = send(ctypes.c_long)
+
+    def read() -> int:
+        pool = objc.objc_autoreleasePoolPush()
+        try:
+            return count(board, b"changeCount")
+        finally:
+            objc.objc_autoreleasePoolPop(pool)
+    return read
+
+
+def osascript_counter() -> int:
+    out = osascript_jxa(JXA_CHANGE_COUNT)
+    return int(out) if out else -1
+
+
+try:
+    change_count = pasteboard_counter()
+except Exception as e:
+    log(f"reading the clipboard's counter through osascript: {e}")
+    change_count = osascript_counter
+
+
 NOTIFY_SCRIPT = [
     "-e", "on run argv",
     "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
@@ -220,7 +269,7 @@ def apply_remote(hub: str, token: str, item: dict):
             p.communicate(text.encode("utf-8"))
             with state_lock:
                 try:
-                    last_change_count = int(osascript_jxa(JXA_CHANGE_COUNT))
+                    last_change_count = change_count()
                 except Exception:
                     pass
         return
@@ -287,18 +336,17 @@ def poll_loop(hub: str, token: str):
     global last_change_count, last_sha
     while True:
         try:
-            cc_str = osascript_jxa(JXA_CHANGE_COUNT)
-            cc = int(cc_str) if cc_str else -1
+            cc = change_count()
             with state_lock:
                 changed = (cc != -1 and cc != last_change_count)
             if changed:
                 # Apps often write a copy in several steps; read once it settles.
                 for _ in range(3):
                     time.sleep(0.12)
-                    again = osascript_jxa(JXA_CHANGE_COUNT)
-                    if not again or int(again) == cc:
+                    again = change_count()
+                    if again in (-1, cc):
                         break
-                    cc = int(again)
+                    cc = again
                 raw_json = osascript_jxa(JXA_READ)
                 data = json.loads(raw_json) if raw_json else {}
                 with state_lock:
@@ -345,7 +393,7 @@ def main():
     # Start from the current clipboard: what was copied before the agent started (login,
     # restart, update) is not pushed, so it can't replace newer clips from other devices.
     try:
-        last_change_count = int(osascript_jxa(JXA_CHANGE_COUNT))
+        last_change_count = change_count()
     except Exception:
         pass
     auto_update = cfg.get("auto_update", True) is not False

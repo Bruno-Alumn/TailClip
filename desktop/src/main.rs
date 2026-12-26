@@ -128,8 +128,9 @@ struct App {
     /// When an update that installs itself last couldn't be downloaded.
     update_offline: Cell<Option<Instant>>,
     /// The newest image's thumbnail and the invite's QR code, by what they show: the panel
-    /// refreshes every 30 s, and decoding a screenshot that often is real work.
-    thumb: RefCell<Option<(PathBuf, Option<slint::Image>)>>,
+    /// refreshes every 30 s, and decoding a screenshot that often is real work. The thumbnail is
+    /// None until it is made, or if it can't be.
+    thumb: RefCell<Option<(String, Option<slint::Image>)>>,
     qr: RefCell<Option<(String, Option<slint::Image>)>>,
     flyout_hidden_at: Cell<Option<Instant>>,
     /// The panel has had focus since it was shown: only then does losing it close the panel.
@@ -221,7 +222,22 @@ impl Drop for OnItsWay {
     }
 }
 
+/// Has freed memory given back at once if it was a megabyte or more. glibc keeps such pieces for
+/// the next time once one of up to 32 MB was freed, and after a few pictures and long texts
+/// TailClip held 200 MB for as long as it ran.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn give_memory_back() {
+    extern "C" {
+        fn mallopt(what: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+    // SAFETY: takes two numbers and only sets a limit, under malloc's own lock.
+    unsafe { mallopt(M_MMAP_THRESHOLD, 1 << 20) };
+}
+
 fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    give_memory_back();
     if !single_instance() {
         return;
     }
@@ -313,7 +329,8 @@ fn main() {
         {
             *SOURCE.lock().unwrap() = clip::source();
         }
-        SETTLING.with(|t| t.start(slint::TimerMode::SingleShot, SETTLE, || with_app(|a| a.on_local_copy())))
+        SETTLING.with(|t| t.start(slint::TimerMode::SingleShot, SETTLE, || with_app(|a| a.on_local_copy())));
+        on_ui(|a| a.get_ready());
     });
 
     app.hear_shortcut();
@@ -354,7 +371,11 @@ fn main() {
         })
     });
 
-    if let Err(e) = slint::run_event_loop_until_quit() {
+    let ended = slint::run_event_loop_until_quit();
+    if let Some(node) = app.node.take() {
+        node.flush();
+    }
+    if let Err(e) = ended {
         // The compositor is gone. systemd starts TailClip again for the next one, if it's told.
         core::log(format!("the windows stopped working: {e}"));
         std::process::exit(1);
@@ -680,11 +701,8 @@ impl App {
                 online: p.online,
             })
             .collect();
-        let thumb = newest
-            .as_ref()
-            .filter(|c| c.kind == "image")
-            .and(newest_file.as_ref().and_then(|f| f.first()))
-            .and_then(|p| cached(&self.thumb, p, |p| thumbnail(p)));
+        let picture = newest.as_ref().filter(|c| c.kind == "image").zip(newest_file.as_ref().and_then(|f| f.first()));
+        let thumb = picture.and_then(|(c, p)| self.thumb_of(&c.sha256, p));
         let invite = node.as_ref().map(|n| core::invite_link(&n.key, &n.me().addr));
         let qr = invite.as_ref().and_then(|i| cached(&self.qr, i, |i| qr_image(i)));
         let hub_status = self
@@ -749,12 +767,34 @@ impl App {
         });
     }
 
+    /// The thumbnail of a picture, by its SHA-256: a file can be edited and copied again. None the
+    /// first time: decoding a large one takes a while, and the panel opens without it.
+    fn thumb_of(&self, sha: &str, path: &Path) -> Option<slint::Image> {
+        if let Some((_, made)) = self.thumb.borrow().as_ref().filter(|(of, _)| of == sha) {
+            return made.clone();
+        }
+        *self.thumb.borrow_mut() = Some((sha.to_string(), None));
+        let (sha, path) = (sha.to_string(), path.to_path_buf());
+        self.rt.spawn_blocking(move || {
+            let Some(pixels) = thumbnail(&path) else { return };
+            on_ui(move |a| {
+                // Unless another picture was copied by now.
+                if let Some((_, made)) = a.thumb.borrow_mut().as_mut().filter(|(of, _)| *of == sha) {
+                    *made = Some(slint::Image::from_rgba8(pixels));
+                }
+                a.refresh();
+            });
+        });
+        None
+    }
+
     // ------------------------------------------------------------------ group
 
     fn start_node(&self, key: GroupKey) {
         let name = self.settings.borrow().name.clone().or_else(|| core::tailnet().and_then(|t| t.self_name)).unwrap_or_else(hostname);
         let node = Node::open(key, name);
         node.set_version(VERSION);
+        node.take_files(most_along(&self.settings.borrow()), &settings::blob_dir());
         let mut events = node.events.subscribe();
         let n = Arc::clone(&node);
         self.rt.spawn(async move {
@@ -830,6 +870,10 @@ impl App {
     }
 
     fn leave_group(&self) {
+        // Nothing is left to write when the app ends, which would bring the file below back.
+        if let Some(node) = self.node.take() {
+            node.flush();
+        }
         let _ = std::fs::remove_file(core::config_dir().join("group.key"));
         let _ = std::fs::remove_file(core::config_dir().join("state.json"));
         // The node keeps running until restart; quitting is the clean way out.
@@ -875,6 +919,31 @@ impl App {
 
     // ------------------------------------------------------------------ copying here → everywhere
 
+    /// Something was copied, and is sent once the clipboard has settled: connects to the other
+    /// devices meanwhile. Not for what stays here.
+    fn get_ready(&self) {
+        /// Someone is looking at what was copied. Its app may take long to answer.
+        static LOOKING: AtomicBool = AtomicBool::new(false);
+        let Some(node) = self.node.borrow().clone() else { return };
+        let source = SOURCE.lock().unwrap().clone();
+        // Without images and files, what was copied may be one, and stays here as well.
+        let sends_all = !self.settings.borrow().paused && self.settings.borrow().sync_files;
+        if !sends_all || self.is_silent(source.as_ref()) || LOOKING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        std::thread::spawn(move || {
+            if !clip::may_be_private() {
+                node.get_ready();
+            }
+            LOOKING.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// Whether what is copied in this app stays here.
+    fn is_silent(&self, app: Option<&Source>) -> bool {
+        app.is_some_and(|s| self.settings.borrow().silent_apps.iter().any(|a| a.id == s.id))
+    }
+
     fn on_local_copy(&self) {
         let Some(node) = self.node.borrow().clone() else { return };
         let settings = self.settings.borrow();
@@ -883,7 +952,7 @@ impl App {
             self.last_sha.lock().unwrap().clear();
         }
         let source = SOURCE.lock().unwrap().clone();
-        let silent = source.clone().filter(|s| settings.silent_apps.iter().any(|a| a.id == s.id)).map(|s| s.name);
+        let silent = source.clone().filter(|s| self.is_silent(Some(s))).map(|s| s.name);
         let _ = self.copied.send(CopiedHere { stamp: node.stamp_now(), node, hub: self.hub.borrow().clone(), sync_files: settings.sync_files, paused: settings.paused, silent, changes: CHANGES.load(Ordering::SeqCst) });
         drop(settings);
         if let Some(app) = source {
@@ -942,7 +1011,7 @@ impl App {
         {
             let mut last = self.last_sha.lock().unwrap();
             // Known already, or overtaken by something copied here since.
-            if *last == c.sha256 || node.newest().is_some_and(|n| n.id != c.id) {
+            if *last == c.sha256 || node.state.lock().unwrap().newest.as_ref().is_some_and(|n| n.id != c.id) {
                 return;
             }
             last.clone_from(&c.sha256);
@@ -1355,14 +1424,23 @@ impl App {
         let paused = !self.settings.borrow().paused;
         self.settings.borrow_mut().paused = paused;
         self.settings.borrow().save();
-        NO_FILES.store(paused || !self.settings.borrow().sync_files, Ordering::SeqCst);
+        self.want_files();
         self.refresh();
     }
 
     fn set_sync_files(&self, v: bool) {
         self.settings.borrow_mut().sync_files = v;
         self.settings.borrow().save();
-        NO_FILES.store(!v || self.settings.borrow().paused, Ordering::SeqCst);
+        self.want_files();
+    }
+
+    /// Images and files are wanted from now on, or not any more.
+    fn want_files(&self) {
+        let most = most_along(&self.settings.borrow());
+        NO_FILES.store(most == 0, Ordering::SeqCst);
+        if let Some(n) = self.node.borrow().as_ref() {
+            n.take_files(most, &settings::blob_dir());
+        }
     }
 
     fn set_auto_update(&self, v: bool) {
@@ -1597,6 +1675,15 @@ impl App {
         self.updating.set(true);
         self.each(|g| g.set_update_note("".into()));
         self.refresh();
+        let node = self.node.borrow().clone();
+        // The installer may end this process.
+        let ready = move || {
+            let now = ready();
+            if let Some(n) = node.as_ref().filter(|_| now) {
+                n.flush();
+            }
+            now
+        };
         self.rt.spawn_blocking(move || {
             let done = update::install(&found, ready);
             on_ui(move |a| {
@@ -1999,12 +2086,16 @@ fn cached<K: PartialEq + Clone, V: Clone>(slot: &RefCell<Option<(K, V)>>, key: &
     v
 }
 
-fn thumbnail(path: &std::path::Path) -> Option<slint::Image> {
+/// The largest image or file that may come along with its clip: none where they aren't fetched.
+fn most_along(settings: &Settings) -> u64 {
+    if settings.sync_files && !settings.paused { 1_000_000 } else { 0 }
+}
+
+fn thumbnail(path: &Path) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
     // Screenshots copied here are stored under their hash, so the name says nothing.
     let img = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?.thumbnail(88, 88).to_rgba8();
     let (w, h) = img.dimensions();
-    let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(img.as_raw(), w, h);
-    Some(slint::Image::from_rgba8(buf))
+    Some(slint::SharedPixelBuffer::clone_from_slice(img.as_raw(), w, h))
 }
 
 fn qr_image(text: &str) -> Option<slint::Image> {
@@ -2421,6 +2512,32 @@ fn reveal(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn large_pieces_of_memory_go_back_to_the_system() {
+        give_memory_back();
+        // What the process holds, in kB.
+        let held = || -> usize {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:")).unwrap();
+            line.trim().trim_end_matches(" kB").parse().unwrap()
+        };
+        let given_back = || {
+            let piece = std::hint::black_box(vec![1u8; 30_000_000]);
+            let before = held();
+            drop(piece);
+            before.saturating_sub(held()) > 20_000
+        };
+        // Twice in a row, as only the second is kept without it. Tried again if other tests got in between.
+        assert!((0..5).any(|_| given_back() && given_back()));
+    }
+
+    #[test]
+    fn files_come_along_only_where_they_are_fetched() {
+        let most = |sync_files, paused| most_along(&Settings { sync_files, paused, ..Default::default() });
+        assert_eq!([most(true, false), most(true, true), most(false, false), most(false, true)], [1_000_000, 0, 0, 0]);
+    }
 
     #[test]
     fn lists_the_apps_by_name_and_each_once() {

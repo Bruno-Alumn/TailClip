@@ -3,7 +3,7 @@
 //! app that copied hands them to every app that asks, so TailClip answers for what it put
 //! there for as long as it runs. What is too big for one request goes in pieces ("INCR"),
 //! one after another as the other side takes them.
-use super::{as_files, is_secret, pick, plain_text, Content, Copied, PATIENCE};
+use super::{as_files, is_secret, pick, plain_text, Content, Copied, PATIENCE, SECRET_HINT};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
@@ -287,17 +287,25 @@ impl Clipboard {
 
     // ------------------------------------------------------------------ reading
 
+    /// For what another app has on the clipboard. None if TailClip has taken it back meanwhile.
+    fn reader(&self) -> Option<Reader> {
+        // Its own connection, so what comes in for `run` isn't mixed up with this.
+        let (conn, window, atoms) = connect().ok()?;
+        let from = Reader { conn, window, atoms, over: Cell::new(false) };
+        (from.owner()? != self.window).then_some(from)
+    }
+
+    /// Whether it may be a password: marked as one, or perhaps brought back by GNOME, without its
+    /// mark. Only asks for the kinds, not for what it is.
+    pub fn may_be_private(&self) -> bool {
+        self.reader().and_then(|from| from.types()).is_none_or(|types| types.iter().any(|t| t == SECRET_HINT) || brought_back(&types))
+    }
+
     /// What another app has on the clipboard. Waits for that app. Also to be called for a
     /// copy that isn't sent: what GNOME brings back of it later is recognised by the hashes
     /// kept here, and nothing else is kept.
     pub fn read(&self) -> Option<Copied> {
-        // Its own connection, so what comes in for `run` isn't mixed up with this.
-        let (conn, window, atoms) = connect().ok()?;
-        let from = Reader { conn, window, atoms, over: Cell::new(false) };
-        // Taken back by TailClip in the meantime.
-        if from.owner()? == self.window {
-            return None;
-        }
+        let from = self.reader()?;
         let types = from.types()?;
         let mut get = |kind: &str| from.get(from.atom(kind)?);
         let hash = |text: &str| tailclip_core::sha256_hex(text.as_bytes());
@@ -420,7 +428,6 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     //! These need an X server and are passed over without one: `xvfb-run cargo test`.
-    use super::super::SECRET_HINT;
     use super::*;
     use std::sync::mpsc::{channel, Receiver};
     use std::sync::MutexGuard;
@@ -545,6 +552,23 @@ mod tests {
         a.copy(&[("image/png", b"png"), ("UTF8_STRING", b"1\t2")]);
         assert!(b.hears_of_a_copy());
         assert_eq!(b.text().as_deref(), Some("1\t2"));
+    }
+
+    #[test]
+    fn what_may_be_private_shows_before_it_is_read() {
+        let Some((_one, a, b)) = two_apps() else { return };
+        let plain: &[(&str, &[u8])] = &[("UTF8_STRING", b"hello"), ("text/plain", b"hello"), ("text/plain;charset=utf-8", b"hello")];
+        let marked: &[(&str, &[u8])] = &[("UTF8_STRING", b"hunter2"), (SECRET_HINT, b"secret")];
+        let brought_back: &[(&str, &[u8])] = &[("text/plain;charset=utf-8", b"hunter2"), ("UTF8_STRING", b"hunter2")];
+        for (offered, private) in [(plain, false), (marked, true), (brought_back, true), (&[("image/png", b"png")], false)] {
+            a.copy(offered);
+            assert!(b.hears_of_a_copy());
+            assert_eq!(b.clipboard.may_be_private(), private, "{offered:?}");
+        }
+        // An app that doesn't get to answer: its copy was taken over by TailClip.
+        b.clipboard.write(Content::Text("from the phone".into(), None));
+        assert!(a.hears_of_a_copy());
+        assert!(b.clipboard.may_be_private());
     }
 
     #[test]

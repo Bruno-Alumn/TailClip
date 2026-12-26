@@ -15,6 +15,12 @@ on:
 permissions:
   contents: read
 
+# For what only the tests here use, tailclipd above all: less to compile. What ships has no
+# debug information anyway.
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
   check:
     name: Versions agree
@@ -164,19 +170,47 @@ jobs:
           if (-not $p.WaitForExit(120000)) { Write-Output "::error::still running after two minutes"; exit 1 }
           Start-Sleep 3
           if ($p.ExitCode -or (Test-Path $app)) { Write-Output "::error::uninstalling left the app behind"; exit 1 }
-      # A click on "Update and restart" in this app, which calls itself 0.0.1 for the occasion:
-      # it installs the latest release from GitHub and starts it.
-      - name: Updates itself
-        shell: pwsh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-installer-${{ matrix.arch }}
+          path: dist/TailClip-Setup-*-windows-${{ matrix.arch }}.exe
+          if-no-files-found: error
+
+  # The app once more, as 0.0.1: a click on "Update and restart" in it installs the latest release
+  # from GitHub and starts it. Beside the installer's job, which would take four to eight minutes
+  # longer.
+  windows-updates:
+    name: Windows app updates itself (${{ matrix.arch }})
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - { runner: windows-latest, arch: x64, target: x86_64-pc-windows-msvc }
+          - { runner: windows-11-arm, arch: arm64, target: aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the app as 0.0.1
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
           CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
         run: |
           Set-Content VERSION 0.0.1
           cargo build --release --locked --manifest-path desktop/Cargo.toml --target ${{ matrix.target }}
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - name: Installer
+        shell: pwsh
+        working-directory: packaging/windows
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q /DAppVersion=0.0.1 /DArch=${{ matrix.arch }} "/DSourceExe=..\..\desktop\target\${{ matrix.target }}\release\TailClip.exe" TailClip.iss
           if ($LASTEXITCODE) { exit 1 }
-          git checkout VERSION
-          scripts/update-check.ps1 (Get-ChildItem dist/TailClip-Setup-*.exe).FullName "$PWD/desktop/target/${{ matrix.target }}/release/TailClip.exe" shots
+      - name: Updates itself
+        shell: pwsh
+        run: scripts/update-check.ps1 "$PWD/dist/TailClip-Setup-0.0.1-windows-${{ matrix.arch }}.exe" "$PWD/desktop/target/${{ matrix.target }}/release/TailClip.exe" shots
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
@@ -184,11 +218,6 @@ jobs:
           path: shots
           if-no-files-found: ignore
           retention-days: 7
-      - uses: actions/upload-artifact@v7
-        with:
-          name: windows-installer-${{ matrix.arch }}
-          path: dist/TailClip-Setup-*-windows-${{ matrix.arch }}.exe
-          if-no-files-found: error
 
   linux:
     name: Linux app (${{ matrix.deb }})
@@ -306,7 +335,7 @@ jobs:
 
   publish:
     name: Publish
-    needs: [test, build, android, windows, linux, arch]
+    needs: [test, build, android, windows, windows-updates, linux, arch]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:

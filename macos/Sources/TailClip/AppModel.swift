@@ -42,6 +42,8 @@ final class AppModel {
     /// The clips before the newest one, for the panel's list.
     private(set) var recent: [Recent] = []
     private(set) var newestPinned = false
+    /// The rows made so far, by the clip's ID. Making one takes a moment: it reads a date.
+    @ObservationIgnored private var rows: [Clip.ID: Recent] = [:]
     /// The older image or file that is on its way back to the clipboard.
     private(set) var fetching: Recent.ID?
     /// How much of the latest clip's file is here, in percent, while a large one is on its way.
@@ -76,9 +78,16 @@ final class AppModel {
             // What gets copied while paused isn't seen, so the last clip may be gone from the clipboard.
             if paused { (lastSha, awaited) = ("", nil) }
             watch()
+            node?.fetchesFiles = fetchesFiles
         }
     }
-    var syncFiles: Bool { didSet { UserDefaults.standard.set(syncFiles, forKey: "syncFiles") } }
+    var syncFiles: Bool {
+        didSet {
+            UserDefaults.standard.set(syncFiles, forKey: "syncFiles")
+            node?.fetchesFiles = fetchesFiles
+        }
+    }
+    private var fetchesFiles: Bool { syncFiles && !paused }
     /// Apps whose copies stay on this Mac.
     private(set) var silentApps: [PasteboardWatcher.Source] {
         didSet { UserDefaults.standard.set(try? JSONEncoder().encode(silentApps), forKey: "silentApps") }
@@ -191,6 +200,10 @@ final class AppModel {
         shortcut = UserDefaults.standard.string(forKey: "shortcut").flatMap(Shortcut.init) ?? .off
         deviceName = UserDefaults.standard.string(forKey: "deviceName") ?? Host.current().localizedName ?? "Mac"
         watcher.onCopy = { [weak self] c in self?.copiedHere(c) }
+        watcher.willRead = { [weak self] app, isText in
+            guard let self, isText || syncFiles, app.map(isSilent) != true else { return }
+            node?.getReady()
+        }
         watcher.mayRead = { [weak self] app in self?.copied(in: app) ?? false }
     }
 
@@ -330,7 +343,7 @@ final class AppModel {
         watch()
         Storage.deleteKey()
         peers = []
-        (newest, recent, fetching, recentNote) = (nil, [], nil, nil)
+        (newest, recent, rows, fetching, recentNote) = (nil, [], [:], nil, nil)
         (newestFiles, newestFileSha, askedFor) = ([], "", nil)
         (lastSha, awaited) = ("", nil)
         phase = .welcome
@@ -376,6 +389,7 @@ final class AppModel {
     func connect(_ n: Node) {
         n.onChange = { [weak self] in self?.refresh() }
         n.onReceived = { [weak self] c in self?.received(c) }
+        n.fetchesFiles = fetchesFiles
         node = n
         watch()
     }
@@ -414,7 +428,9 @@ final class AppModel {
         set(\.newestPinned, clip.map { pinned.contains($0.sha256) } ?? false)
         set(\.arrivingOlder, Dictionary(uniqueKeysWithValues: older.compactMap { c in node.arriving(c).map { (c.id, $0) } }))
         if !older.map(\.id).elementsEqual(recent.map(\.id)) || !older.map({ pinned.contains($0.sha256) }).elementsEqual(recent.map(\.pinned)) {
-            recent = older.map { Recent($0, pinned: pinned.contains($0.sha256)) }
+            recent = older.map { row($0, pinned: pinned.contains($0.sha256)) }
+            let listed = Set(recent.map(\.id) + [clip?.id].compactMap { $0 })
+            rows = rows.filter { listed.contains($0.key) }
         }
         set(\.listening, node.listening)
         set(\.portTaken, !listening && Tailnet.localIP() != nil)
@@ -422,6 +438,16 @@ final class AppModel {
         // An address on a Tailscale interface says as much as finding its command line tool.
         set(\.tailscaleInstalled, listening || portTaken || Tailnet.cli != nil)
     }
+
+    private func row(_ c: Clip, pinned: Bool) -> Recent {
+        var r = rows[c.id].flatMap { $0.sha == c.sha256 ? $0 : nil } ?? Recent(c)
+        r.pinned = pinned
+        rows[c.id] = r
+        return r
+    }
+
+    /// The newest clip as a list shows it.
+    var newestRow: Recent? { newest.map { row($0, pinned: newestPinned) } }
 
     private func opened() {
         access = watcher.access
@@ -857,7 +883,7 @@ final class AppModel {
     func find(_ words: String) -> [Recent] {
         guard let node else { return [] }
         let pinned = node.pinned
-        return node.recent.filter { $0.has(words) }.map { Recent($0, pinned: pinned.contains($0.sha256)) }
+        return node.recent.filter { $0.has(words) }.map { row($0, pinned: pinned.contains($0.sha256)) }
     }
 
     /// Pins a text, so that it stays in the list and is there after a restart, or takes it off again.

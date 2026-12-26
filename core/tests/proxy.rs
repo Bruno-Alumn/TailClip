@@ -27,6 +27,7 @@ fn a_web_proxy_is_not_asked_to_carry_clips() {
     });
 
     let greeted = a.greet(&addr);
+    a.get_ready();
     let sent: Vec<_> = a.push_all(&a.new_text_clip("not for the proxy".into())).into_iter().map(|(_, r, _)| r).collect();
     assert!(proxy.accept().is_err(), "the proxy was asked to pass on a request between devices");
     assert_eq!(greeted.map(|p| p.name).as_deref(), Ok("B"));
