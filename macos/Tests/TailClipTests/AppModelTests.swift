@@ -16,6 +16,7 @@ final class AppModelTests: XCTestCase {
     private var phone: Node!
     private var dir: URL!
     private var folders: (downloads: URL, support: URL)!
+    private let service = Storage.service
     private var hub: HTTPServer?
     /// The app things are copied in.
     private var front: PasteboardWatcher.Source?
@@ -23,6 +24,7 @@ final class AppModelTests: XCTestCase {
     override func setUp() async throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("tailclip-test-\(UUID().uuidString)")
         folders = (Storage.downloads, Storage.support)
+        Storage.service = "tailclip-test-\(UUID().uuidString)"
         Storage.downloads = dir.appendingPathComponent("downloads")
         Storage.support = dir.appendingPathComponent("support")
         let key = GroupKey.generate()
@@ -47,6 +49,7 @@ final class AppModelTests: XCTestCase {
         app.hub?.stop()  // not unpaired: that would ask the Keychain
         hub?.stop()
         (Storage.downloads, Storage.support) = folders
+        Storage.service = service
         watcher.stop()
         mac.stop()
         phone.stop()
@@ -201,6 +204,26 @@ final class AppModelTests: XCTestCase {
         XCTAssertFalse(AppModel.wasAFile(URL(fileURLWithPath: "/tmp/Screenshot 2026-12-25 at 08.09.10 (2).png")))
         XCTAssertFalse(AppModel.wasAFile(Storage.blobDir.appendingPathComponent("abc")))
         XCTAssertTrue(AppModel.wasAFile(URL(fileURLWithPath: "/tmp/Screenshot_20261225-080910.png")))
+    }
+
+    func testNothingThatWasCopiedStaysOnDiskAfterLeaving() async throws {
+        XCTAssertNotEqual(Storage.service, service, "this would delete this Mac's own key")
+        let file = dir.appendingPathComponent("notes.txt")
+        try Data("notes".utf8).write(to: file)
+        phone.share(kind: "file", file: file, name: "notes.txt", mime: "text/plain")
+        await until { !self.filesOnClipboard.isEmpty }
+        pb.clearContents()
+        pb.setData(Self.picture, forType: .png)
+        await until { self.phone.newest?.kind == "image" }
+        let kept = { try FileManager.default.contentsOfDirectory(atPath: Storage.blobDir.path) }
+        XCTAssertFalse(try kept().isEmpty)
+
+        app.leaveGroup()
+        XCTAssertEqual(try kept(), [])
+        XCTAssertNil(Storage.loadState(from: dir.appendingPathComponent("mac"))?.newest)
+        // What was saved for the user, and what they copied, is theirs.
+        XCTAssertEqual(try Data(contentsOf: Storage.downloadsDir.appendingPathComponent("notes.txt")), Data("notes".utf8))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
     }
 
     func testAFileThatCannotBeSavedIsStillPasted() async throws {

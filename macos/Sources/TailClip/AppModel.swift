@@ -342,6 +342,7 @@ final class AppModel {
         node = nil
         watch()
         Storage.deleteKey()
+        Storage.deleteBlobs()
         peers = []
         (newest, recent, rows, fetching, recentNote) = (nil, [], [:], nil, nil)
         (newestFiles, newestFileSha, askedFor) = ([], "", nil)

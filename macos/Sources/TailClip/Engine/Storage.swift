@@ -5,7 +5,8 @@ import Security
 /// Where TailClip keeps things: the group key in the Keychain, everything else in
 /// Application Support, received files in ~/Downloads/TailClip.
 enum Storage {
-    static let service = "io.github.brunoalumn.tailclip"
+    /// Tests put a name of their own here, to stay away from the real keys.
+    static var service = "io.github.brunoalumn.tailclip"
 
     /// Tests put a folder of their own here.
     static var support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -20,6 +21,11 @@ enum Storage {
         let d = supportDir.appendingPathComponent("blobs", isDirectory: true)
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
+    }
+
+    /// Deletes TailClip's own copies of what was copied and received, not what is in Downloads.
+    static func deleteBlobs() {
+        try? FileManager.default.removeItem(at: blobDir)
     }
 
     /// Tests put a folder of their own here.
