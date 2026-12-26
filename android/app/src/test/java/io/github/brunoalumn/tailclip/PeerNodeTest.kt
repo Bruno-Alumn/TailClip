@@ -499,6 +499,34 @@ class PeerNodeTest {
         }
     }
 
+    @Test fun `nothing of the group stays after leaving it`() {
+        val b = device("B")
+        val data = some(100_000, 3)
+        b.node.sendFile("mine".byteInputStream(), "mine.pdf", "application/pdf")
+        Held(b).use { held ->
+            var got: File? = null
+            val coming = thread { got = runCatching { b.node.fetchBlob(clipOf(data)) }.getOrNull() }
+            val (_, file) = held.next()
+            val greeting = thread { b.node.greet(held.info.addr) }
+            val (_, hello) = held.next()
+            assertEquals(1, b.blobDir.list()!!.size)
+            b.node.leave()
+            assertEquals(emptyList<String>(), b.blobDir.list()!!.toList())
+            // As Prefs does.
+            b.peers = null; b.newest = null; b.clock = 0
+            // Nor does what was on its way.
+            file.use { it.getOutputStream().write(answer("200 OK", data)) }
+            hello.use { it.getOutputStream().write(answer("200 OK", JSONObject().put("me", held.info.json()).put("clock", 99).put("newest", clipOf(data)).put("peers", JSONArray()).toString().toByteArray())) }
+            coming.join(20_000)
+            greeting.join(20_000)
+            assertNull(got)
+            assertEquals(emptyList<String>(), b.blobDir.list()!!.toList())
+            assertNull("its devices", b.peers)
+            assertNull(b.newest)
+            assertEquals(0L, b.clock)
+        }
+    }
+
     @Test fun `wrong bytes and hashes that aren't one are never kept`() {
         val (a, b) = pair()
         a.node.sendFile("hello".byteInputStream(), "report.pdf", "application/pdf")

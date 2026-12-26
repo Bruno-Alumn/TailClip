@@ -488,6 +488,8 @@ final class Node {
     func forgetAll() {
         q.sync { left = true; peerMap = [:]; removed = []; newestClip = nil; behind = nil; recents = RecentClips(); clock = 0; blobs = []; stir() }
         early.closeAll()
+        // The group's images and files, and copies of this Mac's own.
+        for file in (try? FileManager.default.contentsOfDirectory(at: blobDir, includingPropertiesForKeys: nil)) ?? [] { try? FileManager.default.removeItem(at: file) }
         save()
         changed()
     }
@@ -901,9 +903,10 @@ final class Node {
         var found = false
         for p in sources where !found { found = await fetch(clip, from: p, into: part) }
         if q.sync(execute: { defer { arriving = nil }; return arriving != nil }) { changed() }
-        // In one step: who fetched the same file a moment ago may be reading it.
+        // In one step: who fetched the same file a moment ago may be reading it. After this Mac has
+        // left the group, nothing stays.
         let kept = q.sync {
-            guard found, Darwin.rename(part.path, dest.path) == 0 else { return false }
+            guard found, !self.left, Darwin.rename(part.path, dest.path) == 0 else { return false }
             hold(clip.sha256, dest)
             return true
         }
@@ -911,7 +914,7 @@ final class Node {
             save()
             return dest
         }
-        if found || Self.size(part) <= Self.size(left) || Darwin.rename(part.path, left.path) != 0 { try? fm.removeItem(at: part) }
+        if found || q.sync(execute: { self.left }) || Self.size(part) <= Self.size(left) || Darwin.rename(part.path, left.path) != 0 { try? fm.removeItem(at: part) }
         return nil
     }
 
@@ -1101,6 +1104,7 @@ final class Node {
 
     /// The same, to call on `q`.
     private func hold(_ sha: String, _ file: URL, _ read: Storage.Blob? = nil, copied: Bool = false) {
+        guard !left else { return }
         if copied, !blobs.contains(where: { $0.sha == sha }) { unsent.insert(sha) }
         blobs.removeAll { $0.sha == sha }
         blobs.append(read.flatMap { $0.sha == sha && $0.path == file.path ? $0 : nil } ?? Storage.Blob(sha: sha, path: file.path))

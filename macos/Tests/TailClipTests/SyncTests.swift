@@ -358,6 +358,30 @@ final class SyncTests: XCTestCase {
         }
     }
 
+    func testNoFileStaysAfterLeaving() async throws {
+        let b = await device(.generate(), "B"), dir = dirs.last!, blobs = dir.appendingPathComponent("blobs")
+        let mine = try file(10), theirs = try file(20), late = try file(30)
+        let o = try await other(of: b, .held(whole(late.data)))
+        defer { o.stop() }
+        b.share(kind: "file", file: mine.url, name: "mine", mime: "x/y")
+        _ = try await get(b, "/v1/clip", ["X-TailClip-File": "20"], jsonEncoder.encode(fileClip(theirs.data, stamp: b.stampNow() + 1)) + theirs.data)
+        XCTAssertNotNil(b.heldFile(theirs.data.sha256Hex))
+        try Data("x".utf8).write(to: blobs.appendingPathComponent("\(mine.data.sha256Hex).part"))
+        let before = o.requests.count
+        async let coming = b.fetchBlob(fileClip(late.data))
+        await until { o.requests.count > before && o.requests.last!.head.contains("/v1/blob/") }
+        b.stop()
+        b.forgetAll()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path), [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: mine.url.path), "what was copied stays where it is")
+        // Nor does what was on its way.
+        o.release()
+        let got = await coming
+        XCTAssertNil(got)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path), [])
+        XCTAssertEqual(Storage.loadState(from: dir)?.blobs, [])
+    }
+
     func testAnAddressThatIsntOneIsHarmless() async {
         let n = await device(.generate(), "A")
         for bad in ["", "[", "127.0.0.1:99999999", "127.0.0.1:1/ x"] {

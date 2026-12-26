@@ -164,7 +164,11 @@ object P2P {
 
     /** Leaves the group and forgets what came from it. */
     fun leave(ctx: Context, prefs: Prefs) {
-        stop()
+        synchronized(this) {
+            node?.leave()
+            node = null
+        }
+        // Also if nothing was running.
         blobs(ctx).deleteRecursively()
         prefs.leaveP2P()
         recent.forget()

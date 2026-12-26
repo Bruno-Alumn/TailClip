@@ -245,6 +245,9 @@ class PeerNode(
     /** When a device was heard from last, by its ID. */
     private val lastHeard = ConcurrentHashMap<String, Long>()
 
+    /** This phone has left the group: what is still on its way must not stay here. */
+    @Volatile private var hasLeft = false
+
     /** The devices whose files this phone waits for, by ID. The same one can be there twice. */
     private val awaited = CopyOnWriteArrayList<String>()
 
@@ -334,6 +337,13 @@ class PeerNode(
         }
         stir()
         hangUp()
+    }
+
+    /** Stops, and deletes the group's images and files, and the copies of this phone's own. */
+    fun leave() {
+        hasLeft = true
+        stop()
+        store.blobDir.listFiles()?.forEach { it.delete() }
     }
 
     /**
@@ -615,7 +625,7 @@ class PeerNode(
     private fun afterClock() = if (clock == Long.MAX_VALUE) clock else clock + 1
 
     /** Notes a stamp from another device. To call with the lock held. */
-    private fun seen(stamp: Long) { if (stamp > clock) { clock = stamp; store.clock = stamp } }
+    private fun seen(stamp: Long) { if (running && stamp > clock) { clock = stamp; store.clock = stamp } }
 
     /** Keeps a clip for the next start, unless there is a newer one by now, or the phone has left the group. */
     private fun save(clip: JSONObject, json: String) = synchronized(saving) {
@@ -676,6 +686,8 @@ class PeerNode(
         val old: Peer?
         val merged: Peer
         synchronized(lock) {
+            // An answer that comes after leaving the group must not bring its devices back.
+            if (!running) return false
             if (seen) lastHeard[info.id] = System.nanoTime()
             if (info.id in store.removed) {
                 if (!seen) return false
@@ -1130,10 +1142,10 @@ class PeerNode(
             it.renameTo(part)
         }
         try {
-            if (sources.any { fetch(clip, sha, it.info, part) }) return keep(part, sha).file
+            if (sources.any { fetch(clip, sha, it.info, part) } && !hasLeft) return keep(part, sha).file
         } finally {
             arriving.value = null
-            if (part.length() <= left.length() || !part.renameTo(left)) part.delete()
+            if (hasLeft || part.length() <= left.length() || !part.renameTo(left)) part.delete()
         }
         return null
     }
