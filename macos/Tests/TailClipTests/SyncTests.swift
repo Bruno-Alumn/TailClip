@@ -212,6 +212,17 @@ final class SyncTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(node.share(kind: "text", text: "next")).stamp, clips[1].stamp)
     }
 
+    func testAFileIsFetchedAlsoAfterTheFolderWasDeleted() async throws {
+        let key = GroupKey.generate(), a = await device(key, "A"), dir = tempDir(), b = Node(key: key, name: "B", dir: dir)
+        let file = tempDir().appendingPathComponent("a.pdf")
+        try Data("a".utf8).write(to: file)
+        let clip = try XCTUnwrap(a.share(kind: "file", file: file, name: "a.pdf", mime: "application/pdf"))
+        b.learn(a.me, seen: true)
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("blobs"))
+        let got = await b.fetchBlob(clip)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(got)), Data("a".utf8))
+    }
+
     /// Each says how far it is, and one that ends says nothing about the other.
     func testTwoLargeFilesOnTheirWayAtOnceBothSayHowFarTheyAre() async throws {
         let b = Node(key: GroupKey.generate(), name: "B", dir: tempDir())

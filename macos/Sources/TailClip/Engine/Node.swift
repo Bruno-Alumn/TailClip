@@ -1083,6 +1083,8 @@ final class Node {
         // What an earlier try left behind, under a name of its own meanwhile: the same file may
         // be on its way for two reasons at once.
         let fm = FileManager.default
+        // Someone may have deleted the folder.
+        try? fm.createDirectory(at: blobDir, withIntermediateDirectories: true)
         let left = blobDir.appendingPathComponent("\(clip.sha256).part"), part = blobDir.appendingPathComponent("\(clip.sha256).\(UUID().uuidString).part")
         if let l = leftover(clip.sha256) {
             // Not left over any more, though nothing is written to it before a device answers.
