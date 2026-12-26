@@ -853,7 +853,8 @@ final class Node {
         if !known {
             DispatchQueue.global(qos: .utility).async { [self] in
                 guard Contents(URL(fileURLWithPath: blob.path))?.sha == sha else { return }
-                q.sync { if let i = blobs.firstIndex(of: blob) { blobs[i] = now } }
+                // Saved once more meanwhile: it is being read again then, and that counts.
+                q.sync { if edited[sha] == now, let i = blobs.lastIndex(where: { $0.sha == sha && $0.path == blob.path }) { blobs[i] = now } }
             }
         }
         return nil

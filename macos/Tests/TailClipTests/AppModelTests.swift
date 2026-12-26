@@ -706,11 +706,28 @@ final class AppModelTests: XCTestCase {
         try h.close()
         // It is read again first, which nobody waits for.
         var after: URL?
-        for _ in 0..<50 where after == nil {
+        for _ in 0..<250 where after == nil {
             after = await mac.fetchBlob(clip)
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertNotNil(after)
+    }
+
+    func testAFileThatIsSavedOverAndOverIsOfferedInTheEnd() async throws {
+        let file = try sparse("notes.bin", 5_000)
+        app.syncFiles = false
+        let clip = phone.share(kind: "file", file: file, name: "notes.bin", mime: "application/octet-stream")!
+        let r = HTTPServer.Request(method: "GET", path: "/v1/blob/\(clip.sha256)", headers: ["x-tailclip-key": phone.key.requestToken], body: Data())
+        for i in 1...100 {
+            // Asked for each time, so that it is read several times at once.
+            for j in 0..<3 {
+                try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: Double(i * 10 + j))], ofItemAtPath: file.path)
+                _ = phone.server.handler(r)
+            }
+            var status = 0
+            await until { status = self.phone.server.handler(r).status; return status == 200 }
+            guard status == 200 else { return XCTFail("not any more after \(i) times") }
+        }
     }
 
     func testASearchKeepsUpWithWhatIsCopied() async {
