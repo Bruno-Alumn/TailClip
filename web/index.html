@@ -849,13 +849,22 @@ function renderStaged() {
   updateSend();
 }
 
+const percent = (s) => s.file.size ? Math.min(100, Math.round((s.loaded / s.file.size) * 100)) : 0;
+const progressText = (s) => `Sending · ${percent(s)}% of ${fmtSize(s.file.size)}`;
+// Only what moves: a new Stop button every moment could be neither clicked nor focused.
+function showProgress(s) {
+  const row = $(`#sendingList [data-key="${s.key}"]`)?.closest("li"), bar = row && $(".bar", row);
+  if (!bar) return;
+  $(".from", row).textContent = progressText(s);
+  bar.setAttribute("aria-valuenow", percent(s)); bar.firstElementChild.style.width = `${percent(s)}%`;
+}
 function renderSending() {
   $("#sending").hidden = state.sending.length === 0;
   $("#sendingList").innerHTML = state.sending.map((s) => {
-    const pct = s.file.size ? Math.min(100, Math.round((s.loaded / s.file.size) * 100)) : 0;
+    const pct = percent(s);
     const status = s.error
       ? `<div class="err">${esc(s.error)}</div>`
-      : `<div class="from">Sending · ${pct}% of ${fmtSize(s.file.size)}</div><div class="bar" role="progressbar" aria-label="Sending ${esc(s.file.name)}" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span style="width:${pct}%"></span></div>`;
+      : `<div class="from">${progressText(s)}</div><div class="bar" role="progressbar" aria-label="Sending ${esc(s.file.name)}" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span style="width:${pct}%"></span></div>`;
     const btns = s.error
       ? `<button class="btn icon quiet" type="button" data-act="retry" data-key="${s.key}" aria-label="Try sending ${esc(s.file.name)} again">${icon("retry")}</button><button class="btn icon quiet" type="button" data-act="dismiss" data-key="${s.key}" aria-label="Dismiss">${icon("x")}</button>`
       : `<button class="btn icon quiet" type="button" data-act="cancel" data-key="${s.key}" aria-label="Stop sending ${esc(s.file.name)}">${icon("x")}</button>`;
@@ -998,7 +1007,7 @@ function upload(entry) {
   let last = 0;
   xhr.upload.onprogress = (e) => {
     entry.loaded = e.loaded;
-    if (e.timeStamp - last > 100 || e.loaded === e.total) { last = e.timeStamp; renderSending(); }
+    if (e.timeStamp - last > 100 || e.loaded === e.total) { last = e.timeStamp; showProgress(entry); }
   };
   xhr.onload = () => {
     if (xhr.status >= 200 && xhr.status < 300) {
@@ -1111,7 +1120,7 @@ document.addEventListener("click", async (e) => {
     clearTimeout(deleting.get(id)); deleting.delete(id);
     $("#latest").dataset.id = ""; renderItems(); announce("Restored");
   }
-  else if (act === "unstage") unstage(key);
+  else if (act === "unstage") { unstage(key); if (finePointer) $("#draft").focus(); }
   else if (act === "cancel") state.sending.find((s) => s.key === key)?.xhr.abort();
   else if (act === "retry") { const s = state.sending.find((x) => x.key === key); if (s) upload(s); }
   else if (act === "dismiss") { state.sending = state.sending.filter((s) => s.key !== key); renderSending(); }
