@@ -14,12 +14,13 @@ $Headers = @{ "X-TailClip-Token" = $Token }
 $AgentScript = Join-Path $AppDir "windows_agent.ps1"
 Invoke-RestMethod -Uri "$HubUrl/install/windows_agent.ps1" -Headers $Headers -OutFile $AgentScript
 
-# Silent launcher VBS so no PowerShell window flashes on login
+# Silent launcher VBS so no PowerShell window flashes on login. Unicode: the path has the
+# user's name in it, and ASCII would turn an accent into a question mark.
 $VbsPath = Join-Path $AppDir "launch-hidden.vbs"
 @"
 Set sh = CreateObject("WScript.Shell")
 sh.Run "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -STA -File ""$AgentScript""", 0, False
-"@ | Set-Content -Encoding ASCII $VbsPath
+"@ | Set-Content -Encoding Unicode $VbsPath
 
 # Startup shortcut
 $WshShell = New-Object -ComObject WScript.Shell

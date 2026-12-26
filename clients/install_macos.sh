@@ -14,7 +14,9 @@ cat > "$CFG_DIR/config.json" <<EOF
 EOF
 chmod 600 "$CFG_DIR/config.json"
 
-curl -fsSL -H "X-TailClip-Token: $TOKEN" "$HUB_URL/install/macos_agent.py" -o "$APP_DIR/macos_agent.py"
+curl -fsSL -H "X-TailClip-Token: $TOKEN" "$HUB_URL/install/macos_agent.py" -o "$APP_DIR/macos_agent.py.new"
+# Only a whole download takes the place of an agent that is there already.
+mv "$APP_DIR/macos_agent.py.new" "$APP_DIR/macos_agent.py"
 chmod +x "$APP_DIR/macos_agent.py"
 
 PY="$(command -v python3)"
