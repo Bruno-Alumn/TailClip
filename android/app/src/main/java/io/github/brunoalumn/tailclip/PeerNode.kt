@@ -373,6 +373,8 @@ class PeerNode(
             val i = line.indexOf(':')
             if (i > 0) headers[line.substring(0, i).trim().lowercase()] = line.substring(i + 1).trim()
         }
+        // What it says can stand still for a while on its way. Only the start has to come at once.
+        s.soTimeout = 6 * requestTimeoutMs
         val length = headers["content-length"]?.toLongOrNull() ?: 0
         val accepts = accepts(headers["x-tailclip-accept"])
         // So much of the body is a file, after the JSON.

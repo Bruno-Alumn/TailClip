@@ -2049,3 +2049,17 @@ class PeerNodeTest {
         for (s in listOf("", "plain", "ünïcode ✓", "🙂 and 請求書", "\u007f\u0080\u07ff\u0800\uffff")) assertEquals(s, s.toByteArray().size, utf8Size(s))
     }
 }
+
+    @Test fun `a long text may stand still on its way here`() {
+        val a = device("A", timeoutMs = 2_000)
+        val clip = JSONObject().put("id", "x").put("origin", "b").put("origin_name", "B").put("stamp", 5).put("kind", "text").put("text", long).toString().toByteArray()
+        Socket("127.0.0.1", a.addr.substringAfter(':').toInt()).use { s ->
+            s.soTimeout = 20_000
+            val auth = "X-TailClip-Key: ${PeerNode.requestToken(Base64.getUrlDecoder().decode(key))}"
+            s.getOutputStream().write("POST /v1/clip HTTP/1.1\r\n$auth\r\nContent-Length: ${clip.size}\r\n\r\n".toByteArray() + clip.copyOf(1_000))
+            Thread.sleep(3_000)
+            s.getOutputStream().write(clip.copyOfRange(1_000, clip.size))
+            assertEquals(200, Message(s.getInputStream().readBytes()).status)
+        }
+        assertEquals(long, a.text)
+    }

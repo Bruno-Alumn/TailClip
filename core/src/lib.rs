@@ -2136,8 +2136,9 @@ pub mod server {
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite};
 
     /// How long a connection may stand still. A large file on a slow link takes minutes, so
-    /// only a pause counts, not the total time.
-    const PATIENCE: Duration = Duration::from_secs(15);
+    /// only a pause counts, not the total time. Once a network is back after 10 s, TCP can take
+    /// several more to notice.
+    const PATIENCE: Duration = Duration::from_secs(30);
 
     /// Hands out connections that end once their other side goes silent: a device that fell
     /// asleep or lost its network partway, or something that connects and says nothing.

@@ -29,7 +29,8 @@ all three.
   kept connection can die while a device sleeps, and the next clip would go into
   it. Send small answers in one piece with `TCP_NODELAY` on, or their end waits
   a round trip for their start to be confirmed. A connection on which nothing
-  moves for a while (15 s on computers, 30 s on phones when they send something long) is closed.
+  moves for 30 s is closed. Shorter is too short for a network that was gone for 10 s: TCP can take several
+  more to notice that it is back. Phones wait only 5 s for a request to start.
 - **Connecting early:** as soon as something is copied, while it is still being read, a device may
   connect to the peers that are online, and then send the clip's request on that connection.
   - Not for a copy that won't be sent: first look whether it is private (see "Private content") or

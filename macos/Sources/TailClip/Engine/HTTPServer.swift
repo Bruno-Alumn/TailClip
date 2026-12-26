@@ -61,7 +61,7 @@ final class HTTPServer {
     private var waiting: [NWConnection] = []
     private let maxWaiting = 64
 
-    init(patience: TimeInterval = 15) { self.patience = patience }
+    init(patience: TimeInterval = 30) { self.patience = patience }
 
     /// Listens on `ip` only. Calling again with a new address moves the listener.
     func listen(on ip: String, port: UInt16 = peerPort) {
