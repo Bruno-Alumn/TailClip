@@ -175,6 +175,9 @@ struct Invite: Equatable {
     var link: String { "tailclip://join?k=\(key.base64url)&p=\(peer ?? "")" }
 }
 
+/// For a device, or a clip.
+func newID() -> String { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
+
 /// Hybrid logical clock: now in milliseconds, but never behind the last stamp seen.
 func tick(_ last: UInt64) -> UInt64 {
     let now = UInt64(Date().timeIntervalSince1970 * 1000)

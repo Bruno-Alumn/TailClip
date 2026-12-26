@@ -103,7 +103,7 @@ final class Node {
         token = key.requestToken
         try? FileManager.default.createDirectory(at: dir.appendingPathComponent("blobs"), withIntermediateDirectories: true)
         let saved = Storage.loadState(from: dir)
-        myself = PeerInfo(id: saved?.id ?? UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
+        myself = PeerInfo(id: saved?.id ?? newID(),
                           name: name, platform: platformName, version: appVersion)
         clock = saved?.clock ?? 0
         newestClip = saved?.newest
@@ -706,6 +706,7 @@ final class Node {
               let h = try? JSONDecoder().decode(Hello.self, from: data) else { return false }
         var info = h.me
         if info.addr.isEmpty { info.addr = addr }
+        if parts(from: info) { return await greet(addr) }
         learn(info, seen: true)
         heard(from: info.id, resp.value(forHTTPHeaderField: Packing.accept))
         for p in h.peers { learn(p, seen: false) }
@@ -714,6 +715,22 @@ final class Node {
         // It was away when we sent our newest clip. A device without any clip has only just
         // joined: it takes its first one as a starting point, from its own hello.
         if let theirs = h.newest, let mine = hello().newest, mine.isNewer(than: theirs), let body = Body(mine, for: [taken(by: info.id)]) { await push(body, to: info) }
+        return true
+    }
+
+    /// Whether a device that answered had our ID: one of the two was set up from a copy of the other's
+    /// disk. They would never hear of each other, and the others would take them for one device that
+    /// keeps moving. So this Mac has a new ID now, and is to say hello again.
+    private func parts(from other: PeerInfo) -> Bool {
+        let parted = q.sync {
+            guard other.id == myself.id, !myself.addr.isEmpty, other.addr != myself.addr else { return false }
+            myself.id = newID()
+            return true
+        }
+        guard parted else { return false }
+        Log.info("\(other.name) has the ID of this Mac, which takes a new one")
+        disk.async { self.save() }
+        Task { await self.catchUp() }
         return true
     }
 
@@ -848,7 +865,7 @@ final class Node {
         let made: Clip? = q.sync {
             guard !left else { return nil }
             if copied == nil { clock = tick(clock) }
-            let c = Clip(id: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), origin: myself.id, originName: myself.name,
+            let c = Clip(id: newID(), origin: myself.id, originName: myself.name,
                          stamp: copied ?? clock, kind: kind, text: text, name: name, mime: mime, size: size, sha256: sha, createdAt: ISO8601DateFormatter.now(), items: items, html: html)
             recents.add(c)
             if let newer = newestClip, !c.isNewer(than: newer) {

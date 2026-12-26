@@ -636,6 +636,37 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(Set(a.peers.map(\.info.addr)), ["100.64.0.2:8788", "100.64.0.4:8788"])
     }
 
+    /// B was set up from a copy of A's disk, and both go on: they have one ID between them.
+    func testACopyOfAMacBecomesOneOfItsOwn() async throws {
+        let key = GroupKey.generate()
+        let (a, c) = await pair(key)
+        try await Task.sleep(for: .milliseconds(200))
+        let disk = dirs[0], copy = tempDir()
+        try FileManager.default.copyItem(at: disk.appendingPathComponent("state.json"), to: copy.appendingPathComponent("state.json"))
+        let b = Node(key: key, name: "B", dir: copy)
+        await b.startLocal()
+        let was = a.me.id
+        XCTAssertEqual(b.me.id, was)
+
+        // As a round does, which finds a device it doesn't know.
+        await b.greet(a.me.addr)
+        XCTAssertNotEqual(b.me.id, was)
+        XCTAssertEqual(a.me.id, was, "one of them keeps it")
+        XCTAssertTrue(sees(a, b) && sees(b, a))
+        await b.catchUp()
+        for (from, text) in [(a, "from A"), (b, "from B"), (c, "from C")] {
+            from.share(kind: "text", text: text)
+            await until(30) { [a, b, c].allSatisfy { $0.newest?.text == text } }
+            for other in [a, b, c] { XCTAssertEqual(other.newest?.text, text) }
+        }
+        // For good, and saying hello to itself is no reason.
+        let id = b.me.id
+        await b.greet(b.me.addr)
+        XCTAssertEqual(b.me.id, id)
+        b.stop()
+        XCTAssertEqual(Node(key: key, name: "B", dir: copy).me.id, id)
+    }
+
     /// Nobody is greeted here.
     func testOnlyADeviceTailscaleCallsOfflineIsTakenForOffline() throws {
         let net = try XCTUnwrap(Tailnet.parse(Data("""
