@@ -67,14 +67,29 @@ extension Clip {
     /// Only looks at the start of a long text.
     func has(_ words: String) -> Bool {
         var inside = isText ? Self.start(of: text ?? "", 10_000) : title ?? ""
-        lazy var lowered = inside.lowercased()
-        return words.lowercased().split(whereSeparator: \.isWhitespace).allSatisfy { word in
-            word.utf8.allSatisfy { $0 < 0x80 } ? Self.contains(&inside, Array(word.utf8)) : lowered.contains(word)
+        lazy var folded = Self.folded(inside)
+        lazy var isTurkish = inside.unicodeScalars.contains { $0 == "İ" || $0 == "ı" }
+        return Self.folded(words).split(whereSeparator: \.isWhitespace).allSatisfy { word in
+            let bytes = Array(word.utf8), isPlain = bytes.allSatisfy { $0 < 0x80 }
+            return isPlain && Self.contains(&inside, bytes) || (!isPlain || bytes.contains(0x69) && isTurkish) && Self.contains(&folded, bytes)
         }
     }
 
-    /// Whether a word in lowercase ASCII is in a text. Goes by the bytes: this runs over every
-    /// clip at each key that is pressed, and Swift's own way takes many times as long.
+    /// A text to look for words in, whatever their case, and however their accents are stored.
+    /// Turkish has an i with a dot and one without, both large and small, and few type the one that
+    /// is there. A Greek s looks different at the end of a word.
+    private static func folded(_ s: String) -> String {
+        var all = String.UnicodeScalarView(), last: Unicode.Scalar?
+        for c in s.precomposedStringWithCanonicalMapping.lowercased().unicodeScalars {
+            if c != "\u{307}" || last != "i" { all.append(c == "ı" ? "i" : c == "ς" ? "σ" : c) }
+            last = c
+        }
+        return String(all)
+    }
+
+    /// Whether a word in lowercase is in a text, whatever the case of its ASCII letters. Goes by the
+    /// bytes: this runs over every clip at each key that is pressed, and Swift's own way takes many
+    /// times as long. It also takes "स्ते" for one letter, and wouldn't find it before all of that is typed.
     private static func contains(_ s: inout String, _ word: [UInt8]) -> Bool {
         s.withUTF8 { b in
             func lower(_ i: Int) -> UInt8 { (0x41...0x5A).contains(b[i]) ? b[i] | 0x20 : b[i] }

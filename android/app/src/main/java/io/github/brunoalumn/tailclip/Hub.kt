@@ -9,6 +9,7 @@ import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.text.Normalizer
 
 const val PLATFORM = "android"
 
@@ -43,8 +44,10 @@ data class Clip(
      * Only looks at the start of a long text.
      */
     fun has(words: String): Boolean {
-        val inside = if (isText) text.orEmpty().take(10_000) else title
-        return words.split(' ').all { inside.contains(it, ignoreCase = true) }
+        // An "ü" can be stored as one character or as two.
+        fun whole(s: String) = Normalizer.normalize(s, Normalizer.Form.NFC)
+        val inside = whole(if (isText) text.orEmpty().take(10_000) else title)
+        return whole(words).split(' ').all { inside.contains(it, ignoreCase = true) }
     }
 
     /**

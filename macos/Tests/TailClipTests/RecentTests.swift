@@ -45,6 +45,12 @@ final class RecentTests: XCTestCase {
         XCTAssertTrue(clip("[x] ÄRGER").has("[X] ärger"))
         XCTAssertFalse(clip("{x}").has("[x]"), "only letters have a case")
         XCTAssertFalse(clip(String(repeating: "x", count: 10_000) + "needle").has("needle"), "too far into a long text")
+        // "İstanbul", and an s in the middle of a word that a Greek keyboard has as one at its end.
+        for (text, words) in [("İSTANBUL Isparta", "istanbul ısparta"), ("istanbul", "İST"), ("Isparta", "ıs"), ("ΟΔΟΣ", "οδοσ"), ("οδοσήμανση", "ΟΔΟΣ"), ("Straße", "STRAẞE"), ("👍🏽 नमस्ते", "👍 नमस"),
+                              // An "ü" as two characters, as the names of files may have it.
+                              ("U\u{308}bersicht", "über"), ("Übersicht", "u\u{308}ber")] {
+            XCTAssertTrue(clip(text).has(words), words)
+        }
     }
 
     func testOneLineOfAnyText() {

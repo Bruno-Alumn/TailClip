@@ -171,10 +171,10 @@ impl Clip {
     /// Only looks at the start of a long text.
     pub fn has(&self, words: &str) -> bool {
         let inside = match &self.text {
-            Some(text) => text.chars().take(10_000).collect::<String>().to_lowercase(),
-            None => self.title().to_lowercase(),
+            Some(text) => folded(&text.chars().take(10_000).collect::<String>()),
+            None => folded(self.title()),
         };
-        words.to_lowercase().split_whitespace().all(|w| inside.contains(w))
+        folded(words).split_whitespace().all(|w| inside.contains(w))
     }
 
     /// A file that is only fetched when someone asks for it.
@@ -2252,6 +2252,12 @@ impl Node {
     }
 }
 
+/// A text to look for words in, whatever their case. Turkish has an i with a dot and one without,
+/// both large and small, and few type the one that is there. A Greek s looks different at the end of a word.
+fn folded(s: &str) -> String {
+    s.to_lowercase().replace("i\u{307}", "i").replace('ı', "i").replace('ς', "σ")
+}
+
 fn clip_json(c: &Clip) -> Vec<u8> {
     serde_json::to_vec(c).unwrap_or_default()
 }
@@ -3283,6 +3289,10 @@ mod tests {
         assert_eq!(find("ÜBERSICHT .pdf"), ["Übersicht 2026.pdf"]);
         assert_eq!(find("needle"), [""; 0], "too far into a long text");
         assert_eq!(find(" ").len(), 3);
+        // "İstanbul", and an s in the middle of a word that a Greek keyboard has as one at its end.
+        for (text, words) in [("İSTANBUL Isparta", "istanbul ısparta"), ("istanbul", "İST"), ("Isparta", "ıs"), ("ΟΔΟΣ", "οδοσ"), ("οδοσήμανση", "ΟΔΟΣ"), ("Straße", "STRAẞE"), ("👍🏽 नमस्ते", "👍 नमस")] {
+            assert!(node.new_text_clip(text.into()).has(words), "{words}");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
