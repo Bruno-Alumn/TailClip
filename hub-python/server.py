@@ -106,7 +106,10 @@ class HubState:
         self.subscribers: dict[str, tuple[queue.Queue, dict]] = {}
         FILES_DIR.mkdir(parents=True, exist_ok=True)
         # What was copied is nobody else's business on a shared computer.
-        os.chmod(DATA_DIR, 0o700)
+        try:
+            os.chmod(DATA_DIR, 0o700)
+        except OSError:
+            pass  # Someone else's folder, or a disk without permissions.
         self._load()
 
     def _load(self):

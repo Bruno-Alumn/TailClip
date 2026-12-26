@@ -102,6 +102,22 @@ def check_linux_agent():
     assert sent == ["hello", b"a picture"], sent
 
 
+def check_folder_of_someone_else(tmp: Path):
+    os.environ["TAILCLIP_DATA_DIR"] = str(tmp / "shared")
+    spec = importlib.util.spec_from_file_location("server", HERE / "server.py")
+    server = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server)
+
+    def refuse(*_):
+        raise PermissionError("not the owner")
+    chmod, server.os.chmod = os.chmod, refuse
+    try:
+        server.HubState(TOKEN)
+    finally:
+        os.chmod = chmod
+
+
 with tempfile.TemporaryDirectory() as folder:
+    check_folder_of_someone_else(Path(folder))
     check_linux_agent()
     check_hub(Path(folder))
