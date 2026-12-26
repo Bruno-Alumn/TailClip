@@ -1171,7 +1171,7 @@ document.addEventListener("click", async (e) => {
 document.addEventListener("keydown", (e) => {
   const line = e.target.closest?.(".item.open .row-main") && $(".line", e.target.closest(".row-main"));
   const by = line && { ArrowDown: 40, ArrowUp: -40, PageDown: line.clientHeight - 40, PageUp: 40 - line.clientHeight }[e.key];
-  if (!by) return;
+  if (!by || e.metaKey || e.ctrlKey || e.altKey) return; // Cmd+Down goes to the end of the page
   const before = line.scrollTop;
   line.scrollTop += by;
   if (line.scrollTop !== before) e.preventDefault(); // at its end, the page scrolls
