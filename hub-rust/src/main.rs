@@ -2982,6 +2982,7 @@ case "$(basename "$0") $1" in
     done ;;
 "wl-paste --list-types") cat types ;;
 "wl-paste --no-newline")
+    case "$3" in *Hint) printf x >> asked ;; esac
     cat "$(name "$3")"
     if [ -e slow ]; then touch reading; while [ -e slow ]; do sleep 0.02; done; fi ;;
 "wl-copy --type") cat > "$(name "$2")"; echo "$2" > types; printf x >> changed ;;
@@ -3122,6 +3123,10 @@ esac
 
             // Neither does a password: copied while the agent was already reading and thought
             // it was something else, or marked from the start.
+            let asked = |times: u64| {
+                let asked = board.join("asked");
+                Box::new(move || fs::metadata(&asked).is_ok_and(|m| m.len() >= times)) as Box<dyn Fn() -> bool>
+            };
             let _ = fs::remove_file(board.join("reading"));
             fs::write(board.join("slow"), "").unwrap();
             copy(&[("text/plain", "hunter2")]);
@@ -3129,9 +3134,10 @@ esac
             until("the password is being read", Box::new(move || reading.exists())).await;
             fs::write(board.join("types"), "x-kde-passwordManagerHint\ntext/plain").unwrap();
             fs::remove_file(board.join("slow")).unwrap();
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            until("the agent sees the mark after reading", asked(1)).await;
+            let before = fs::metadata(board.join("asked")).unwrap().len();
             copy(&[("x-kde-passwordManagerHint", "secret"), ("text/plain", "hunter2")]);
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            until("the agent sees the mark before reading", asked(before + 1)).await;
             copy(&[("text/plain", "after the password")]);
             until("the next copy goes out", sent("after the password")).await;
             let texts: Vec<_> = hub.state.inner.lock().unwrap().items.iter().filter_map(|i| i.text.clone()).collect();
