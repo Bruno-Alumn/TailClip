@@ -1096,6 +1096,7 @@ fn saving_from_many_threads_keeps_the_state_readable() {
 /// One thing in state.json that can't be read, as from a newer version or a damaged disk, costs that thing alone.
 #[test]
 fn what_can_be_read_of_the_saved_state_is_kept() {
+    let first = |file: &std::path::Path| unreadable(file)[0].clone();
     let key = GroupKey::generate();
     let dir = std::env::temp_dir().join(format!("tailclip-test-{}", uuid::Uuid::new_v4()));
     let node = Node::open_in(dir.clone(), key.clone(), "A".into());
@@ -1115,11 +1116,11 @@ fn what_can_be_read_of_the_saved_state_is_kept() {
     // How much of it there is after a start with this: whether it is the same device, its newest clip, devices, pinned texts and files.
     let after = |state: &serde_json::Value| {
         std::fs::write(&file, serde_json::to_vec(state).unwrap()).unwrap();
-        let _ = std::fs::remove_file(unreadable(&file));
+        let _ = std::fs::remove_file(first(&file));
         let again = Node::open_in(dir.clone(), key.clone(), "A".into());
         // What can't be read is kept as it was.
-        assert_eq!(again.unreadable, (*state != good).then(|| unreadable(&file)));
-        assert_eq!(std::fs::read(unreadable(&file)).ok(), (*state != good).then(|| serde_json::to_vec(state).unwrap()));
+        assert_eq!(again.unreadable, (*state != good).then(|| first(&file)));
+        assert_eq!(std::fs::read(first(&file)).ok(), (*state != good).then(|| serde_json::to_vec(state).unwrap()));
         let files = ["a.pdf", "b.pdf"].map(|f| Clip::file("file", f.into(), String::new(), sha256_hex(f.as_bytes()), 5));
         let held = files.iter().filter(|c| again.local_blob(c, &dir.join("blobs")).is_some()).count();
         let state = again.state.lock().unwrap();
@@ -1142,16 +1143,17 @@ fn what_can_be_read_of_the_saved_state_is_kept() {
         assert_eq!(after(&bad), (true, true, 2 - is("peers"), 2 - is("pinned"), 2 - is("blobs")), "one of the {field}");
     }
     // None of it, or nobody may read it.
+    forget_unreadable(&file);
     for hidden in [false, true] {
         std::fs::write(&file, "not JSON").unwrap();
         #[cfg(unix)]
         std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(if hidden { 0 } else { 0o600 })).unwrap();
         let again = Node::open_in(dir.clone(), key.clone(), "A".into());
-        assert_eq!(again.unreadable, Some(unreadable(&file)), "hidden: {hidden}");
-        assert!(unreadable(&file).exists());
+        assert_eq!(again.unreadable, Some(first(&file)), "hidden: {hidden}");
+        assert!(first(&file).exists());
         // Told once.
         assert_eq!(Node::open_in(dir.clone(), key.clone(), "A".into()).unreadable, None);
-        std::fs::remove_file(unreadable(&file)).unwrap();
+        std::fs::remove_file(first(&file)).unwrap();
     }
     // Another program holds on to it for a while. Until it is kept, nothing is saved over it.
     std::fs::write(&file, "all that was saved, for a moment out of reach").unwrap();
@@ -1167,12 +1169,22 @@ fn what_can_be_read_of_the_saved_state_is_kept() {
     allow(0o600, 0o700);
     again.new_text_clip("copied after that".into());
     again.flush();
-    assert_eq!(std::fs::read_to_string(unreadable(&file)).unwrap(), "all that was saved, for a moment out of reach");
+    assert_eq!(std::fs::read_to_string(first(&file)).unwrap(), "all that was saved, for a moment out of reach");
     assert!(std::fs::read_to_string(&file).unwrap().contains("copied after that"));
-    // A second accident doesn't cost that one.
-    std::fs::write(&file, "{").unwrap();
+    // A second accident doesn't cost that one, nor what was saved since. There can be a lot more in the first.
+    std::fs::write(first(&file), "x".repeat(5_000)).unwrap();
+    for n in 1..5 {
+        std::fs::write(&file, format!("pinned since: {n}")).unwrap();
+        assert_eq!(Node::open_in(dir.clone(), key.clone(), "A".into()).unreadable, Some(unreadable(&file)[n].clone()));
+    }
+    let kept = unreadable(&file).map(|f| std::fs::read_to_string(f).unwrap());
+    assert_eq!(kept[0].len(), 5_000);
+    assert_eq!(kept[1..], [1, 2, 3, 4].map(|n| format!("pinned since: {n}")));
+    std::fs::write(&file, "one too many").unwrap();
     assert!(Node::open_in(dir.clone(), key.clone(), "A".into()).unreadable.is_some());
-    assert_eq!(std::fs::read_to_string(unreadable(&file)).unwrap(), "all that was saved, for a moment out of reach");
+    assert_eq!(unreadable(&file).map(|f| std::fs::read_to_string(f).unwrap())[..4], kept[..4]);
+    forget_unreadable(&file);
+    assert!(unreadable(&file).iter().all(|f| !f.exists()));
     let _ = std::fs::remove_dir_all(dir);
 }
 

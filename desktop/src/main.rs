@@ -158,6 +158,7 @@ enum Notice {
     Nothing,
     NoTailscale,
     TailscaleOff,
+    TailscaleSilent,
     PortTaken,
     Firewall,
     Updating,
@@ -172,6 +173,7 @@ impl Notice {
             Notice::Nothing => ("", "", ""),
             Notice::NoTailscale => ("Tailscale isn’t installed", "TailClip finds your other devices through Tailscale.", "Get Tailscale"),
             Notice::TailscaleOff => ("Tailscale is off", "Turn it on and TailClip reconnects by itself.", if cfg!(windows) { "Open Tailscale" } else { "" }),
+            Notice::TailscaleSilent => ("Tailscale doesn’t answer", "TailClip connects by itself as soon as it does.", ""),
             Notice::PortTaken => ("This computer can’t receive clips", "Another app uses port 8788, or TailClip is open for another user of this computer.", ""),
             Notice::Firewall => ("Your other devices can’t reach this computer", "The firewall blocks TailClip, so this computer can send but not receive. Allow it once and TailClip works both ways.", "Allow…"),
             Notice::Updating => ("Updating TailClip", "It starts again by itself in a moment.", ""),
@@ -527,7 +529,7 @@ fn main() {
 fn forget_group(config: &Path, blobs: &Path) {
     let _ = std::fs::remove_file(config.join("group.key"));
     let _ = std::fs::remove_file(config.join("state.json"));
-    let _ = std::fs::remove_file(core::unreadable(&config.join("state.json")));
+    core::forget_unreadable(&config.join("state.json"));
     let _ = std::fs::remove_dir_all(blobs);
 }
 
@@ -757,11 +759,12 @@ impl App {
         let online = peers.iter().filter(|p| p.online).count();
         let listening = me.as_ref().is_some_and(|m| !m.addr.is_empty());
         // Tailscale takes a moment to say whether it is on.
-        let starting = !listening && node.as_ref().is_some_and(|n| n.is_starting());
+        let unanswered = !listening && node.as_ref().is_some_and(|n| n.is_unanswered());
+        let starting = !listening && !unanswered && node.as_ref().is_some_and(|n| n.is_starting());
         let port_taken = listening && node.as_ref().is_some_and(|n| n.port_taken());
         let status = if node.is_none() {
             "Not set up".to_string()
-        } else if starting {
+        } else if starting || unanswered {
             "Connecting…".to_string()
         } else if !listening {
             if has_tailscale() { "Tailscale is off" } else { "No Tailscale" }.to_string()
@@ -777,6 +780,8 @@ impl App {
         };
         let notice = if starting {
             Notice::Nothing
+        } else if unanswered {
+            Notice::TailscaleSilent
         } else if node.is_some() && !listening {
             if has_tailscale() { Notice::TailscaleOff } else { Notice::NoTailscale }
         } else if port_taken {
@@ -879,7 +884,7 @@ impl App {
             g.set_status_ok(listening && !port_taken && online > 0);
             g.set_status_bad(node.is_some() && !starting && (!listening || port_taken));
             g.set_starting(starting);
-            g.set_out_of_reach(matches!(notice, Notice::TailscaleOff | Notice::NoTailscale | Notice::PortTaken | Notice::Firewall));
+            g.set_out_of_reach(matches!(notice, Notice::TailscaleOff | Notice::TailscaleSilent | Notice::NoTailscale | Notice::PortTaken | Notice::Firewall));
             g.set_paused(settings.paused);
             g.set_search(search.clone().into());
             g.set_has_clip(newest.is_some());
@@ -1828,7 +1833,7 @@ impl App {
             Notice::Update | Notice::UpdateByHand => self.install_update(),
             Notice::TailscaleOff => drop(open::that_detached("tailscale:")),
             Notice::NoTailscale => drop(open::that_detached("https://tailscale.com/download")),
-            Notice::PortTaken | Notice::Updating | Notice::Nothing => {}
+            Notice::TailscaleSilent | Notice::PortTaken | Notice::Updating | Notice::Nothing => {}
         }
     }
 
@@ -2740,7 +2745,9 @@ fn notify_saved(c: &Clip, file: &Path) {
 
 /// Says that something is gone, and where the file is that it was in.
 fn notify_unreadable(what: &str, old: PathBuf) {
-    notify("TailClip couldn’t read all it had saved".into(), format!("{what} may be missing. The old file was kept."), Some(old));
+    // One that couldn't be kept yet is moved out of the way by what is saved next.
+    let there = old.to_string_lossy().contains("unreadable").then_some(old);
+    notify("TailClip couldn’t read all it had saved".into(), format!("{what} may be missing. The old file was kept."), there);
 }
 
 /// "1.2 GB", as the other apps count.
@@ -2937,7 +2944,9 @@ mod tests {
         std::fs::write(&own, "the user's").unwrap();
         let node = tailclip_core::Node::open_in(config.clone(), GroupKey::generate(), "here".into());
         std::fs::write(config.join("group.key"), "key").unwrap();
-        std::fs::write(core::unreadable(&config.join("state.json")), "a pinned text").unwrap();
+        for kept in core::unreadable(&config.join("state.json")) {
+            std::fs::write(kept, "a pinned text").unwrap();
+        }
         std::fs::write(blobs.join("0123"), "a picture").unwrap();
         node.flush();
         assert!(config.join("state.json").exists());

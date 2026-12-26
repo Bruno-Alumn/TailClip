@@ -387,7 +387,9 @@ final class AppModel {
         }
         let n = Node(key: key, name: deviceName)
         if let old = n.unreadable {
-            notify("TailClip couldn’t read all it had saved", "Pinned texts, devices or the hub may be missing. The old file was kept.", files: [old])
+            notify("TailClip couldn’t read all it had saved", "Pinned texts, devices or the hub may be missing. The old file was kept.",
+                   // One that couldn't be kept yet is moved out of the way by what is saved next.
+                   files: Storage.unreadable.contains(old.lastPathComponent) ? [old] : [])
         }
         connect(n)
         n.start()

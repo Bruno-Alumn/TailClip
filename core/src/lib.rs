@@ -372,22 +372,29 @@ pub fn read_saved(path: &Path) -> Option<std::io::Result<Vec<u8>>> {
     Some(fs::read(path))
 }
 
-/// What a file is called that couldn't be read, or not all of it, once there is a new one.
-pub fn unreadable(path: &Path) -> PathBuf {
-    path.with_extension("unreadable.json")
+/// What a file is called that couldn't be read, or not all of it, once there is a new one. An
+/// accident can happen more than once, and what an earlier one left may be all there is of it.
+pub fn unreadable(path: &Path) -> [PathBuf; 5] {
+    ["unreadable.json", "unreadable-2.json", "unreadable-3.json", "unreadable-4.json", "unreadable-5.json"].map(|e| path.with_extension(e))
+}
+
+/// Deletes those.
+pub fn forget_unreadable(path: &Path) {
+    for kept in unreadable(path) {
+        let _ = fs::remove_file(kept);
+    }
 }
 
 /// Files that couldn't be kept yet, as another program holds on to them. Nothing is saved over those.
 static NOT_KEPT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// Keeps a file that can't be read, or not all of it, under that name. Returns where it is.
+/// Keeps a file that can't be read, or not all of it, under the first such name that is free.
+/// Returns where it is.
 pub fn keep_unreadable(path: &Path) -> PathBuf {
-    let kept = unreadable(path);
-    let size = |p: &Path| p.metadata().map_or(0, |m| m.len());
-    // One that nobody may read can still be moved. What little there is after a second accident isn't
-    // worth the one from the first.
-    let is_nothing = matches!(path.try_exists(), Ok(false)) || size(path) < size(&kept) / 2;
-    let done = if is_nothing { Ok(()) } else { fs::read(path).and_then(|b| private_write(&kept, &b)).or_else(|_| fs::rename(path, &kept)) };
+    let [names @ .., last] = unreadable(path);
+    let kept = names.into_iter().find(|p| matches!(p.try_exists(), Ok(false))).unwrap_or(last);
+    // One that nobody may read can still be moved.
+    let done = if matches!(path.try_exists(), Ok(false)) { Ok(()) } else { fs::read(path).and_then(|b| private_write(&kept, &b)).or_else(|_| fs::rename(path, &kept)) };
     let mut not_kept = NOT_KEPT.lock().unwrap();
     not_kept.retain(|p| p != path);
     match done {
@@ -825,8 +832,10 @@ pub struct Node {
     look: tokio::sync::Notify,
     /// Something else listens on TailClip's port at this device's address.
     port_taken: AtomicBool,
-    /// Tailscale has been asked where this device is, whatever came of it.
+    /// Tailscale has said whether it is on.
     asked: AtomicBool,
+    /// It said nothing when it was asked last.
+    silent: AtomicBool,
     /// Goes up when a device comes back or a newer clip takes over, for whoever waits for a file.
     stirs: tokio::sync::watch::Sender<u64>,
     /// How many images and files are being fetched right now.
@@ -1106,6 +1115,7 @@ impl Node {
             look: tokio::sync::Notify::new(),
             port_taken: Default::default(),
             asked: Default::default(),
+            silent: Default::default(),
             stirs: tokio::sync::watch::channel(0).0,
             fetching: Default::default(),
             unreadable,
@@ -2312,6 +2322,11 @@ impl Node {
         !self.asked.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether Tailscale didn't answer when it was asked last. That doesn't mean that it is off.
+    pub fn is_unanswered(&self) -> bool {
+        self.silent.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Whether nothing can reach this device because something else listens in its place: another
     /// program, or TailClip for another user of the computer.
     pub fn port_taken(&self) -> bool {
@@ -3042,7 +3057,9 @@ pub mod server {
                 }
                 bound = ip;
             }
-            if !node.asked.swap(true, std::sync::atomic::Ordering::Relaxed) || moved {
+            let first = !no_answer && !node.asked.swap(true, std::sync::atomic::Ordering::Relaxed);
+            let turned = node.silent.swap(no_answer, std::sync::atomic::Ordering::Relaxed) != no_answer;
+            if moved || first || turned {
                 let _ = node.events.send(Event::PeersChanged);
             }
             if moved || ask_all {
@@ -3740,9 +3757,10 @@ mod tests {
         };
         until(&|| ASKED.load(Ordering::SeqCst) > 3).await;
         assert_eq!(node.me().addr, "127.0.0.99:8788", "it can be reached as before");
-        assert!(!node.is_starting());
+        assert!(!node.is_starting() && node.is_unanswered());
         OFF.store(true, Ordering::SeqCst);
         until(&|| node.me().addr.is_empty()).await;
+        until(&|| !node.is_unanswered()).await;
         running.abort();
         let _ = fs::remove_dir_all(dir);
     }
@@ -3762,7 +3780,7 @@ mod tests {
         assert!(node.is_starting());
         let mut events = node.events.subscribe();
         tokio::time::sleep(Duration::from_secs(290)).await;
-        assert!(!node.is_starting() && events.try_recv().is_ok(), "the app is told that there is no answer");
+        assert!(node.is_starting() && node.is_unanswered() && events.try_recv().is_ok(), "the app is told that there is no answer");
         running.abort();
         assert!(ASKED.load(Ordering::SeqCst) > 5, "at 0, 5 and 15 s, and then every minute");
         let _ = fs::remove_dir_all(dir);

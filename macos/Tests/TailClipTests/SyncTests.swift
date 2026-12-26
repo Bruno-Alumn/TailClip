@@ -232,7 +232,8 @@ final class SyncTests: XCTestCase {
             for (path, mode) in [(dir.path, 0o700), (file.path, fileMode), (dir.path, dirMode)] { try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: path) }
         }
         let old = Data("all that was saved, for a moment out of reach".utf8), kept = dir.appendingPathComponent("state.unreadable.json")
-        try? FileManager.default.removeItem(at: kept)
+        let names = Storage.unreadable.map { dir.appendingPathComponent($0) }
+        for f in names { try? FileManager.default.removeItem(at: f) }
         try old.write(to: file)
         try allow(0, 0o500)
         let again = Node(key: GroupKey.generate(), name: "A", dir: dir)
@@ -243,10 +244,16 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: kept), old)
         await until { Storage.loadState(from: dir).state?.id == again.me.id }
         XCTAssertEqual(Storage.loadState(from: dir).state?.id, again.me.id)
-        // A second accident doesn't cost that one.
-        try Data("{".utf8).write(to: file)
+        // A second accident doesn't cost that one, nor what was saved since. There can be a lot more in the first.
+        let large = Data(count: 5_000)
+        try large.write(to: kept)
+        for n in 1..<5 {
+            try Data("pinned since: \(n)".utf8).write(to: file)
+            XCTAssertEqual(Storage.loadState(from: dir).unreadable, names[n])
+        }
+        try Data("one too many".utf8).write(to: file)
         XCTAssertNotNil(Storage.loadState(from: dir).unreadable)
-        XCTAssertEqual(try Data(contentsOf: kept), old)
+        XCTAssertEqual(try names.dropLast().map { try Data(contentsOf: $0) }, [large] + (1..<4).map { Data("pinned since: \($0)".utf8) })
     }
 
     func testAFileIsFetchedAlsoAfterTheFolderWasDeleted() async throws {

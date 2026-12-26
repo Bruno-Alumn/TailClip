@@ -207,7 +207,7 @@ impl Settings {
 
     /// The old file can hold the token of a hub that this computer has left.
     pub fn forget_unreadable() {
-        let _ = std::fs::remove_file(tailclip_core::unreadable(&Self::file()));
+        tailclip_core::forget_unreadable(&Self::file());
     }
 
     pub fn save(&self) {

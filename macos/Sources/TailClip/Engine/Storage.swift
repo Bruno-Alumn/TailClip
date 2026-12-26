@@ -26,7 +26,7 @@ enum Storage {
     /// Deletes what is known of the group's devices and clips, and TailClip's own copies of what
     /// was copied and received, not what is in Downloads.
     static func forgetGroup() {
-        for file in ["state.json", "state.unreadable.json"] { try? FileManager.default.removeItem(at: supportDir.appendingPathComponent(file)) }
+        for file in ["state.json"] + unreadable { try? FileManager.default.removeItem(at: supportDir.appendingPathComponent(file)) }
         try? FileManager.default.removeItem(at: blobDir)
     }
 
@@ -120,28 +120,33 @@ enum Storage {
 
     /// Also returns where the old file is, if not all of it could be read: the next one replaces it.
     static func loadState(from dir: URL) -> (state: Saved?, unreadable: URL?) {
-        let file = dir.appendingPathComponent("state.json"), kept = dir.appendingPathComponent("state.unreadable.json"), fm = FileManager.default
-        guard fm.fileExists(atPath: file.path) else { return (nil, nil) }
+        let file = dir.appendingPathComponent("state.json")
+        guard FileManager.default.fileExists(atPath: file.path) else { return (nil, nil) }
         let gaps = Gaps(), decoder = JSONDecoder()
         decoder.userInfo[Gaps.key] = gaps
         let state = (try? Data(contentsOf: file)).flatMap { try? decoder.decode(Saved.self, from: $0) }
         guard state == nil || gaps.found else { return (state, nil) }
-        return (state, keep(file, as: kept) ? kept : file)
+        return (state, keep(file) ?? file)
     }
+
+    /// What the file is called then. An accident can happen more than once, and what an earlier one
+    /// left may be all there is of it.
+    static let unreadable = ["", "-2", "-3", "-4", "-5"].map { "state.unreadable\($0).json" }
 
     /// Files that couldn't be kept yet. Nothing is saved over those.
     private static var notKept: Set<URL> = []
     private static let keeping = NSLock()
 
-    /// Keeps a file that can't be read, or not all of it, under another name.
-    private static func keep(_ file: URL, as kept: URL) -> Bool {
-        func size(_ f: URL) -> Int { (try? FileManager.default.attributesOfItem(atPath: f.path))?[.size] as? Int ?? 0 }
-        // One that nobody may read can still be moved. What little there is after a second accident
-        // isn't worth the one from the first.
-        let isKept = !FileManager.default.fileExists(atPath: file.path) || size(file) < size(kept) / 2 || copy(file, to: kept) || rename(file.path, kept.path) == 0
+    /// Keeps a file that can't be read, or not all of it, under the first of those names that is
+    /// free. Returns where it is.
+    private static func keep(_ file: URL) -> URL? {
+        let names = unreadable.map { file.deletingLastPathComponent().appendingPathComponent($0) }
+        let kept = names.first { !FileManager.default.fileExists(atPath: $0.path) } ?? names.last!
+        // One that nobody may read can still be moved.
+        let isKept = !FileManager.default.fileExists(atPath: file.path) || copy(file, to: kept) || rename(file.path, kept.path) == 0
         Log.info("couldn't read all of \(file.path)" + (isKept ? ", see \(kept.lastPathComponent)" : ", nor keep it"))
         keeping.withLock { if isKept { notKept.remove(file) } else { notKept.insert(file) } }
-        return isKept
+        return isKept ? kept : nil
     }
 
     private static func copy(_ file: URL, to kept: URL) -> Bool {
@@ -153,7 +158,7 @@ enum Storage {
     static func saveState(_ s: Saved, to dir: URL) {
         guard let d = try? jsonEncoder.encode(s) else { return }
         let file = dir.appendingPathComponent("state.json")
-        if keeping.withLock({ notKept.contains(file) }), !keep(file, as: dir.appendingPathComponent("state.unreadable.json")) { return }
+        if keeping.withLock({ notKept.contains(file) }), keep(file) == nil { return }
         try? d.write(to: file, options: [.atomic])
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }

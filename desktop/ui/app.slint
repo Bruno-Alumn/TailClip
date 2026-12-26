@@ -781,65 +781,71 @@ export component WelcomeWindow inherits Window {
     /// With an invite: some other device should be there.
     in-out property <bool> joined;
 
-    VerticalLayout {
-        padding: 32px;
-        spacing: 14px;
-        alignment: start;
-        Image { source: @image-url("../assets/icon-64.png"); height: 64px; image-fit: contain; }
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        // A key that is still held down from the step before doesn't press anything in the next.
+        capture-key-pressed(e) => { e.repeat && (e.text == Key.Return || e.text == Key.Space) ? accept : reject }
 
-        if step == 0: VerticalLayout {
-            spacing: 12px;
-            Text { text: "Welcome to TailClip"; font-size: 20px; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
-            Text {
-                text: "Copy on one device, paste on another. Your devices talk to each other directly over Tailscale, with no server in between.";
-                wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
-            }
-            Button { text: "Join my other devices"; primary: true; clicked => { root.step = 1; } }
-            Button { text: "This is my first device"; clicked => { AppState.create-group(); root.step = 2; } }
-        }
+        VerticalLayout {
+            padding: 32px;
+            spacing: 14px;
+            alignment: start;
+            Image { source: @image-url("../assets/icon-64.png"); height: 64px; image-fit: contain; }
 
-        if step == 1: VerticalLayout {
-            spacing: 12px;
-            Text { text: "Join your devices"; font-size: 20px; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
-            Text {
-                text: "On a device that already has TailClip, open Add a Device and copy the invite. Then paste it here.";
-                wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
+            if step == 0: VerticalLayout {
+                spacing: 12px;
+                Text { text: "Welcome to TailClip"; font-size: 20px; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
+                Text {
+                    text: "Copy on one device, paste on another. Your devices talk to each other directly over Tailscale, with no server in between.";
+                    wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
+                }
+                Button { text: "Join my other devices"; primary: true; clicked => { root.step = 1; } }
+                Button { text: "This is my first device"; clicked => { AppState.create-group(); root.step = 2; } }
             }
-            invite := LineEdit { accessible-label: "Invite"; placeholder-text: "tailclip://join?…"; init => { self.focus(); } accepted(t) => { AppState.join-group(t); } }
-            if AppState.welcome-error != "": Problem { text: AppState.welcome-error; }
-            HorizontalLayout {
-                spacing: 8px;
-                Button { text: "Back"; clicked => { AppState.welcome-error = ""; root.step = 0; } }
-                Rectangle { horizontal-stretch: 1; }
-                Button { text: "Join"; primary: true; enabled: invite.text != ""; clicked => { AppState.join-group(invite.text); } }
-            }
-        }
 
-        // Enter that is still held down from the step before doesn't press "Done".
-        if step == 2: FocusScope { focus-on-click: false; focus-on-tab-navigation: false; capture-key-pressed(e) => { e.repeat ? accept : reject } VerticalLayout {
-            spacing: 12px;
-            Text { text: AppState.out-of-reach ? "One last thing" : AppState.starting ? "Connecting…" : "You’re all set"; font-size: 20px; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
-            Text {
-                text: AppState.tray-hint;
-                wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
-            }
-            // Tailscale is off or missing, or something else keeps this computer from syncing.
-            if AppState.out-of-reach: Text { text: AppState.notice-title + ". " + AppState.notice-text; wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground; accessible-live-region: polite; }
-            // An old invite, or a device that sleeps: nothing else would say so here.
-            if root.joined && !AppState.out-of-reach && !AppState.starting && !AppState.status-ok: Text { text: "No devices online yet. TailClip connects by itself as soon as one of your other devices is on."; wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground; }
-            HorizontalLayout {
-                alignment: center;
-                spacing: 8px;
-                if done.fixable: Button { text: AppState.notice-action; clicked => { AppState.notice-clicked(); } }
-                done := Button {
-                    text: "Done"; primary: true;
-                    property <bool> fixable: AppState.out-of-reach && AppState.notice-action != "";
-                    init => { self.focus(); }
-                    // The other button may have had the keyboard, and is gone.
-                    changed fixable => { if !self.fixable { self.focus(); } }
-                    clicked => { AppState.close-welcome(); }
+            if step == 1: VerticalLayout {
+                spacing: 12px;
+                Text { text: "Join your devices"; font-size: 20px; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
+                Text {
+                    text: "On a device that already has TailClip, open Add a Device and copy the invite. Then paste it here.";
+                    wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
+                }
+                invite := LineEdit { accessible-label: "Invite"; placeholder-text: "tailclip://join?…"; init => { self.focus(); } accepted(t) => { AppState.join-group(t); } }
+                if AppState.welcome-error != "": Problem { text: AppState.welcome-error; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button { text: "Back"; clicked => { AppState.welcome-error = ""; root.step = 0; } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "Join"; primary: true; enabled: invite.text != ""; clicked => { AppState.join-group(invite.text); } }
                 }
             }
-        } }
+
+            if step == 2: VerticalLayout {
+                spacing: 12px;
+                Text { text: AppState.out-of-reach ? "One last thing" : AppState.starting ? "Connecting…" : "You’re all set"; font-size: 20px; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
+                Text {
+                    text: AppState.tray-hint;
+                    wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
+                }
+                // Tailscale is off or missing, or something else keeps this computer from syncing.
+                if AppState.out-of-reach: Text { text: AppState.notice-title + ". " + AppState.notice-text; wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground; accessible-live-region: polite; }
+                // An old invite, or a device that sleeps: nothing else would say so here.
+                if root.joined && !AppState.out-of-reach && !AppState.starting && !AppState.status-ok: Text { text: "No devices online yet. TailClip connects by itself as soon as one of your other devices is on."; wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground; }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    if done.fixable: Button { text: AppState.notice-action; clicked => { AppState.notice-clicked(); } }
+                    done := Button {
+                        text: "Done"; primary: true;
+                        property <bool> fixable: AppState.out-of-reach && AppState.notice-action != "";
+                        init => { self.focus(); }
+                        // The other button may have had the keyboard, and is gone.
+                        changed fixable => { if !self.fixable { self.focus(); } }
+                        clicked => { AppState.close-welcome(); }
+                    }
+                }
+            }
+        }
     }
 }
