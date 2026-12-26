@@ -1517,6 +1517,8 @@ impl Node {
                     before = LEFT_OVER;
                     form = clip.plain();
                 }
+                // It had its time, and doesn't answer anything else either.
+                Err(CallError::Late(_)) if was_early && !self.state.lock().unwrap().peers.get(&p.id).is_some_and(|p| p.online) => return done,
                 // It says nothing about the device, and a clip that arrives twice changes nothing.
                 Err(CallError::Gone(_) | CallError::Cut(_) | CallError::Late(_) | CallError::Broken(_)) if was_early => {}
                 _ => return done,

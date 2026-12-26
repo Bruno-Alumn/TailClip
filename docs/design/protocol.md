@@ -37,7 +37,8 @@ all three.
     from an app that is turned off.
   - Use it only within 4 s, since phones hang up after 5 s of silence, and for one request like any other
     connection. If it fails before an answer came, for whatever reason, send the request again on a new
-    one: a clip that arrives twice changes nothing. If there is nothing to send after all, close it.
+    one: a clip that arrives twice changes nothing. Not if no answer came in time and the peer counts as
+    offline by then: it had its time. If there is nothing to send after all, close it.
   - One for each peer is enough, however often something is copied. If it isn't up yet when the clip
     is ready, wait for it. Once it has taken 300 ms, longer than usual even through a relay, make another one
     beside it, and use whichever is there first: the first packets of the early one may have been lost, and TCP
@@ -251,8 +252,8 @@ and unpacks bundles; phones send files, but no folders.
   longer for every 100 kB: a long text on a slow connection is still on its way after it has been
   handed over. Count the JSON as it is without packing. Otherwise a text that packs well wouldn't outlast
   a pause that it would outlast plain.
-  - If someone waits to hear whether a device has it, don't let them wait that long for a no: a device
-    that is shown as offline counts as one that doesn't have it, though the clip may still get there.
+  - An app that tells the user whether a device has it, as on a phone, needn't let them wait that long for a no:
+    one that is shown as offline counts as one that doesn't have it, though the clip may still get there.
 - **Offline:** a peer is offline when it doesn't answer, or answers 401. One
   that answers but turns a clip down is still online.
   - A hello has 3 s to connect and 5 s for its answer.

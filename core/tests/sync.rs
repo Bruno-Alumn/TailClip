@@ -2293,10 +2293,13 @@ async fn a_device_that_is_frozen_is_offline_soon_whatever_it_was_sent() {
                 a.node.get_ready();
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            let n = Arc::clone(&a.node);
-            std::thread::spawn(move || n.push_all(&clip));
+            let (n, since) = (Arc::clone(&a.node), std::time::Instant::now());
+            let sending = tokio::task::spawn_blocking(move || n.push_all(&clip));
             let took = until_lost(&a).await;
             assert!((5.0..20.0).contains(&took.as_secs_f64()), "{took:?} for {what}, early {early}");
+            // Nor is it waited for a second time, which would be 30 s.
+            sending.await.unwrap();
+            assert!(since.elapsed() < Duration::from_secs(28), "{:?} for {what}, early {early}", since.elapsed());
         })
     });
     for t in tries {

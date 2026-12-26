@@ -1446,6 +1446,9 @@ final class SyncTests: XCTestCase {
         await until(30) { a.peers.map(\.online) == [false] }
         let took = Date().timeIntervalSince(started)
         XCTAssertTrue((5..<20).contains(took), "\(took) s, early \(early)")
+        // Nor is it sent a second time, once the time for the first is over.
+        try await Task.sleep(for: .seconds(max(0, 18 - took)))
+        XCTAssertEqual(o.requests.count, 1, "early \(early)")
     }
 
     func testATextThatWaitsForItsAnswerHoldsUpNoNewerOne() async throws {

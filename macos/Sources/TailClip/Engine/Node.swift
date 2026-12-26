@@ -949,6 +949,8 @@ final class Node {
                 let strange = readable && code == .badServerResponse
                 guard early != nil || strange || form.hasFile && code != .cannotConnectToHost else { break }
                 if strange { readable = false }
+                // It had its time, and doesn't answer anything else either.
+                if !form.hasFile, code == .timedOut, !q.sync(execute: { peerMap[p.id]?.online == true }) { break }
                 guard form.hasFile else { continue }
                 if code == .timedOut {
                     before = Self.leftOver
