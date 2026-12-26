@@ -480,6 +480,25 @@ class PeerNodeTest {
         }
     }
 
+    @Test fun `a call that failed is old news once the device was heard from`() {
+        val b = device("B")
+        Held(b).use { held ->
+            for (saysHello in listOf(true, false)) {
+                val calls = listOf<Pair<String, () -> Unit>>("push" to { b.node.sendText("hi") }, "catch up" to { b.node.catchUp("test") }, "fetch" to { b.node.fetchBlob(clipOf(some(10, 2))) })
+                for ((what, call) in calls) {
+                    held.hello(b)
+                    val calling = thread { call() }
+                    val (_, waiting) = held.next()
+                    if (saysHello) held.hello(b)
+                    waiting.close()
+                    calling.join(20_000)
+                    if (saysHello) Thread.sleep(200) else until("$what: it is gone") { !b.node.peers.value["held"]!!.online }
+                    assertEquals(what, saysHello, b.node.peers.value["held"]!!.online)
+                }
+            }
+        }
+    }
+
     @Test fun `wrong bytes and hashes that aren't one are never kept`() {
         val (a, b) = pair()
         a.node.sendFile("hello".byteInputStream(), "report.pdf", "application/pdf")

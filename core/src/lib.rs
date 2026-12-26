@@ -558,6 +558,8 @@ pub struct State {
     pub peers: HashMap<String, Peer>,
     /// IDs of the devices taken off the list, see `Node::remove`.
     removed: HashSet<String>,
+    /// When a device was heard from last, by its ID.
+    heard: HashMap<String, Instant>,
     /// Addresses that answered nothing or weren't TailClip, so discovery doesn't retry them every round.
     pub not_tailclip: HashMap<String, Instant>,
 }
@@ -822,6 +824,7 @@ impl Node {
                 behind: None,
                 older: Vec::new(),
                 peers,
+                heard: HashMap::new(),
                 not_tailclip: HashMap::new(),
             }),
             events: tokio::sync::broadcast::channel(64).0,
@@ -1221,6 +1224,7 @@ impl Node {
         }
         let mut st = self.state.lock().unwrap();
         if seen {
+            st.heard.insert(info.id.clone(), Instant::now());
             st.removed.remove(&info.id);
         } else if st.removed.contains(&info.id) {
             return;
@@ -1279,8 +1283,13 @@ impl Node {
         self.stirs.send_modify(|n| *n += 1);
     }
 
-    fn mark_offline(&self, id: &str) {
+    /// A call to a device that was made at `asked` has failed. If the device was heard from since,
+    /// that is old news: it has come back while the call waited for it.
+    fn mark_offline(&self, id: &str, asked: Instant) {
         let mut st = self.state.lock().unwrap();
+        if st.heard.get(id).is_some_and(|heard| *heard > asked) {
+            return;
+        }
         let Some(p) = st.peers.get_mut(id) else { return };
         if !std::mem::replace(&mut p.online, false) {
             return;
@@ -1446,6 +1455,7 @@ impl Node {
 
     /// Sends a clip to one peer, see `call`. Returns whether it was news there.
     fn push(&self, p: &PeerInfo, clip: &packed::Outgoing, early: Option<std::net::TcpStream>, connect: Duration) -> Result<bool, String> {
+        let asked = Instant::now();
         let reply = self
             .call(&p.addr, "/v1/clip", Some(clip), early, connect)
             .and_then(|mut res| read_reply::<PushReply>(&mut res).map_err(CallError::Broken));
@@ -1459,7 +1469,7 @@ impl Node {
             }
             Err(e) => {
                 if e.is_offline() {
-                    self.mark_offline(&p.id);
+                    self.mark_offline(&p.id, asked);
                 }
                 Err(e.text())
             }
@@ -1470,9 +1480,10 @@ impl Node {
     pub fn give(&self, to: &str, clip: Clip) -> Result<(), String> {
         let peer = self.state.lock().unwrap().peers.get(to).map(|p| p.info.clone()).ok_or("not in this group")?;
         let clip = Clip { stamp: self.stamp_now(), to: Some(peer.id.clone()), ..self.signed(clip) };
+        let asked = Instant::now();
         self.call(&peer.addr, "/v1/give", Some(&self.outgoing(&clip)), None, CONNECT).map(drop).map_err(|e| {
             if e.is_offline() {
-                self.mark_offline(&peer.id);
+                self.mark_offline(&peer.id, asked);
             }
             e.text()
         })
@@ -1651,9 +1662,10 @@ impl Node {
         if here > 0 {
             req = req.header("Range", format!("bytes={here}-"));
         }
+        let asked = Instant::now();
         let Ok(mut res) = req.call() else {
             // So that its next hello counts as coming back.
-            self.mark_offline(id);
+            self.mark_offline(id, asked);
             return false;
         };
         self.heard(addr, header(&res, packed::ACCEPT));
@@ -1705,7 +1717,7 @@ impl Node {
                     return false;
                 }
                 Err(_) => {
-                    self.mark_offline(id);
+                    self.mark_offline(id, Instant::now());
                     break;
                 }
             }
@@ -1829,11 +1841,13 @@ impl Node {
     /// One discovery round: ask Tailscale who's online and greet the ones we don't know yet,
     /// plus any peers gossip told us about.
     pub fn discover(self: &Arc<Self>) {
-        self.discover_with(tailnet())
+        let asked = Instant::now();
+        self.discover_with(tailnet(), asked)
     }
 
-    /// A discovery round using a Tailscale status the caller already read.
-    pub fn discover_with(self: &Arc<Self>, net: Option<Tailnet>) {
+    /// A discovery round using a Tailscale status the caller already read, at `asked`. A device that
+    /// was heard from since is there, whatever that says.
+    pub fn discover_with(self: &Arc<Self>, net: Option<Tailnet>, asked: Instant) {
         let mut candidates: Vec<String> = Vec::new();
         if let Some(net) = net {
             if let Some(ip) = &net.self_ip {
@@ -1863,7 +1877,7 @@ impl Node {
                 .collect();
             drop(st);
             for id in gone {
-                self.mark_offline(&id);
+                self.mark_offline(&id, asked);
             }
         } else {
             // No Tailscale CLI (Android): retry the peers we know that aren't online.
@@ -1904,9 +1918,10 @@ impl Node {
             let st = self.state.lock().unwrap();
             st.peers.values().filter(|p| !p.info.addr.is_empty()).map(|p| (p.info.id.clone(), p.info.addr.clone())).collect()
         };
+        let asked = Instant::now();
         let silent = self.greet_all(all.iter().map(|(_, addr)| addr.clone()).collect());
         for (id, _) in all.iter().filter(|(_, addr)| silent.contains(addr)) {
-            self.mark_offline(id);
+            self.mark_offline(id, asked);
         }
     }
 
@@ -2579,7 +2594,7 @@ pub mod server {
         let mut task: Option<tokio::task::JoinHandle<()>> = None;
         let mut ask_all = false;
         loop {
-            let seen = routes();
+            let (seen, asked) = (routes(), Instant::now());
             let net = tokio::task::spawn_blocking(tailnet).await.ok().flatten();
             let ip = net.as_ref().and_then(|n| n.self_ip.clone());
             let moved = ip != bound;
@@ -2603,7 +2618,7 @@ pub mod server {
                 if moved || ask_all {
                     n.catch_up();
                 }
-                n.discover_with(net)
+                n.discover_with(net, asked)
             })
             .await;
             ask_all = rest(&node, every, seen).await;
@@ -3167,7 +3182,7 @@ mod tests {
         assert_eq!(rested().await, 60, "nobody known yet");
         node.learn(b.clone(), true);
         assert_eq!(rested().await, CALM.as_secs());
-        node.mark_offline(&b.id);
+        node.mark_offline(&b.id, Instant::now());
         assert_eq!(rested().await, 60, "B is missing");
         node.state.lock().unwrap().peers.get_mut("b").unwrap().lost = Instant::now().checked_sub(Duration::from_secs(3700));
         assert_eq!(rested().await, CALM.as_secs(), "B isn't coming back soon");
@@ -3287,7 +3302,7 @@ mod tests {
         node.learn(b.clone(), true);
         node.remove("b");
         assert!(known(&node), "it is online");
-        node.mark_offline("b");
+        node.mark_offline("b", Instant::now());
         node.remove("b");
         node.learn(b.clone(), false);
         assert!(!known(&node), "another device still names it");
@@ -3334,7 +3349,7 @@ mod tests {
         // Away and back: the app hears of both, and the file, which doesn't say who is online, stays.
         fs::remove_file(&state).unwrap();
         let mut events = node.events.subscribe();
-        node.mark_offline("b");
+        node.mark_offline("b", Instant::now());
         node.learn(b.clone(), true);
         assert!(node.state.lock().unwrap().peers["b"].online);
         assert!(matches!((events.try_recv(), events.try_recv()), (Ok(Event::PeersChanged), Ok(Event::PeersChanged))));
@@ -3361,16 +3376,22 @@ mod tests {
         .unwrap();
         let dir = std::env::temp_dir().join(format!("tailclip-test-{}", uuid::Uuid::new_v4()));
         let node = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
+        let asked = Instant::now();
         // All five joined by invite and were online a moment ago. Nobody is greeted here: the
         // only address a round would try, 100.64.0.2, is known and online already.
         for (id, last) in [("a", 2), ("b", 3), ("c", 4), ("d", 5), ("gone from the tailnet", 6)] {
             let addr = format!("100.64.0.{last}:{PORT}");
             node.learn(PeerInfo { id: id.into(), name: id.into(), platform: "linux".into(), addr, version: String::new() }, true);
         }
-        node.discover_with(Some(net));
-        let mut online: Vec<String> = node.state.lock().unwrap().peers.values().filter(|p| p.online).map(|p| p.info.id.clone()).collect();
-        online.sort();
-        assert_eq!(online, ["a", "c"], "c belongs to someone else on the tailnet, and is there");
+        let online = || {
+            let mut online: Vec<String> = node.state.lock().unwrap().peers.values().filter(|p| p.online).map(|p| p.info.id.clone()).collect();
+            online.sort();
+            online
+        };
+        node.discover_with(Some(net.clone()), asked);
+        assert_eq!(online().len(), 5, "they were heard from after Tailscale was asked");
+        node.discover_with(Some(net), Instant::now());
+        assert_eq!(online(), ["a", "c"], "c belongs to someone else on the tailnet, and is there");
         let _ = fs::remove_dir_all(dir);
     }
 

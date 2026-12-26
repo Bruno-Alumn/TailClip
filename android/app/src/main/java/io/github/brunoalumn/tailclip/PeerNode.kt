@@ -242,6 +242,9 @@ class PeerNode(
     /** When a file took too long to go along to a device, by its ID. */
     private val tooSlow = ConcurrentHashMap<String, Long>()
 
+    /** When a device was heard from last, by its ID. */
+    private val lastHeard = ConcurrentHashMap<String, Long>()
+
     /** The devices whose files this phone waits for, by ID. The same one can be there twice. */
     private val awaited = CopyOnWriteArrayList<String>()
 
@@ -673,6 +676,7 @@ class PeerNode(
         val old: Peer?
         val merged: Peer
         synchronized(lock) {
+            if (seen) lastHeard[info.id] = System.nanoTime()
             if (info.id in store.removed) {
                 if (!seen) return false
                 store.removed -= info.id
@@ -702,8 +706,13 @@ class PeerNode(
         store.peers = JSONArray(peers.value.values.map { it.info.json() }).toString()
     }
 
-    private fun markOffline(id: String) {
+    /**
+     * A call to a device that was made at `asked` has failed. If the device was heard from since,
+     * that is old news: it has come back while the call waited for it.
+     */
+    private fun markOffline(id: String, asked: Long = System.nanoTime()) {
         synchronized(lock) {
+            if (lastHeard[id]?.let { it - asked > 0 } == true) return
             val p = peers.value[id]?.takeIf { it.online } ?: return
             peers.value = peers.value + (id to p.copy(online = false))
         }
@@ -864,7 +873,10 @@ class PeerNode(
         }
         Log.i(TAG, "catching up ($reason) with ${now.size} of ${all.size} peers")
         val answered = CountDownLatch(1)
-        fun ask(p: PeerInfo, counts: () -> Unit = {}, failed: () -> Unit = {}) = pool.execute { if (!greet(p.addr, patient = true, counts)) { markOffline(p.id); failed() } }
+        fun ask(p: PeerInfo, counts: () -> Unit = {}, failed: () -> Unit = {}) = pool.execute {
+            val asked = System.nanoTime()
+            if (!greet(p.addr, patient = true, counts)) { markOffline(p.id, asked); failed() }
+        }
         val asked = AtomicBoolean()
         fun askLater() { if (!asked.getAndSet(true)) for (p in later) ask(p) }
         for (p in now) {
@@ -884,7 +896,7 @@ class PeerNode(
     private fun push(p: PeerInfo, body: Body, along: File? = null) = post(p, "/v1/clip", body, along) == 200
 
     /** Returns what the peer answered, or 0 if it didn't. */
-    private fun post(p: PeerInfo, path: String, body: Body, along: File? = null): Int = try {
+    private fun post(p: PeerInfo, path: String, body: Body, along: File? = null, asked: Long = System.nanoTime()): Int = try {
         val started = System.currentTimeMillis()
         val can = abilities[p.id]
         val slow = tooSlow[p.id]?.let { System.nanoTime() - it < TimeUnit.MINUTES.toNanos(SLOW_MIN) } == true
@@ -907,12 +919,12 @@ class PeerNode(
             } else {
                 Log.i(TAG, "${p.name} turned the clip down ($code)")
                 c.disconnect()
-                if (code == 401) markOffline(p.id)
+                if (code == 401) markOffline(p.id, asked)
             }
         }
     } catch (e: Exception) {
         Log.i(TAG, "couldn't reach ${p.name}: ${e.javaClass.simpleName}")
-        markOffline(p.id)
+        markOffline(p.id, asked)
         0
     }
 
@@ -1144,11 +1156,14 @@ class PeerNode(
         var here = part.length().takeIf { it < size } ?: 0
         // Read once, on its way to the disk, unless an earlier try left some of it there.
         var digest: MessageDigest? = null
+        val asked = System.nanoTime()
+        var answered = false
         try {
             val c = open(p.addr, "/v1/blob/$sha")
             c.readTimeout = 30_000
             if (here > 0) c.setRequestProperty("Range", "bytes=$here-")
             val code = c.responseCode
+            answered = true
             heard(p.id, c)
             when (code) {
                 206 -> if (here == 0L || c.getHeaderField("Content-Range")?.startsWith("bytes $here-") != true) { c.disconnect(); return false }
@@ -1182,7 +1197,7 @@ class PeerNode(
             return false
         } catch (e: IOException) {
             // So that its next hello counts as coming back.
-            markOffline(p.id)
+            markOffline(p.id, if (answered) System.nanoTime() else asked)
             Log.i(TAG, "couldn't get the file from ${p.name}: ${e.javaClass.simpleName}")
             return false
         }

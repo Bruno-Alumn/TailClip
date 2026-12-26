@@ -335,6 +335,29 @@ final class SyncTests: XCTestCase {
         XCTAssertNotNil(b.heldFile(old.sha256), "it is the last but one")
     }
 
+    func testACallThatFailedIsOldNewsOnceTheDeviceWasHeardFrom() async throws {
+        let b = await device(.generate(), "B"), o = try await other(of: b, .silence)
+        defer { o.stop() }
+        let it = try XCTUnwrap(b.peers.first).info, clip = try fileClip(file(10).data)
+        for saysHello in [true, false] {
+            let calls: [(String, () async -> Void)] = [
+                ("push", { b.share(kind: "text", text: "hi \(saysHello)") }), ("catch up", { await b.catchUp() }), ("fetch", { _ = await b.fetchBlob(clip) }),
+            ]
+            for (what, call) in calls {
+                b.learn(it, seen: true)
+                let before = o.requests.count, calling = Task { await call() }
+                await until { o.requests.count > before }
+                if saysHello { b.learn(it, seen: true) }
+                // URLSession tries once more by itself.
+                let hangingUp = Task { while !Task.isCancelled { o.hangUp(); try? await Task.sleep(for: .milliseconds(20)) } }
+                await calling.value
+                hangingUp.cancel()
+                if saysHello { try await Task.sleep(for: .milliseconds(200)) } else { await until { !b.peers[0].online } }
+                XCTAssertEqual(b.peers[0].online, saysHello, what)
+            }
+        }
+    }
+
     func testAnAddressThatIsntOneIsHarmless() async {
         let n = await device(.generate(), "A")
         for bad in ["", "[", "127.0.0.1:99999999", "127.0.0.1:1/ x"] {

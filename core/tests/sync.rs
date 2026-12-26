@@ -509,6 +509,36 @@ async fn what_one_fetch_goes_on_with_is_not_taken_by_another() {
     assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), 1, "nothing is left over");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_failed_is_old_news_once_the_device_was_heard_from() {
+    let b = Device::start(&GroupKey::generate(), "B").await;
+    b.node.new_text_clip("first".into());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let info = PeerInfo { id: "c".into(), name: "C".into(), platform: "linux".into(), addr: listener.local_addr().unwrap().to_string(), version: String::new() };
+    let online = || b.node.state.lock().unwrap().peers["c"].online;
+    for says_hello in [true, false] {
+        for call in ["push", "give", "catch up", "fetch"] {
+            b.node.learn(info.clone(), true);
+            let node = Arc::clone(&b.node);
+            let dir = b.dir.join("blobs");
+            let calling = tokio::task::spawn_blocking(move || match call {
+                "push" => drop(node.push_all(&node.newest().unwrap())),
+                "give" => drop(node.give("c", Clip::text("for you".into()))),
+                "catch up" => node.catch_up(),
+                _ => assert_eq!(node.fetch_blob(&Clip::file("file", "f".into(), String::new(), sha256_hex(b"f"), 1), &dir), None),
+            });
+            let (mut waiting, _) = listener.accept().await.unwrap();
+            read_request(&mut waiting).await;
+            if says_hello {
+                b.node.learn(info.clone(), true);
+            }
+            drop(waiting);
+            calling.await.unwrap();
+            assert_eq!(online(), says_hello, "{call}");
+        }
+    }
+}
+
 /// A device that isn't one of ours: it answers each request with the next of `answers`, and
 /// returns what it was sent, the head in lower case and the body. `b` knows it as "fake".
 async fn fake(b: &Device, answers: Vec<Vec<u8>>) -> (String, tokio::task::JoinHandle<Vec<(String, Vec<u8>)>>) {

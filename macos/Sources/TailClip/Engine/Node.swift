@@ -54,6 +54,8 @@ final class Node {
     /// IDs of the devices taken off the list, see `remove`.
     private var removed: Set<String> = []
     private var notTailClip: [String: Date] = [:]
+    /// When a device was heard from last, by its ID.
+    private var lastHeard: [String: DispatchTime] = [:]
     /// What each device can take, by its ID, going by what came from it last.
     private var takes: [String: Accepts] = [:]
     /// Until when a device gets no files along with clips, by its ID: one took too long.
@@ -444,7 +446,7 @@ final class Node {
         var unsaved = false
         let changedAny: Bool = q.sync {
             guard !left else { return false }
-            if seen { unsaved = removed.remove(info.id) != nil } else if removed.contains(info.id) { return false }
+            if seen { (lastHeard[info.id], unsaved) = (.now(), removed.remove(info.id) != nil) } else if removed.contains(info.id) { return false }
             // One address is one device: a device seen at an address replaces any older
             // identity there (an app reinstalled, or a test daemon replaced by the app). Gossip that
             // puts another identity at a known address is old news, from before one of them moved.
@@ -470,10 +472,11 @@ final class Node {
         if changedAny { changed() }
     }
 
-    private func markOffline(_ id: String) {
+    /// A call to a device that was made at `asked` has failed. If the device was heard from since,
+    /// that is old news: it has come back while the call waited for it.
+    private func markOffline(_ id: String, asked: DispatchTime = .now()) {
         let lost: Bool = q.sync {
-            guard let p = peerMap[id] else { return false }
-            guard p.online else { return false }
+            guard let p = peerMap[id], p.online, (lastHeard[id] ?? asked) <= asked else { return false }
             peerMap[id]?.online = false
             peerMap[id]?.lost = Date()
             Log.info("lost \(p.info.name)")
@@ -574,6 +577,7 @@ final class Node {
     /// One discovery round: greet online Tailscale devices we haven't heard from.
     func discover() async {
         q.sync { lastScan = Date() }
+        let asked = DispatchTime.now()
         guard let net = Tailnet.status() else { await catchUp(onlyMissing: true); return }
         let online = Set(net.online.map(\.0))
         let (candidates, gone): ([String], [String]) = q.sync {
@@ -592,7 +596,8 @@ final class Node {
             }.map(\.info.id)
             return (c, g)
         }
-        for id in gone { markOffline(id) }
+        // Not one that was heard from while Tailscale was asked.
+        for id in gone { markOffline(id, asked: asked) }
         await withTaskGroup(of: Void.self) { g in
             for addr in candidates {
                 g.addTask {
@@ -606,7 +611,12 @@ final class Node {
     func catchUp(onlyMissing: Bool = false) async {
         let all = q.sync { peerMap.values.filter { !$0.info.addr.isEmpty && !(onlyMissing && $0.online) } }
         await withTaskGroup(of: Void.self) { g in
-            for p in all { g.addTask { if !(await self.greet(p.info.addr)), !Task.isCancelled { self.markOffline(p.info.id) } } }
+            for p in all {
+                g.addTask {
+                    let asked = DispatchTime.now()
+                    if !(await self.greet(p.info.addr)), !Task.isCancelled { self.markOffline(p.info.id, asked: asked) }
+                }
+            }
         }
     }
 
@@ -761,7 +771,7 @@ final class Node {
     private static let withFile: TimeInterval = 5
 
     private func push(_ clip: Body, to p: PeerInfo) async {
-        let started = Date()
+        let started = Date(), called = DispatchTime.now()
         /// How much an earlier try may have left on the way.
         var before = 0
         func send(_ form: Body.Form, on early: Connection?) async throws -> (Data, HTTPURLResponse) {
@@ -811,7 +821,7 @@ final class Node {
             }
         }
         guard let (data, resp) = answer else {
-            if !Task.isCancelled { markOffline(p.id) }
+            if !Task.isCancelled { markOffline(p.id, asked: called) }
             return
         }
         switch resp.statusCode {
@@ -821,7 +831,7 @@ final class Node {
             if let reply = try? JSONDecoder().decode(PushReply.self, from: data), let newer = reply.newest {
                 accept(newer, how: "\(p.name) had newer")
             }
-        case 401: markOffline(p.id)  // not in this group any more
+        case 401: markOffline(p.id, asked: called)  // not in this group any more
         case let status: Log.info("\(p.name) turned the clip down (\(status))")
         }
     }
@@ -925,13 +935,14 @@ final class Node {
         if here >= clip.size { here = 0 }
         guard var r = try? request(p.addr, "/v1/blob/\(clip.sha256)", timeout: 30) else { return false }
         if here > 0 { r.setValue("bytes=\(here)-", forHTTPHeaderField: "Range") }
+        let asked = DispatchTime.now()
         let arrival = Arrival(into: part, here: here, size: clip.size) { [weak self] in self?.hasArrived(clip, $0) }
         let end = await arrival.run(files.dataTask(with: r))
         if let answer = arrival.answer { heard(from: p.id, answer.value(forHTTPHeaderField: Packing.accept)) }
         switch end {
         case .broken(let e):
             // So that its next hello counts as coming back.
-            if [.cannotConnectToHost, .timedOut, .networkConnectionLost, .notConnectedToInternet].contains(e?.code) { markOffline(p.id) }
+            if [.cannotConnectToHost, .timedOut, .networkConnectionLost, .notConnectedToInternet].contains(e?.code) { markOffline(p.id, asked: arrival.answer == nil ? asked : .now()) }
             return false
         case .refused: return false
         case .useless: break
