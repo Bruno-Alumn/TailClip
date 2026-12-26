@@ -734,6 +734,22 @@ class PeerNode(
         onChange()
     }
 
+    /**
+     * A device is there, as something shows that is about nothing else: what is known of it may have
+     * changed since that began, and it may have been taken off the list. `heard`: a call to it that
+     * was made before this and fails is old news, see [markOffline].
+     */
+    private fun isBack(id: String, heard: Boolean) {
+        synchronized(lock) {
+            val p = peers.value[id]?.takeIf { running } ?: return
+            if (heard) lastHeard[id] = System.nanoTime()
+            if (p.online) return
+            peers.value = peers.value + (id to p.copy(online = true))
+        }
+        stir()
+        onChange()
+    }
+
     // ------------------------------------------------------------------ talking to peers
 
     /** A clip as it travels, made once for all that get it. */
@@ -794,11 +810,10 @@ class PeerNode(
     /**
      * Waits for a device that something long goes to or comes from, until it is closed. If nothing comes from
      * it for a while, a hello on the side tells whether it is only slow. If it doesn't answer that either, it is
-     * shown as offline, until something comes after all. What is on its way keeps its time.
+     * shown as offline, until it answers the next one, or something comes after all. What is on its way keeps its time.
      */
     private inner class Awaited(private val p: PeerInfo) : AutoCloseable {
         private var last = System.nanoTime()
-        private var gone = false
         private var over = false
         private var patience = ASIDE_MS
         private var next = askIn(QUIET_MS)
@@ -807,9 +822,10 @@ class PeerNode(
 
         private fun ask() {
             val since = synchronized(this) {
+                // After leaving the group, the others must not hear of this phone.
+                if (over || !running) return
                 val left = QUIET_MS - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - last)
-                if (!over && left > 0) next = askIn(left)
-                if (over || left > 0) return
+                if (left > 0) { next = askIn(left); return }
                 last
             }
             val asked = System.nanoTime()
@@ -818,7 +834,7 @@ class PeerNode(
             if (answers) patience = maxOf(ASIDE_MS, 2 * TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - asked))
             synchronized(this) {
                 if (over) return
-                if (!answers && last == since) { gone = true; markOffline(p.id, asked) }
+                if (last == since) { if (answers) isBack(p.id, heard = false) else markOffline(p.id, asked) }
                 next = askIn(QUIET_MS)
             }
         }
@@ -826,7 +842,7 @@ class PeerNode(
         /** Something came from it. */
         @Synchronized fun heard() {
             last = System.nanoTime()
-            if (gone) { gone = false; if (learn(p.copy(version = ""), seen = true)) onChange() }
+            isBack(p.id, heard = true)
         }
 
         @Synchronized override fun close() { over = true; next.cancel(false) }
@@ -971,7 +987,7 @@ class PeerNode(
         val time = body.plain.size / 100
         // Anything else has its answer within 5 s, or none.
         val awaited = if (file != null || time >= 1_000) Awaited(p) else null
-        val c = awaited.use { deliver(p, path, body, packed, file, time).also { awaited?.heard() } }
+        val c = awaited.use { deliver(p, path, body, packed, file, time).also { if (it.responseCode != 401) awaited?.heard() } }
         c.responseCode.also { code ->
             if (code == 200) {
                 val reply = json(c)
@@ -1237,7 +1253,7 @@ class PeerNode(
             if (here > 0) c.setRequestProperty("Range", "bytes=$here-")
             val code = c.responseCode
             answered = true
-            awaited.heard()
+            if (code != 401) awaited.heard()
             heard(p.id, c)
             when (code) {
                 206 -> if (here == 0L || c.getHeaderField("Content-Range")?.startsWith("bytes $here-") != true) { c.disconnect(); return false }
@@ -1279,8 +1295,6 @@ class PeerNode(
         }
         val right = (digest?.let { hex(it.digest()) } ?: hash(part)) == sha
         if (!right) part.delete()
-        // An earlier try may have broken off.
-        else if (learn(p.copy(version = ""), seen = true)) onChange()
         return right
     }
 

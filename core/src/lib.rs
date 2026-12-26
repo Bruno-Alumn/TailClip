@@ -763,20 +763,20 @@ const PATIENTLY: [Duration; 6] = [Duration::from_secs(5), Duration::from_secs(15
 
 /// Waits for a device that something long goes to or comes from. If nothing comes from it for a
 /// while, a hello on the side tells whether it is only slow. If it doesn't answer that either, it is
-/// shown as offline, until something comes after all. What is on its way keeps its time.
+/// shown as offline, until it answers the next one, or something comes after all. What is on its way
+/// keeps its time.
 struct Awaited(Arc<(Mutex<Silence>, Condvar)>);
 
 struct Silence {
     node: Arc<Node>,
     device: PeerInfo,
     ask_at: Instant,
-    gone: bool,
     over: bool,
 }
 
 impl Awaited {
     fn new(node: Arc<Node>, device: PeerInfo) -> Self {
-        let shared = Arc::new((Mutex::new(Silence { node, device, ask_at: Instant::now() + QUIET, gone: false, over: false }), Condvar::new()));
+        let shared = Arc::new((Mutex::new(Silence { node, device, ask_at: Instant::now() + QUIET, over: false }), Condvar::new()));
         let ours = Arc::clone(&shared);
         // Without the thread, it is found out later, as the transfer ends.
         let _ = std::thread::Builder::new().spawn(move || {
@@ -801,8 +801,12 @@ impl Awaited {
                 // Nothing came meanwhile.
                 if now.ask_at == at {
                     now.ask_at = Instant::now() + QUIET;
-                    if !answers && !now.over {
-                        now.gone = true;
+                    if now.over {
+                        break;
+                    }
+                    if answers {
+                        node.is_back(&now.device.id, false);
+                    } else {
                         node.mark_offline(&now.device.id, asked);
                     }
                 }
@@ -815,9 +819,7 @@ impl Awaited {
     fn heard(&self) {
         let mut now = self.0 .0.lock().unwrap();
         now.ask_at = Instant::now() + QUIET;
-        if std::mem::take(&mut now.gone) {
-            now.node.learn(PeerInfo { version: String::new(), ..now.device.clone() }, true);
-        }
+        now.node.is_back(&now.device.id, true);
     }
 }
 
@@ -1373,6 +1375,23 @@ impl Node {
         }
     }
 
+    /// A device is there, as something shows that is about nothing else: what is known of it may have
+    /// changed since that began, and it may have been taken off the list. `heard`: a call to it that
+    /// was made before this and fails is old news, see `mark_offline`.
+    fn is_back(&self, id: &str, heard: bool) {
+        let mut st = self.state.lock().unwrap();
+        let Some(p) = st.peers.get_mut(id) else { return };
+        let was = std::mem::replace(&mut p.online, true);
+        if heard {
+            st.heard.insert(id.into(), Instant::now());
+        }
+        drop(st);
+        if !was {
+            self.stir();
+            let _ = self.events.send(Event::PeersChanged);
+        }
+    }
+
     fn stir(&self) {
         self.stirs.send_modify(|n| *n += 1);
     }
@@ -1779,7 +1798,9 @@ impl Node {
             self.mark_offline(id, asked);
             return false;
         };
-        awaited.heard();
+        if res.status() != 401 {
+            awaited.heard();
+        }
         self.heard(addr, header(&res, packed::ACCEPT));
         let rest = header(&res, "content-range").is_some_and(|v| v.starts_with(&format!("bytes {here}-")));
         let out = match res.status().as_u16() {
@@ -1843,10 +1864,7 @@ impl Node {
         }
         let sha = hasher.map(|h| hex::encode(h.finalize())).or_else(|| Some(sha256_file(part).ok()?.0));
         let right = sha.is_some_and(|sha| sha == clip.sha256);
-        if right {
-            // An earlier try may have broken off.
-            self.learn(PeerInfo { version: String::new(), ..from.clone() }, true);
-        } else {
+        if !right {
             let _ = fs::remove_file(part);
         }
         right

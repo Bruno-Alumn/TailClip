@@ -255,12 +255,14 @@ and unpacks bundles; phones send files, but no folders.
   - A hello has 3 s to connect and 5 s for its answer.
   - Something long has more time than that: a clip with its file, JSON of 100 kB or more, and any blob that is
     fetched. If nothing has come from the peer for 2 s meanwhile, ask it `GET /v1/hello` on a connection of its
-    own, only to see whether it is there: any answer but a 401 says so. Give that 8 s, or twice as long as its
+    own, only to see whether it is there: any answer but a 401 says so. Hang up once the answer starts, or name
+    a clip in `X-TailClip-Have` that is newer than any: a long text in it would be in front of what is on its way. Give that 8 s, or twice as long as its
     last such answer took if that is more: on a connection of 10 kB/s that is full of a clip, a hello takes more
     than 7 s. Ask again 2 s after each answer.
   - If it doesn't answer, it counts as offline at once, about 10 s after it went silent, but what is on its way
-    keeps its time. Whatever comes from it, or a transfer that ends well after all, makes it online again.
-    Bytes that were handed over to the system are no sign of the peer.
+    keeps its time. An answer to the next hello makes it online again, and so does whatever else comes from it but
+    a 401. That says nothing else about it: its name or address may have changed since the transfer began, and if it was
+    taken off the list, it stays off. Bytes that were handed over to the system are no sign of the peer.
 - **Catching up:** `GET /v1/hello` to every known peer on start, after sleep,
   when the network or the Tailscale address changes, when the user opens the
   app, and when the screen turns on (phones).

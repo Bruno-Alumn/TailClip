@@ -455,6 +455,8 @@ class PeerNodeTest {
             server.soTimeout = 30_000
         }
 
+        fun isLeftAlone(ms: Int): Boolean { server.soTimeout = ms; return runCatching { server.accept().close() }.isFailure }
+
         /** What that device says hello with. */
         fun hello(to: TestDevice) = ask(to, "GET /v1/hello", "X-TailClip-Peer: ${Base64.getUrlEncoder().encodeToString(info.json().toString().toByteArray())}")
         override fun close() = server.close()
@@ -2077,7 +2079,7 @@ class PeerNodeTest {
     }
 
     /** A device that `answers` whatever it is asked but hellos. Those it answers after `helloMs`, or never. */
-    private fun busy(helloMs: Long?, answers: (OutputStream) -> Unit): String {
+    private fun busy(helloMs: () -> Long?, answers: (OutputStream) -> Unit): String {
         val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
         thread(isDaemon = true) {
             while (true) {
@@ -2089,7 +2091,7 @@ class PeerNodeTest {
                         while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
                         input.readNBytes(head.lines().find { it.startsWith("Content-Length:", ignoreCase = true) }?.substringAfter(':')?.trim()?.toInt() ?: 0)
                         if (!head.startsWith("GET /v1/hello ")) s.use { answers(it.getOutputStream()) }
-                        else if (helloMs != null) { Thread.sleep(helloMs); s.use { it.getOutputStream().write(answer("200 OK", "{}".toByteArray(), unpacks)) } }
+                        else helloMs()?.let { ms -> Thread.sleep(ms); s.use { it.getOutputStream().write(answer("200 OK", "{}".toByteArray(), unpacks)) } }
                     }
                 }
             }
@@ -2112,21 +2114,30 @@ class PeerNodeTest {
         val text = "a long text ".repeat(250_000)
         val all = listOf(
             side("text") { a ->
-                via(a, "b", busy(helloMs = null) { out -> a.untilLost(); out.write(answer("200 OK", took)) })
+                var helloMs: Long? = null
+                via(a, "b", busy({ helloMs }) { out ->
+                    a.untilLost()
+                    helloMs = 0
+                    until("it answers again, though not to the text yet") { a.shows() }
+                    out.write(answer("200 OK", took))
+                })
                 assertTrue(a.node.sendText(text))
                 assertTrue(a.shows())
             },
             side("file") { a ->
                 val data = some(200_000, 5)
-                via(a, "b", busy(helloMs = null) { out ->
+                via(a, "b", busy({ null }) { out ->
                     val whole = answer("200 OK", data)
                     out.write(whole, 0, 100_000)
+                    // What is known about it can change meanwhile.
+                    a.node.peers.value = mapOf("b" to PeerNode.Peer(a.node.peers.value["b"]!!.info.copy(name = "New name", addr = "127.0.0.1:9"), true))
                     a.untilLost()
                     out.write(whole, 100_000, whole.size - 100_000)
                 })
                 val clip = JSONObject().put("id", "x").put("origin", "b").put("origin_name", "B").put("stamp", 5).put("kind", "file").put("name", "x").put("size", data.size).put("sha256", PeerNode.sha256Hex(data))
                 assertArrayEquals(data, a.node.fetchBlob(clip)?.readBytes())
                 assertTrue(a.shows())
+                assertEquals("New name" to "127.0.0.1:9", a.node.peers.value["b"]!!.info.run { name to addr })
             },
             // The connection is full of the text, so that even a short answer takes seconds. The text has the
             // time that one of its length takes, not that of the few bytes it packs to.
@@ -2134,17 +2145,44 @@ class PeerNodeTest {
                 via(a, "b", scripted(answer("200 OK", took, unpacks)).first)
                 a.node.sendText("short")
                 val always = AtomicInteger()
-                via(a, "b", busy(helloMs = 3_000) { out ->
-                    repeat(120) { Thread.sleep(100); if (a.shows()) always.incrementAndGet() }
+                via(a, "b", busy({ 2_500 }) { out ->
+                    repeat(110) { Thread.sleep(100); if (a.shows()) always.incrementAndGet() }
                     out.write(answer("200 OK", took))
                 })
                 assertTrue(a.node.sendText(text))
-                assertEquals(120, always.get())
+                assertEquals(110, always.get())
                 assertTrue(a.shows())
             },
         )
         all.forEach { it.join(60_000) }
         failed.firstOrNull()?.let { throw it }
+    }
+
+    @Test fun `a device that turns down the key is not online`() {
+        val b = device("B")
+        Held(b).use { held ->
+            fun refuse(work: () -> Unit) {
+                val calling = thread { work() }
+                held.next().second.use { it.getOutputStream().write(answer("401 Unauthorized", ByteArray(0))) }
+                held.hangUpUntil(calling)
+                assertFalse(b.node.peers.value["held"]!!.online)
+            }
+            refuse { b.node.sendText("a long text ".repeat(250_000)) }
+            refuse { b.node.fetchBlob(clipOf(some(100, 1))) }
+        }
+    }
+
+    @Test fun `a phone that has left the group asks nobody whether they are there`() {
+        val b = device("B")
+        Held(b).use { held ->
+            val fetching = thread { b.node.fetchBlob(clipOf(some(100_000, 1))) }
+            val (_, waiting) = held.next()
+            b.node.leave()
+            assertTrue(held.isLeftAlone(4_000))
+            waiting.close()
+            held.close()
+            fetching.join(20_000)
+        }
     }
 
     @Test fun `a long text may stand still on its way here`() {

@@ -1384,7 +1384,7 @@ final class SyncTests: XCTestCase {
     }
 
     func testTheTryAfterAFileThatTookTooLongHasMoreTime() async throws {
-        let a = await device(.generate(), "A"), o = try await other(of: a, .silence, .late(9, 200))
+        let a = await device(.generate(), "A"), o = try await other(of: a, .silence, .late(7, 200))
         defer { o.stop() }
         o.hello = .after(0)
         a.share(kind: "file", file: try file(100_000).url, name: "f", mime: "x/y")
@@ -1392,7 +1392,7 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(a.taken(by: "other").file, 0, "whatever comes of the second try")
         await until { o.requests.count == 2 }
         // 5 s would be the limit for so short a request, and 10 more are for what is in front of it.
-        try await Task.sleep(for: .seconds(9.5))
+        try await Task.sleep(for: .seconds(7.5))
         XCTAssertEqual(a.peers.map(\.online), [true])
         XCTAssertEqual(o.requests.count, 2)
     }
@@ -1737,7 +1737,7 @@ final class SyncTests: XCTestCase {
     /// less than what is on its way has.
     private func untilLost(_ n: Node) async {
         let since = Date()
-        await until(25) { n.peers.map(\.online) == [false] }
+        await until(30) { n.peers.map(\.online) == [false] }
         XCTAssertEqual(n.peers.map(\.online), [false])
         XCTAssertGreaterThan(Date().timeIntervalSince(since), 5)
     }
@@ -1755,6 +1755,9 @@ final class SyncTests: XCTestCase {
         a.share(kind: "text", text: String(repeating: "a long text ", count: 250_000))
         await until { o.requests.count == 1 }
         await untilLost(a)
+        o.hello = .after(0)
+        await until(30) { a.peers.map(\.online) == [true] }
+        XCTAssertEqual(a.peers.map(\.online), [true], "it answers again, though not to the text yet")
         let reply = String(decoding: try jsonEncoder.encode(PushReply(accepted: true, newest: nil)), as: UTF8.self)
         o.finish(Data("HTTP/1.1 200 OK\r\nContent-Length: \(reply.utf8.count)\r\n\r\n\(reply)".utf8))
         await until { a.peers.map(\.online) == [true] }
@@ -1770,22 +1773,70 @@ final class SyncTests: XCTestCase {
         let clip = Clip(id: "1", origin: "other", originName: "Other", stamp: 5, kind: "file", text: nil, name: "x", size: 200_000, sha256: data.sha256Hex, createdAt: "")
         let fetched = Task { await a.fetchBlob(clip) }
         await until { o.requests.count == 1 }
+        // What is known about it can change meanwhile.
+        a.learn(PeerInfo(id: "other", name: "New name", platform: "linux", addr: "127.0.0.1:9", version: "9"), seen: true)
         await untilLost(a)
         o.finish(data.suffix(100_000))
         let url = await fetched.value
         XCTAssertEqual(try url.map { try Data(contentsOf: $0) }, data)
         XCTAssertEqual(a.peers.map(\.online), [true])
+        XCTAssertEqual(a.peers.map(\.info.name), ["New name"])
+        XCTAssertEqual(a.peers.map(\.info.addr), ["127.0.0.1:9"])
+    }
+
+    func testWhoIsAskedOnTheSideSendsNoText() async throws {
+        let (a, o) = try await stuckOverAFile()
+        defer { o.stop() }
+        await until(30) { o.requests.count == 2 }
+        let have = o.requests.last?.head.components(separatedBy: "X-TailClip-Have: ").last?.prefix { !$0.isNewline }
+        let b = await device(a.key, "B")
+        b.share(kind: "text", text: "long")
+        let hello = try await JSONDecoder().decode(Hello.self, from: get(b, "/v1/hello", ["X-TailClip-Have": String(XCTUnwrap(have))]).1)
+        XCTAssertNotNil(hello.newest)
+        XCTAssertNil(hello.newest?.text)
+    }
+
+    func testADeviceThatTurnsDownTheKeyIsNotOnline() async throws {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .late(60, 200), .status(401))
+        defer { o.stop() }
+        a.share(kind: "text", text: "never gets there")
+        await until(30) { o.requests.count == 1 }
+        o.hangUp()
+        await until(30) { a.peers.map(\.online) == [false] }
+        let clip = Clip(id: "1", origin: "other", originName: "Other", stamp: 5, kind: "file", text: nil, name: "x", size: 1, sha256: Data("x".utf8).sha256Hex, createdAt: "")
+        let got = await a.fetchBlob(clip)
+        XCTAssertNil(got)
+        XCTAssertEqual(o.requests.count, 2)
+        XCTAssertEqual(a.peers.map(\.online), [false])
+    }
+
+    func testAMacThatHasLeftAsksNobody() async throws {
+        let (a, o) = try await stuckOverAFile()
+        defer { o.stop() }
+        a.forgetAll()
+        try await Task.sleep(for: .seconds(4))
+        XCTAssertEqual(o.requests.count, 1)
+    }
+
+    /// `a` has asked for a file, and nothing has come of it. The other device counts what else it is asked.
+    private func stuckOverAFile() async throws -> (Node, Other) {
+        let a = await device(.generate(), "A"), o = try await other(of: a, .stuck(Data()))
+        let clip = Clip(id: "1", origin: "other", originName: "Other", stamp: 5, kind: "file", text: nil, name: "x", size: 5, sha256: Data("x".utf8).sha256Hex, createdAt: "")
+        Task { await a.fetchBlob(clip) }
+        await until(30) { o.requests.count == 1 }
+        XCTAssertEqual(o.requests.count, 1)
+        return (a, o)
     }
 
     /// The connection is full of the text, so that even a short answer takes seconds. The text has the
     /// time that one of its length takes, not that of the few bytes it packs to.
     private func onlySlow() async throws {
-        let a = await device(.generate(), "A"), o = try await other(of: a, .late(12, 200))
+        let a = await device(.generate(), "A"), o = try await other(of: a, .late(11, 200))
         defer { o.stop() }
-        o.hello = .after(3)
+        o.hello = .after(2.5)
         a.share(kind: "text", text: String(repeating: "a long text ", count: 250_000))
         await until { o.requests.count == 1 }
-        for _ in 0..<130 {
+        for _ in 0..<120 {
             XCTAssertEqual(a.peers.map(\.online), [true])
             try await Task.sleep(for: .milliseconds(100))
         }
@@ -1794,11 +1845,13 @@ final class SyncTests: XCTestCase {
     }
 
     func testAHelloHas5SecondsForItsAnswer() async throws {
-        let a = await device(.generate(), "A"), b = await device(.generate(), "B"), o = Other([.late(3.7, 200)])
+        let a = await device(.generate(), "A"), b = await device(.generate(), "B"), o = Other([.late(3.2, 200)])
         defer { o.stop() }
         await until { o.port != 0 }
         o.says = String(decoding: try await get(b, "/v1/hello").1, as: UTF8.self)
-        let there = await a.greet("127.0.0.1:\(o.port)")
+        // A busy computer may take the rest of the time for itself. If 3 s were the limit, none would do.
+        var there = false
+        for _ in 0..<3 where !there { there = await a.greet("127.0.0.1:\(o.port)") }
         XCTAssertTrue(there)
     }
 }

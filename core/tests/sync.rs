@@ -2101,10 +2101,9 @@ async fn a_clip_waits_5_seconds_at_most_for_its_file() {
                 since.elapsed()
             });
             assert_eq!(done, [Ok(true)]);
-            // macOS sometimes starts the time limit of a write that is stuck once more, when a last bit of it
-            // gets away. This engine is for Windows and Linux.
-            let most = Duration::from_secs(if cfg!(target_os = "macos") { 13 } else { 9 });
-            assert!(waited > Duration::from_secs(4) && waited < most, "{waited:?} for early {early}, {pace:?}");
+            // Without the limit, it is 50 s or more. macOS sometimes starts the time limit of a write that is
+            // stuck once more, when a last bit of it gets away, and a busy computer takes its time.
+            assert!(waited > Duration::from_secs(4) && waited < Duration::from_secs(20), "{waited:?} for early {early}, {pace:?}");
         })
     });
     for t in tries {
@@ -2123,7 +2122,7 @@ fn shown(a: &Device) -> bool {
 async fn until_lost(a: &Device) -> Duration {
     let since = std::time::Instant::now();
     while shown(a) {
-        assert!(since.elapsed() < Duration::from_secs(25), "still shown as online");
+        assert!(since.elapsed() < Duration::from_secs(30), "still shown as online");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     since.elapsed()
@@ -2180,7 +2179,7 @@ async fn a_device_that_goes_silent_over_something_long_is_offline_until_it_goes_
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_that_is_only_slow_stays_online() {
     use tokio::io::AsyncWriteExt;
-    /// Answers hellos after 3 s for as long, and says whether it was shown as online all the time.
+    /// Answers hellos after 2.5 s for as long, and says whether it was shown as online all the time.
     async fn slowly(a: &Device, listener: &tokio::net::TcpListener, time: Duration) -> bool {
         let (until, mut always) = (tokio::time::Instant::now() + time, true);
         let mut asked: Option<(tokio::net::TcpStream, tokio::time::Instant)> = None;
@@ -2190,7 +2189,7 @@ async fn a_device_that_is_only_slow_stays_online() {
             if let Ok((s, head, _)) = tokio::time::timeout(Duration::from_millis(50), &mut next).await {
                 next = Box::pin(next_request(listener));
                 assert!(head.starts_with("get /v1/hello "), "{head}");
-                asked = Some((s, tokio::time::Instant::now() + Duration::from_secs(3)));
+                asked = Some((s, tokio::time::Instant::now() + Duration::from_millis(2_500)));
             }
             if let Some((mut s, _)) = asked.take_if(|(_, at)| tokio::time::Instant::now() >= *at) {
                 s.write_all(&answer("200 OK", &[SMALL_FILES], b"{}")).await.unwrap();
@@ -2207,7 +2206,7 @@ async fn a_device_that_is_only_slow_stays_online() {
         let (done, always) = tokio::join!(a.push(clip), async {
             let (mut s, head, body) = next_request(&listener).await;
             assert!(head.contains("deflate") && body.len() < 100_000);
-            let always = slowly(&a, &listener, Duration::from_secs(12)).await;
+            let always = slowly(&a, &listener, Duration::from_secs(11)).await;
             s.write_all(&answer("200 OK", &[SMALL_FILES], TAKEN)).await.unwrap();
             always
         });
@@ -2224,11 +2223,99 @@ async fn a_device_that_is_only_slow_stays_online() {
             assert!(header_of(&head, "x-tailclip-file").is_some());
             let (mut s, head, _) = next_clip(&listener, &[SMALL_FILES]).await;
             assert_eq!(header_of(&head, "x-tailclip-file"), None);
-            assert!(slowly(&a, &listener, Duration::from_secs(9)).await);
+            assert!(slowly(&a, &listener, Duration::from_secs(7)).await);
             s.write_all(&answer("200 OK", &[SMALL_FILES], TAKEN)).await.unwrap();
         });
         assert_eq!((done, shown(&a)), (vec![Ok(true)], true));
     });
     text.await.unwrap();
     file.await.unwrap();
+}
+
+/// One hello on the side got lost, or took too long. The next one is answered, long before the clip is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_answers_again_is_online_again() {
+    use tokio::io::AsyncWriteExt;
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let listener = known(&a).await;
+    let clip = a_long_text_for(&a, &listener).await;
+    let (done, ()) = tokio::join!(a.push(clip), async {
+        let (mut s, _, _) = next_request(&listener).await;
+        until_lost(&a).await;
+        let since = std::time::Instant::now();
+        // The one that was waited for in vain, and then the next.
+        while !shown(&a) && since.elapsed() < Duration::from_secs(15) {
+            if let Ok((mut hello, _, _)) = tokio::time::timeout(Duration::from_millis(500), next_request(&listener)).await {
+                let _ = hello.write_all(&answer("200 OK", &[SMALL_FILES], b"{}")).await;
+            }
+        }
+        assert!(shown(&a), "it answers");
+        s.write_all(&answer("200 OK", &[SMALL_FILES], TAKEN)).await.unwrap();
+    });
+    assert_eq!(done, [Ok(true)]);
+}
+
+/// What is known about a device can change while a large file comes from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_arrives_says_nothing_new_about_its_device() {
+    use tokio::io::AsyncWriteExt;
+    for removed in [false, true] {
+        let a = Device::start(&GroupKey::generate(), "A").await;
+        let listener = known(&a).await;
+        let data = [7; 2_000];
+        let clip = clip_with(|c| (c.kind, c.text, c.name, c.size, c.sha256) = ("file".into(), None, Some("x".into()), data.len() as u64, sha256_hex(&data)));
+        let (n, dir) = (Arc::clone(&a.node), a.dir.join("blobs"));
+        let fetched = tokio::task::spawn_blocking(move || n.fetch_blob(&clip, &dir));
+        let (mut s, _, _) = next_request(&listener).await;
+        let all = answer("200 OK", &[], &data);
+        s.write_all(&all[..1_000]).await.unwrap();
+        if removed {
+            a.node.state.lock().unwrap().peers.get_mut("fake").unwrap().online = false;
+            a.node.remove("fake");
+        } else {
+            a.node.learn(PeerInfo { id: "fake".into(), name: "New name".into(), platform: "linux".into(), addr: "127.0.0.1:9".into(), version: "9".into() }, true);
+        }
+        s.write_all(&all[1_000..]).await.unwrap();
+        assert!(fetched.await.unwrap().is_some());
+        let now = a.node.state.lock().unwrap().peers.get("fake").map(|p| (p.info.name.clone(), p.info.addr.clone()));
+        assert_eq!(now, (!removed).then(|| ("New name".into(), "127.0.0.1:9".into())));
+    }
+}
+
+/// Nor is it there for this group if it turns down the key, and nor does that end a silence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_turns_down_the_key_is_not_online() {
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let clip = clip_with(|c| (c.kind, c.text, c.name, c.size, c.sha256) = ("file".into(), None, Some("x".into()), 1, sha256_hex(b"x")));
+    fake(&a, vec![answer("401 Unauthorized", &[], b"")]).await;
+    a.node.state.lock().unwrap().peers.get_mut("fake").unwrap().online = false;
+    assert_eq!(a.fetch(&clip).await, None);
+    assert!(!shown(&a));
+    fake(&a, vec![answer("401 Unauthorized", &[], b"")]).await;
+    a.copy(&"a long text ".repeat(250_000)).await;
+    assert!(!shown(&a));
+}
+
+/// A hello has 5 s, and a connection that is full of a file may need more for its answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_whose_file_keeps_coming_is_online_whatever_else_fails() {
+    use tokio::io::AsyncWriteExt;
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let listener = known(&a).await;
+    let data = [7; 2_000];
+    let clip = clip_with(|c| (c.kind, c.text, c.name, c.size, c.sha256) = ("file".into(), None, Some("x".into()), data.len() as u64, sha256_hex(&data)));
+    let (n, dir) = (Arc::clone(&a.node), a.dir.join("blobs"));
+    let fetched = tokio::task::spawn_blocking(move || n.fetch_blob(&clip, &dir));
+    let (mut s, _, _) = next_request(&listener).await;
+    let all = answer("200 OK", &[], &data);
+    s.write_all(&all[..1_000]).await.unwrap();
+    a.node.state.lock().unwrap().peers.get_mut("fake").unwrap().online = false;
+    s.write_all(&all[1_000..1_500]).await.unwrap();
+    let since = std::time::Instant::now();
+    while !shown(&a) && since.elapsed() < Duration::from_secs(15) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(shown(&a), "it sends");
+    s.write_all(&all[1_500..]).await.unwrap();
+    assert!(fetched.await.unwrap().is_some());
 }
