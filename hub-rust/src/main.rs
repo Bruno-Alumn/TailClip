@@ -36,7 +36,6 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
-use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
@@ -940,7 +939,7 @@ async fn handle_events(
 
     let sub_id = Uuid::new_v4().simple().to_string()[..12].to_string();
     let rx = state.tx.subscribe();
-    let init_payload = {
+    let (init_payload, known) = {
         let mut g = state.inner.lock().unwrap();
         g.peers.insert(
             sub_id.clone(),
@@ -966,7 +965,8 @@ async fn handle_events(
         } else {
             hello["latest"] = json!(g.items.first().map(|i| &**i));
         }
-        hello.to_string()
+        let known: Arc<str> = g.items.first().map(|i| i.id.as_str().into()).unwrap_or_default();
+        (hello.to_string(), known)
     };
 
     let guard = PeerGuard {
@@ -979,9 +979,22 @@ async fn handle_events(
     });
 
     // A device that stopped reading for so long that it has missed something is hung up on. When it
-    // connects again, it hears what there is.
-    let updates = BroadcastStream::new(rx).scan(guard, |_, res| {
-        std::future::ready(res.ok().map(|msg| Ok::<Event, Infallible>(Event::default().event(msg.event).data(msg.data))))
+    // connects again, it hears what there is. Most don't take the newest clip from that, so they get
+    // it now, unless it is what they had last. `known` is that one, or its ID.
+    let updates = futures_util::stream::unfold(Some((rx, guard, known)), |on| async {
+        let (mut rx, guard, known) = on?;
+        match rx.recv().await {
+            Ok(msg) => {
+                let known = if msg.event == "clip" { Arc::clone(&msg.data) } else { known };
+                Some((Ok::<Event, Infallible>(Event::default().event(msg.event).data(msg.data)), Some((rx, guard, known))))
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                let newest = guard.state.inner.lock().unwrap().items.first().cloned()?;
+                let data = serde_json::to_string(&*newest).ok().filter(|_| !known.contains(&newest.id))?;
+                Some((Ok(Event::default().event("clip").data(data)), None))
+            }
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
     });
 
     let stream = hello.chain(updates);
@@ -2700,6 +2713,7 @@ mod tests {
         block_on(async {
             let hub = test_hub().await;
             let (mut events, _) = open_events(&hub, "/api/events?device=x").await;
+            hub.state.inner.lock().unwrap().items.insert(0, Arc::new(clip("the newest")));
             for _ in 0..200 {
                 hub.state.broadcast("clip", &"x".repeat(200_000));
                 tokio::task::yield_now().await;
@@ -2713,6 +2727,8 @@ mod tests {
             });
             assert!(end.await.is_ok(), "it goes on after {} MB", got.len() / 1_000_000);
             assert!(got.len() < 40_000_000, "it missed nothing");
+            let end = String::from_utf8_lossy(&got[got.len() - 2_000..]).into_owned();
+            assert!(end.contains("event: clip") && end.contains(r#""text":"the newest""#), "the last thing it hears is the newest clip: {end}");
         });
     }
 

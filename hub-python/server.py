@@ -400,18 +400,26 @@ class TailClipHandler(BaseHTTPRequestHandler):
                         init_payload["ids"] = [it["id"] for it in STATE.items]
                 else:
                     init_payload["latest"] = STATE.latest()
+                known = STATE.latest()
                 self.wfile.write(f"event: hello\ndata: {json.dumps(init_payload)}\n\n".encode("utf-8"))
                 self.wfile.flush()
-                # Dropped, it has missed something since it stopped reading. When it connects again,
-                # it hears what there is.
                 while STATE.is_subscribed(sub_id):
                     try:
                         msg = q.get(timeout=20)
+                        if msg.startswith(b"event: clip\n"):
+                            known = json.loads(msg.split(b"data: ", 1)[1])
                         self.wfile.write(msg)
                         self.wfile.flush()
                     except queue.Empty:
                         self.wfile.write(b": keepalive\n\n")
                         self.wfile.flush()
+                # Dropped, it has missed something since it stopped reading. When it connects again,
+                # it hears what there is. Most don't take the newest clip from that, so they get it
+                # now, unless it is what they had last.
+                newest = STATE.latest()
+                if newest and newest["id"] != (known or {}).get("id"):
+                    self.wfile.write(f"event: clip\ndata: {json.dumps(newest)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
             finally:
