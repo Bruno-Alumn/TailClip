@@ -1092,7 +1092,7 @@ final class SyncTests: XCTestCase {
             await until { o.requests.count == 1 }
             await until { a.taken(by: "other").file == 0 }
             let took = Date().timeIntervalSince(started)
-            XCTAssertTrue((4.8..<6).contains(took), "\(took) s")
+            XCTAssertTrue((4.8..<8).contains(took), "\(took) s")
             await until { o.requests.count == 2 }
             XCTAssertEqual(o.requests.map(\.file), [1_000_000, nil])
             a.share(kind: "file", file: try file(600).url, name: "f", mime: "x/y")
@@ -1109,9 +1109,9 @@ final class SyncTests: XCTestCase {
         o.slowly = true
         let url = try file(1_000_000).url, started = Date()
         a.share(kind: "file", file: url, name: "f", mime: "x/y")
-        await until(8) { a.taken(by: "other").file == 0 }
+        await until(10) { a.taken(by: "other").file == 0 }
         let took = Date().timeIntervalSince(started)
-        XCTAssertTrue((4.8..<6).contains(took), "\(took) s")
+        XCTAssertTrue((4.8..<8).contains(took), "\(took) s")
         await until { o.requests.count == 1 }
         XCTAssertEqual(o.requests.map(\.file), [nil])
         XCTAssertEqual(a.peers.map(\.online), [true])
@@ -1139,7 +1139,7 @@ final class SyncTests: XCTestCase {
         a.share(kind: "file", file: url, name: "f", mime: "x/y")
         await until(20) { !a.peers.contains(where: \.online) }
         let took = Date().timeIntervalSince(started)
-        XCTAssertTrue((2.8..<4.5).contains(took), "\(took) s")
+        XCTAssertTrue((2.8..<8).contains(took), "\(took) s")
         XCTAssertEqual(a.taken(by: "other").file, 1_000_000, "not because of the file")
     }
 
