@@ -60,6 +60,9 @@ pub const MAX_PINNED_TEXT: usize = 100_000;
 /// The time between looks around unless a device went missing within the last hour. One that
 /// comes or returns says hello itself; the round only finds what that missed.
 const CALM: Duration = Duration::from_secs(300);
+/// When everyone is asked again after a start, sleep or a network change that left nobody online:
+/// Tailscale can take a while to reach the first device.
+const ALONE: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(10)];
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 pub fn platform() -> &'static str {
@@ -2162,6 +2165,12 @@ impl Node {
         st.peers.is_empty() || st.peers.values().any(|p| !p.online && p.lost.is_some_and(|t| t.elapsed() < Duration::from_secs(3600)))
     }
 
+    /// Whether other devices are known and none of them is there.
+    fn is_alone(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        !st.peers.is_empty() && st.peers.values().all(|p| !p.online)
+    }
+
     /// Whether nothing can reach this device because something else listens in its place: another
     /// program, or TailClip for another user of the computer.
     pub fn port_taken(&self) -> bool {
@@ -2855,7 +2864,8 @@ pub mod server {
         }
         let mut bound: Option<String> = None;
         let mut task: Option<tokio::task::JoinHandle<()>> = None;
-        let mut ask_all = false;
+        let (mut ask_all, mut again) = (false, false);
+        let mut waits = ALONE.into_iter();
         loop {
             let (seen, asked) = (routes(), Instant::now());
             let net = tokio::task::spawn_blocking(tailnet).await.ok().flatten();
@@ -2876,26 +2886,31 @@ pub mod server {
                 bound = ip;
                 let _ = node.events.send(Event::PeersChanged);
             }
+            if moved || ask_all {
+                waits = ALONE.into_iter();
+            }
             let n = Arc::clone(&node);
             let _ = tokio::task::spawn_blocking(move || {
-                if moved || ask_all {
+                if moved || ask_all || again && n.is_alone() {
                     n.catch_up();
                 }
                 n.discover_with(net, asked)
             })
             .await;
-            ask_all = rest(&node, every, seen).await;
+            let soon = waits.next().filter(|_| node.is_alone());
+            again = soon.is_some();
+            ask_all = rest(&node, every, soon, seen).await;
         }
     }
 
-    /// Waits for the next round, which comes after `every` while a device is missing. Ends
+    /// Waits for the next round, which comes after `soon`, or `every` while a device is missing. Ends
     /// early, with true, when everyone should be asked: the computer has been asleep (the time
     /// of day then jumps while this timer stands still), the network changed, or `look_now`.
-    pub(super) async fn rest(node: &Node, every: Duration, seen: [Option<std::net::IpAddr>; 2]) -> bool {
+    pub(super) async fn rest(node: &Node, every: Duration, soon: Option<Duration>, seen: [Option<std::net::IpAddr>; 2]) -> bool {
         const STEP: Duration = Duration::from_secs(5);
         let mut rested = Duration::ZERO;
         loop {
-            let pause = if node.is_looking() { every } else { every.max(CALM) };
+            let pause = soon.unwrap_or(if node.is_looking() { every } else { every.max(CALM) });
             if rested >= pause {
                 return false;
             }
@@ -3543,7 +3558,7 @@ mod tests {
         let every = Duration::from_secs(60);
         let rested = async || {
             let t = tokio::time::Instant::now();
-            assert!(!server::rest(&node, every, routes()).await);
+            assert!(!server::rest(&node, every, None, routes()).await);
             t.elapsed().as_secs()
         };
         let b = PeerInfo { id: "b".into(), name: "B".into(), platform: "linux".into(), addr: "100.64.0.2:8788".into(), version: String::new() };
@@ -3558,9 +3573,9 @@ mod tests {
         node.learn(b, true);
         node.look_now();
         let t = tokio::time::Instant::now();
-        assert!(server::rest(&node, every, routes()).await, "the app was opened");
+        assert!(server::rest(&node, every, None, routes()).await, "the app was opened");
         assert_eq!(t.elapsed().as_secs(), 5);
-        assert!(server::rest(&node, every, [None, Some([192, 0, 2, 77].into())]).await, "the network changed");
+        assert!(server::rest(&node, every, None, [None, Some([192, 0, 2, 77].into())]).await, "the network changed");
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -271,6 +271,8 @@ and unpacks bundles; phones send files, but no folders.
 - **Catching up:** `GET /v1/hello` to every known peer on start, after sleep,
   when the network or the Tailscale address changes, when the user opens the
   app, and when the screen turns on (phones).
+  - Right after a start, sleep or such a change, Tailscale may not reach anyone yet. A computer that knows
+    others and finds none of them there asks again after 5 s, and after another 10 s.
   - When only its screen turned on, a phone asks the computers first, and the other phones only if no
     computer answered within a second, if a computer's answer broke off, or if it still waits for a file
     from one of them. Each screen would otherwise wake every other phone. A computer whose newest clip is
