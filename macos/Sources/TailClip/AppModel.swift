@@ -182,6 +182,8 @@ final class AppModel {
     /// What was copied here last, on the clipboard: when, as a clip's stamp, and how the clipboard
     /// was then. Also what stays on this Mac, like a password. Nil if it's nothing new.
     @ObservationIgnored private var copy: (stamp: UInt64, changes: Int)?
+    /// The stamp of the hub's item that went on the clipboard last.
+    @ObservationIgnored private var fromHub: UInt64 = 0
     /// How long a clip from another device waits at most for what was copied here to be read.
     @ObservationIgnored var readFirst: TimeInterval = 3
     /// The image or file that goes on the clipboard once it is here, and how the clipboard was
@@ -512,8 +514,9 @@ final class AppModel {
         }
     }
 
-    /// Something was copied that stays on this Mac.
-    private func keptHere() { copy = node.map { ($0.stampNow(), watcher.changes) } }
+    /// Something was copied that stays on this Mac. When isn't known exactly: a clip that may have
+    /// been copied after it goes on the clipboard.
+    private func keptHere() { copy = (UInt64(max(0, watcher.copiedAfter.timeIntervalSince1970) * 1000), watcher.changes) }
 
     /// Whether something with this SHA-256, copied here at `copied`, is news.
     private func isNews(_ sha: String, _ copied: UInt64) -> Bool {
@@ -650,12 +653,12 @@ final class AppModel {
 
     private func received(_ c: Clip) {
         let waits = isCopying
-        afterCopying { [self] in
-            // What was copied before the clip arrived may be newer. It stays on the clipboard, also
-            // if it isn't sent, or is still being read.
-            apply(c, stays: waits && copy.map { $0.stamp > c.stamp && $0.changes == watcher.changes } == true)
-        }
+        afterCopying { [self] in apply(c, stays: waits && isCopyNewer(than: c.stamp)) }
     }
+
+    /// What was copied before a clip arrived may be newer. It stays on the clipboard, also if it
+    /// isn't sent, or is still being read.
+    private func isCopyNewer(than stamp: UInt64) -> Bool { copy.map { $0.stamp > stamp && $0.changes == watcher.changes } == true }
 
     /// If a newer copy `stays` on the clipboard, the clip is in the list, and its file is fetched.
     private func apply(_ c: Clip, stays: Bool) {
@@ -819,22 +822,36 @@ final class AppModel {
         return .done
     }
 
-    private func receivedFromHub(_ item: HubBridge.Item) { afterCopying { self.apply(item) } }
+    private func receivedFromHub(_ item: HubBridge.Item) {
+        guard let node else { return }
+        // A hub doesn't say when something was copied, so it counts as copied when it arrives.
+        var stamp = node.stampNow()
+        // A peer's clip already went to the whole group directly. Its hub copy is there in case that
+        // didn't get through: not a text that did, nor what something newer has replaced.
+        if let c = node.recent.first(where: { $0.sha256 == item.sha256 && $0.originName == item.device && $0.to == nil }), stamp < c.stamp || stamp - c.stamp < 60_000 {
+            guard !c.isText, node.newest?.id == c.id else { return }
+            stamp = c.stamp
+        }
+        let waits = isCopying
+        afterCopying { [self] in apply(item, stamp, stays: waits && isCopyNewer(than: stamp)) }
+    }
 
-    private func apply(_ item: HubBridge.Item) {
+    /// `stamp` is when it was copied. If a newer copy `stays` on the clipboard, it goes to the group only.
+    private func apply(_ item: HubBridge.Item, _ stamp: UInt64, stays: Bool) {
         guard item.device != deviceName, item.sha256 != lastSha, item.sha256 != awaited?.sha, !paused, let node else { return }
-        // A peer's clip already went to the whole group directly; apply its hub copy here
-        // (in case the direct push didn't get through) but don't send it on again.
+        // Of several that waited, the last one ends up on the clipboard, whichever is first here.
+        let stays = stays || fromHub > stamp || (node.newest?.stamp ?? 0) > stamp
+        if !stays { fromHub = stamp }
+        // A peer's clip isn't sent on again.
         let fromPeer = node.peers.contains(where: { $0.info.name == item.device })
         // Carry it into the peer group too, so phones and new apps get what hub-only devices copy.
         if item.kind == "text", let t = item.text {
-            write(text: t, sha: item.sha256)
-            if !fromPeer { Task.detached { node.share(kind: "text", text: t) } }
+            if !stays { write(text: t, sha: item.sha256) }
+            if !fromPeer { Task.detached { node.share(kind: "text", text: t, copied: stamp) } }
             return
         }
-        let mine = expect(item.sha256)
+        let mine = expect(item.sha256, stays: stays)
         guard syncFiles else { return giveUp(mine) }
-        let copied = node.stampNow()
         work { [self] in
             guard let hub, let tmp = await hub.download(item) else { return giveUp(mine) }
             let name = item.filename ?? "clip"
@@ -863,7 +880,7 @@ final class AppModel {
             if outcome == .done {
                 notify("\(item.kind == "image" ? "Image" : items != nil && name.hasSuffix(".zip") ? String(name.dropLast(4)) : name) from \(item.device)", item.kind == "image" ? "It’s on your clipboard." : "Saved to Downloads/TailClip.", files: files)
             }
-            if !fromPeer, outcome != .overtaken { await aside { _ = node.share(kind: item.kind, file: dest, name: name, mime: item.mime ?? "application/octet-stream", items: items, copied: copied) } }
+            if !fromPeer, outcome != .overtaken { await aside { _ = node.share(kind: item.kind, file: dest, name: name, mime: item.mime ?? "application/octet-stream", items: items, copied: stamp) } }
         }
     }
 

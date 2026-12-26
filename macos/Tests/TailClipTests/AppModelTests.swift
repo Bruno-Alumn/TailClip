@@ -329,11 +329,77 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(filesOnClipboard, [film.standardizedFileURL], "the file was copied after it")
     }
 
-    func testAPasswordStaysUnlessTheClipIsNewer() async throws {
-        let before = mac.stampNow()
+    private func copyAPassword(_ password: String = "secret") {
         pb.clearContents()
-        pb.setString("secret", forType: .string)
+        pb.setString(password, forType: .string)
         pb.setString("", forType: .init("org.nspasteboard.ConcealedType"))
+    }
+
+    /// A stamp from before the last look at the clipboard: what is copied next is surely newer.
+    private func earlier() async -> UInt64 {
+        let stamp = mac.stampNow(), now = Date()
+        await until { self.watcher.looked > now }
+        return stamp
+    }
+
+    /// The Mac only looks at its clipboard several times a second, and hears of the password when
+    /// the clip is there.
+    func testAClipCopiedRightAfterAPasswordReplacesIt() async throws {
+        for i in 1...5 {
+            _ = await earlier()
+            copyAPassword("secret \(i)")
+            phone.share(kind: "text", text: "newer \(i)")
+            await until(2) { self.onClipboard == "newer \(i)" }
+            XCTAssertEqual(onClipboard, "newer \(i)")
+        }
+    }
+
+    /// A 0.x hub that says what it is told to, to an app that listens.
+    private func startHub() async -> (_ text: String, _ device: String) -> Void {
+        let h = HTTPServer()
+        var asked = false, items: [String] = []
+        h.handler = { r in
+            guard r.path.hasPrefix("/api/events") else { return .json(["ok": true]) }
+            // Each answer ends, and the app asks again.
+            return DispatchQueue.main.sync {
+                asked = true
+                defer { items = [] }
+                return .init(status: 200, contentType: "text/event-stream", body: Data(items.joined().utf8))
+            }
+        }
+        h.listen(on: "127.0.0.1", port: 0)
+        await until { (h.port ?? 0) != 0 }
+        hub = h
+        app.startHub(base: "http://127.0.0.1:\(h.port!)", token: "aaaaaaaaaaaaaaaa")
+        await until { asked }
+        return { text, device in
+            items.append("event: clip\ndata: " + #"{"id":"\#(UUID().uuidString)","kind":"text","text":"\#(text)","size":1,"sha256":"\#(Data(text.utf8).sha256Hex)","device":"\#(device)","platform":"windows"}"# + "\n\n")
+        }
+    }
+
+    /// The hub's copy of another app's clip comes a moment later, and that one was dealt with.
+    func testTheHubsCopyOfAPeersClipDoesNotReplaceAPassword() async throws {
+        let says = await startHub(), before = await earlier()
+        copyAPassword()
+        comes("older", before)
+        await until { self.mac.newest?.text == "older" }
+        says("older", "Phone")
+        says("the end", "Phone")
+        await until { self.onClipboard == "the end" }
+        XCTAssertEqual(onClipboard, "the end", "the app hears the hub")
+        // The same without anything after it.
+        let again = await earlier()
+        copyAPassword()
+        comes("older still", again)
+        await until { self.mac.newest?.text == "older still" }
+        says("older still", "Phone")
+        try await Task.sleep(for: .milliseconds(2500))
+        XCTAssertEqual(onClipboard, "secret")
+    }
+
+    func testAPasswordStaysUnlessTheClipIsNewer() async throws {
+        let before = await earlier()
+        copyAPassword()
         comes("older", before)
         try await Task.sleep(for: .milliseconds(400))
         XCTAssertEqual(onClipboard, "secret")
@@ -343,7 +409,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(onClipboard, "newer")
 
         // Something only its own app knows.
-        let earlier = mac.stampNow(), layers = NSPasteboard.PasteboardType("test.layers")
+        let earlier = await earlier(), layers = NSPasteboard.PasteboardType("test.layers")
         pb.clearContents()
         pb.setString("two layers", forType: layers)
         comes("older than the layers", earlier)
@@ -352,7 +418,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(mac.newest?.text, "older than the layers")
 
         // Emptied right away: that is no copy, and the clip goes there.
-        let then = mac.stampNow()
+        let then = await self.earlier()
         copy("gone")
         pb.clearContents()
         comes("instead of nothing", then)

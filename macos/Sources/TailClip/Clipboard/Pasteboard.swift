@@ -76,6 +76,10 @@ final class PasteboardWatcher {
     private var alert = Date.distantPast
     private let inFront: () -> Source?
     private var lastChange: Int
+    /// The last look at the clipboard.
+    private(set) var looked = Date.distantPast
+    /// What was copied last was copied after this look, which didn't find it yet.
+    private(set) var copiedAfter = Date.distantPast
     /// The change that is about to be read.
     private var reading: Int?
     private var timer: Timer?
@@ -126,7 +130,7 @@ final class PasteboardWatcher {
         started = true
         guard !paused else { return }
         // What was copied before launch, or while syncing was paused, isn't news.
-        lastChange = pb.changeCount
+        (looked, lastChange) = (Date(), pb.changeCount)
         reading = nil
         checkLater()
     }
@@ -171,9 +175,12 @@ final class PasteboardWatcher {
     private func check() { check(from: inFront) }
 
     private func check(from app: () -> Source?) {
+        guard !paused else { return }
+        let before = looked
+        looked = Date()
         let cc = pb.changeCount
-        guard cc != lastChange, !paused else { return }
-        lastChange = cc
+        guard cc != lastChange else { return }
+        (lastChange, copiedAfter) = (cc, before)
         reading = cc
         let app = app(), types = Set((pb.types ?? []).map(\.rawValue))
         // Another app that made it is named in the contents, and those aren't read yet.
@@ -295,7 +302,7 @@ final class PasteboardWatcher {
     }
 
     private func written() {
-        lastChange = pb.changeCount
+        (looked, lastChange) = (Date(), pb.changeCount)
         reading = nil
     }
 
