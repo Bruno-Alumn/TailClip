@@ -145,3 +145,25 @@ pub fn sync_cli_beside_binary() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_service_starts_the_hub_in_a_home_with_a_space() {
+        let home = env::temp_dir().join(format!("tailclip unit {}", uuid::Uuid::new_v4()));
+        let bin = home.join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        write_executable(&bin.join("tailclip-rs"), b"#!/bin/sh\necho started\n").unwrap();
+        write_executable(&bin.join("tailscale"), b"#!/bin/sh\necho 100.64.0.1\n").unwrap();
+
+        let unit = String::from_utf8(assets::get("deploy/tailclip-hub.service").unwrap().into_owned()).unwrap();
+        let line = unit.lines().find_map(|l| l.strip_prefix("ExecStart=/bin/sh -c '")).unwrap();
+        let script = line.trim_end_matches('\'').replace("%h", &home.to_string_lossy());
+        let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default());
+        let out = Command::new("/bin/sh").args(["-c", &script]).env("PATH", path).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "started\n", "{}", String::from_utf8_lossy(&out.stderr));
+        let _ = fs::remove_dir_all(home);
+    }
+}

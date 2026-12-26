@@ -7,7 +7,7 @@ After=network-online.target
 [Service]
 Type=simple
 # Wait up to 20 s for Tailscale to report an address, so the hub binds to it
-ExecStart=/bin/sh -c 'for i in $(seq 1 20); do ip=$(tailscale ip -4 2>/dev/null | head -n1); [ -n "$ip" ] && break; sleep 1; done; exec %h/.local/bin/tailclip-rs'
+ExecStart=/bin/sh -c 'for i in $(seq 1 20); do ip=$(tailscale ip -4 2>/dev/null | head -n1); [ -n "$ip" ] && break; sleep 1; done; exec "%h/.local/bin/tailclip-rs"'
 Restart=always
 RestartSec=3
 

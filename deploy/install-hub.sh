@@ -11,6 +11,6 @@ cd "$(dirname "$0")/.."
 
 command -v cargo >/dev/null 2>&1 || { echo "install-hub: needs Rust; see https://rustup.rs, or install a release binary" >&2; exit 1; }
 
-(cd hub-rust && cargo build --release --locked)
+cargo build --release --locked --manifest-path hub-rust/Cargo.toml
 target="${CARGO_TARGET_DIR:-hub-rust/target}/release/tailclip-rs"
 exec "$target" --install
