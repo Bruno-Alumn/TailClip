@@ -571,6 +571,13 @@ class Check:
         time.sleep(0.2)
         os.kill(app, signal.SIGCONT)
         self.stays("the password is on the clipboard", lambda: self.clip.get(SECRET) == b"secret")
+
+        self.clip.set_text("copied here")
+        self.copied_here("the daemon has it", text="copied here")
+        self.clip.put(SECRET, b"secret")
+        time.sleep(0.5)
+        hub.says("copied here", device="Daemon")  # Which has passed it on.
+        self.stays("the password is still on the clipboard", lambda: self.clip.get(SECRET) == b"secret")
         hub.says("the next one")
         until("the next one is on the clipboard", lambda: self.clip.text() == "the next one")
         self.restart_with(file, hub_url=None, hub_token=None)

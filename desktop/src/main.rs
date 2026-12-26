@@ -1046,6 +1046,8 @@ impl App {
     fn on_local_copy(&self) {
         let (changes, stamp, late) = self.heard.get();
         let Some(node) = self.node.borrow().clone() else { return Copies::are_settled(changes, 0, false) };
+        // Copied before there was a node to tell the time.
+        let stamp = if stamp == 0 { node.stamp_now() } else { stamp };
         let settings = self.settings.borrow();
         if settings.paused {
             // The last clip isn't on the clipboard any more, so it counts as news again.
@@ -1243,10 +1245,11 @@ impl App {
 
     fn on_hub_item(&self, item: hub::Item) {
         let Some(node) = self.node.borrow().clone() else { return };
-        // A peer's clip already went to the whole group directly. Its hub copy is there in case
-        // that didn't get through: not a text that did, nor what something newer has replaced.
-        let known = node.recent_clip(&item.sha256).filter(|c| c.origin_name == item.device && c.to.is_none());
-        let known = known.map(|c| (c.stamp, c.kind == "text" || node.newest().is_some_and(|n| n.id != c.id)));
+        // A peer's clip already went to the whole group directly. Its hub copy, which any of the
+        // peers may have passed on, is there in case that didn't get through: not a text that did,
+        // nor what was copied here, nor what something newer has replaced.
+        let known = node.recent_clip(&item.sha256).filter(|c| is_from_peer(&node, &item) && c.to.is_none());
+        let known = known.map(|c| (c.stamp, c.kind == "text" || c.origin == node.me().id || node.newest().is_some_and(|n| n.id != c.id)));
         // A hub doesn't say when something was copied, so it counts as copied when it arrives.
         let mut stamp = node.stamp_now();
         if let Some((copied, done)) = known.filter(|(copied, _)| stamp.saturating_sub(*copied) < 60_000) {
@@ -1274,7 +1277,7 @@ impl App {
         }
         self.not_sent.take();
         // A peer's clip isn't sent on again.
-        let from_peer = node.state.lock().unwrap().peers.values().any(|p| p.info.name == item.device);
+        let from_peer = is_from_peer(&node, &item);
         let text = (item.kind == "text").then(|| item.text.clone().unwrap_or_default());
         // Of several that waited, the last one ends up on the clipboard, whichever is first here.
         let not_here = not_here || self.from_hub.get() > stamp || node.newest().is_some_and(|n| n.stamp > stamp);
@@ -2156,6 +2159,11 @@ fn show_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) 
             None => model.push(row),
         }
     }
+}
+
+/// Whether the hub has this from one of the group's devices.
+fn is_from_peer(node: &Node, item: &hub::Item) -> bool {
+    node.state.lock().unwrap().peers.values().any(|p| p.info.name == item.device)
 }
 
 /// Whether a clip with this stamp has to wait for what was copied here before it, see `Copies`.
