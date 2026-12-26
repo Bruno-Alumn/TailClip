@@ -1662,6 +1662,9 @@ impl Node {
         if info.addr.is_empty() {
             info.addr = addr.to_string();
         }
+        if self.parts_from(&info) {
+            return self.greet(addr);
+        }
         self.learn(info.clone(), true);
         for p in h.peers {
             if p.id != self.me().id {
@@ -1684,6 +1687,22 @@ impl Node {
             }
         }
         Ok(info)
+    }
+
+    /// Whether a device that answered had our ID: one of the two was set up from a copy of the other's
+    /// disk. They would never hear of each other, and the others would take them for one device that
+    /// keeps moving. So this one has a new ID now, and is to say hello again.
+    fn parts_from(&self, other: &PeerInfo) -> bool {
+        let mut me = self.me.lock().unwrap();
+        if other.id != me.id || me.addr.is_empty() || other.addr == me.addr {
+            return false;
+        }
+        me.id = uuid::Uuid::new_v4().simple().to_string();
+        drop(me);
+        log(format!("{} has the ID of this device, which takes a new one", other.name));
+        self.save();
+        self.look_now();
+        true
     }
 
     /// Sends a clip to one device, see `post`, and notes if that isn't there.

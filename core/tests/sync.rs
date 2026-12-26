@@ -1915,6 +1915,41 @@ async fn old_news_doesnt_put_two_devices_at_one_address() {
     }
 }
 
+/// B was set up from a copy of A's disk, and both go on: they have one ID between them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_of_a_device_becomes_one_of_its_own() {
+    let key = GroupKey::generate();
+    let (mut a, c) = pair(&key).await;
+    a.sleep().await;
+    a.node.flush();
+    let mut b = Device::start(&key, "B").await;
+    b.sleep().await;
+    std::fs::copy(a.dir.join("state.json"), b.dir.join("state.json")).unwrap();
+    b.node = Device::open(&b.dir, &key, "B".into());
+    b.wake().await;
+    a.wake().await;
+    let was = a.node.me().id;
+    assert_eq!(b.node.me().id, was);
+
+    // As a round does, which finds a device it doesn't know.
+    b.greet(&a).await;
+    assert_ne!(b.node.me().id, was);
+    assert_eq!(a.node.me().id, was, "one of them keeps it");
+    assert!(a.sees_online(&b) && b.sees_online(&a));
+    b.catch_up().await;
+    for (from, text) in [(&a, "from A"), (&b, "from B"), (&c, "from C")] {
+        assert_eq!(from.copy(text).await, [Ok(true), Ok(true)]);
+        for other in [&a, &b, &c] {
+            assert_eq!(other.text().as_deref(), Some(text));
+        }
+    }
+    // For good, and saying hello to itself is no reason.
+    let id = b.node.me().id;
+    b.restart(&key).await;
+    b.greet(&b).await;
+    assert_eq!(b.node.me().id, id);
+}
+
 /// Real requests and answers with something broken in them, in ways nobody thought of. The same
 /// ones each time; with TAILCLIP_FUZZ_ROUNDS there are more of them.
 #[tokio::test(flavor = "multi_thread")]

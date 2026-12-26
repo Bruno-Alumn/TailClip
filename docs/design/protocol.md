@@ -244,6 +244,9 @@ and unpacks bundles; phones send files, but no folders.
     answered as TailClip are left alone for 5 minutes.
   - A peer with this device's own address is an earlier identity of this device:
     drop it, and don't take it back from gossip.
+  - A device that is greeted and answers with this device's own ID, from another address, was set up from a copy of
+    this one's disk, or this one from its. Take a new ID, keep it, and say hello to everyone again. Otherwise the two
+    never hear of each other, and the others take them for one device that keeps moving. If both do so at once, no harm is done.
   - The user can take an offline peer off a device's list. That device remembers
     the ID, doesn't take the peer back from gossip, and forgets the ID once it hears
     from the peer itself. The other devices aren't told.
