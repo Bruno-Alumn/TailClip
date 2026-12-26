@@ -598,6 +598,9 @@ class PeerNode(
         return true
     }
 
+    /** One more than the clock, unless it is at its end: it must never go back. */
+    private fun afterClock() = if (clock == Long.MAX_VALUE) clock else clock + 1
+
     /** Notes a stamp from another device. To call with the lock held. */
     private fun seen(stamp: Long) { if (stamp > clock) { clock = stamp; store.clock = stamp } }
 
@@ -626,7 +629,7 @@ class PeerNode(
             // The sender didn't hear that it had arrived, and tried again.
             if (!running || recent.had(clip.optString("id"))) return
             settle(clip, file)
-            clock = maxOf(clip.optLong("stamp"), clock + 1)
+            clock = maxOf(clip.optLong("stamp"), afterClock())
             store.clock = clock
             behind = shared
             newestClip = clip.put("stamp", clock).put("to", store.id)
@@ -664,9 +667,10 @@ class PeerNode(
                 store.removed -= info.id
             }
             // One address is one device: a device seen at an address replaces older identities there.
+            // Gossip that puts another identity at a known address is old news, from before one of them moved.
             if (seen && info.addr.isNotEmpty()) {
                 peers.value = peers.value.filter { (id, p) -> id == info.id || p.info.addr != info.addr }
-            } else if (info.addr.isNotEmpty() && peers.value[info.id] == null && peers.value.values.any { it.info.addr == info.addr }) {
+            } else if (info.addr.isNotEmpty() && peers.value.values.any { it.info.id != info.id && it.info.addr == info.addr }) {
                 return false
             }
             old = peers.value[info.id]
@@ -941,7 +945,7 @@ class PeerNode(
      */
     private fun share(sha: String, size: Long, to: PeerInfo?, new: File? = null, fill: JSONObject.() -> Unit): Boolean {
         val clip = synchronized(lock) {
-            clock = maxOf(System.currentTimeMillis(), clock + 1)
+            clock = maxOf(System.currentTimeMillis(), afterClock())
             store.clock = clock
             JSONObject().put("id", UUID.randomUUID().toString().replace("-", "")).put("origin", store.id)
                 .put("origin_name", store.name).put("stamp", clock).put("size", size).put("sha256", sha)

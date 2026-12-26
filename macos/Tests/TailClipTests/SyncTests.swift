@@ -403,6 +403,29 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(last.peers.map(\.info), [b])
     }
 
+    /// B has moved, and C is where it was. Someone who hasn't heard of that names B's old address.
+    func testOldNewsDoesntPutTwoDevicesAtOneAddress() {
+        let a = Node(key: .generate(), name: "A", dir: tempDir())
+        func info(_ id: String, _ last: Int) -> PeerInfo { PeerInfo(id: id, name: id, platform: "linux", addr: "100.64.0.\(last):8788", version: "1") }
+        a.learn(info("b", 3), seen: true)
+        a.learn(info("c", 2), seen: true)
+        a.learn(info("b", 2), seen: false)
+        XCTAssertEqual(Set(a.peers.map(\.info.addr)), ["100.64.0.2:8788", "100.64.0.3:8788"])
+        // It has moved on, to where nobody was.
+        a.learn(info("b", 4), seen: false)
+        XCTAssertEqual(Set(a.peers.map(\.info.addr)), ["100.64.0.2:8788", "100.64.0.4:8788"])
+    }
+
+    func testAClockAtItsEndStaysThere() {
+        let node = Node(key: .generate(), name: "A", dir: tempDir())
+        func text(_ id: String, _ stamp: UInt64) -> Clip {
+            Clip(id: id, origin: "b", originName: "b", stamp: stamp, kind: "text", text: id, size: 1, sha256: Data(id.utf8).sha256Hex, createdAt: "")
+        }
+        node.acceptGiven(text("last", .max))
+        node.acceptGiven(text("later", 5))
+        XCTAssertEqual(node.newest.map { [$0.id, "\($0.stamp)"] }, ["later", "\(UInt64.max)"])
+    }
+
     func testRoundsAreRareUnlessSomeoneJustLeft() async {
         let (a, b) = await pair(.generate())
         let now = Date()

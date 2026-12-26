@@ -653,6 +653,28 @@ class PeerNodeTest {
         assertFalse(a.peers!!.contains("old"))
     }
 
+    /** B has moved, and C is where it was. D hasn't heard of that, and names B's old address. */
+    @Test fun `old news doesn't put two devices at one address`() {
+        val (a, b) = pair()
+        val c = device("C")
+        assertTrue(a.node.greet(c.addr))
+        val news = JSONObject().put("me", PeerNode.PeerInfo("d", "D", "linux", "").json()).put("clock", 0).put("newest", JSONObject.NULL)
+            .put("peers", JSONArray(listOf(PeerNode.PeerInfo("b", "B", "android", c.addr).json())))
+        assertTrue(a.node.greet(scripted(answer("200 OK", news.toString().toByteArray())).first))
+        assertEquals(b.addr, a.node.peers.value["b"]?.info?.addr)
+        assertEquals(c.addr, a.node.peers.value["c"]?.info?.addr)
+    }
+
+    @Test fun `a clock at its end stays there`() {
+        val a = device("A")
+        fun text(id: String, stamp: Long) = JSONObject().put("id", id).put("origin", "z").put("origin_name", "Z").put("stamp", stamp).put("kind", "text").put("text", id).put("size", 5).put("sha256", id)
+        for (c in listOf(text("last", Long.MAX_VALUE), text("later", 5))) assertEquals(200, ask(a, "POST /v1/give", body = c.toString().toByteArray()).status)
+        assertEquals("later", a.text)
+        assertEquals(Long.MAX_VALUE, a.clock)
+        a.node.sendText("mine")
+        assertEquals(Long.MAX_VALUE, a.clock)
+    }
+
     @Test fun `a removed device comes back only by itself`() {
         val (a, b) = pair()
         val c = device("C")

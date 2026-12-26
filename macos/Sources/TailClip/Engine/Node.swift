@@ -412,7 +412,7 @@ final class Node {
             // The sender didn't hear that it had arrived, and tried again.
             guard !left, clip.isWhole, !recents.had(clip.id) else { return nil }
             settle(clip, file)
-            clock = max(clip.stamp, clock + 1)
+            clock = max(clip.stamp, clock == .max ? clock : clock + 1)
             var c = clip
             (c.stamp, c.to) = (clock, myself.id)
             (behind, newestClip) = (sharedClip, c)
@@ -446,10 +446,11 @@ final class Node {
             guard !left else { return false }
             if seen { unsaved = removed.remove(info.id) != nil } else if removed.contains(info.id) { return false }
             // One address is one device: a device seen at an address replaces any older
-            // identity there (an app reinstalled, or a test daemon replaced by the app).
+            // identity there (an app reinstalled, or a test daemon replaced by the app). Gossip that
+            // puts another identity at a known address is old news, from before one of them moved.
             if seen, !info.addr.isEmpty {
                 for (id, p) in peerMap where id != info.id && p.info.addr == info.addr { (peerMap[id], unsaved) = (nil, true) }
-            } else if !info.addr.isEmpty, peerMap[info.id] == nil, peerMap.values.contains(where: { $0.info.addr == info.addr }) {
+            } else if !info.addr.isEmpty, peerMap.values.contains(where: { $0.info.id != info.id && $0.info.addr == info.addr }) {
                 return false
             }
             let old = peerMap[info.id]
