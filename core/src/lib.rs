@@ -494,11 +494,26 @@ pub fn tailnet() -> Option<Tailnet> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
+    read_status(&output_within(&mut cmd, Duration::from_secs(10))?)
+}
+
+/// What a command prints, if it succeeds within the limit. One that hangs is ended.
+fn output_within(cmd: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    let (done, printed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let _ = done.send(out.read_to_end(&mut all).map(|_| all));
+    });
+    let all = printed.recv_timeout(limit);
+    if all.is_err() {
+        let _ = child.kill();
     }
-    read_status(&out.stdout)
+    let succeeded = child.wait().ok()?.success();
+    all.ok()?.ok().filter(|_| succeeded)
 }
 
 fn read_status(json: &[u8]) -> Option<Tailnet> {
@@ -3505,6 +3520,20 @@ mod tests {
         let from = |ip: &str| { let ip = ip.parse().unwrap(); move |_| Some(ip) };
         assert!(stays_inside("[fd7a:115c:a1e0::2]:8787", "100.64.0.1:8788", from("fd7a:115c:a1e0::1")));
         assert!(!stays_inside("[fd7a:115c:a1e0::2]:8787", "100.64.0.1:8788", from("2001:db8::1")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_that_hangs_is_given_up_on() {
+        let sh = |script: &str, limit| output_within(Command::new("/bin/sh").args(["-c", script]), Duration::from_millis(limit));
+        let t = Instant::now();
+        assert_eq!(sh("exec sleep 300", 300), None);
+        assert!(t.elapsed() < Duration::from_secs(120));
+        assert_eq!(sh("echo hello", 120_000), Some(b"hello\n".to_vec()));
+        assert_eq!(sh("echo hello; exit 1", 120_000), None);
+        // More than a pipe holds.
+        assert_eq!(sh("head -c 300000 /dev/zero", 120_000).map(|b| b.len()), Some(300_000));
+        assert_eq!(output_within(&mut Command::new("/nowhere/tailscale"), Duration::from_secs(120)), None);
     }
 
     #[tokio::test(start_paused = true)]
