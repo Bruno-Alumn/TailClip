@@ -113,11 +113,21 @@ fn squeeze(flow: &mut Compress, mut from: &[u8], flush: FlushCompress, out: &mut
         if made > 0 {
             out.write_all(&room[..made])?;
         }
-        if status == Status::StreamEnd || from.is_empty() && made < room.len() && !matches!(flush, FlushCompress::Finish) {
+        let done = match flush {
+            FlushCompress::Finish => status == Status::StreamEnd,
+            // The packer can stop at the end of a block, with more still in it. Only once it has
+            // nothing left to say does it make an empty one.
+            FlushCompress::Sync => made == 0 || room[..made] == EMPTY,
+            _ => from.is_empty() && made < room.len(),
+        };
+        if done {
             return Ok(());
         }
     }
 }
+
+/// A stored block without anything in it, and not the last.
+const EMPTY: [u8; 5] = [0, 0, 0, 0xff, 0xff];
 
 /// Stored blocks, to start at a whole byte: one without anything in it is the last.
 fn store(data: &[u8], out: &mut impl Write) -> io::Result<()> {
@@ -352,6 +362,19 @@ mod tests {
                 assert!(unpack(&out[..], size).unwrap().as_deref() == Some(&data[..size]), "{way}, {size}");
                 assert!(unpack(&out[..out.len() - 1], size).is_err(), "{way}, {size}: has an end");
             }
+        }
+    }
+
+    #[test]
+    fn nothing_is_left_in_the_packer_when_storing_begins() {
+        let data: Vec<u8> = noise(70_000).iter().map(|b| b % 16).collect();
+        // The packer is through with a block of its own after some 67 kB of this.
+        for size in (66_000..69_000).step_by(50) {
+            let (mut flow, mut out) = (Compress::new(EFFORT, false), Vec::new());
+            squeeze(&mut flow, &data[..size], FlushCompress::None, &mut out).unwrap();
+            squeeze(&mut flow, &[], FlushCompress::Sync, &mut out).unwrap();
+            store(&[], &mut out).unwrap();
+            assert!(unpack(&out[..], size).ok().flatten().as_deref() == Some(&data[..size]), "{size}");
         }
     }
 
