@@ -1,7 +1,8 @@
 #!/bin/sh
-# Runs the installers of the hub's Mac and Windows agents as far as they go without a Mac's or
-# a PC's own services: in a made-up home, with stand-ins for curl and launchctl. Changes nothing
-# on this computer. The Windows part needs pwsh, and is skipped without it.
+# Runs the installers of the hub's Mac and Windows agents, and the Linux packages' scripts, as
+# far as they go without the system's own services: in a made-up home, with stand-ins for curl,
+# launchctl and the firewalls. Changes nothing on this computer. The Windows part needs pwsh,
+# and is skipped without it.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
@@ -36,6 +37,27 @@ touch "$work/offline"
 ! install_mac || die "a download that broke off counts as installed"
 cmp "$agent" "$installed" || die "a download that broke off replaced the Mac agent"
 echo "Mac installer: ok"
+
+# Linux: the port is opened whatever language the firewall answers in, stays open during an
+# upgrade, and is closed when TailClip is removed.
+printf '#!/bin/sh\nexit 1\n' >"$work/bin/firewall-cmd"
+cat >"$work/bin/ufw" <<'U'
+#!/bin/sh
+case "$1" in
+status) [ "${LANGUAGE:-}" = C ] && echo "Status: active" || echo "État : actif" ;;
+allow) touch "$WORK/open" ;;
+delete) rm -f "$WORK/open" ;;
+esac
+U
+chmod 755 "$work/bin/ufw" "$work/bin/firewall-cmd"
+package() { s=$1; shift; WORK="$work" LANGUAGE=fr LANG=fr_FR.UTF-8 PATH="$work/bin:$PATH" sh "$root/packaging/linux/$s.sh" "$@"; }
+package postinst configure
+[ -e "$work/open" ] || die "the package doesn't open its port where ufw answers in French"
+package postrm upgrade 9.9.9
+[ -e "$work/open" ] || die "an upgrade closes the port"
+package postrm remove
+[ ! -e "$work/open" ] || die "removing the package leaves its port open"
+echo "Linux package scripts: ok"
 
 # Windows: the script that starts the agent at login names the agent's file, whatever the user
 # is called. Windows reads such a script as UTF-16 if it starts with that mark.
