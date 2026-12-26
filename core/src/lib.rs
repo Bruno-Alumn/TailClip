@@ -507,10 +507,20 @@ fn ask_daemon(socket: &Path) -> Option<Vec<u8>> {
 /// Asks the local Tailscale daemon which of this user's devices are online.
 /// Works on macOS, Windows and Linux; Android apps have no access to it.
 pub fn tailnet() -> Option<Tailnet> {
+    ask_tailscale().ok().flatten()
+}
+
+/// Tailscale's tool was asked and said nothing for too long, as on a computer that is very busy.
+/// That doesn't mean that Tailscale is off.
+#[derive(Debug, PartialEq)]
+struct NoAnswer;
+
+/// As `tailnet`: None if Tailscale isn't there.
+fn ask_tailscale() -> Result<Option<Tailnet>, NoAnswer> {
     #[cfg(target_os = "linux")]
     if std::env::var_os("TAILCLIP_TAILSCALE").is_none() {
         if let Some(net) = ask_daemon(Path::new("/var/run/tailscale/tailscaled.sock")).and_then(|b| read_status(&b)) {
-            return Some(net);
+            return Ok(Some(net));
         }
     }
     let mut cmd = Command::new(tailscale_bin());
@@ -520,15 +530,15 @@ pub fn tailnet() -> Option<Tailnet> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    read_status(&output_within(&mut cmd, Duration::from_secs(10))?)
+    Ok(output_within(&mut cmd, Duration::from_secs(10))?.and_then(|out| read_status(&out)))
 }
 
 /// What a command prints, if it succeeds within the limit. One that hangs is ended.
-fn output_within(cmd: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+fn output_within(cmd: &mut Command, limit: Duration) -> Result<Option<Vec<u8>>, NoAnswer> {
     use std::io::Read;
     use std::process::Stdio;
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let mut out = child.stdout.take()?;
+    let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return Ok(None) };
+    let Some(mut out) = child.stdout.take() else { return Ok(None) };
     let (done, printed) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut all = Vec::new();
@@ -538,8 +548,8 @@ fn output_within(cmd: &mut Command, limit: Duration) -> Option<Vec<u8>> {
     if all.is_err() {
         let _ = child.kill();
     }
-    let succeeded = child.wait().ok()?.success();
-    all.ok()?.ok().filter(|_| succeeded)
+    let succeeded = child.wait().is_ok_and(|s| s.success());
+    Ok(all.map_err(|_| NoAnswer)?.ok().filter(|_| succeeded))
 }
 
 fn read_status(json: &[u8]) -> Option<Tailnet> {
@@ -2208,6 +2218,12 @@ impl Node {
         st.peers.is_empty() || st.peers.values().any(|p| !p.online && p.lost.is_some_and(|t| t.elapsed() < Duration::from_secs(3600)))
     }
 
+    /// Whether this device reaches others and has no address where they reach it: Tailscale is there,
+    /// but didn't say so when it was asked.
+    fn is_unreachable(&self) -> bool {
+        self.me().addr.is_empty() && self.state.lock().unwrap().peers.values().any(|p| p.online)
+    }
+
     /// Whether other devices are known and none of them is there.
     fn is_alone(&self) -> bool {
         let st = self.state.lock().unwrap();
@@ -2907,6 +2923,10 @@ pub mod server {
     /// while Tailscale is off) and looks for a missing device every `every`. With `local`,
     /// also listens on 127.0.0.1 for the `tailclipd` CLI. Never returns.
     pub async fn run(node: Arc<Node>, every: Duration, local: bool) {
+        run_asking(node, every, local, ask_tailscale).await
+    }
+
+    pub(super) async fn run_asking(node: Arc<Node>, every: Duration, local: bool, ask: fn() -> Result<Option<Tailnet>, NoAnswer>) {
         if local {
             let n = Arc::clone(&node);
             tokio::spawn(async move { listen(n, "127.0.0.1".into()).await });
@@ -2917,8 +2937,13 @@ pub mod server {
         let mut waits = ALONE.into_iter();
         loop {
             let (seen, asked) = (routes(), Instant::now());
-            let net = tokio::task::spawn_blocking(tailnet).await.ok().flatten();
-            let ip = net.as_ref().and_then(|n| n.self_ip.clone());
+            let answer = tokio::task::spawn_blocking(ask).await.unwrap_or(Err(NoAnswer));
+            let ip = match &answer {
+                Ok(net) => net.as_ref().and_then(|n| n.self_ip.clone()),
+                // It is still where it was, as far as anyone knows, and the others can reach it there.
+                Err(NoAnswer) => bound.clone(),
+            };
+            let net = answer.ok().flatten();
             let moved = ip != bound;
             if moved {
                 if let Some(t) = task.take() {
@@ -2959,7 +2984,7 @@ pub mod server {
         const STEP: Duration = Duration::from_secs(5);
         let mut rested = Duration::ZERO;
         loop {
-            let pause = soon.unwrap_or(if node.is_looking() { every } else { every.max(CALM) });
+            let pause = soon.unwrap_or(if node.is_looking() || node.is_unreachable() { every } else { every.max(CALM) });
             if rested >= pause {
                 return false;
             }
@@ -3595,13 +3620,40 @@ mod tests {
     fn a_tool_that_hangs_is_given_up_on() {
         let sh = |script: &str, limit| output_within(Command::new("/bin/sh").args(["-c", script]), Duration::from_millis(limit));
         let t = Instant::now();
-        assert_eq!(sh("exec sleep 300", 300), None);
+        assert_eq!(sh("exec sleep 300", 300), Err(NoAnswer));
         assert!(t.elapsed() < Duration::from_secs(120));
-        assert_eq!(sh("echo hello", 120_000), Some(b"hello\n".to_vec()));
-        assert_eq!(sh("echo hello; exit 1", 120_000), None);
+        assert_eq!(sh("echo hello", 120_000), Ok(Some(b"hello\n".to_vec())));
+        assert_eq!(sh("echo hello; exit 1", 120_000), Ok(None));
         // More than a pipe holds.
-        assert_eq!(sh("head -c 300000 /dev/zero", 120_000).map(|b| b.len()), Some(300_000));
-        assert_eq!(output_within(&mut Command::new("/nowhere/tailscale"), Duration::from_secs(120)), None);
+        assert_eq!(sh("head -c 300000 /dev/zero", 120_000).unwrap().map(|b| b.len()), Some(300_000));
+        assert_eq!(output_within(&mut Command::new("/nowhere/tailscale"), Duration::from_secs(120)), Ok(None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tailscale_that_says_nothing_is_not_off() {
+        use std::sync::atomic::AtomicUsize;
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let dir = std::env::temp_dir().join(format!("tailclip-test-{}", uuid::Uuid::new_v4()));
+        let node = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
+        let running = tokio::spawn(server::run_asking(Arc::clone(&node), Duration::from_millis(10), false, || match ASKED.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok(Some(Tailnet { self_ip: Some("127.0.0.99".into()), self_name: None, online: vec![], others: vec![] })),
+            _ if OFF.load(Ordering::SeqCst) => Ok(None),
+            _ => Err(NoAnswer),
+        }));
+        let until = async |done: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !done() && started.elapsed() < Duration::from_secs(120) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(done());
+        };
+        until(&|| ASKED.load(Ordering::SeqCst) > 3).await;
+        assert_eq!(node.me().addr, "127.0.0.99:8788", "it can be reached as before");
+        OFF.store(true, Ordering::SeqCst);
+        until(&|| node.me().addr.is_empty()).await;
+        running.abort();
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3617,6 +3669,8 @@ mod tests {
         let b = PeerInfo { id: "b".into(), name: "B".into(), platform: "linux".into(), addr: "100.64.0.2:8788".into(), version: String::new() };
         assert_eq!(rested().await, 60, "nobody known yet");
         node.learn(b.clone(), true);
+        assert_eq!(rested().await, 60, "B can't reach this computer");
+        node.set_addr("100.64.0.1:8788".into());
         assert_eq!(rested().await, CALM.as_secs());
         node.mark_offline(&b.id, Instant::now());
         assert_eq!(rested().await, 60, "B is missing");
