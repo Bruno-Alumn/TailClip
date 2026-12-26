@@ -3290,7 +3290,7 @@ mod tests {
         assert_eq!(find("needle"), [""; 0], "too far into a long text");
         assert_eq!(find(" ").len(), 3);
         // "İstanbul", and an s in the middle of a word that a Greek keyboard has as one at its end.
-        for (text, words) in [("İSTANBUL Isparta", "istanbul ısparta"), ("istanbul", "İST"), ("Isparta", "ıs"), ("ΟΔΟΣ", "οδοσ"), ("οδοσήμανση", "ΟΔΟΣ"), ("Straße", "STRAẞE"), ("👍🏽 नमस्ते", "👍 नमस")] {
+        for (text, words) in [("İSTANBUL Isparta", "istanbul ısparta"), ("I\u{307}stanbul", "istanbul"), ("istanbul", "İST"), ("Isparta", "ıs"), ("οδος", "ΟΔΟΣ"), ("ΟΔΟΣ", "οδοσ"), ("οδοσήμανση", "ΟΔΟΣ"), ("Straße", "STRAẞE"), ("👍🏽 नमस्ते", "👍 नमस")] {
             assert!(node.new_text_clip(text.into()).has(words), "{words}");
         }
         let _ = fs::remove_dir_all(dir);

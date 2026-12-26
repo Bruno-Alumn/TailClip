@@ -19,7 +19,7 @@ class ClipTest {
         assertTrue(letter.has(""))
         assertFalse(clip("x".repeat(10_000) + "needle").has("needle"))
         // "İstanbul", and an s in the middle of a word that a Greek keyboard has as one at its end.
-        for ((text, words) in listOf("İSTANBUL Isparta" to "istanbul ısparta", "istanbul" to "İST", "Isparta" to "ıs", "ΟΔΟΣ" to "οδοσ", "οδοσήμανση" to "ΟΔΟΣ", "Straße" to "STRAẞE", "👍🏽 नमस्ते" to "👍 नमस",
+        for ((text, words) in listOf("İSTANBUL Isparta" to "istanbul ısparta", "I\u0307stanbul" to "istanbul", "istanbul" to "İST", "Isparta" to "ıs", "οδος" to "ΟΔΟΣ", "ΟΔΟΣ" to "οδοσ", "οδοσήμανση" to "ΟΔΟΣ", "Straße" to "STRAẞE", "👍🏽 नमस्ते" to "👍 नमस",
             // An "ü" as two characters, as the names of a Mac's files may have it.
             "U\u0308bersicht" to "über", "Übersicht" to "u\u0308ber")) assertTrue(words, clip(text).has(words))
     }

@@ -68,7 +68,7 @@ extension Clip {
     func has(_ words: String) -> Bool {
         var inside = isText ? Self.start(of: text ?? "", 10_000) : title ?? ""
         lazy var folded = Self.folded(inside)
-        lazy var isTurkish = inside.unicodeScalars.contains { $0 == "İ" || $0 == "ı" }
+        lazy var isTurkish = inside.unicodeScalars.contains { $0 == "İ" || $0 == "\u{307}" || $0 == "ı" }
         return Self.folded(words).split(whereSeparator: \.isWhitespace).allSatisfy { word in
             let bytes = Array(word.utf8), isPlain = bytes.allSatisfy { $0 < 0x80 }
             return isPlain && Self.contains(&inside, bytes) || (!isPlain || bytes.contains(0x69) && isTurkish) && Self.contains(&folded, bytes)
