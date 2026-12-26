@@ -965,7 +965,7 @@ async fn handle_events(
         } else {
             hello["latest"] = json!(g.items.first().map(|i| &**i));
         }
-        let known: Arc<str> = g.items.first().map(|i| i.id.as_str().into()).unwrap_or_default();
+        let known: Arc<str> = json!({ "created_at": g.items.first().map(|i| &i.created_at) }).to_string().into();
         (hello.to_string(), known)
     };
 
@@ -980,7 +980,8 @@ async fn handle_events(
 
     // A device that stopped reading for so long that it has missed something is hung up on. When it
     // connects again, it hears what there is. Most don't take the newest clip from that, so they get
-    // it now, unless it is what they had last. `known` is that one, or its ID.
+    // it now, unless what they had last, which is `known`, is as new: what came after it can be
+    // deleted by now.
     let updates = futures_util::stream::unfold(Some((rx, guard, known)), |on| async {
         let (mut rx, guard, known) = on?;
         match rx.recv().await {
@@ -990,7 +991,8 @@ async fn handle_events(
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 let newest = guard.state.inner.lock().unwrap().items.first().cloned()?;
-                let data = serde_json::to_string(&*newest).ok().filter(|_| !known.contains(&newest.id))?;
+                let known = serde_json::from_str::<Value>(&known).ok().and_then(|k| Some(k["created_at"].as_str()?.to_string()));
+                let data = serde_json::to_string(&*newest).ok().filter(|_| known.is_none_or(|k| newest.created_at > k))?;
                 Some((Ok(Event::default().event("clip").data(data)), None))
             }
             Err(broadcast::error::RecvError::Closed) => None,
@@ -2707,28 +2709,39 @@ mod tests {
         });
     }
 
+    /// What a device hears that stops reading until it has missed something: the end of it. `now` is
+    /// the newest clip by then, and "2" was when it began to listen.
+    async fn last_words(now: ClipItem) -> String {
+        let hub = test_hub().await;
+        let put = |c: ClipItem| hub.state.inner.lock().unwrap().items = vec![Arc::new(c)];
+        put(ClipItem { created_at: "2".into(), ..clip("two") });
+        let (mut events, _) = open_events(&hub, "/api/events?device=x").await;
+        put(now);
+        for _ in 0..200 {
+            hub.state.broadcast("peers", &"x".repeat(200_000));
+            tokio::task::yield_now().await;
+        }
+        // The end of the answer: what is left of the connection could take another request.
+        let mut got = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(20), async {
+            while !got.ends_with(b"\r\n0\r\n\r\n") {
+                events.read_buf(&mut got).await.unwrap();
+            }
+        });
+        assert!(end.await.is_ok(), "it goes on after {} MB", got.len() / 1_000_000);
+        assert!(got.len() < 40_000_000, "it missed nothing");
+        String::from_utf8_lossy(&got[got.len() - 2_000..]).into_owned()
+    }
+
     /// Otherwise it would never hear of what it has missed.
     #[test]
     fn test_the_stream_ends_for_a_device_that_missed_something() {
         block_on(async {
-            let hub = test_hub().await;
-            let (mut events, _) = open_events(&hub, "/api/events?device=x").await;
-            hub.state.inner.lock().unwrap().items.insert(0, Arc::new(clip("the newest")));
-            for _ in 0..200 {
-                hub.state.broadcast("clip", &"x".repeat(200_000));
-                tokio::task::yield_now().await;
-            }
-            // The end of the answer: what is left of the connection could take another request.
-            let mut got = Vec::new();
-            let end = tokio::time::timeout(Duration::from_secs(20), async {
-                while !got.ends_with(b"\r\n0\r\n\r\n") {
-                    events.read_buf(&mut got).await.unwrap();
-                }
-            });
-            assert!(end.await.is_ok(), "it goes on after {} MB", got.len() / 1_000_000);
-            assert!(got.len() < 40_000_000, "it missed nothing");
-            let end = String::from_utf8_lossy(&got[got.len() - 2_000..]).into_owned();
-            assert!(end.contains("event: clip") && end.contains(r#""text":"the newest""#), "the last thing it hears is the newest clip: {end}");
+            let end = last_words(ClipItem { created_at: "3".into(), ..clip("three") }).await;
+            assert!(end.contains("event: clip") && end.contains(r#""text":"three""#), "the last thing it hears is the newest clip: {end}");
+            // What came after this one has been deleted.
+            let end = last_words(ClipItem { created_at: "1".into(), ..clip("one") }).await;
+            assert!(!end.contains("event: clip"), "an old clip comes as a new one: {end}");
         });
     }
 

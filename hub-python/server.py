@@ -415,9 +415,9 @@ class TailClipHandler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                 # Dropped, it has missed something since it stopped reading. When it connects again,
                 # it hears what there is. Most don't take the newest clip from that, so they get it
-                # now, unless it is what they had last.
+                # now, unless what they had last is as new: what came after it can be deleted by now.
                 newest = STATE.latest()
-                if newest and newest["id"] != (known or {}).get("id"):
+                if newest and newest["created_at"] > (known or {}).get("created_at", ""):
                     self.wfile.write(f"event: clip\ndata: {json.dumps(newest)}\n\n".encode("utf-8"))
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
