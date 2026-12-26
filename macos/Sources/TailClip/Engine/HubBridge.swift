@@ -76,7 +76,6 @@ final class HubBridge {
     private func request(_ path: String) -> URLRequest {
         var r = URLRequest(url: URL(string: base + path)!)
         r.setValue(token, forHTTPHeaderField: "X-TailClip-Token")
-        r.setValue(device, forHTTPHeaderField: "X-TailClip-Device")
         r.setValue(platformName, forHTTPHeaderField: "X-TailClip-Platform")
         return r
     }
@@ -90,7 +89,8 @@ final class HubBridge {
     }
 
     func sendFile(_ url: URL, name: String, mime: String, kind: String) async {
-        var r = request("/api/clip")
+        // Not in a header, which can't hold every name: Macs are called "Anna’s MacBook".
+        var r = request("/api/clip?device=\(device.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")")
         r.httpMethod = "POST"
         r.setValue(mime, forHTTPHeaderField: "Content-Type")
         r.setValue(name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "file", forHTTPHeaderField: "X-TailClip-Filename")

@@ -182,7 +182,6 @@ impl Hub {
         self.agent
             .get(format!("{}{}", self.base, path))
             .header("X-TailClip-Token", &self.token)
-            .header("X-TailClip-Device", &self.device)
             .header("X-TailClip-Platform", crate::PLATFORM)
     }
 
@@ -238,7 +237,6 @@ impl Hub {
         self.agent
             .post(format!("{}/api/clip", self.base))
             .header("X-TailClip-Token", &self.token)
-            .header("X-TailClip-Device", &self.device)
             .header("X-TailClip-Platform", crate::PLATFORM)
             .send_json(body)
             .is_ok()
@@ -249,9 +247,9 @@ impl Hub {
         let Ok(file) = std::fs::File::open(path) else { return true };
         let Ok(size) = file.metadata().map(|m| m.len()) else { return true };
         self.agent
-            .post(format!("{}/api/clip", self.base))
+            // Not in a header, which can't hold every name.
+            .post(format!("{}/api/clip?device={}", self.base, urlencode(&self.device)))
             .header("X-TailClip-Token", &self.token)
-            .header("X-TailClip-Device", &self.device)
             .header("X-TailClip-Platform", crate::PLATFORM)
             .header("X-TailClip-Filename", urlencode(name))
             .header("X-TailClip-Kind", kind)
@@ -343,7 +341,7 @@ mod tests {
         });
 
         let node = Node::open_in(dir.clone(), tailclip_core::GroupKey::generate(), "A".into());
-        let hub = Hub::new(base, "token".into(), "A".into(), Arc::clone(&node));
+        let hub = Hub::new(base, "token".into(), "Anna’s PC".into(), Arc::clone(&node));
         let old = node.new_text_clip("older".into());
         hub.send(node.new_file_clip("file", &big, "big".into(), "application/octet-stream".into()).unwrap(), Some(big));
         file_started.recv_timeout(Duration::from_secs(10)).unwrap();

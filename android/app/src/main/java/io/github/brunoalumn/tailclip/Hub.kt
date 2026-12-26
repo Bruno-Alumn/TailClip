@@ -99,7 +99,6 @@ class Hub(baseUrl: String, private val token: String, private val device: String
         c.connectTimeout = 10_000
         c.readTimeout = readTimeoutMs
         c.setRequestProperty("X-TailClip-Token", token)
-        c.setRequestProperty("X-TailClip-Device", device)
         c.setRequestProperty("X-TailClip-Platform", PLATFORM)
         c.setRequestProperty("X-TailClip-Version", BuildConfig.VERSION_NAME)
         return c
@@ -135,7 +134,8 @@ class Hub(baseUrl: String, private val token: String, private val device: String
 
     /** Streams a file to the hub. `progress` gets bytes sent so far. */
     fun sendFile(input: InputStream, name: String, mime: String, size: Long, progress: (Long) -> Unit = {}): Clip {
-        val c = open("/api/clip", "POST", readTimeoutMs = 120_000)
+        // Not in a header, which can't hold every name: with "Büro" no call would get out.
+        val c = open("/api/clip?device=" + URLEncoder.encode(device, "UTF-8").replace("+", "%20"), "POST", readTimeoutMs = 120_000)
         c.doOutput = true
         if (size > 0) c.setFixedLengthStreamingMode(size) else c.setChunkedStreamingMode(64 * 1024)
         c.setRequestProperty("Content-Type", mime)

@@ -110,6 +110,20 @@ final class AppModelTests: XCTestCase {
         app.startHub(base: "http://127.0.0.1:\(h.port!)", token: "aaaaaaaaaaaaaaaa")
     }
 
+    /// Macs are called "Anna’s MacBook", and no header can hold that.
+    func testTheHubHearsWhoSentAFile() async throws {
+        let h = HTTPServer(), file = dir.appendingPathComponent("notes.txt")
+        var asked: [HTTPServer.Request] = []
+        h.handler = { r in DispatchQueue.main.sync { asked.append(r) }; return .json(["ok": true]) }
+        h.listen(on: "127.0.0.1", port: 0)
+        defer { h.stop() }
+        await until { (h.port ?? 0) != 0 }
+        try Data("notes".utf8).write(to: file)
+        await HubBridge(base: "http://127.0.0.1:\(h.port!)", token: "aaaaaaaaaaaaaaaa", device: "Anna’s MacBook").sendFile(file, name: "notes.txt", mime: "text/plain", kind: "file")
+        XCTAssertEqual(asked.map(\.path), ["/api/clip?device=Anna%E2%80%99s%20MacBook"])
+        XCTAssertNil(asked.first?.headers["x-tailclip-device"])
+    }
+
     func testFormattingGoesAlongBothWays() async {
         pb.clearContents()
         pb.setString("fett", forType: .string)

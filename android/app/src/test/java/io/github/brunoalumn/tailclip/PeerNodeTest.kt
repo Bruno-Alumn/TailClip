@@ -536,6 +536,15 @@ class PeerNodeTest {
         }
     }
 
+    @Test fun `a hub hears who sent a file, whatever the phone is called`() {
+        val (addr, asked) = scripted(answer("200 OK", """{"item":{"id":"1","kind":"file"}}""".toByteArray()))
+        Hub("http://$addr", "token", "Büro’s S24").sendFile("hi".byteInputStream(), "a.txt", "text/plain", 2)
+        val head = asked.single().head
+        // Android turns down a header with anything but ASCII in it, and the call with it.
+        assertTrue(head, head.startsWith("POST /api/clip?device=B%C3%BCro%E2%80%99s%20S24 "))
+        assertTrue(head, head.all { it.code < 128 } && !head.contains("X-TailClip-Device"))
+    }
+
     @Test fun `what was cleared is gone for the others too`() {
         val a = device("A"); val b = device("B")
         assertTrue(a.node.greet(b.addr))
