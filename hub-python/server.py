@@ -105,6 +105,8 @@ class HubState:
         self.pending: set[str] = set()
         self.subscribers: dict[str, tuple[queue.Queue, dict]] = {}
         FILES_DIR.mkdir(parents=True, exist_ok=True)
+        # What was copied is nobody else's business on a shared computer.
+        os.chmod(DATA_DIR, 0o700)
         self._load()
 
     def _load(self):
@@ -263,6 +265,11 @@ class TailClipHandler(BaseHTTPRequestHandler):
             return auth[7:].strip()
         if "token" in qs and qs["token"]:
             return qs["token"][0].strip()
+        # The browser adds the cookie by itself, also for a page from another port of this
+        # computer or from another device of the tailnet. Such a page may not clear the list or send.
+        origin = self.headers.get("Origin")
+        if origin is not None and origin.partition("://")[2].lower() != self.headers.get("Host", "").lower():
+            return ""
         cookie = self.headers.get("Cookie", "")
         for part in cookie.split(";"):
             k, _, v = part.strip().partition("=")
@@ -608,6 +615,7 @@ class DualBindRunner:
 
 def main():
     global STATE, TAILSCALE_IP
+    os.umask(0o077)
     token = ensure_token()
     TAILSCALE_IP = detect_tailscale_ip()
     STATE = HubState(token)

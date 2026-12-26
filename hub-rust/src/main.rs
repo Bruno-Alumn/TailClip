@@ -635,6 +635,11 @@ fn extract_token(headers: &HeaderMap, qs: &HashMap<String, String>) -> String {
             return t.to_string();
         }
     }
+    // The browser adds the cookie by itself, also for a page from another port of this
+    // computer or from another device of the tailnet. Such a page may not clear the list or send.
+    if from_another_page(headers) {
+        return String::new();
+    }
     if let Some(cookie) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
         for part in cookie.split(';') {
             if let Some((k, v)) = part.trim().split_once('=') {
@@ -647,6 +652,13 @@ fn extract_token(headers: &HeaderMap, qs: &HashMap<String, String>) -> String {
         }
     }
     String::new()
+}
+
+/// Whether a browser says that the page behind a request isn't one of this hub's.
+fn from_another_page(headers: &HeaderMap) -> bool {
+    let text = |name| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+    headers.contains_key(header::ORIGIN)
+        && !text(header::ORIGIN).split_once("://").is_some_and(|(_, at)| at.eq_ignore_ascii_case(text(header::HOST)))
 }
 
 fn is_authed(state: &AppState, headers: &HeaderMap, qs: &HashMap<String, String>) -> bool {
@@ -2435,9 +2447,13 @@ mod tests {
 
     /// One request on its own connection, signed in with the hub's token.
     async fn request(hub: &TestHub, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
+        request_as(hub, ("X-TailClip-Token", TOKEN), method, path, headers, body).await
+    }
+
+    async fn request_as(hub: &TestHub, (key, value): (&str, &str), method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
         let mut s = TcpStream::connect(hub.addr).await.unwrap();
         let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\nX-TailClip-Token: {TOKEN}\r\nContent-Length: {}\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n{key}: {value}\r\nContent-Length: {}\r\n",
             body.len()
         );
         for (k, v) in headers {
@@ -2719,10 +2735,38 @@ mod tests {
         });
     }
 
+    /// Cookies don't tell ports apart, and all devices of a tailnet are one site to a browser.
+    #[test]
+    fn test_a_page_from_elsewhere_cannot_use_the_browsers_cookie() {
+        block_on(async {
+            let hub = test_hub().await;
+            hub.state.insert(clip("kept"));
+            let cookie = format!("tailclip_token={TOKEN}");
+            let signed_in = ("Cookie", cookie.as_str());
+            for origin in ["http://test:3000", "http://nas.example.ts.net", "null"] {
+                for (method, path) in [("POST", "/api/clear"), ("POST", "/api/clip"), ("DELETE", "/api/items/kept")] {
+                    let r = request_as(&hub, signed_in, method, path, &[("Origin", origin), ("Content-Type", "text/plain")], b"").await;
+                    assert_eq!(r.status, 401, "{method} {path} from {origin}");
+                }
+            }
+            assert_eq!(hub.state.inner.lock().unwrap().items.len(), 1);
+            // The hub's own page, one that doesn't say, and whoever has the token itself.
+            assert_eq!(request_as(&hub, signed_in, "DELETE", "/api/items/kept", &[("Origin", "http://test")], b"").await.status, 200);
+            assert_eq!(request_as(&hub, signed_in, "POST", "/api/clear", &[], b"").await.status, 200);
+            assert_eq!(request(&hub, "POST", "/api/clear", &[("Origin", "http://test:3000")], b"").await.status, 200);
+        });
+    }
+
     /// What the page does with the hub's events, in a browser made of stand-ins.
     #[test]
     fn test_web_page_keeps_up_with_the_hub() {
         run_check("node", &["../web/test.mjs"]);
+    }
+
+    /// The older hub in Python.
+    #[test]
+    fn test_python_hub() {
+        run_check("python3", &["../hub-python/test.py"]);
     }
 
     /// Python has parts that can be missing or broken. The agent has to start without them:
