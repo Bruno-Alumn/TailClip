@@ -36,6 +36,7 @@ final class AppModelTests: XCTestCase {
         await mac.greet(phone.me.addr)
         pb = NSPasteboard.withUniqueName()
         watcher = PasteboardWatcher(pb, idle: { 0 }, inFront: { [unowned self] in front })
+        forgetSettings()
         app = AppModel(watcher: watcher, phase: .running)
         app.paused = false
         app.syncFiles = true
@@ -54,8 +55,14 @@ final class AppModelTests: XCTestCase {
         mac.stop()
         phone.stop()
         pb.releaseGlobally()
-        for setting in ["paused", "syncFiles"] { UserDefaults.standard.removeObject(forKey: setting) }
+        forgetSettings()
         try? FileManager.default.removeItem(at: dir)
+    }
+
+    /// The settings these tests change are saved with the test tool's: a run that was stopped
+    /// halfway would leave them to the next one.
+    private func forgetSettings() {
+        for setting in ["paused", "syncFiles", "silentApps"] { UserDefaults.standard.removeObject(forKey: setting) }
     }
 
     private func until(_ timeout: TimeInterval = 5, _ done: () -> Bool) async {
@@ -356,8 +363,6 @@ final class AppModelTests: XCTestCase {
     }
 
     func testWhatIsCopiedInAnAppThatWasTurnedOffStaysHere() async {
-        let silent = UserDefaults.standard.data(forKey: "silentApps")
-        defer { UserDefaults.standard.set(silent, forKey: "silentApps") }
         let chat = PasteboardWatcher.Source(id: "test.chat", name: "Chat"), mail = PasteboardWatcher.Source(id: "test.mail", name: "Mail")
         front = chat
         copy("from the chat")
