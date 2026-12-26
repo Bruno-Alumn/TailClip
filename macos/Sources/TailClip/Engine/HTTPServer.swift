@@ -251,7 +251,7 @@ final class HTTPServer {
             Data("HTTP/1.1 \(r.status) \(reasons[r.status] ?? "Error")\r\nContent-Type: \(type.isEmpty ? "application/octet-stream" : type)\r\n\(length)\(r.range.map { "\r\nContent-Range: \($0)" } ?? "")\(packed ? "\r\n\(Packing.encoding): \(Packing.name)" : "")\r\n\(Packing.accept): \(accepts)\r\nConnection: close\r\n\r\n".utf8)
         }
         if packed, let file = r.file, Packing.pays(file.handle, file.count) {
-            return sendPacked(file, through: Packer(), after: head("Transfer-Encoding: chunked", packed: true), on: c, watchdog)
+            return sendPacked(file, after: head("Transfer-Encoding: chunked", packed: true), on: c, watchdog)
         }
         let small = packed && r.file == nil ? Packing.pack(r.body) : nil, body = small ?? r.body
         // Piece by piece: a file can be 2 GB, and each piece that is through shows the watchdog
@@ -275,10 +275,13 @@ final class HTTPServer {
     /// Sends a file packed. How long that gets isn't known before, so it goes in chunks that each
     /// say their own length. Without the empty one at the end, the other device knows that some
     /// of it is missing.
-    private func sendPacked(_ file: (handle: FileHandle, count: Int), through packer: Packer, after head: Data, on c: NWConnection, _ watchdog: Watchdog) {
+    private func sendPacked(_ file: (handle: FileHandle, count: Int), after head: Data, on c: NWConnection, _ watchdog: Watchdog) {
+        let packer = FilePacker()
+        var choice = Choice()
         func next(_ head: Data, left: Int) {
             // Aside: packing takes a while, and other devices want their answers meanwhile.
             packing.async {
+                let start = DispatchTime.now(), before = left
                 var out = head, left = left
                 do {
                     // What packs well fills no packet for a while.
@@ -295,14 +298,21 @@ final class HTTPServer {
                     }
                 } catch { return c.cancel() }
                 if left == 0 { out += Data("0\r\n\r\n".utf8) }
+                let ready = DispatchTime.now(), size = out.count
                 c.send(content: out, completion: .contentProcessed { err in
                     watchdog.progress()
+                    choice.after(read: before - left, sent: size, busy: start.distance(to: ready).seconds, waited: ready.distance(to: .now()).seconds)
+                    packer.stores = choice.stores
                     if err != nil || left == 0 { c.cancel() } else { next(Data(), left: left) }
                 })
             }
         }
         next(head, left: file.count)
     }
+}
+
+private extension DispatchTimeInterval {
+    var seconds: Double { if case .nanoseconds(let n) = self { Double(n) / 1e9 } else { 0 } }
 }
 
 enum Log {

@@ -77,6 +77,73 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(Accepts(deflate: true).header, "deflate")
     }
 
+    func testPackedAndStoredBlocksTakeTurns() throws {
+        // The same bytes in the tests of all three engines: packed, nothing, stored, and packed
+        // again from scratch. The last block is empty.
+        let mixed = "4a54c8c9cc4b55c84f534854c8c94fd70151c8025c00000000ffff001000efff73746f7265642061732069742069730a4a54c8c9cc4b55c84f534854c8c94fd70151c8025c00000000ffff010000ffff"
+        let hex = Array(mixed), bytes = Data(stride(from: 0, to: hex.count, by: 2).map { UInt8(String(hex[$0...($0 + 1)]), radix: 16)! })
+        let text = "a line of a log, a line of a log\n"
+        XCTAssertEqual(try Packing.unpack(bytes, atMost: 1_000), Data("\(text)stored as it is\n\(text)".utf8))
+
+        let data = Data(String(repeating: "line after line of a log\n", count: 60_000).utf8) + Data(SystemRandomNumberGenerator.bytes(1_500_000))
+        let piece = 256 * 1024
+        // Changes at every piece, never, at once, and in between.
+        for turns in [[false, true], [false], [true], [false, false, false, true, true, true]] {
+            for size in [1, piece - 1, piece, piece + 1, data.count] {
+                let packer = FilePacker()
+                var out = Data()
+                for (i, start) in stride(from: 0, to: size, by: piece).enumerated() {
+                    packer.stores = turns[i % turns.count]
+                    try packer.feed(data[start..<min(start + piece, size)], last: start + piece >= size) { out.append(contentsOf: $0) }
+                }
+                XCTAssertLessThanOrEqual(out.count, size + size / 8 + 64 * 1024)
+                XCTAssertTrue(try Packing.unpack(out, atMost: size) == data.prefix(size), "\(turns), \(size)")
+                XCTAssertThrowsError(try Packing.unpack(out.dropLast(), atMost: size), "it has an end")
+            }
+        }
+    }
+
+    /// Sends 400 MB over a connection that takes `link` MB/s, and `buffer` MB at once, with a packer that
+    /// does `pack` MB/s and makes a third of it. Returns the seconds and MB that took, and how often
+    /// it changed its mind.
+    private func sent(over link: Double, buffer: Double, pack: Double, size: Double = 400) -> (time: Double, sent: Double, turns: Int) {
+        var choice = Choice(), time = 0.0, sent = 0.0, waiting = 0.0, turns = 0
+        for _ in 0..<Int(size * 4) {
+            let stored = choice.stores, busy = 0.25 / (stored ? 3_000 : pack), out = stored ? 0.25 : 0.25 / 3
+            waiting = max(0, waiting - link * busy) + out
+            let waited = max(0, waiting - buffer) / link
+            waiting -= waited * link
+            time += busy + waited
+            sent += out
+            choice.after(read: 250_000, sent: Int(out * 1e6), busy: busy, waited: waited)
+            if choice.stores != stored { turns += 1 }
+        }
+        return (time + waiting / link, sent, turns)
+    }
+
+    func testAFileIsPackedUnlessThatHoldsItUp() {
+        for buffer in [0.2, 4] {
+            for pack in [30.0, 90] {
+                for link in [0.5, 2.5, 0.8 * pack / 3] {
+                    let r = sent(over: link, buffer: buffer, pack: pack)
+                    XCTAssertLessThan(r.sent, 1.05 * 400 / 3, "\(link)")
+                    XCTAssertLessThan(r.time, 1.06 * 400 / 3 / link, "\(link)")
+                }
+                // Between the two, it makes little difference, but trying mustn't cost much, or go on.
+                for part in [0.4, 0.6, 0.8, 1, 1.2] {
+                    let r = sent(over: part * pack, buffer: buffer, pack: pack)
+                    XCTAssertLessThanOrEqual(r.turns, 10, "\(part)")
+                    XCTAssertLessThan(r.time, 1.07 * 400 / pack, "\(part)")
+                }
+                let r = sent(over: 1_000, buffer: buffer, pack: pack)
+                XCTAssertEqual(r.turns, 1)
+                XCTAssertLessThan(r.time, 0.25 * 400 / pack)
+            }
+        }
+        // Nothing is tried with a file that soon is through.
+        XCTAssertEqual(sent(over: 1_000, buffer: 4, pack: 60, size: 20).turns, 0)
+    }
+
     func testUnpackingStopsWhereItIsTold() throws {
         let bomb = try XCTUnwrap(Packing.pack(Data(count: 50_000_000)))
         struct Enough: Error {}

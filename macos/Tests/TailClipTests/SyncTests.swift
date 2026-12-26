@@ -756,9 +756,13 @@ final class SyncTests: XCTestCase {
         let file = tempDir().appendingPathComponent("log.txt")
         try data.write(to: file)
         let clip = try XCTUnwrap(a.share(kind: "file", file: file, name: "log.txt", mime: "text/plain"))
-        // Cut in the middle of a chunk, between two, and by a device that says that this was all.
-        let half = whole.prefix(whole.count / 2)
-        for answer in [packedAnswer(whole).prefix(whole.count / 2), packedAnswer(half, cut: true), packedAnswer(half)] {
+        // Cut in the middle of a chunk, between two, by a device that says that this was all, and in
+        // the middle of a part that was only stored.
+        let half = whole.prefix(whole.count / 2), packer = FilePacker()
+        var stored = Data()
+        packer.stores = true
+        try packer.feed(data, last: true) { stored.append(contentsOf: $0) }
+        for answer in [packedAnswer(whole).prefix(whole.count / 2), packedAnswer(half, cut: true), packedAnswer(half), packedAnswer(stored.prefix(stored.count / 2), cut: true)] {
             let dir = tempDir(), left = dir.appendingPathComponent("blobs/\(clip.sha256).part")
             // Hangs up once half of it is on the disk: what comes together with the end can get lost.
             let device = try await answering(Data(answer)) {

@@ -106,6 +106,16 @@ final class Packer {
     /// Hands what comes out to `use`, which must not keep it: nothing for a while, if it packs
     /// well. `last` ends it.
     func feed(_ data: Data, last: Bool = false, _ use: (UnsafeRawBufferPointer) throws -> Void) throws {
+        try feed(data, last ? Z_FINISH : Z_NO_FLUSH, use)
+    }
+
+    /// Hands over what is still in here, up to a whole byte, and starts afresh.
+    func pause(_ use: (UnsafeRawBufferPointer) throws -> Void) throws {
+        try feed(Data(), Z_SYNC_FLUSH, use)
+        deflateReset(stream)
+    }
+
+    private func feed(_ data: Data, _ flush: Int32, _ use: (UnsafeRawBufferPointer) throws -> Void) throws {
         try data.withUnsafeBytes { from in
             stream.pointee.next_in = UnsafeMutablePointer(mutating: from.bindMemory(to: Bytef.self).baseAddress)
             stream.pointee.avail_in = uInt(from.count)
@@ -113,13 +123,83 @@ final class Packer {
             repeat {
                 stream.pointee.next_out = room.bindMemory(to: Bytef.self).baseAddress
                 stream.pointee.avail_out = uInt(room.count)
-                status = deflate(stream, last ? Z_FINISH : Z_NO_FLUSH)
+                status = deflate(stream, flush)
                 // Z_BUF_ERROR only says that there was nothing left to do.
                 guard [Z_OK, Z_STREAM_END, Z_BUF_ERROR].contains(status) else { throw Packing.Damaged() }
                 let made = room.count - Int(stream.pointee.avail_out)
                 if made > 0 { try use(UnsafeRawBufferPointer(rebasing: room[..<made])) }
-            } while last ? status != Z_STREAM_END : stream.pointee.avail_out == 0
+            } while flush == Z_FINISH ? status != Z_STREAM_END : stream.pointee.avail_out == 0
         }
+    }
+}
+
+/// Packs a file on its way to another device, except where packing would only hold it up: then it
+/// goes into blocks that DEFLATE leaves as they are. Whoever unpacks it needn't know.
+final class FilePacker {
+    private let packer = Packer()
+    private var isStoring = false
+    /// Whether the next piece is stored. `Choice` knows when that is better.
+    var stores = false
+
+    /// Hands what comes out to `use`, which must not keep it. `last` ends it.
+    func feed(_ data: Data, last: Bool, _ use: (UnsafeRawBufferPointer) throws -> Void) throws {
+        // What is stored passes by the packer, so that has to start afresh after it.
+        if stores, !isStoring { try packer.pause(use) }
+        isStoring = stores
+        guard isStoring else { return try packer.feed(data, last: last, use) }
+        try data.withUnsafeBytes { all in
+            for start in stride(from: 0, to: all.count, by: 0xFFFF) {
+                let block = UnsafeRawBufferPointer(rebasing: all[start..<min(start + 0xFFFF, all.count)])
+                try Self.head(UInt16(block.count), last: false).withUnsafeBytes(use)
+                try use(block)
+            }
+        }
+        if last { try Self.head(0, last: true).withUnsafeBytes(use) }
+    }
+
+    private static func head(_ size: UInt16, last: Bool) -> [UInt8] {
+        [last ? 1 : 0, UInt8(size & 0xFF), UInt8(size >> 8), UInt8(~size & 0xFF), UInt8(~size >> 8)]
+    }
+}
+
+/// Whether the next piece of a file is packed or stored (docs/design/protocol.md, "Packed
+/// bodies"). Goes by how long things took, so it does what is faster on this Mac, to that device,
+/// right now, and packs if it makes little difference. Times are in seconds.
+struct Choice {
+    /// What buffers may take in on the way, however slow the connection behind them is.
+    private static let swallowed = 8_000_000
+    /// How long storing is watched before it is judged, again and again.
+    private static let watch = 0.1
+
+    private(set) var stores = false
+    /// Since it was decided last.
+    private var read = 0, sent = 0, busy = 0.0, waited = 0.0
+    /// How many bytes were packed in a second when that didn't have to wait.
+    private var rate = 0.0
+    /// How much must have been sent without a wait before storing is tried.
+    private var trial = swallowed
+
+    /// `read` bytes of the file became `sent`, which took `busy`, and the connection didn't take
+    /// them for as long as `waited`.
+    mutating func after(read: Int, sent: Int, busy: Double, waited: Double) {
+        self.read += read
+        self.sent += sent
+        self.busy += busy
+        self.waited += waited
+        if stores {
+            let took = self.busy + self.waited
+            guard took >= Self.watch else { return }
+            // Only worth its bytes if it is a good deal faster.
+            stores = Double(self.read) / took >= 1.25 * rate
+        } else if self.waited * 8 <= self.busy {
+            guard self.sent >= trial else { return }
+            // The connection would take more. Whether it takes it all is only known by trying.
+            rate = Double(self.read) / self.busy
+            stores = true
+            // Trying costs something on a connection that isn't that fast, so ever more rarely.
+            trial *= 2
+        }
+        (self.read, self.sent, self.busy, self.waited) = (0, 0, 0, 0)
     }
 }
 
