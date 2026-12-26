@@ -1752,3 +1752,51 @@ async fn exchange(addr: SocketAddr, request: Vec<u8>) -> Vec<u8> {
     let _ = tokio::time::timeout(Duration::from_secs(30), s.read_to_end(&mut reply)).await.expect("an answer or the end, not silence");
     reply
 }
+
+/// A slow connection takes a little now and then, which mustn't start the wait again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clip_waits_5_seconds_at_most_for_its_file() {
+    let tries = [(false, None), (true, None), (false, Some(20_000)), (true, Some(200_000))].map(|(early, pace)| {
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let a = Device::start(&GroupKey::generate(), "A").await;
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(16_384).unwrap();
+            socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+            let listener = socket.listen(8).unwrap();
+            let info = PeerInfo { id: "slow".into(), name: "Slow".into(), platform: "linux".into(), addr: listener.local_addr().unwrap().to_string(), version: String::new() };
+            a.node.state.lock().unwrap().peers.insert(info.id.clone(), Peer { info, online: true, lost: None });
+            let taken = async |headers: &[&str]| {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let (head, _) = read_request(&mut s).await;
+                s.write_all(&answer("200 OK", headers, TAKEN)).await.unwrap();
+                head
+            };
+            let _ = tokio::join!(a.copy("so that it says what it takes"), taken(&["X-TailClip-Accept: file=1000000"]));
+
+            let clip = a.file("small", &[7; 1_000_000]);
+            if early {
+                a.node.get_ready();
+            }
+            let (done, waited) = tokio::join!(a.push(clip), async {
+                let (mut slow, _) = listener.accept().await.unwrap();
+                let since = std::time::Instant::now();
+                let reading = tokio::spawn(async move {
+                    let mut piece = vec![0; pace.unwrap_or(1) / 20];
+                    while pace.is_none() || slow.read(&mut piece).await.is_ok_and(|n| n > 0) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+                let head = taken(&[]).await;
+                assert_eq!(header_of(&head, "x-tailclip-file"), None);
+                reading.abort();
+                since.elapsed()
+            });
+            assert_eq!(done, [Ok(true)]);
+            assert!(waited > Duration::from_secs(4) && waited < Duration::from_secs(7), "{waited:?} for early {early}, {pace:?}");
+        })
+    });
+    for t in tries {
+        t.await.unwrap();
+    }
+}

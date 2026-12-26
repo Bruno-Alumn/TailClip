@@ -722,7 +722,7 @@ impl Drop for Staged {
     }
 }
 
-/// How long a clip's file may take to be handed over along with it.
+/// How long a clip's file may take to be handed over along with it, until the answer starts.
 const WITH_FILE: Duration = Duration::from_secs(5);
 /// How long a device gets no files along with its clips after one took too long.
 const SLOW_FOR: Duration = Duration::from_secs(600);
@@ -1035,12 +1035,7 @@ impl Node {
         let online: Vec<String> = self.state.lock().unwrap().peers.values().filter(|p| p.online && !p.info.addr.is_empty()).map(|p| p.info.addr.clone()).collect();
         for addr in online {
             let me = me.clone();
-            self.early.open(addr, move |addr| {
-                let to = addr.parse().ok().filter(|_| stays_inside(addr, &me, sent_from))?;
-                let s = std::net::TcpStream::connect_timeout(&to, CONNECT).ok()?;
-                s.set_nodelay(true).ok()?;
-                Some(s)
-            });
+            self.early.open(addr, move |addr| connect(addr, &me));
         }
     }
 
@@ -1303,6 +1298,10 @@ impl Node {
         let mut before = 0;
         loop {
             let was_early = early.is_some();
+            // Only on a connection of its own can the file be given up in time.
+            if form.file > 0 && !was_early {
+                early = Some(connect(addr, &self.me().addr).ok_or_else(|| CallError::Gone("it can't be reached".into()))?);
+            }
             let done = self.call_once(addr, path, Some(form), early.take(), before);
             match &done {
                 // An older version is there now, or it can't read this after all.
@@ -1321,7 +1320,7 @@ impl Node {
         }
     }
 
-    /// `before` is how much an earlier try has left on the way.
+    /// `early` is a connection to use, and `before` how much an earlier try has left on the way.
     fn call_once(&self, addr: &str, path: &str, clip: Option<packed::Form>, early: Option<std::net::TcpStream>, before: usize) -> Result<ureq::http::Response<ureq::Body>, CallError> {
         use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
         if !stays_inside(addr, &self.me().addr, sent_from) {
@@ -1330,7 +1329,9 @@ impl Node {
         let url = format!("http://{addr}{path}");
         let res = match clip {
             Some(packed::Form { body, packed, file }) => {
-                let mut req = early.map_or_else(|| self.agent.clone(), |s| early::on(s, &self.agent))
+                // A file that takes long is better fetched: the clip waits for all of it here.
+                let by = (file > 0).then(|| Instant::now() + WITH_FILE);
+                let mut req = early.map_or_else(|| self.agent.clone(), |s| early::on(s, &self.agent, by))
                     .post(&url)
                     .header("X-TailClip-Key", &self.token)
                     .header("X-TailClip-Peer", &self.peer_header())
@@ -1343,12 +1344,11 @@ impl Node {
                     req = req.header(packed::FILE, file.to_string());
                 }
                 let on_its_way = |bytes: usize| Duration::from_secs(bytes as u64 / 100_000);
-                // A file that takes long is better fetched: the clip waits for all of it here.
-                let (send, body_is) = if file > 0 { (WITH_FILE, 0) } else { (Duration::from_secs(60), body.len()) };
+                let body_is = if file > 0 { 0 } else { body.len() };
                 req.config()
                     .timeout_connect(Some(CONNECT + on_its_way(before)))
                     // A long text on a slow connection is still on its way after it has been handed over.
-                    .timeout_send_body(Some(send + on_its_way(before + body_is)))
+                    .timeout_send_body(Some(Duration::from_secs(60) + on_its_way(before + body_is)))
                     .timeout_recv_response(Some(Duration::from_secs(5) + on_its_way(before + body_is)))
                     .build()
                     .send(body)
@@ -1948,6 +1948,14 @@ pub fn link(c: &Clip) -> Option<&str> {
     let odd = |c: char| c.is_whitespace() || c.is_control() || "\"<>\\`".contains(c);
     let host = rest.starts_with(|c: char| c.is_alphanumeric() || c == '[');
     ((scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) && host && !rest.contains(odd)).then_some(text)
+}
+
+/// A connection to another device, whose own address is `me`.
+fn connect(addr: &str, me: &str) -> Option<std::net::TcpStream> {
+    let to = addr.parse().ok().filter(|_| stays_inside(addr, me, sent_from))?;
+    let s = std::net::TcpStream::connect_timeout(&to, CONNECT).ok()?;
+    s.set_nodelay(true).ok()?;
+    Some(s)
 }
 
 /// The address this computer would send from to reach `to`. Asking sends nothing.

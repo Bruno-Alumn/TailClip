@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport};
 
@@ -67,20 +67,21 @@ impl Early {
     }
 }
 
-/// An agent like `agent`, with the same limits, that makes its one call on `connection`.
-pub(crate) fn on(connection: TcpStream, agent: &ureq::Agent) -> ureq::Agent {
-    ureq::Agent::with_parts(agent.config().clone(), Made(Mutex::new(Some(connection))), DefaultResolver::default())
+/// An agent like `agent`, with the same limits, that makes its one call on `connection`. With `by`,
+/// the answer has to start by then, however long the request takes to be sent.
+pub(crate) fn on(connection: TcpStream, agent: &ureq::Agent, by: Option<Instant>) -> ureq::Agent {
+    ureq::Agent::with_parts(agent.config().clone(), Made(Mutex::new(Some(connection)), by), DefaultResolver::default())
 }
 
 #[derive(Debug)]
-struct Made(Mutex<Option<TcpStream>>);
+struct Made(Mutex<Option<TcpStream>>, Option<Instant>);
 
 impl Connector for Made {
     type Out = OnMade;
 
     fn connect(&self, to: &ConnectionDetails, _: Option<()>) -> Result<Option<OnMade>, ureq::Error> {
         let buffers = LazyBuffers::new(to.config.input_buffer_size(), to.config.output_buffer_size());
-        Ok(self.0.lock().unwrap().take().map(|s| OnMade { stream: s, buffers }))
+        Ok(self.0.lock().unwrap().take().map(|s| OnMade { stream: s, buffers, by: self.1 }))
     }
 }
 
@@ -90,6 +91,7 @@ impl Connector for Made {
 struct OnMade {
     stream: TcpStream,
     buffers: LazyBuffers,
+    by: Option<Instant>,
 }
 
 impl Transport for OnMade {
@@ -98,20 +100,31 @@ impl Transport for OnMade {
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        let timeout = left(timeout.for_write())?;
-        limit(self.stream.set_write_timeout(timeout.not_zero().map(|t| *t)))?;
-        self.stream.write_all(&self.buffers.output()[..amount]).map_err(|e| failed(e, timeout))
+        let (end, reason) = (self.end(timeout.for_write()), timeout.reason);
+        let mut sent = 0;
+        // The system's limit is for one write, and starts again with each piece that gets away.
+        while sent < amount {
+            limit(self.stream.set_write_timeout(left(end, reason)?))?;
+            match self.stream.write(&self.buffers.output()[sent..amount]) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(failed(e, reason)),
+            }
+        }
+        Ok(())
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        let timeout = left(timeout.for_read())?;
-        limit(self.stream.set_read_timeout(timeout.not_zero().map(|t| *t)))?;
+        let (end, reason) = (self.end(timeout.for_read()), timeout.reason);
         let read = loop {
+            limit(self.stream.set_read_timeout(left(end, reason)?))?;
             match self.stream.read(self.buffers.input_append_buf()) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                read => break read.map_err(|e| failed(e, timeout))?,
+                read => break read.map_err(|e| failed(e, reason))?,
             }
         };
+        self.by = None;
         self.buffers.input_appended(read);
         Ok(read > 0)
     }
@@ -122,8 +135,17 @@ impl Transport for OnMade {
     }
 }
 
-fn left(timeout: NextTimeout) -> Result<NextTimeout, ureq::Error> {
-    if timeout.after.is_zero() { Err(ureq::Error::Timeout(timeout.reason)) } else { Ok(timeout) }
+impl OnMade {
+    /// When something that may take `timeout` has to be done, if ever.
+    fn end(&self, timeout: NextTimeout) -> Option<Instant> {
+        Instant::now().checked_add(*timeout.after).into_iter().chain(self.by).min()
+    }
+}
+
+/// The time left until `end`. An error if there is none.
+fn left(end: Option<Instant>, reason: ureq::Timeout) -> Result<Option<Duration>, ureq::Error> {
+    let left = end.map(|end| end.saturating_duration_since(Instant::now()));
+    if left.is_some_and(|l| l.is_zero()) { Err(ureq::Error::Timeout(reason)) } else { Ok(left) }
 }
 
 /// macOS turns a time limit down once the other side has hung up. Its answer may still be there.
@@ -131,9 +153,9 @@ fn limit(set: io::Result<()>) -> io::Result<()> {
     set.or_else(|e| if cfg!(target_os = "macos") && e.kind() == io::ErrorKind::InvalidInput { Ok(()) } else { Err(e) })
 }
 
-fn failed(e: io::Error, timeout: NextTimeout) -> ureq::Error {
+fn failed(e: io::Error, reason: ureq::Timeout) -> ureq::Error {
     match e.kind() {
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ureq::Error::Timeout(timeout.reason),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ureq::Error::Timeout(reason),
         _ => e.into(),
     }
 }
@@ -142,7 +164,6 @@ fn failed(e: io::Error, timeout: NextTimeout) -> ureq::Error {
 mod tests {
     use super::*;
     use std::net::TcpListener;
-    use std::time::Instant;
 
     #[test]
     fn a_clip_waits_for_the_connection_that_is_being_made() {
