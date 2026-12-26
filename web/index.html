@@ -624,7 +624,10 @@ async function copyImage(it) {
   // The picture is handed over as a promise: once it has arrived, the click may be too long
   // ago for the browser to allow a copy.
   const blob = fetch(fileUrl(it, true)).then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.blob(); });
-  await navigator.clipboard.write([new ClipboardItem({ [it.mime]: blob })]);
+  let item;
+  try { item = new ClipboardItem({ [it.mime]: blob }); }
+  catch { item = new ClipboardItem({ [it.mime]: await blob }); } // Chrome before 98 takes no promise
+  await navigator.clipboard.write([item]);
 }
 function flash(btn, cls, ic, label, say, ms) {
   if (btn.dataset.busy) return;

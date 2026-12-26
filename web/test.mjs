@@ -43,7 +43,8 @@ async function open({ pageVersion = "1.0.0", hubVersion = "1.0.0", items = [], s
     document: { querySelector: (s) => (elements[s] ??= anything()), querySelectorAll: () => [], addEventListener() {}, createElement: () => anything(), execCommand: () => true },
     fetch: (path) => path === "/api/info"
       ? Promise.resolve(reply({ url: "", pair_url: "http://x/?token=t", peers: [], version: hubVersion }))
-      : path === "/api/clip" ? Promise.resolve(reply({}))
+      : path === "/api/clip" ? new Promise((give) => { page.answer = () => give(reply({})); if (!page.slow) page.answer(); })
+      : path.startsWith("/api/files/") ? Promise.resolve({ ok: true, blob: async () => "picture" })
       : new Promise((give) => page.history.push((list) => give(reply({ items: list })))),
   };
   world.window = world;
@@ -51,7 +52,7 @@ async function open({ pageVersion = "1.0.0", hubVersion = "1.0.0", items = [], s
   page.history.shift()(items);
   await settle();
   page.hub = page.sources[0];
-  Object.assign(page, { elements, send: () => world.send(), copy: (text) => world.copyText(text) });
+  Object.assign(page, { elements, send: () => world.send(), copy: (text) => world.copyText(text), world });
   page.shown = () => [...world.shown()];
   return page;
 }
@@ -119,6 +120,20 @@ await settle();
 assert.deepEqual(page.shown(), ["f", "e", "d", "a"], "a change was lost while the list was loading");
 page.hub.say("hello", { version: "1.0.0", ids: ["g", "f", "e", "d", "a"] });
 page.hub.say("clear", {});
+// A picture is handed over before it has arrived, but Chrome before 98 only takes one that has.
+for (const takesPromises of [true, false]) {
+  const copied = [];
+  page.world.ClipboardItem = class {
+    constructor(data) {
+      if (!takesPromises && typeof data["image/png"] !== "string") throw new TypeError("not a Blob");
+      this.data = data;
+    }
+  };
+  page.world.navigator.clipboard = { write: async ([item]) => { copied.push(await item.data["image/png"]); } };
+  await page.world.copyImage({ id: "a", mime: "image/png" });
+  assert.deepEqual(copied, ["picture"]);
+}
+
 page.hub.say("clip", clip("h"));
 page.history.shift()([clip("g"), clip("f")]);
 await settle();
