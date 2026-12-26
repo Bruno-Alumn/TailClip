@@ -186,13 +186,19 @@ impl Settings {
         app_dir().join("app.json")
     }
 
-    pub fn load() -> Self {
-        std::fs::read(Self::file())
-            .ok()
-            // Windows tools (PowerShell's Set-Content) often start UTF-8 with a byte-order mark.
-            .map(|b| b.strip_prefix(b"\xEF\xBB\xBF").map(<[u8]>::to_vec).unwrap_or(b))
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or(Settings { sync_files: true, ..Default::default() })
+    /// Also returns where the old file is, if there was one that couldn't be read.
+    pub fn load() -> (Self, Option<PathBuf>) {
+        Self::load_from(&Self::file())
+    }
+
+    fn load_from(file: &std::path::Path) -> (Self, Option<PathBuf>) {
+        let new = Settings { sync_files: true, ..Default::default() };
+        let Some(read) = tailclip_core::read_saved(file) else { return (new, None) };
+        // Windows tools (PowerShell's Set-Content) often start UTF-8 with a byte-order mark.
+        match read.ok().and_then(|b| serde_json::from_slice(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).ok()) {
+            Some(settings) => (settings, None),
+            None => (new, Some(tailclip_core::keep_unreadable(file))),
+        }
     }
 
     pub fn save(&self) {
@@ -206,6 +212,22 @@ impl Settings {
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_that_cannot_be_read_are_kept() {
+        let dir = std::env::temp_dir().join(format!("tailclip-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app.json");
+        assert!(Settings::load_from(&file).1.is_none(), "a first start");
+        std::fs::write(&file, b"\xEF\xBB\xBF{\"paused\": true}").unwrap();
+        let (settings, unreadable) = Settings::load_from(&file);
+        assert!(settings.paused && unreadable.is_none());
+        std::fs::write(&file, "{\"paused\": true,}").unwrap();
+        let (settings, unreadable) = Settings::load_from(&file);
+        assert!(settings.sync_files);
+        assert_eq!(std::fs::read_to_string(unreadable.unwrap()).unwrap(), "{\"paused\": true,}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn downloads_are_where_the_desktop_says() {

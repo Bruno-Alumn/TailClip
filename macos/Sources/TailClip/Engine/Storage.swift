@@ -26,7 +26,7 @@ enum Storage {
     /// Deletes what is known of the group's devices and clips, and TailClip's own copies of what
     /// was copied and received, not what is in Downloads.
     static func forgetGroup() {
-        try? FileManager.default.removeItem(at: supportDir.appendingPathComponent("state.json"))
+        for file in ["state.json", "state.unreadable.json"] { try? FileManager.default.removeItem(at: supportDir.appendingPathComponent(file)) }
         try? FileManager.default.removeItem(at: blobDir)
     }
 
@@ -90,7 +90,17 @@ enum Storage {
     /// One of several things that were saved, if it makes sense.
     struct Readable<T: Decodable>: Decodable {
         let it: T?
-        init(from d: Decoder) { it = try? T(from: d) }
+        init(from d: Decoder) {
+            it = try? T(from: d)
+            if it == nil { Gaps.of(d).found = true }
+        }
+    }
+
+    /// Whether something was saved that makes no sense.
+    final class Gaps {
+        static let key = CodingUserInfoKey(rawValue: "gaps")!
+        var found = false
+        static func of(_ d: Decoder) -> Gaps { d.userInfo[key] as? Gaps ?? Gaps() }
     }
 
     struct Blob: Codable, Equatable {
@@ -108,9 +118,19 @@ enum Storage {
         }
     }
 
-    static func loadState(from dir: URL) -> Saved? {
-        guard let d = try? Data(contentsOf: dir.appendingPathComponent("state.json")) else { return nil }
-        return try? JSONDecoder().decode(Saved.self, from: d)
+    /// Also returns where the old file is, if not all of it could be read: the next one replaces it.
+    static func loadState(from dir: URL) -> (state: Saved?, unreadable: URL?) {
+        let file = dir.appendingPathComponent("state.json"), kept = dir.appendingPathComponent("state.unreadable.json"), fm = FileManager.default
+        guard fm.fileExists(atPath: file.path) else { return (nil, nil) }
+        let gaps = Gaps(), decoder = JSONDecoder()
+        decoder.userInfo[Gaps.key] = gaps
+        let state = (try? Data(contentsOf: file)).flatMap { try? decoder.decode(Saved.self, from: $0) }
+        guard state == nil || gaps.found else { return (state, nil) }
+        try? fm.removeItem(at: kept)
+        // One that nobody may read can still be moved.
+        do { try fm.copyItem(at: file, to: kept) } catch { try? fm.moveItem(at: file, to: kept) }
+        Log.info("couldn't read all of \(file.path)")
+        return (state, kept)
     }
 
     static func saveState(_ s: Saved, to dir: URL) {
@@ -305,7 +325,12 @@ extension Storage.Saved {
     /// ID, or someone their pinned texts.
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
-        func one<T: Decodable>(_ key: CodingKeys) -> T? { try? c.decode(T.self, forKey: key) }
+        func one<T: Decodable>(_ key: CodingKeys) -> T? {
+            guard c.contains(key), (try? c.decodeNil(forKey: key)) != true else { return nil }
+            let read = try? c.decode(T.self, forKey: key)
+            if read == nil { Storage.Gaps.of(d).found = true }
+            return read
+        }
         func each<T: Decodable>(_ key: CodingKeys) -> [T]? { (one(key) as [Storage.Readable<T>]?)?.compactMap(\.it) }
         self.init(id: one(.id) ?? "", clock: one(.clock) ?? 0, newest: one(.newest), peers: each(.peers) ?? [], hubURL: one(.hubURL),
                   blobs: each(.blobs), removed: each(.removed).map(Set.init), pinned: each(.pinned))

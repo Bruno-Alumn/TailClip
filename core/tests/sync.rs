@@ -1115,7 +1115,11 @@ fn what_can_be_read_of_the_saved_state_is_kept() {
     // How much of it there is after a start with this: whether it is the same device, its newest clip, devices, pinned texts and files.
     let after = |state: &serde_json::Value| {
         std::fs::write(&file, serde_json::to_vec(state).unwrap()).unwrap();
+        let _ = std::fs::remove_file(unreadable(&file));
         let again = Node::open_in(dir.clone(), key.clone(), "A".into());
+        // What can't be read is kept as it was.
+        assert_eq!(again.unreadable, (*state != good).then(|| unreadable(&file)));
+        assert_eq!(std::fs::read(unreadable(&file)).ok(), (*state != good).then(|| serde_json::to_vec(state).unwrap()));
         let files = ["a.pdf", "b.pdf"].map(|f| Clip::file("file", f.into(), String::new(), sha256_hex(f.as_bytes()), 5));
         let held = files.iter().filter(|c| again.local_blob(c, &dir.join("blobs")).is_some()).count();
         let state = again.state.lock().unwrap();
@@ -1136,6 +1140,18 @@ fn what_can_be_read_of_the_saved_state_is_kept() {
         bad[field][0] = serde_json::json!({"id": 7});
         let is = |f: &str| usize::from(field == f);
         assert_eq!(after(&bad), (true, true, 2 - is("peers"), 2 - is("pinned"), 2 - is("blobs")), "one of the {field}");
+    }
+    // None of it, or nobody may read it.
+    for hidden in [false, true] {
+        std::fs::write(&file, "not JSON").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(if hidden { 0 } else { 0o600 })).unwrap();
+        let again = Node::open_in(dir.clone(), key.clone(), "A".into());
+        assert_eq!(again.unreadable, Some(unreadable(&file)), "hidden: {hidden}");
+        assert!(unreadable(&file).exists());
+        // Told once.
+        assert_eq!(Node::open_in(dir.clone(), key.clone(), "A".into()).unreadable, None);
+        std::fs::remove_file(unreadable(&file)).unwrap();
     }
     let _ = std::fs::remove_dir_all(dir);
 }

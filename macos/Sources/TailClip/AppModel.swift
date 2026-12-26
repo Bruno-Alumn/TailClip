@@ -386,6 +386,9 @@ final class AppModel {
             launchAtLogin = true
         }
         let n = Node(key: key, name: deviceName)
+        if let old = n.unreadable {
+            notify("TailClip couldn’t read all it had saved", "Pinned texts, devices or the hub may be missing. The old file was kept.", files: [old])
+        }
         connect(n)
         n.start()
         (phase, keyIsLocked) = (.running, false)

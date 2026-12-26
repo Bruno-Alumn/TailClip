@@ -189,7 +189,14 @@ final class SyncTests: XCTestCase {
         // How much of it there is with this.
         func after(_ state: [String: Any]) throws -> [String: Int] {
             try JSONSerialization.data(withJSONObject: state).write(to: file)
-            guard let s = Storage.loadState(from: dir) else { return [:] }
+            let kept = dir.appendingPathComponent("state.unreadable.json"), before = try Data(contentsOf: file)
+            try? FileManager.default.removeItem(at: kept)
+            let (s, unreadable) = Storage.loadState(from: dir)
+            // What can't be read is kept as it was.
+            let isGood = NSDictionary(dictionary: state).isEqual(to: good)
+            XCTAssertEqual(unreadable, isGood ? nil : kept)
+            XCTAssertEqual(try? Data(contentsOf: kept), isGood ? nil : before)
+            guard let s else { return [:] }
             return ["id": s.id == "me" ? 1 : 0, "clock": s.clock == 7 ? 1 : 0, "newest": s.newest == nil ? 0 : 1, "peers": s.peers.count, "hubURL": s.hubURL == nil ? 0 : 1,
                     "blobs": s.blobs?.count ?? 0, "removed": s.removed?.count ?? 0, "pinned": s.pinned?.count ?? 0]
         }
@@ -210,6 +217,16 @@ final class SyncTests: XCTestCase {
         let node = Node(key: GroupKey.generate(), name: "A", dir: dir)
         XCTAssertEqual(node.me.id.count, 32)
         XCTAssertGreaterThan(try XCTUnwrap(node.share(kind: "text", text: "next")).stamp, clips[1].stamp)
+        // None of it, or nobody may read it.
+        for mode in [0o600, 0] {
+            let dir = tempDir(), file = dir.appendingPathComponent("state.json"), kept = dir.appendingPathComponent("state.unreadable.json")
+            try Data("not JSON".utf8).write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: file.path)
+            XCTAssertEqual(Node(key: GroupKey.generate(), name: "A", dir: dir).unreadable, kept)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: kept.path))
+            // Told once.
+            XCTAssertNil(Node(key: GroupKey.generate(), name: "A", dir: dir).unreadable)
+        }
     }
 
     func testAFileIsFetchedAlsoAfterTheFolderWasDeleted() async throws {
@@ -518,7 +535,7 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: mine.url), mine.data, "the user's own file")
         // Nor after a restart.
         b.stop()
-        XCTAssertEqual(Storage.loadState(from: dir)?.blobs?.map(\.sha), [newest.data.sha256Hex])
+        XCTAssertEqual(Storage.loadState(from: dir).state?.blobs?.map(\.sha), [newest.data.sha256Hex])
     }
 
     func testNoFileStaysAfterLeaving() async throws {
@@ -542,7 +559,7 @@ final class SyncTests: XCTestCase {
         let got = await coming
         XCTAssertNil(got)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path), [])
-        XCTAssertEqual(Storage.loadState(from: dir)?.blobs, [])
+        XCTAssertEqual(Storage.loadState(from: dir).state?.blobs, [])
     }
 
     func testAnAddressThatIsntOneIsHarmless() async {
@@ -814,7 +831,7 @@ final class SyncTests: XCTestCase {
         await until { a.newest != nil }
         // Written as a new file each time.
         func written() throws -> Int? { try FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent("state.json").path)[.systemFileNumber] as? Int }
-        await until { Storage.loadState(from: dir)?.newest != nil }
+        await until { Storage.loadState(from: dir).state?.newest != nil }
         let before = try written()
         let port = await sleep(b)
         await a.catchUp()
@@ -827,7 +844,7 @@ final class SyncTests: XCTestCase {
         renamed.name = "New name"
         a.learn(renamed, seen: true)
         XCTAssertNotEqual(try written(), before)
-        XCTAssertEqual(Storage.loadState(from: dir)?.peers.map(\.name), ["New name"])
+        XCTAssertEqual(Storage.loadState(from: dir).state?.peers.map(\.name), ["New name"])
     }
 
     func testRecentClipsAreBothSentAndReceivedAndNeverSaved() async throws {
@@ -893,8 +910,8 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(node.recent.map(\.id), ["for me", "between", "for all"])
         let twice = try await post("/v1/clip", text(9, "old"))
         XCTAssertEqual(twice.newest?.id, "between")
-        await until { Storage.loadState(from: dir)?.newest?.id == "between" }
-        XCTAssertEqual(Storage.loadState(from: dir)?.newest?.id, "between")
+        await until { Storage.loadState(from: dir).state?.newest?.id == "between" }
+        XCTAssertEqual(Storage.loadState(from: dir).state?.newest?.id, "between")
 
         _ = try await post("/v1/clip", text(12, "next"))
         XCTAssertEqual(node.newest?.id, "next")

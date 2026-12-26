@@ -26,6 +26,7 @@ use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -329,27 +330,60 @@ struct Saved {
 
 impl Saved {
     /// Reads what can be read. One thing that is missing or makes no sense must not cost the
-    /// device its ID, or someone their pinned texts.
-    fn from_json(json: &[u8]) -> Self {
-        fn one<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Option<T> {
-            serde_json::from_value(v).ok()
+    /// device its ID, or someone their pinned texts. Also returns whether that was all of it.
+    fn from_json(json: &[u8]) -> (Self, bool) {
+        fn one<T: serde::de::DeserializeOwned>(v: serde_json::Value, all: &Cell<bool>) -> Option<T> {
+            let there = !v.is_null();
+            let read = serde_json::from_value(v).ok();
+            all.set(all.get() && (read.is_some() || !there));
+            read
         }
-        fn each<T: serde::de::DeserializeOwned, All: FromIterator<T>>(v: serde_json::Value) -> All {
-            one::<Vec<_>>(v).into_iter().flatten().filter_map(one).collect()
+        fn each<T: serde::de::DeserializeOwned, All: FromIterator<T>>(v: serde_json::Value, all: &Cell<bool>) -> All {
+            one::<Vec<_>>(v, all).into_iter().flatten().filter_map(|v| one(v, all)).collect()
         }
-        let mut all: HashMap<String, serde_json::Value> = serde_json::from_slice(json).unwrap_or_default();
-        let mut take = |field: &str| all.remove(field).unwrap_or_default();
-        Self {
-            id: one(take("id")).unwrap_or_default(),
-            clock: one(take("clock")).unwrap_or_default(),
-            newest: one(take("newest")),
-            peers: each(take("peers")),
-            blobs: each(take("blobs")),
-            read: one::<HashMap<_, _>>(take("read")).into_iter().flatten().filter_map(|(sha, state)| Some((sha, one(state)?))).collect(),
-            removed: each(take("removed")),
-            pinned: each(take("pinned")),
+        let state = serde_json::from_slice::<HashMap<String, serde_json::Value>>(json);
+        let all = &Cell::new(state.is_ok());
+        let mut state = state.unwrap_or_default();
+        let mut take = |field: &str| state.remove(field).unwrap_or_default();
+        let saved = Self {
+            id: one(take("id"), all).unwrap_or_default(),
+            clock: one(take("clock"), all).unwrap_or_default(),
+            newest: one(take("newest"), all),
+            peers: each(take("peers"), all),
+            blobs: each(take("blobs"), all),
+            read: one::<HashMap<_, _>>(take("read"), all).into_iter().flatten().filter_map(|(sha, state)| Some((sha, one(state, all)?))).collect(),
+            removed: each(take("removed"), all),
+            pinned: each(take("pinned"), all),
+        };
+        (saved, all.get())
+    }
+}
+
+/// Reads a file with settings or state. None if there is none. Another program can hold on to it for
+/// a moment, as virus scanners do on Windows; what is saved next would replace it.
+pub fn read_saved(path: &Path) -> Option<std::io::Result<Vec<u8>>> {
+    for _ in 0..10 {
+        match fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            read => return Some(read),
         }
     }
+    Some(fs::read(path))
+}
+
+/// What a file is called that couldn't be read, or not all of it, once there is a new one.
+pub fn unreadable(path: &Path) -> PathBuf {
+    path.with_extension("unreadable.json")
+}
+
+/// Keeps a file that can't be read, or not all of it, under that name.
+pub fn keep_unreadable(path: &Path) -> PathBuf {
+    let kept = unreadable(path);
+    // One that nobody may read can still be moved.
+    let done = fs::read(path).and_then(|b| private_write(&kept, &b)).or_else(|_| fs::rename(path, &kept));
+    log(format!("couldn't read all of {}: {}", path.display(), done.map_or_else(|e| e.to_string(), |_| format!("it is in {} now", kept.display()))));
+    kept
 }
 
 /// Replaces a file in one step, readable only by this user from the moment it exists.
@@ -544,12 +578,18 @@ fn output_within(cmd: &mut Command, limit: Duration) -> Result<Option<Vec<u8>>, 
         let mut all = Vec::new();
         let _ = done.send(out.read_to_end(&mut all).map(|_| all));
     });
+    let started = Instant::now();
     let all = printed.recv_timeout(limit);
-    if all.is_err() {
+    // It is about to end, or hangs after it has said everything.
+    while all.is_ok() && matches!(child.try_wait(), Ok(None)) && started.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let hangs = matches!(child.try_wait(), Ok(None));
+    if hangs {
         let _ = child.kill();
     }
     let succeeded = child.wait().is_ok_and(|s| s.success());
-    Ok(all.map_err(|_| NoAnswer)?.ok().filter(|_| succeeded))
+    Ok(all.map_err(|_| NoAnswer)?.ok().filter(|_| succeeded || hangs))
 }
 
 fn read_status(json: &[u8]) -> Option<Tailnet> {
@@ -765,6 +805,8 @@ pub struct Node {
     fetching: std::sync::atomic::AtomicUsize,
     /// How much of the large files that are on their way is here, in percent, by SHA-256.
     arriving: Mutex<HashMap<String, u8>>,
+    /// If not all that was saved could be read: where the old file is.
+    pub unreadable: Option<PathBuf>,
 }
 
 /// A file that came along with a clip which may still be turned down. Then it goes again.
@@ -973,7 +1015,12 @@ impl Node {
     /// Opens a node that keeps its state in `dir`.
     pub fn open_in(dir: PathBuf, key: GroupKey, name: String) -> Arc<Self> {
         let _ = fs::create_dir_all(&dir);
-        let saved = fs::read(dir.join("state.json")).map(|b| Saved::from_json(&b)).unwrap_or_default();
+        let file = dir.join("state.json");
+        let (saved, all) = match read_saved(&file) {
+            None => (Saved::default(), true),
+            Some(read) => read.map_or((Saved::default(), false), |b| Saved::from_json(&b)),
+        };
+        let unreadable = (!all).then(|| keep_unreadable(&file));
         let id = Some(saved.id).filter(|id| !id.is_empty()).unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
         let mut peers = HashMap::new();
         for p in saved.peers {
@@ -1032,6 +1079,7 @@ impl Node {
             port_taken: Default::default(),
             stirs: tokio::sync::watch::channel(0).0,
             fetching: Default::default(),
+            unreadable,
         });
         node.save();
         node
@@ -3624,6 +3672,9 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(120));
         assert_eq!(sh("echo hello", 120_000), Ok(Some(b"hello\n".to_vec())));
         assert_eq!(sh("echo hello; exit 1", 120_000), Ok(None));
+        let t = Instant::now();
+        assert_eq!(sh("echo hello; exec sleep 300 >&-", 2_000), Ok(Some(b"hello\n".to_vec())), "it hangs after that");
+        assert!(t.elapsed() < Duration::from_secs(120));
         // More than a pipe holds.
         assert_eq!(sh("head -c 300000 /dev/zero", 120_000).unwrap().map(|b| b.len()), Some(300_000));
         assert_eq!(output_within(&mut Command::new("/nowhere/tailscale"), Duration::from_secs(120)), Ok(None));

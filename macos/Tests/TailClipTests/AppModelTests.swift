@@ -241,7 +241,7 @@ final class AppModelTests: XCTestCase {
 
         app.leaveGroup()
         XCTAssertEqual(try kept(), [])
-        XCTAssertNil(Storage.loadState(from: dir.appendingPathComponent("mac"))?.newest)
+        XCTAssertNil(Storage.loadState(from: dir.appendingPathComponent("mac")).state?.newest)
         // What was saved for the user, and what they copied, is theirs.
         XCTAssertEqual(try Data(contentsOf: Storage.downloadsDir.appendingPathComponent("notes.txt")), Data("notes".utf8))
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))

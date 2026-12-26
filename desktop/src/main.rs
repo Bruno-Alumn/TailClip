@@ -363,6 +363,7 @@ fn main() {
             share_copy(copies.try_iter().last().unwrap_or(c), &last);
         }
     });
+    let (settings, unreadable) = Settings::load();
     let app = Rc::new(App {
         rt,
         flyout: Flyout::new().expect("flyout"),
@@ -371,7 +372,7 @@ fn main() {
         tray: RefCell::new(None),
         firewall_blocked: Cell::new(false),
         node: RefCell::new(None),
-        settings: RefCell::new(Settings::load()),
+        settings: RefCell::new(settings),
         last_sha,
         copied,
         heard: Cell::new((0, 0, false)),
@@ -455,6 +456,9 @@ fn main() {
         });
     });
 
+    if let Some(old) = unreadable {
+        notify_unreadable("Settings", old);
+    }
     app.hear_shortcut();
     #[cfg(not(windows))]
     std::thread::spawn(|| {
@@ -519,6 +523,7 @@ fn main() {
 fn forget_group(config: &Path, blobs: &Path) {
     let _ = std::fs::remove_file(config.join("group.key"));
     let _ = std::fs::remove_file(config.join("state.json"));
+    let _ = std::fs::remove_file(core::unreadable(&config.join("state.json")));
     let _ = std::fs::remove_dir_all(blobs);
 }
 
@@ -934,6 +939,9 @@ impl App {
     fn start_node(&self, key: GroupKey) {
         let name = self.settings.borrow().name.clone().or_else(|| core::tailnet().and_then(|t| t.self_name)).unwrap_or_else(hostname);
         let node = Node::open(key, name);
+        if let Some(old) = node.unreadable.clone() {
+            notify_unreadable("Pinned texts or devices", old);
+        }
         node.set_version(VERSION);
         node.take_files(most_along(&self.settings.borrow()), &settings::blob_dir());
         let mut events = node.events.subscribe();
@@ -2686,6 +2694,11 @@ fn notify_saved(c: &Clip, file: &Path) {
     notify(format!("{name} from {}", c.origin_name), format!("Saved to {}.", settings::downloads_name()), Some(file.to_path_buf()));
 }
 
+/// Says that something is gone, and where the file is that it was in.
+fn notify_unreadable(what: &str, old: PathBuf) {
+    notify("TailClip couldn’t read all it had saved".into(), format!("{what} may be missing. The old file was kept."), Some(old));
+}
+
 /// "1.2 GB", as the other apps count.
 fn file_size(bytes: u64) -> String {
     let (n, unit) = match bytes {
@@ -2879,6 +2892,7 @@ mod tests {
         std::fs::write(&own, "the user's").unwrap();
         let node = tailclip_core::Node::open_in(config.clone(), GroupKey::generate(), "here".into());
         std::fs::write(config.join("group.key"), "key").unwrap();
+        std::fs::write(core::unreadable(&config.join("state.json")), "a pinned text").unwrap();
         std::fs::write(blobs.join("0123"), "a picture").unwrap();
         node.flush();
         assert!(config.join("state.json").exists());

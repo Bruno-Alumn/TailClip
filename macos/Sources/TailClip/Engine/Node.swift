@@ -92,6 +92,9 @@ final class Node {
     /// How much of this clip's file has arrived, in percent, while a large one is on its way.
     func arriving(_ c: Clip) -> Int? { q.sync { arriving[c.sha256] } }
 
+    /// If not all that was saved could be read: where the old file is.
+    let unreadable: URL?
+
     /// Called on the main queue.
     var onReceived: (Clip) -> Void = { _ in }
     var onChange: () -> Void = {}
@@ -102,7 +105,8 @@ final class Node {
         self.dir = dir
         token = key.requestToken
         try? FileManager.default.createDirectory(at: dir.appendingPathComponent("blobs"), withIntermediateDirectories: true)
-        let saved = Storage.loadState(from: dir)
+        let saved: Storage.Saved?
+        (saved, unreadable) = Storage.loadState(from: dir)
         myself = PeerInfo(id: saved.flatMap { $0.id.isEmpty ? nil : $0.id } ?? newID(),
                           name: name, platform: platformName, version: appVersion)
         clock = max(saved?.clock ?? 0, saved?.newest?.stamp ?? 0)
