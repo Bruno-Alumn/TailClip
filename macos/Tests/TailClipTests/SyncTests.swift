@@ -1087,8 +1087,8 @@ final class SyncTests: XCTestCase {
                 a.getReady()
                 await until { o.connections == 1 }
             }
-            let started = Date()
-            a.share(kind: "file", file: try file(1_000_000).url, name: "f", mime: "x/y")
+            let url = try file(1_000_000).url, started = Date()
+            a.share(kind: "file", file: url, name: "f", mime: "x/y")
             await until { o.requests.count == 1 }
             await until { a.taken(by: "other").file == 0 }
             let took = Date().timeIntervalSince(started)
@@ -1107,8 +1107,8 @@ final class SyncTests: XCTestCase {
         defer { o.stop() }
         // 60 kB/s, in steps that are far shorter than any limit.
         o.slowly = true
-        let started = Date()
-        a.share(kind: "file", file: try file(1_000_000).url, name: "f", mime: "x/y")
+        let url = try file(1_000_000).url, started = Date()
+        a.share(kind: "file", file: url, name: "f", mime: "x/y")
         await until(8) { a.taken(by: "other").file == 0 }
         let took = Date().timeIntervalSince(started)
         XCTAssertTrue((4.8..<6).contains(took), "\(took) s")
@@ -1135,8 +1135,8 @@ final class SyncTests: XCTestCase {
         // macOS answers for no address of this kind but 127.0.0.1: connecting neither works nor fails.
         let peer = Data(#"{"id":"other","name":"Other","platform":"linux","addr":"127.0.0.77:8788"}"#.utf8).base64urlNoPad
         _ = try await get(a, "/v1/newest", ["X-TailClip-Peer": peer, "X-TailClip-Accept": "file=1000000"])
-        let started = Date()
-        a.share(kind: "file", file: try file(1_000_000).url, name: "f", mime: "x/y")
+        let url = try file(1_000_000).url, started = Date()
+        a.share(kind: "file", file: url, name: "f", mime: "x/y")
         await until(20) { !a.peers.contains(where: \.online) }
         let took = Date().timeIntervalSince(started)
         XCTAssertTrue((2.8..<4.5).contains(took), "\(took) s")
