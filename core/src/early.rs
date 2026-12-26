@@ -11,6 +11,8 @@ use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, LazyBu
 
 /// Phones hang up on a connection that says nothing for 5 s.
 const HOLD: Duration = Duration::from_secs(4);
+/// How long a connection takes at most if nothing gets lost, even through a relay far away.
+const USUAL: Duration = Duration::from_millis(300);
 
 /// At most one connection for each address.
 #[derive(Default)]
@@ -22,6 +24,7 @@ pub(crate) struct Early {
 
 struct Call {
     id: u64,
+    begun: Instant,
     /// The connection, once it is made.
     made: Option<TcpStream>,
     /// How many are being made. The first that is there counts.
@@ -40,7 +43,7 @@ impl Early {
             if all.contains_key(&addr) {
                 return;
             }
-            all.insert(addr.clone(), Call { id: mine, made: None, tries: 1, wanted: false });
+            all.insert(addr.clone(), Call { id: mine, begun: Instant::now(), made: None, tries: 1, wanted: false });
         }
         self.make(addr, mine, connect);
     }
@@ -77,23 +80,28 @@ impl Early {
     }
 
     /// The connection to `addr`, for one request. One that is still being made has a head start,
-    /// but its first packets may have been lost, and are only repeated after a second or two: so
-    /// another try is made with `connect`, and the first that is there is it. None if another clip
-    /// waits already, which gets it.
+    /// but its first packets may have been lost, and are only repeated after a second or two: so if it
+    /// takes longer than usual, another try is made with `connect`, and the first that is there is it.
+    /// None if another clip waits already, which gets it.
     pub fn take(self: &Arc<Self>, addr: &str, connect: impl FnOnce(&str) -> Option<TcpStream> + Send + 'static) -> Option<TcpStream> {
         let mut all = self.all.lock().unwrap();
         let call = all.get_mut(addr)?;
         if std::mem::replace(&mut call.wanted, true) {
             return None;
         }
-        if call.made.is_none() {
-            call.tries += 1;
-            let mine = call.id;
+        let (mine, usual) = (call.id, USUAL.saturating_sub(call.begun.elapsed()));
+        let making = |all: &mut HashMap<String, Call>| all.get(addr).is_some_and(|c| c.id == mine && c.made.is_none());
+        let (mut all, waited) = self.changed.wait_timeout_while(all, usual, making).unwrap();
+        if waited.timed_out() {
+            all.get_mut(addr)?.tries += 1;
             drop(all);
             self.make(addr.into(), mine, connect);
             all = self.all.lock().unwrap();
         }
-        let mut all = self.changed.wait_while(all, |all| all.get(addr).is_some_and(|c| c.made.is_none())).unwrap();
+        let mut all = self.changed.wait_while(all, making).unwrap();
+        if all.get(addr)?.id != mine {
+            return None;
+        }
         let made = all.remove(addr)?.made;
         self.changed.notify_all();
         made
@@ -220,6 +228,30 @@ mod tests {
         }
     }
 
+    /// It takes as long as a connection to another continent, and the clip is ready before it is there.
+    #[test]
+    fn a_connection_that_takes_as_long_as_usual_is_the_only_one() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = listener.local_addr().unwrap();
+        let early = Arc::new(Early::default());
+        let begun = Instant::now();
+        early.open("a".into(), move |_| {
+            std::thread::sleep(Duration::from_millis(100));
+            TcpStream::connect(to).ok()
+        });
+        let second = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let made = early.take("a", {
+            let second = Arc::clone(&second);
+            move |_| {
+                second.store(true, std::sync::atomic::Ordering::Relaxed);
+                None
+            }
+        });
+        assert!(made.is_some());
+        // On a busy computer, it may take longer than usual after all.
+        assert!(!second.load(std::sync::atomic::Ordering::Relaxed) || begun.elapsed() >= USUAL);
+    }
+
     /// The early connection's first packets got lost, or it is on its way for much too long.
     #[test]
     fn a_clip_tries_again_while_the_early_connection_hangs() {
@@ -256,7 +288,7 @@ mod tests {
         let to = listener.local_addr().unwrap();
         let early = Arc::new(Early::default());
         early.open("a".into(), move |_| {
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_secs(2));
             TcpStream::connect(to).ok()
         });
         let first = std::thread::spawn({
@@ -267,7 +299,7 @@ mod tests {
         // Waiting would only take away from the time that it has to make one.
         let start = Instant::now();
         assert!(early.take("a", |_| unreachable!()).is_none());
-        assert!(start.elapsed() < Duration::from_millis(200), "{:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
         assert!(first.join().unwrap(), "the first still gets it");
     }
 }

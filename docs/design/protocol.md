@@ -39,8 +39,9 @@ all three.
     connection. If it fails before an answer came, for whatever reason, send the request again on a new
     one: a clip that arrives twice changes nothing. If there is nothing to send after all, close it.
   - One for each peer is enough, however often something is copied. If it isn't up yet when the clip
-    is ready, make another one beside it, and use whichever is there first: the first packets of the early one
-    may have been lost, and TCP repeats them only after a second or more. Close the other one. The
+    is ready, wait for it. Once it has taken 300 ms, longer than usual even through a relay, make another one
+    beside it, and use whichever is there first: the first packets of the early one may have been lost, and TCP
+    repeats them only after a second or more. Close the other one. The
     next clip doesn't wait for one that another gets, but makes its own at once.
   - One that can't be made says nothing about the peer by itself: a clip still tries to connect again. But the
     time it waited for the early one counts, so that a peer that is gone is found out in 3 s, not in 6. Leave

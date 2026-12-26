@@ -893,7 +893,7 @@ final class Node {
         var answer: (Data, HTTPURLResponse)?
         var form = await clip.best(for: taken(by: p.id))
         let asked = Date()
-        var connection = await early.take(p.addr)
+        var connection = await early.take(p.addr) { try? await Connection(to: $0, limit: max(0.3, 3 + asked.timeIntervalSinceNow)) }
         /// How long the device has to take a call. However long it was waited for in vain by now, a clip
         /// gets the same time for it. Always a little: one that is back since then answers at once.
         var patience = max(0.3, 3 + asked.timeIntervalSinceNow)

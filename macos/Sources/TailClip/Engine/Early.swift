@@ -6,9 +6,11 @@ import Foundation
 final class Early {
     /// Phones hang up on a connection that says nothing for 5 s.
     private static let hold: Duration = .seconds(4)
+    /// How long a connection takes at most if nothing gets lost, even through a relay far away.
+    static let usual: TimeInterval = 0.3
 
     private let lock = NSLock()
-    private var all: [String: (id: UUID, made: Task<Connection?, Never>, isUp: Bool)] = [:]
+    private var all: [String: (id: UUID, begun: Date, made: Task<Connection?, Never>, isUp: Bool)] = [:]
 
     /// Has `connect` make a connection to `addr`, unless there is one or one is being made. It is
     /// closed if nobody takes it in time.
@@ -16,7 +18,7 @@ final class Early {
         let id = UUID()
         lock.withLock {
             guard all[addr] == nil else { return }
-            all[addr] = (id, Task {
+            all[addr] = (id, Date(), Task {
                 let made = await connect(addr), wait = made == nil ? .zero : Self.hold
                 lock.withLock { if all[addr]?.id == id { all[addr]?.isUp = true } }
                 Task { [weak self] in
@@ -29,15 +31,21 @@ final class Early {
     }
 
     /// The connection to `addr`, for one request. One that is still being made has a head start, but
-    /// its first packets may have been lost, and are only repeated after a second or two: so another
-    /// try is made with `connect`, and the first that is there is it.
+    /// its first packets may have been lost, and are only repeated after a second or two: so if it takes
+    /// longer than usual, another try is made with `connect`, and the first that is there is it.
     func take(_ addr: String, connect: @escaping @Sendable (String) async -> Connection? = { try? await Connection(to: $0) }) async -> Connection? {
         guard let first = lock.withLock({ all.removeValue(forKey: addr) }) else { return nil }
         if first.isUp { return await first.made.value }
         let (tries, one) = AsyncStream.makeStream(of: Connection?.self)
-        for t in [first.made, Task { await connect(addr) }] { Task { one.yield(await t.value) } }
+        let second = Task { () -> Connection? in
+            guard (try? await Task.sleep(for: .seconds(max(0, Self.usual + first.begun.timeIntervalSinceNow)))) != nil else { return nil }
+            return await connect(addr)
+        }
+        for t in [first.made, second] { Task { one.yield(await t.value) } }
         var failed = 0
         for await made in tries {
+            // Not if it hasn't begun yet.
+            second.cancel()
             if made != nil { return made }
             failed += 1
             if failed == 2 { break }

@@ -1719,6 +1719,26 @@ final class SyncTests: XCTestCase {
         }
     }
 
+    /// It takes as long as a connection to another continent, and the clip is ready before it is there.
+    func testAConnectionThatTakesAsLongAsUsualIsTheOnlyOne() async {
+        let early = Early(), l = Other([.status(200)])
+        defer { l.stop() }
+        await until { l.port != 0 }
+        let addr = "127.0.0.1:\(l.port)", begun = Date()
+        early.open(addr) { addr in
+            try? await Task.sleep(for: .milliseconds(100))
+            return try? await Connection(to: addr)
+        }
+        let made = await early.take(addr) { addr in try? await Connection(to: addr) }
+        XCTAssertNotNil(made)
+        // On a busy computer, it may take longer than usual after all.
+        if Date().timeIntervalSince(begun) < Early.usual {
+            await until { l.connections > 0 }
+            try? await Task.sleep(for: .milliseconds(500))
+            XCTAssertEqual(l.connections, 1)
+        }
+    }
+
     func testAClipTriesAgainWhileTheEarlyConnectionHangs() async {
         let early = Early(), l = Other([.status(200)])
         defer { l.stop() }
