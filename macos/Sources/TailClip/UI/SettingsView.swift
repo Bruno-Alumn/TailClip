@@ -114,12 +114,18 @@ struct DevicesTab: View {
     var body: some View {
         Form {
             Section {
-                if model.peers.isEmpty {
+                if model.keyIsLocked {
+                    Text("TailClip can’t read its key, so nothing is synced.").foregroundStyle(.secondary)
+                    Button("Try Again") { model.unlockKey() }
+                } else if model.phase == .welcome {
+                    Text("This Mac isn’t in a TailClip group.").foregroundStyle(.secondary)
+                    Button("Get Started…") { WelcomeWindow.show() }
+                } else if model.peers.isEmpty {
                     Text("No other devices yet. Add one below.").foregroundStyle(.secondary)
                 }
                 ForEach(model.peers, id: \.info.id) { p in
                     HStack(spacing: 10) {
-                        Image(systemName: platformSymbol(p.info.platform)).frame(width: 22).foregroundStyle(.secondary)
+                        Image(systemName: platformSymbol(p.info.platform)).frame(width: 22).foregroundStyle(.secondary).accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(p.info.name)
                             Text([platformLabel(p.info.platform), p.info.version].filter { !$0.isEmpty }.joined(separator: " · "))
@@ -154,6 +160,12 @@ struct DevicesTab: View {
                             Button(copied ? "Copied" : "Copy Invite") {
                                 model.copyInvite()
                                 copied = true
+                                announce("Copied")
+                            }
+                            // Something else may be on the clipboard soon.
+                            .task(id: copied) {
+                                guard copied, (try? await Task.sleep(for: .seconds(3))) != nil else { return }
+                                copied = false
                             }
                             Text("The code and invite let a device into your group. Only share them with your own devices.")
                                 .font(.caption).foregroundStyle(.secondary)
@@ -163,27 +175,31 @@ struct DevicesTab: View {
                     .padding(.vertical, 4)
                 }
             }
-            Section {
+            if model.phase == .running { Section {
                 if let hub = model.hubAddress {
                     LabeledContent("Hub") {
                         HStack(spacing: 6) {
                             StatusDot(color: model.hubConnected ? .green : .orange)
-                            Text(hub).foregroundStyle(.secondary)
+                            Text("\(hub) · \(model.hubConnected ? "connected" : "connecting")").foregroundStyle(.secondary)
                         }
                     }
                     Button("Stop Using the Hub") { model.unpairHub() }
                 } else {
                     TextField("Hub pairing link", text: $hubLink, prompt: Text("http://100.x.y.z:8787/?token=…"))
-                        .onSubmit { hubError = model.pairHub(hubLink); announce(hubError); if hubError == nil { hubLink = "" } }
+                        .onSubmit(pairHub)
                     if let hubError { Warning(hubError, tint: .red) }
+                    if !hubLink.isEmpty { Button("Pair", action: pairHub) }
                 }
             } header: {
                 Text("Older devices")
             } footer: {
                 note("Devices still running TailClip 0.3 sync through a hub. Pair with it here and TailClip passes clips between them and your group.")
-            }
-            Section {
-                Button("Leave Group…", role: .destructive) { confirmLeave = true }
+            } }
+            // Also without its key: what is left of the group goes then.
+            if model.phase == .running || model.keyIsLocked {
+                Section {
+                    Button("Leave Group…", role: .destructive) { confirmLeave = true }
+                }
             }
         }
         .formStyle(.grouped)
@@ -192,6 +208,12 @@ struct DevicesTab: View {
         } message: {
             Text("This Mac stops syncing. To join again, you need an invite from one of your devices.")
         }
+    }
+
+    private func pairHub() {
+        hubError = model.pairHub(hubLink)
+        announce(hubError)
+        if hubError == nil { hubLink = "" }
     }
 }
 

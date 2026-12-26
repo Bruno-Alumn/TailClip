@@ -36,6 +36,8 @@ struct WelcomeView: View {
     @State private var step = 0
     @State private var invite = ""
     @State private var error: String?
+    @State private var joined = false
+    @FocusState private var typing: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -92,6 +94,7 @@ struct WelcomeView: View {
                 .multilineTextAlignment(.center).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             TextField("Invite", text: $invite, prompt: Text("tailclip://join?…"))
                 .textFieldStyle(.roundedBorder).onSubmit(submit)
+                .focused($typing).onAppear { typing = true }
             if let error { Warning(error, tint: .red) }
             HStack {
                 Button("Back") { step = 0; error = nil }
@@ -105,12 +108,12 @@ struct WelcomeView: View {
     private func submit() {
         error = model.join(invite)
         announce(error)
-        if error == nil { step = 2 }
+        if error == nil { (joined, step) = (true, 2) }
     }
 
     private var access: some View {
         VStack(spacing: 12) {
-            Text(model.access == .allowed ? "You’re all set" : "One last thing").font(.title2.weight(.semibold)).padding(.top, 14)
+            Text(model.access == .allowed && !model.tailscaleOff ? "You’re all set" : "One last thing").font(.title2.weight(.semibold)).padding(.top, 14)
             if model.access != .allowed {
                 Text("macOS asks before an app reads what you copy. Choose **Allow**, then set TailClip to **Always Allow** in Privacy & Security so your copies can reach your other devices.")
                     .multilineTextAlignment(.center).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -118,6 +121,12 @@ struct WelcomeView: View {
             HStack(spacing: 6) {
                 StatusDot(color: model.access == .allowed ? .green : .orange)
                 Text(model.access == .allowed ? "Clipboard access is on" : "Clipboard access isn’t on yet").font(.callout)
+            }
+            TailscaleNotice()
+            // An old invite, or a device that sleeps: nothing else would say so here.
+            if joined, !model.tailscaleOff, model.onlinePeers.isEmpty {
+                Text("No devices online yet. TailClip connects by itself as soon as one of your other devices is on.")
+                    .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
                 if model.access != .allowed {

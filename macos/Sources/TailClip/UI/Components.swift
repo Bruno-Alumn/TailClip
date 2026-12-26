@@ -122,7 +122,7 @@ struct Notice: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: symbol).font(.system(size: 15, weight: .medium)).foregroundStyle(tint).frame(width: 20)
+            Image(systemName: symbol).font(.system(size: 15, weight: .medium)).foregroundStyle(tint).frame(width: 20).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.system(size: 12.5, weight: .semibold))
                 Text(message).font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -132,6 +132,25 @@ struct Notice: View {
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(tint.opacity(0.08)))
+    }
+}
+
+/// What to do where Tailscale is missing or off, and nothing if it is on.
+struct TailscaleNotice: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if !model.tailscaleInstalled {
+            Notice(symbol: "network.slash", title: "Tailscale isn’t installed",
+                   message: "TailClip finds your other devices through Tailscale.", action: "Get Tailscale", tint: .red) {
+                NSWorkspace.shared.open(URL(string: "https://tailscale.com/download/mac")!)
+            }
+        } else if model.tailscaleOff {
+            Notice(symbol: "network.slash", title: "Tailscale is off",
+                   message: "Turn it on and TailClip reconnects by itself.", action: Tailnet.app == nil ? nil : "Open Tailscale", tint: .red) {
+                if let app = Tailnet.app { NSWorkspace.shared.open(app) }
+            }
+        }
     }
 }
 

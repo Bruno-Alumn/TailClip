@@ -94,21 +94,13 @@ struct MenuView: View {
     }
 
     @ViewBuilder private var notices: some View {
-        if !model.tailscaleInstalled {
-            Notice(symbol: "network.slash", title: "Tailscale isn’t installed",
-                   message: "TailClip finds your other devices through Tailscale.", action: "Get Tailscale", tint: .red) {
-                NSWorkspace.shared.open(URL(string: "https://tailscale.com/download/mac")!)
-            }
-        } else if model.portTaken {
+        if model.portTaken {
             Notice(symbol: "exclamationmark.triangle", title: "This Mac can’t receive clips",
                    message: "Another app uses port \(String(peerPort)), or TailClip is open for another user of this Mac.", action: "Try Again", tint: .red) {
                 model.node?.askEveryone()
             }
-        } else if !model.listening {
-            Notice(symbol: "network.slash", title: "Tailscale is off",
-                   message: "Turn it on and TailClip reconnects by itself.", action: Tailnet.app == nil ? nil : "Open Tailscale", tint: .red) {
-                if let app = Tailnet.app { NSWorkspace.shared.open(app) }
-            }
+        } else {
+            TailscaleNotice()
         }
         if model.access != .allowed {
             Notice(symbol: "doc.on.clipboard", title: "Allow clipboard access",
@@ -178,7 +170,7 @@ struct MenuView: View {
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.045)))
         } else {
             VStack(spacing: 4) {
-                Image(systemName: "doc.on.clipboard").font(.system(size: 20, weight: .light)).foregroundStyle(.tertiary)
+                Image(systemName: "doc.on.clipboard").font(.system(size: 20, weight: .light)).foregroundStyle(.tertiary).accessibilityHidden(true)
                 Text("Nothing copied yet").font(.system(size: 12, weight: .medium))
                 Text("Copy something on any of your devices.").font(.system(size: 11)).foregroundStyle(.secondary)
             }
@@ -313,6 +305,7 @@ struct RecentRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(clip.pinned ? "Pinned: " : "")\(clip.line), from \(clip.from), \(relativeTime(clip.created))")
+        .accessibilityValue(arriving.map { "\($0)% received" } ?? (fetching ? "Fetching" : ""))
         .accessibilityHint("Copies it again, here and on your other devices")
         .accessibilityAddTraits(selected == true ? .isSelected : [])
         .accessibilityActions { if clip.canPin { Button(clip.pinned ? "Unpin" : "Pin", action: pin) } }

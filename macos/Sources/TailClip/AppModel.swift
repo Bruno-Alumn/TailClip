@@ -63,6 +63,7 @@ final class AppModel {
     /// Tailscale is on, but something else listens where TailClip would.
     private(set) var portTaken = false
     private(set) var tailscaleInstalled = Tailnet.cli != nil
+    var tailscaleOff: Bool { !listening && !portTaken }
     private(set) var hubConnected = false
     private(set) var hubAddress: String?
     private(set) var access = PasteboardWatcher.Access.notAsked
@@ -357,7 +358,7 @@ final class AppModel {
         (newest, recent, rows, fetching, recentNote) = (nil, [], [:], nil, nil)
         (newestFiles, newestFileSha, askedFor) = ([], "", nil)
         (lastSha, awaited) = ("", nil)
-        phase = .welcome
+        (phase, keyIsLocked) = (.welcome, false)
         // One that was left open stays on its last step.
         WelcomeWindow.close()
     }
@@ -1013,6 +1014,7 @@ final class AppModel {
             r.setValue("TailClip-macOS/\(appVersion)", forHTTPHeaderField: "User-Agent")
             guard let (d, answer) = try? await URLSession.shared.data(for: r), (answer as? HTTPURLResponse)?.statusCode == 200 else {
                 updateNote = "Couldn’t check for updates."
+                if force { announce(updateNote) }
                 return
             }
             updateChecked = Date()
@@ -1020,10 +1022,12 @@ final class AppModel {
                 // One that couldn't be installed gets another chance.
                 updateByHand = Updater.own() == nil
                 update = found
+                if force { announce("TailClip \(found.version) is available.") }
                 watchForQuiet()
             } else {
                 update = nil
                 updateNote = "You’re on the latest version."
+                if force { announce(updateNote) }
             }
         }
     }
@@ -1083,6 +1087,8 @@ final class AppModel {
                     updateOffline = Date()
                 } else { updateByHand = true }
                 updateNote = "Couldn’t install the update."
+                // Not out of nowhere, when it installs itself.
+                if NSApp.isActive { announce(updateNote) }
                 updating = false
             }
         }
