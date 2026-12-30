@@ -32,17 +32,26 @@ import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
@@ -86,6 +95,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -113,6 +123,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
@@ -322,7 +333,14 @@ private fun updateAction(installing: Int?, byHand: Boolean): String = when {
 /** Between the parts of the home screen. */
 private val GAP = 12.dp
 
-@OptIn(ExperimentalMaterial3Api::class)
+/** Where nothing may lie. Below, what scrolls goes on behind the system's bar, and ends above it. */
+@Composable
+private fun aboveAndBeside() = ScaffoldDefaults.contentWindowInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+
+@Composable
+private fun barBelow() = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPairAgain: () -> Unit) {
     val ctx = LocalContext.current
@@ -341,9 +359,11 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
         snackbar.showSnackbar(msg)
     }
 
+    // On a phone on its side, the keyboard leaves about as much room as the bar takes.
+    val cramped = WindowInsets.isImeVisible && LocalConfiguration.current.screenHeightDp < 480
     Scaffold(
         topBar = {
-            TopAppBar(
+            if (!cramped) TopAppBar(
                 title = { Text(stringResource(R.string.app_name), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 actions = {
                     StatusChip(status, prefs.deviceName)
@@ -352,7 +372,8 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
         },
-        snackbarHost = { SnackbarHost(snackbar) },
+        snackbarHost = { SnackbarHost(snackbar, Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))) },
+        contentWindowInsets = aboveAndBeside(),
     ) { pad ->
         var search by rememberSaveable { mutableStateOf("") }
         val list = rememberLazyListState()
@@ -362,7 +383,7 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
         }
         LazyColumn(
             Modifier.fillMaxSize().padding(pad).imePadding(), list,
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp - GAP),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp - GAP + barBelow()),
         ) {
             // The earlier clips are items of their own, so that only those on screen are built. They
             // lie against each other, which is why the space between the others is not the list's.
@@ -594,7 +615,7 @@ private fun Composer(typed: MutableState<String>, onSent: (String) -> Unit) {
 
     fun finish(r: Outgoing.Result, clearText: Boolean) {
         sending = false
-        if (r.error == null && clearText) text = ""
+        if ((r.error == null || r.later) && clearText) text = ""
         onSent(r.error ?: res.getQuantityString(R.plurals.sent_items, r.sent, r.sent))
     }
 
@@ -969,8 +990,9 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
         },
+        contentWindowInsets = aboveAndBeside(),
     ) { pad ->
-        Column(Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).imePadding()) {
+        Column(Modifier.fillMaxSize().padding(pad).imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = barBelow())) {
             Group(stringResource(R.string.set_this_phone)) {
                 Column(Modifier.padding(16.dp)) {
                     OutlinedTextField(

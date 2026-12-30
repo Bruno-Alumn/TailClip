@@ -64,7 +64,8 @@ enum class Pick {
 
 /** Sends text and files from this phone to its group and hub. Blocking; call off the main thread. */
 object Outgoing {
-    class Result(val sent: Int, val error: String?)
+    /** `later`: nobody answered, but it goes to each device once that is back. */
+    class Result(val sent: Int, val error: String?, val later: Boolean = false)
 
     /** The peer node, started if Android had stopped the app since the last clip. */
     private fun node(ctx: Context): PeerNode? {
@@ -91,8 +92,9 @@ object Outgoing {
         if (hub == null && node == null) return Result(0, ctx.getString(R.string.err_not_paired))
         val sha = sha256(text)
         latest?.sending(sha)
+        var later = false
         val error = if (hub == null) try {
-            if (node!!.sendText(text, html, to)) null else nobody(ctx, to)
+            if (node!!.sendText(text, html, to)) null else nobody(ctx, to).also { later = to == null }
         } catch (_: PeerNode.TooLarge) {
             ctx.getString(R.string.err_text_too_long)
         } catch (e: PeerNode.TooOld) {
@@ -102,7 +104,7 @@ object Outgoing {
             try { hub.sendText(text); null } catch (e: Exception) { errorText(ctx, e) }
         }
         if (error != null) latest?.notSent(sha)
-        return Result(if (error == null) 1 else 0, error)
+        return Result(if (error == null) 1 else 0, error, later)
     }
 
     fun sendUris(ctx: Context, uris: List<Uri>, to: PeerNode.PeerInfo? = null, progress: (Int) -> Unit = {}): Result = Busy.during {

@@ -3,6 +3,16 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [Unreleased]
+
+### Changed
+- Android: lists go on behind the bar at the bottom of the screen.
+
+### Fixed
+- Windows and Linux: Tailscale is found wherever it was installed.
+- Android: messages after sending show above the keyboard, not behind it. On a phone held sideways, so does what a search finds.
+- Android: a text that waits for your devices to come back no longer stays in the text box as if it hadn't been sent.
+
 ## [0.28.0] - 2026-12-30
 
 Copies arrive two to three times sooner, and TailClip does less work. Devices with an older version keep working with this one.
