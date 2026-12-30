@@ -152,7 +152,12 @@ jobs:
           key: cargo-macos-${{ steps.rust.outputs.version }}-${{ hashFiles('core/Cargo.*') }}
       - name: Test
         working-directory: macos
-        run: swift test
+        # Each line at once, or a run that is stopped hides its last tests. Tests that hang say where.
+        env:
+          NSUnbufferedIO: "YES"
+        run: |
+          (sleep 900; for p in $(pgrep -x xctest); do sample "$p" 3 -mayDie -file /dev/stdout; kill -9 "$p"; done) &
+          swift test
       # The Android job checks the Kotlin engine.
       - name: Syncs with the Rust engine
         env:
