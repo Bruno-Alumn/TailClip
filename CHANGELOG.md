@@ -3,6 +3,36 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.28.0] - 2026-12-30
+
+Copies arrive two to three times sooner, and TailClip does less work. Devices with an older version keep working with this one.
+
+### Changed
+- What you copy arrives sooner: a short text in about a third of the time, and long texts and small pictures too. Long texts, and files that shrink, take far fewer bytes on the way.
+- Web app: the first visit loads a small part of what it did, with small pictures in the list.
+- Smaller downloads: half the size on Android, and a quarter less on a Mac.
+- Linux: TailClip gives memory back after large clips.
+- Mac: a copy is noticed sooner, and search in the recent clips is instant.
+- The welcome's last step says what is still missing, such as Tailscale, the port or the firewall. TailClip also tells apart that Tailscale isn't installed, is off, or doesn't answer.
+- The apps say why an image or file can't be copied yet, and tell "no devices online" from "no other devices".
+- Easier to use with a keyboard and a screen reader, in all apps and the web app.
+
+### Fixed
+- Windows and Linux: TailClip reconnects within seconds if Tailscale isn't ready yet after a start or sleep, and its window no longer freezes while Tailscale is slow.
+- A damaged settings file no longer makes a computer forget its devices and pinned texts. The old file is kept, and TailClip tells you where.
+- A copy you make just as a clip arrives stays, a clip that comes right after a password arrives, and of two clips the newer one wins.
+- Leaving a group deletes TailClip's own copies of pictures and files, and nothing is sent any more after that. **Clear** deletes the copies too.
+- Android keeps the newest file for devices that were away, and fetches a damaged file again.
+- A computer set up from a copy of another one's disk syncs as a device of its own.
+- An invite that a mail or chat broke over several lines can be pasted.
+- Linux: a copy isn't lost when another app hangs.
+- Windows and Linux: "Remove" stays with its device when the list of devices changes.
+- Mac: devices of another Tailscale user no longer show as offline, and files still arrive after TailClip's folder was deleted.
+- Search finds "İstanbul" by "istanbul", and accented file names from a Mac on Windows and Linux.
+- Device names can have any letters, and accents in file names are kept.
+- Hub: a device that fell behind gets the newest clip, one damaged entry no longer empties the history, and a full disk during an update leaves nothing broken.
+- 0.x agents: what you copy while the hub is away is sent once it is back.
+
 ## [0.27.0] - 2026-12-25
 
 ### Added
