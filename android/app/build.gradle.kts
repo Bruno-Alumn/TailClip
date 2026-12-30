@@ -65,6 +65,8 @@ android {
 
     // Tests run on the computer; Android's own classes (Log) just return defaults there.
     testOptions.unitTests.isReturnDefaultValues = true
+    // Why a test failed, in the log: a CI run leaves no report behind.
+    testOptions.unitTests.all { it.testLogging { exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL; events("failed") } }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
