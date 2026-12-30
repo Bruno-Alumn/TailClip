@@ -150,7 +150,8 @@ class Relay(private val to: String) : AutoCloseable {
                             val asked = ByteArrayOutputStream()
                             val asking = thread(isDaemon = true) { runCatching { pass(here, there, asked) } }
                             val answer = ByteArrayOutputStream()
-                            pass(there, here, answer)
+                            // Whoever has all it needs of a packed answer hangs up, maybe before the last bytes of it.
+                            runCatching { pass(there, here, answer) }
                             asking.join(1_000)
                             done += Message(asked.toByteArray()) to Message(answer.toByteArray())
                         }
