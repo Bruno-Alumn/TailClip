@@ -13,7 +13,7 @@ Copies arrive two to three times sooner, and TailClip does less work. Devices wi
 - Smaller downloads: half the size on Android, and a quarter less on a Mac.
 - Linux: TailClip gives memory back after large clips.
 - Mac: a copy is noticed sooner, and search in the recent clips is instant.
-- The welcome's last step says what is still missing, such as Tailscale, the port or the firewall. TailClip also tells apart that Tailscale isn't installed, is off, or doesn't answer.
+- The welcome's last step says what is still missing, such as Tailscale, the port or the firewall. On Windows and Linux, TailClip also tells whether Tailscale isn't installed, is off, or doesn't answer.
 - The apps say why an image or file can't be copied yet, and tell "no devices online" from "no other devices".
 - Easier to use with a keyboard and a screen reader, in all apps and the web app.
 

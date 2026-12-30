@@ -2566,8 +2566,10 @@ async fn a_file_that_arrives_says_nothing_new_about_its_device() {
         let all = answer("200 OK", &[], &data);
         s.write_all(&all[..1_000]).await.unwrap();
         if removed {
-            a.node.state.lock().unwrap().peers.get_mut("fake").unwrap().online = false;
-            a.node.remove("fake");
+            // One that is online can't be removed, and the first bytes can still say in between that it is.
+            while a.node.state.lock().unwrap().peers.get_mut("fake").map(|p| p.online = false).is_some() {
+                a.node.remove("fake");
+            }
         } else {
             a.node.learn(PeerInfo { id: "fake".into(), name: "New name".into(), platform: "linux".into(), addr: "127.0.0.1:9".into(), version: "9".into() }, true);
         }
