@@ -156,8 +156,11 @@ jobs:
         env:
           NSUnbufferedIO: "YES"
         run: |
-          (sleep 900; for p in $(pgrep -x xctest); do sample "$p" 3 -mayDie -file /dev/stdout; kill -9 "$p"; done) &
-          swift test
+          (sleep 900 >/dev/null 2>&1; for p in $(pgrep -x xctest); do sample "$p" 3 -mayDie -file /dev/stdout; kill -9 "$p"; done) &
+          watch=$! failed=0
+          swift test || failed=$?
+          kill "$watch" || true
+          exit "$failed"
       # The Android job checks the Kotlin engine.
       - name: Syncs with the Rust engine
         env:
