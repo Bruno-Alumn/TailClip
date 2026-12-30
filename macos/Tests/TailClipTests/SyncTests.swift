@@ -159,7 +159,7 @@ final class SyncTests: XCTestCase {
     /// A device that answers its one request with `answer`, and hangs up once `enough`. Returns
     /// its address, and later what it was sent.
     private func answering(_ answer: Data, enough: @escaping () -> Bool = { true }) async throws -> (addr: String, asked: () async -> String) {
-        let l = try NWListener(using: .tcp, on: .any), asked = expectation(description: "asked")
+        let l = try NWListener.local(), asked = expectation(description: "asked")
         var head = ""
         l.newConnectionHandler = { c in
             c.start(queue: .main)
@@ -1280,7 +1280,7 @@ final class SyncTests: XCTestCase {
             var file: Int? { head.components(separatedBy: "X-TailClip-File: ").dropFirst().first.flatMap { Int($0.prefix { !$0.isNewline }) } }
         }
 
-        private let l = try! NWListener(using: .tcp, on: .any), queue = DispatchQueue(label: "other")
+        private let l = try! NWListener.local(), queue = DispatchQueue(label: "other")
         private var answers: [Answer], open: [NWConnection] = [], got: [Request] = [], made = 0, left = 0
         var accepts = "deflate, file=1000000"
         /// Reads 3 kB every 50 ms.

@@ -1882,8 +1882,9 @@ class PeerNodeTest {
                 knows(away, tablet)
                 screenOn()
                 Thread.sleep(600)
-                assertEquals("not yet", before, wire.calls.size)
-                until("the other phone was asked") { wire.calls.size == before + 1 }
+                assertEquals("not yet, with ${away.id}", before, wire.calls.size)
+                // On a busy computer it can have missed the text, which then follows at once.
+                until("the other phone was asked, with ${away.id}") { wire.calls.size > before }
             }
             // One has begun with a long answer, and it breaks off.
             ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { server ->

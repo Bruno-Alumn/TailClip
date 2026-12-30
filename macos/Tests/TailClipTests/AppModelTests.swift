@@ -164,7 +164,7 @@ final class AppModelTests: XCTestCase {
     }
 
     func testItConnectsWhileACopyIsReadUnlessTheAppIsTurnedOff() async throws {
-        let other = try NWListener(using: .tcp, on: .any)
+        let other = try NWListener.local()
         var connections = 0
         other.newConnectionHandler = { _ in connections += 1 }
         other.start(queue: .main)
