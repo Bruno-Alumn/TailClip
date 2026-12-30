@@ -107,11 +107,12 @@ class Message(raw: ByteArray) {
         if (header("Transfer-Encoding") == "chunked") {
             val whole = StringBuilder()
             while (true) {
-                val n = rest.substringBefore("\r\n").toInt(16)
+                // Nothing more, or half a chunk: the one who asked had hung up by then.
+                val n = rest.substringBefore("\r\n", "").toIntOrNull(16) ?: break
                 rest = rest.substringAfter("\r\n")
                 if (n == 0) break
-                whole.append(rest, 0, n)
-                rest = rest.substring(n + 2)
+                whole.append(rest.take(n))
+                rest = rest.drop(n + 2)
             }
             rest = whole.toString()
         }
