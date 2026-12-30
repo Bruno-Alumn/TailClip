@@ -183,18 +183,6 @@ impl Notice {
     }
 }
 
-/// Whether Tailscale is on this computer, as far as one can see: it may only be turned off.
-fn has_tailscale() -> bool {
-    if cfg!(windows) {
-        let folders = ["ProgramW6432", "ProgramFiles"].into_iter().filter_map(std::env::var_os);
-        return folders.map(PathBuf::from).any(|f| f.join("Tailscale").join("tailscale.exe").exists());
-    }
-    // The path of an app that the desktop starts can lack some of these.
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let usual = ["/usr/bin", "/usr/sbin", "/usr/local/bin", "/run/current-system/sw/bin", "/snap/bin"].map(PathBuf::from);
-    Path::new("/var/run/tailscale").exists() || std::env::split_paths(&path).chain(usual).any(|f| f.join("tailscale").exists())
-}
-
 /// What the tray icon's tooltip and menu say.
 #[derive(Clone, PartialEq)]
 struct InTray {
@@ -767,7 +755,7 @@ impl App {
         } else if starting || unanswered {
             "Connecting…".to_string()
         } else if !listening {
-            if has_tailscale() { "Tailscale is off" } else { "No Tailscale" }.to_string()
+            if core::has_tailscale() { "Tailscale is off" } else { "No Tailscale" }.to_string()
         } else if port_taken {
             "Can’t receive".to_string()
         } else {
@@ -783,7 +771,7 @@ impl App {
         } else if unanswered {
             Notice::TailscaleSilent
         } else if node.is_some() && !listening {
-            if has_tailscale() { Notice::TailscaleOff } else { Notice::NoTailscale }
+            if core::has_tailscale() { Notice::TailscaleOff } else { Notice::NoTailscale }
         } else if port_taken {
             Notice::PortTaken
         } else if self.firewall_blocked.get() {

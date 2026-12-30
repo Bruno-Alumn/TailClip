@@ -548,13 +548,71 @@ fn tailscale_bin() -> String {
     if let Ok(p) = std::env::var("TAILCLIP_TAILSCALE") {
         return p;
     }
-    if cfg!(windows) {
-        return r"C:\Program Files\Tailscale\tailscale.exe".into();
-    }
     if cfg!(target_os = "macos") && Command::new("tailscale").arg("version").output().is_err() {
         return "/Applications/Tailscale.app/Contents/MacOS/Tailscale".into();
     }
-    "tailscale".into()
+    find_tailscale().map_or_else(|| "tailscale".into(), |p| p.to_string_lossy().into_owned())
+}
+
+/// Whether Tailscale is on this computer, as far as one can see: it may only be turned off.
+pub fn has_tailscale() -> bool {
+    cfg!(target_os = "linux") && Path::new("/var/run/tailscale").exists() || find_tailscale().is_some()
+}
+
+/// Where Tailscale's tool is. It is looked for again if it has gone, and once a minute while there
+/// is none: Windows may have to be asked for that, and the app wants to know each time it is shown.
+fn find_tailscale() -> Option<PathBuf> {
+    static FOUND: Mutex<Option<(Instant, Option<PathBuf>)>> = Mutex::new(None);
+    let mut found = FOUND.lock().unwrap();
+    match &*found {
+        Some((_, Some(p))) if p.is_file() => return Some(p.clone()),
+        Some((when, None)) if when.elapsed() < Duration::from_secs(60) => return None,
+        _ => {}
+    }
+    let now = tailscale_in(&tailscale_folders()).or_else(tailscale_of_service);
+    *found = Some((Instant::now(), now.clone()));
+    now
+}
+
+fn tailscale_in(folders: &[PathBuf]) -> Option<PathBuf> {
+    folders.iter().map(|f| f.join(if cfg!(windows) { "tailscale.exe" } else { "tailscale" })).find(|p| p.is_file())
+}
+
+fn tailscale_folders() -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::split_paths(&path).filter(|f| f.is_absolute());
+    if cfg!(windows) {
+        let programs = ["ProgramW6432", "ProgramFiles"].into_iter().filter_map(std::env::var_os).map(|f| PathBuf::from(f).join("Tailscale"));
+        return programs.chain([r"C:\Program Files\Tailscale".into()]).chain(path).collect();
+    }
+    // The path of an app that the desktop starts can lack some of these. Fedora and Arch keep snaps elsewhere.
+    let usual = ["/usr/bin", "/usr/sbin", "/usr/local/bin", "/run/current-system/sw/bin", "/snap/bin", "/var/lib/snapd/snap/bin"];
+    path.chain(usual.map(PathBuf::from)).collect()
+}
+
+/// On Windows, next to the program of Tailscale's service, wherever it was installed.
+fn tailscale_of_service() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let reg = PathBuf::from(std::env::var_os("SystemRoot")?).join(r"System32\reg.exe");
+        let mut cmd = Command::new(reg);
+        cmd.args(["query", r"HKLM\SYSTEM\CurrentControlSet\Services\Tailscale", "/v", "ImagePath"]).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let said = output_within(&mut cmd, Duration::from_secs(5)).ok()??;
+        tailscale_in(&[service_folder(&String::from_utf8_lossy(&said))?])
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// The folder in what `reg query` says of a service: `    ImagePath    REG_EXPAND_SZ    "D:\Tools\Tailscale\tailscaled.exe" -x`.
+#[cfg(any(windows, test))]
+fn service_folder(said: &str) -> Option<PathBuf> {
+    let line = said.lines().find(|l| l.trim_start().starts_with("ImagePath"))?;
+    let program = line.split_once("_SZ")?.1.trim().trim_start_matches('"');
+    let end = program.to_ascii_lowercase().find(r"\tailscaled.exe")?;
+    // The rest of a path in a drive's root has to keep its backslash.
+    Some(PathBuf::from(format!(r"{}\", &program[..end])))
 }
 
 /// Tailscale's status from its daemon's own socket, which every user on Linux may read. The
@@ -3734,6 +3792,26 @@ mod tests {
         // More than a pipe holds.
         assert_eq!(sh("head -c 300000 /dev/zero", 120_000).unwrap().map(|b| b.len()), Some(300_000));
         assert_eq!(output_within(&mut Command::new("/nowhere/tailscale"), Duration::from_secs(120)), Ok(None));
+    }
+
+    #[test]
+    fn tailscale_is_found_wherever_it_was_installed() {
+        let said = |v: &str| service_folder(&format!("\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tailscale\r\n    ImagePath    REG_EXPAND_SZ    {v}\r\n\r\n"));
+        assert_eq!(said(r#""D:\My Tools\Tailscale\tailscaled.exe""#), Some(r"D:\My Tools\Tailscale\".into()));
+        assert_eq!(said(r"D:\Tailscale\Tailscaled.exe --port 1"), Some(r"D:\Tailscale\".into()));
+        assert_eq!(said(r"D:\tailscaled.exe"), Some(r"D:\".into()));
+        assert_eq!((said(r"C:\other.exe"), service_folder("ERROR: The system was unable to find the key.")), (None, None));
+
+        let dir = std::env::temp_dir().join(format!("tailclip-test-{}", uuid::Uuid::new_v4()));
+        let tool = dir.join("b").join(if cfg!(windows) { "tailscale.exe" } else { "tailscale" });
+        // A folder of that name isn't it.
+        fs::create_dir_all(dir.join("a").join(tool.file_name().unwrap())).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+        let folders = ["none", "a", "b"].map(|f| dir.join(f));
+        assert_eq!(tailscale_in(&folders), None);
+        fs::write(&tool, "").unwrap();
+        assert_eq!(tailscale_in(&folders), Some(tool));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
