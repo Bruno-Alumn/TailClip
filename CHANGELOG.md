@@ -7,7 +7,7 @@ its GitHub release, and the hub shows its bullet points when it offers the updat
 
 ### Changed
 - Android: lists go on behind the bar at the bottom of the screen.
-- Android: with very large letters, the buttons in Settings are below the text instead of beside it, which leaves the text the whole width.
+- Android: with very large letters, most buttons in Settings are below their text instead of beside it, which leaves the text the whole width.
 - Mac: in Settings, each explanation is part of the setting it belongs to, and the window is shorter.
 
 ### Fixed

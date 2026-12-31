@@ -39,12 +39,13 @@ STATUS = json.dumps({"Self": {"UserID": 1, "HostName": "Desk", "TailscaleIPs": [
 
 
 NETWORK = f"""
-pkill -f tailclip-check-network
+[ -f {THERE}/network.pid ] && kill $(cat {THERE}/network.pid) 2>/dev/null
 ip link del tun0 2>/dev/null
 ip rule del lookup 88 2>/dev/null
-nohup unshare -n sh -c 'sleep 86400; : tailclip-check-network' >/dev/null 2>&1 &
+nohup unshare -n sleep 86400 >/dev/null 2>&1 &
 echo $! >{THERE}/network.pid
-sleep 1
+# Until it has its own.
+until [ "$(readlink /proc/$!/ns/net)" != "$(readlink /proc/$$/ns/net)" ]; do sleep 0.1; done
 set -e
 ip link add tun0 type veth peer name desk0
 ip link set desk0 netns $!
@@ -213,6 +214,13 @@ class Check:
         shell(f"input swipe {x} {a if up else b} {x} {b if up else a} 700")
         time.sleep(0.6)
 
+    def scroll_to(self, says, up=True):
+        for _ in range(20):
+            if (n := self.find(says)) and not n.cut_off():
+                return
+            self.swipe(up)
+        raise Failed(f"“{says}” is nowhere on this screen")
+
     def open(self):
         shell(f"am start -W -n {APP}/.MainActivity")
 
@@ -253,13 +261,13 @@ class Check:
     def look(self, name, but_not=None):
         """Reports what is wrong here. Returns what is where, and does nothing else if that is `but_not`."""
         time.sleep(0.4)
-        root, picture = self.screen(), Picture()
+        root = until(f"the app shows {name}", lambda: (r := self.screen()) and any(n.of_the_app and n.text.strip() for n in r.all()) and r)
+        picture = Picture()
         here = [(n.text, n.box) for n in root.all() if n.of_the_app]
         if here == but_not:
             return here
         where = f"{name}, {self.mode}" + (", large letters" if self.letters > 1 else "")
         if self.shots:
-            os.makedirs(self.shots, exist_ok=True)
             picture.save(os.path.join(self.shots, f"phone {where}.png"))
         finger = 48 * self.dots
         texts = []
@@ -269,9 +277,9 @@ class Check:
                 continue
             says = n.says().strip()
             called = f"“{says[:40]}”" if says else n.kind
-            if left < 0 or right > picture.width:
-                self.say(f"{where}: {called} sticks out of the screen")
-                continue
+            # What is outside the screen isn't in the box any more.
+            if n.text.strip() and (left <= 0 or right >= picture.width):
+                self.say(f"{where}: {called} goes on beyond the edge of the screen")
             if n.clickable and not says and not n.cut_off():
                 self.say(f"{where}: a {n.kind} at {n.box} has no name for a screen reader")
             if n.clickable and not n.cut_off() and min(right - left, bottom - top) < finger - 1:
@@ -349,6 +357,12 @@ class Check:
         shell("input keyevent 111")
         self.shows("No devices online")
         self.look("nobody online")
+        self.tap("Settings")
+        self.shows("This phone")
+        self.scroll_to("Remove Desk")
+        self.look("settings, nobody online")
+        self.scroll_to("This phone", up=False)
+        self.tap("Back")
         self.start_desk()
         self.desk_has('"while you were away"')
         self.shows("1 device")
@@ -377,16 +391,15 @@ class Check:
         self.tap("Settings")
         self.shows("This phone")
         before = None
-        for part in range(1, 12):
+        for part in range(1, 20):
             now = self.look(f"settings {part}", but_not=before)
             if now == before:
                 break
             before = now
             self.swipe()
-        for _ in range(12):
-            if self.find("Leave"):
-                break
-            self.swipe(up=False)
+        else:
+            raise Failed("Settings never ends")
+        self.scroll_to("Leave", up=False)
         self.tap("Leave")
         self.shows("Leave your TailClip group?")
         self.look("leaving")
@@ -394,16 +407,20 @@ class Check:
         shell("input keyevent 4")
         self.shows("Latest")
 
-    def start(self):
+    def is_ours(self):
+        """Nothing is changed on any other device."""
         if not EMULATOR.startswith("emulator-"):
             sys.exit(f"phone-check: {EMULATOR} is not an emulator")
-        if b"restarting" in adb("root"):
-            time.sleep(1)
-        adb("wait-for-device")
-        if shell("id -u") != "0":
+        adb("root", check=False)
+        # Its connection ends for a moment then.
+        try:
+            until("adb runs as root", lambda: adb("shell", "id -u", check=False).strip() == b"0")
+        except Failed:
             sys.exit("phone-check: this emulator's image doesn't allow `adb root`")
+
+    def start(self):
         self.stop_desk()
-        # An address as Tailscale would give it, and one for the other device.
+        shell(f"[ -f {THERE}/network.pid ] && kill $(cat {THERE}/network.pid)", check=False)
         shell(f"rm -rf {THERE}; mkdir -p {THERE}")
         # The app takes the address of an interface with "tun" in front, and only calls where it
         # would call from there. So the other device gets a network of its own, at the end of a cable.
@@ -425,6 +442,9 @@ class Check:
         self.start_desk()
 
     def run(self):
+        self.is_ours()
+        if self.shots:
+            os.makedirs(self.shots, exist_ok=True)
         try:
             self.start()
             checks = (self.pairs, self.text_arrives, self.text_leaves, self.share_leaves, self.files_arrive, self.comes_back, self.every_screen)
@@ -433,17 +453,24 @@ class Check:
                 began = time.time()
                 check()
                 print(f"   {time.time() - began:.1f} s", flush=True)
-            if crash := shell("logcat -d -b crash"):
-                raise Failed(f"something crashed: {crash[:2000]}")
         except (Failed, subprocess.SubprocessError) as e:
             self.say(str(e))
             with contextlib.suppress(Exception):
-                Picture().save(os.path.join(self.shots or self.dir, "failed.png"))
+                if self.shots:
+                    Picture().save(os.path.join(self.shots, "failed.png"))
+            with contextlib.suppress(Exception):
+                print("\n".join(n.text for n in self.screen().all() if n.text))
+            with contextlib.suppress(Exception):
                 print(shell(f"tail -n 30 {THERE}/desk.log; logcat -d -t 60 | grep -i tailclip", check=False))
         finally:
             with contextlib.suppress(Exception):
+                crash = shell("logcat -d -b crash")
+                if APP in crash:
+                    self.say(f"the app crashed: {crash[:3000]}")
+            with contextlib.suppress(Exception):
                 self.looks("light", 1.0)
                 self.stop_desk()
+                shell(f"kill $(cat {THERE}/network.pid); ip rule del lookup 88; rm -rf {THERE}")
             shutil.rmtree(self.dir, ignore_errors=True)
         print("phone-check: " + (f"{self.bad} wrong" if self.bad else "all ok"))
         return self.bad
