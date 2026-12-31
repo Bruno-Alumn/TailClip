@@ -405,6 +405,7 @@ class Check:
         self.shows("Leave your TailClip group?")
         self.look("leaving")
         self.tap("Cancel")
+        self.shows("Your devices")  # The question is gone, and won't take the key.
         shell("input keyevent 4")
         self.shows("Latest")
 
