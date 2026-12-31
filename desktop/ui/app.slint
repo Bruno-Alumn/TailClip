@@ -91,6 +91,8 @@ export global AppState {
     in-out property <string> update-action;
     in-out property <bool> updating;
     in-out property <string> welcome-error;
+    /// There is a key of a group that can't be read. The app keeps trying.
+    in-out property <bool> key-unread;
     in-out property <int> settings-tab;
     // Why the last copy on this computer didn't go out, or not all of it.
     in-out property <string> not-sent;
@@ -800,7 +802,9 @@ export component WelcomeWindow inherits Window {
                     text: "Copy on one device, paste on another. Your devices talk to each other directly over Tailscale, with no server in between.";
                     wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
                 }
-                if AppState.welcome-error != "": Problem { text: AppState.welcome-error; }
+                if AppState.welcome-error != "" || AppState.key-unread: Problem {
+                    text: AppState.welcome-error != "" ? AppState.welcome-error : "TailClip can’t read the key of its group, so nothing is synced. It keeps trying. Join again if this doesn’t go away.";
+                }
                 Button { text: "Join my other devices"; primary: true; clicked => { AppState.welcome-error = ""; root.step = 1; } }
                 Button { text: "This is my first device"; clicked => { AppState.create-group(); if AppState.welcome-error == "" { root.step = 2; } } }
             }

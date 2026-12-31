@@ -466,16 +466,15 @@ fn main() {
     // `TailClip --join <invite>`: joins without the welcome window (scripts and testing).
     let args: Vec<String> = std::env::args().collect();
     let join = args.iter().position(|a| a == "--join").and_then(|i| args.get(i + 1)).cloned();
-    match (core::load_key(), join) {
-        (Ok(Some(key)), _) => app.start_node(key),
-        (_, Some(link)) => app.join_group(link),
-        (Ok(None), None) => show_centred(app.welcome.window()),
-        (Err(e), None) => {
-            core::log(format!("couldn't read the group's key: {e}"));
-            app.key_unread.set(true);
-            app.each(|g| g.set_welcome_error("TailClip can’t read the key of its group, so nothing is synced. It keeps trying. Join again if this doesn’t go away.".into()));
-            show_centred(app.welcome.window());
-        }
+    let key = core::load_key().unwrap_or_else(|e| {
+        core::log(format!("couldn't read the group's key: {e}"));
+        app.set_key_unread(true);
+        None
+    });
+    match (key, join) {
+        (Some(key), _) => app.start_node(key),
+        (None, Some(link)) => app.join_group(link),
+        (None, None) => show_centred(app.welcome.window()),
     }
     app.ask_name();
     // After an install or a move, point "Open at login" at this copy of the app.
@@ -523,7 +522,9 @@ fn main() {
 /// Deletes the group's key, what is known of its devices and clips, and TailClip's own copies
 /// of images and files. What it saved to Downloads stays.
 fn forget_group(config: &Path, blobs: &Path) {
-    let _ = std::fs::remove_file(config.join("group.key"));
+    if let Err(e) = core::delete_key(config) {
+        core::log(format!("couldn't delete the group's key: {e}"));
+    }
     let _ = std::fs::remove_file(config.join("state.json"));
     core::forget_unreadable(&config.join("group.key"));
     core::forget_unreadable(&config.join("state.json"));
@@ -761,7 +762,7 @@ impl App {
         let has_tailscale = node.is_some() && !listening && !unanswered && !starting && core::has_tailscale();
         let port_taken = listening && node.as_ref().is_some_and(|n| n.port_taken());
         let status = if node.is_none() {
-            "Not set up".to_string()
+            if self.key_unread.get() { "Can’t read its key" } else { "Not set up" }.to_string()
         } else if starting || unanswered {
             "Connecting…".to_string()
         } else if !listening {
@@ -992,6 +993,7 @@ impl App {
         });
         *CLOCK.lock().unwrap() = Some(Arc::clone(&node));
         *self.node.borrow_mut() = Some(node);
+        self.set_key_unread(false);
         self.rt.spawn_blocking(|| {
             let blocked = firewall_blocked();
             on_ui(move |a| {
@@ -1011,7 +1013,15 @@ impl App {
         self.refresh();
     }
 
+    fn set_key_unread(&self, unread: bool) {
+        self.key_unread.set(unread);
+        self.each(|g| g.set_key_unread(unread));
+    }
+
     fn create_group(&self) {
+        if self.is_in_group() {
+            return self.each(|g| g.set_welcome_error(SharedString::new()));
+        }
         let key = GroupKey::generate();
         if self.keep_key(&key) {
             self.start_node(key);
@@ -1028,19 +1038,30 @@ impl App {
         saved.is_ok()
     }
 
-    /// The group's key couldn't be read when the app started. That may be over.
+    /// The group's key couldn't be read when the app started. That may be over: then this computer
+    /// is back in its group. Returns whether it is in one.
+    fn is_in_group(&self) -> bool {
+        if self.key_unread.get() {
+            if let Ok(Some(key)) = core::load_key() {
+                self.start_node(key);
+            }
+        }
+        self.node.borrow().is_some()
+    }
+
+    /// The same every now and then, without holding up the window while something is typed there.
     fn look_for_key(&self) {
-        if !self.key_unread.get() {
-            return;
-        }
-        if self.node.borrow().is_some() {
-            return self.key_unread.set(false);
-        }
-        if let Ok(Some(key)) = core::load_key() {
-            self.key_unread.set(false);
-            self.each(|g| g.set_welcome_error(SharedString::new()));
-            let _ = self.welcome.hide();
-            self.start_node(key);
+        if self.key_unread.get() {
+            self.rt.spawn_blocking(|| {
+                if let Ok(Some(key)) = core::load_key() {
+                    on_ui(|a| {
+                        if a.key_unread.get() {
+                            let _ = a.welcome.hide();
+                            a.start_node(key);
+                        }
+                    });
+                }
+            });
         }
     }
 
@@ -1049,10 +1070,16 @@ impl App {
             self.each(|g| g.set_welcome_error("That isn’t a TailClip invite. Copy it again from another device’s Add a Device screen.".into()));
             return;
         };
-        if !self.keep_key(&key) {
+        if self.is_in_group() {
+            if self.node.borrow().as_ref().is_some_and(|n| n.key.to_b64() != key.to_b64()) {
+                self.each(|g| g.set_welcome_error("This computer is already in a group. To join another one, leave it first: Settings, Devices.".into()));
+                return;
+            }
+        } else if self.keep_key(&key) {
+            self.start_node(key);
+        } else {
             return;
         }
-        self.start_node(key);
         self.welcome.set_joined(true);
         self.welcome.set_step(2);
         if let (Some(seed), Some(node)) = (seed, self.node.borrow().clone()) {

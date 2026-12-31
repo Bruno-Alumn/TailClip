@@ -1156,17 +1156,31 @@ class Check:
             raise Failed("the group's key is still there")
         # A key that can't be read isn't one that isn't there: the app waits for it.
         key = self.path("app", "group.key")
-        with open(key, "w") as f:
-            f.write("half of a k")
+        def key_is(text):
+            with open(key, "w") as f:
+                f.write(text)
+        half = "half of a k"
+        with open(self.path("daemon", "group.key")) as f:
+            whole = f.read()
+        key_is(half)
         self.start_app()
         time.sleep(3)
         self.screenshot("welcome without its key")
-        with open(self.path("daemon", "group.key")) as f:
-            whole = f.read()
-        with open(key, "w") as f:
-            f.write(whole)
+        key_is(whole)
         until("the app is back in its group", lambda: self.call(APP, "/v1/hello"), 40)
         until("the app opens at login again", self.clip.opens_at_login)
+        # Nor does someone in a hurry replace one that can be read again.
+        self.app.kill()
+        self.app.wait()
+        key_is(half)
+        self.start_app()
+        time.sleep(3)
+        key_is(whole)
+        self.clip.click(self.app.pid, "This is my first device")
+        until("the app is back in its group at once", lambda: self.call(APP, "/v1/hello"), 10)
+        with open(key) as f:
+            if f.read() != whole:
+                raise Failed("the group's key was replaced")
         until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
 
     def dark_mode(self):

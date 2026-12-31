@@ -539,6 +539,18 @@ pub fn save_key(key: &GroupKey) -> std::io::Result<()> {
     save_key_in(&config_dir(), key)
 }
 
+/// Deletes the group's key. Another program can hold on to it for a moment, as in `read_saved`.
+pub fn delete_key(dir: &Path) -> std::io::Result<()> {
+    let file = dir.join("group.key");
+    for _ in 0..10 {
+        match fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(50)),
+            _ => return Ok(()),
+        }
+    }
+    fs::remove_file(&file)
+}
+
 /// One that couldn't be read is kept next to it.
 fn save_key_in(dir: &Path, key: &GroupKey) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
@@ -3869,6 +3881,9 @@ mod tests {
         assert_eq!(fs::read_to_string(&unreadable(&file)[0]).unwrap(), "half of a k");
         forget_unreadable(&file);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        delete_key(&dir).unwrap();
+        delete_key(&dir).unwrap();
+        assert_eq!(load(), Ok(None));
         fs::remove_dir_all(&dir).unwrap();
     }
 
