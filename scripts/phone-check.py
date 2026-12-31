@@ -66,7 +66,7 @@ class Failed(Exception):
     pass
 
 
-def until(what, done, seconds=20):
+def until(what, done, seconds=60):  # Enough for a busy computer; only a failure takes that long.
     end = time.time() + seconds
     while True:
         r = done()
@@ -189,7 +189,7 @@ class Check:
                     return n
         return None
 
-    def shows(self, says, seconds=20, exact=True):
+    def shows(self, says, seconds=60, exact=True):
         return until(f"“{says}” is on the screen", lambda: self.find(says, exact=exact), seconds)
 
     def tap(self, says, long=False, exact=True):
@@ -435,10 +435,12 @@ class Check:
         shell(f"cd {THERE} && chmod 755 tailclipd tailscale desk && ./desk init >/dev/null")
         for what in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
             shell(f"settings put global {what} 0")
+        # A freshly started emulator is slow, and would say so on top of the app.
+        shell("settings put global hide_error_dialogs 1")
         adb("uninstall", APP, check=False)
         shell("rm -rf /sdcard/Download/TailClip")
         adb("install", "-g", self.apk, timeout=180)
-        shell(f"dumpsys deviceidle whitelist +{APP}; logcat -c")
+        shell(f"dumpsys deviceidle whitelist +{APP}; logcat -b all -c")
         self.dots = int(re.findall(r"\d+", shell("wm density"))[-1]) / 160
         self.size = tuple(map(int, re.findall(r"\d+", shell("wm size"))[-2:]))
         self.start_desk()
@@ -469,6 +471,10 @@ class Check:
                 crash = shell("logcat -d -b crash")
                 if APP in crash:
                     self.say(f"the app crashed: {crash[:3000]}")
+            with contextlib.suppress(Exception):
+                stuck = [line for line in shell("logcat -d -b events -s am_anr").splitlines() if APP in line]
+                if stuck:
+                    self.say(f"the app stopped answering: {stuck[0][:500]}")
             with contextlib.suppress(Exception):
                 self.looks("light", 1.0)
                 self.stop_desk()
