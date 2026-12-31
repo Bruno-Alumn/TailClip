@@ -2091,6 +2091,8 @@ async fn a_copy_of_a_device_becomes_one_of_its_own() {
     a.node.flush();
     let mut b = Device::start(&key, "B").await;
     b.sleep().await;
+    // What it saves itself comes before the copy.
+    b.node.flush();
     std::fs::copy(a.dir.join("state.json"), b.dir.join("state.json")).unwrap();
     b.node = Device::open(&b.dir, &key, "B".into());
     b.wake().await;
