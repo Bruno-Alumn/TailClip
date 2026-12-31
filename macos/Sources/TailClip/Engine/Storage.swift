@@ -224,7 +224,7 @@ enum Storage {
                     try FileManager.default.copyItem(at: from, to: part)
                     (file, moves) = (part, true)
                 }
-                do { try moveNew(file, to) } catch let e as POSIXError where e.code == .EEXIST {
+                do { try placing.withLock { try moveNew(file, to) } } catch let e as POSIXError where e.code == .EEXIST {
                     // Another file of that name came first: the next name, then.
                     continue
                 } catch let e as POSIXError where e.code == .EXDEV && file == from {
@@ -236,6 +236,10 @@ enum Storage {
             return to
         }
     }
+
+    /// Held while a name is looked for or taken, so that no clip sees another one's half done.
+    /// Other programs don't have it: a name can still be taken in between.
+    static let placing = NSLock()
 
     /// Moves a file or folder to where nothing is. FileManager looks first, and by then something may be there.
     static func moveNew(_ from: URL, _ to: URL) throws {

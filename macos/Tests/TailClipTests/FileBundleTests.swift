@@ -130,7 +130,24 @@ final class FileBundleTests: XCTestCase {
                 XCTAssertEqual(try? String(contentsOf: got[1].appendingPathComponent("x"), encoding: .utf8), "\(n % 8)")
             }
             XCTAssertEqual(names(out).filter { $0.hasPrefix(".") }, [], "nothing else is left behind")
+            XCTAssertEqual(names(out).count, 16, "the same files are there once")
         }
+    }
+
+    func testWhatWasThereStaysWhenTheRestCannotBeSaved() throws {
+        let all = [try put("a", "same"), try put("b", "1"), try put("c", "2")]
+        let tops = try FileBundle.read(Data(contentsOf: XCTUnwrap(FileBundle.pack(all, into: blobs)).file)).map { [$0] }
+        // Since the names were chosen, the same "a" has come with another clip, and "c" is lost.
+        try put("a", "other", in: to)
+        try put("a (2)", "same", in: to)
+        var found = ["a", "b", "c"].map { to.appendingPathComponent($0) }
+        XCTAssertFalse(FileBundle.moveAll([(all[0], 0), (all[1], 1), (from.appendingPathComponent("gone"), 2)], tops, to: to, &found))
+        XCTAssertEqual(names(to), ["a", "a (2)"])
+        // And without that, the one that was there is the clip's.
+        try put("b", "1")
+        found = ["a", "b"].map { to.appendingPathComponent($0) }
+        XCTAssertTrue(FileBundle.moveAll([(all[0], 0), (all[1], 1)], tops, to: to, &found))
+        XCTAssertEqual(found.map(\.lastPathComponent), ["a (2)", "b"])
     }
 
     func testOnlyOldLeftoversAreRemoved() throws {

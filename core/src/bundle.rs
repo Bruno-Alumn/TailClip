@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 /// The most a bundle takes up, in bytes: every device fetches it without asking.
 pub const MAX_BYTES: u64 = crate::MAX_UNASKED;
@@ -350,21 +351,32 @@ pub fn unpack(zip: &Path, dir: &Path, save: bool) -> Option<Vec<PathBuf>> {
     done
 }
 
+/// Held while a name is looked for or taken, so that no clip sees another one's half done.
+/// Other programs don't have it: a name can still be taken in between.
+static PLACING: Mutex<()> = Mutex::new(());
+
+fn placing() -> MutexGuard<'static, ()> {
+    PLACING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Where the files and folders of `top` are, or would go, and whether they are there. Looking
+/// again would take another clip's for them, if they came in between.
+fn room(dir: &Path, found: &[PathBuf], top: &[Stored]) -> Option<(PathBuf, bool)> {
+    (1..1_000).map(|n| dir.join(numbered(&top[0].0.name, n, top[0].0.folder))).find_map(|p| match () {
+        _ if found.contains(&p) => None,
+        _ if fs::symlink_metadata(&p).is_err() => Some((p, false)),
+        _ => holds(&p, top).then_some((p, true)),
+    })
+}
+
 fn place(zip: &mut (impl Read + Seek), tops: &[Vec<Stored>], dir: &Path, aside: &Path, save: bool) -> Option<Vec<PathBuf>> {
     let (mut found, mut moves) = (Vec::<PathBuf>::new(), Vec::new());
-    // Where the files and folders of `top` are, or would go, and whether they are there. Looking
-    // again would take another clip's for them, if they came in between.
-    let room = |found: &[PathBuf], top: &[Stored]| {
-        let mut names = (1..1_000).map(|n| dir.join(numbered(&top[0].0.name, n, top[0].0.folder)));
-        names.find_map(|p| match () {
-            _ if found.contains(&p) => None,
-            _ if fs::symlink_metadata(&p).is_err() => Some((p, false)),
-            _ => holds(&p, top).then_some((p, true)),
-        })
-    };
     for (i, top) in tops.iter().enumerate() {
         let name = &top[0].0.name;
-        let (to, there) = room(&found, top)?;
+        let (to, there) = {
+            let _alone = placing();
+            room(dir, &found, top)?
+        };
         if !there {
             if !save {
                 return None;
@@ -385,23 +397,39 @@ fn place(zip: &mut (impl Read + Seek), tops: &[Vec<Stored>], dir: &Path, aside: 
         }
         found.push(to);
     }
-    for (n, (from, i)) in moves.iter().enumerate() {
-        while let Err(e) = move_new(from, &found[*i]) {
-            // Another clip's file of that name came first: the next name, then.
-            let next = if e.kind() == io::ErrorKind::AlreadyExists { room(&found, &tops[*i]) } else { None };
-            let Some((to, there)) = next else {
-                for (from, i) in &moves[..n] {
-                    let _ = fs::rename(&found[*i], from);
+    move_all(&moves, tops, dir, &mut found).then_some(found)
+}
+
+/// Moves what was unpacked aside to where it was `found` that it goes, or to the next free name.
+/// All of it or nothing.
+fn move_all(moves: &[(PathBuf, usize)], tops: &[Vec<Stored>], dir: &Path, found: &mut [PathBuf]) -> bool {
+    let _alone = placing();
+    let mut moved = Vec::new();
+    'moves: for (from, i) in moves {
+        for _ in 0..1_000 {
+            match move_new(from, &found[*i]) {
+                Ok(()) => {
+                    moved.push((from, found[*i].clone()));
+                    continue 'moves;
                 }
-                return None;
-            };
+                // Another clip's file of that name came first: the next name, then.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(_) => break,
+            }
+            found[*i] = PathBuf::new();
+            let Some((to, there)) = room(dir, found, &tops[*i]) else { break };
             found[*i] = to;
+            // Not one of `moved`: it is another clip's, too.
             if there {
-                break;
+                continue 'moves;
             }
         }
+        for (from, to) in moved {
+            let _ = fs::rename(to, from);
+        }
+        return false;
     }
-    Some(found)
+    true
 }
 
 /// Moves a file or folder to where nothing is. A rename would replace a file that has come to
@@ -467,7 +495,11 @@ pub fn move_in(from: &Path, dir: &Path, name: &str, sha: &str) -> io::Result<Pat
         if there {
             return Ok(to);
         }
-        match move_new(from, &to) {
+        let done = {
+            let _alone = placing();
+            move_new(from, &to)
+        };
+        match done {
             Ok(()) => return Ok(to),
             // Another file of that name came first: the next name, then.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -873,7 +905,50 @@ mod tests {
                 }
             });
             assert!(fs::read_dir(&out).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with('.')), "nothing else is left behind");
+            assert_eq!(fs::read_dir(&out).unwrap().count(), 16, "the same files are there once");
         }
+    }
+
+    #[test]
+    fn an_empty_folder_is_not_taken_for_one_that_arrives_at_once() {
+        let (from, blobs, to) = (Dir::new(), Dir::new(), Dir::new());
+        fs::create_dir_all(from.0.join("1/d")).unwrap();
+        from.put("2/d/x", b"x");
+        let zips = ["1/d", "2/d"].map(|d| pack(&[from.0.join(d)], &blobs.0).unwrap().unwrap().path);
+        for round in 0..300 {
+            let out = to.0.join(round.to_string());
+            fs::create_dir(&out).unwrap();
+            let start = std::sync::Barrier::new(2);
+            let holds = std::thread::scope(|s| {
+                let both = [0, 1].map(|i| {
+                    let (zip, out, start) = (&zips[i], &out, &start);
+                    s.spawn(move || {
+                        start.wait();
+                        unpack(zip, out, true).expect("unpacked")
+                    })
+                });
+                both.map(|t| fs::read_dir(&t.join().unwrap()[0]).unwrap().count())
+            });
+            assert_eq!(holds, [0, 1]);
+        }
+    }
+
+    #[test]
+    fn what_was_there_stays_when_the_rest_cannot_be_saved() {
+        let (from, blobs, to) = (Dir::new(), Dir::new(), Dir::new());
+        let zip = pack(&[from.put("a", b"same"), from.put("b", b"1"), from.put("c", b"2")], &blobs.0).unwrap().unwrap().path;
+        let tops: Vec<_> = read_zip(&mut File::open(zip).unwrap()).unwrap().into_iter().map(|e| vec![e]).collect();
+        // Since the names were chosen, the same "a" has come with another clip, and "c" is lost.
+        to.put("a", b"other");
+        to.put("a (2)", b"same");
+        let moves = [(from.0.join("a"), 0), (from.0.join("b"), 1), (from.0.join("gone"), 2)];
+        assert!(!move_all(&moves, &tops, &to.0, &mut ["a", "b", "c"].map(|n| to.0.join(n))));
+        assert_eq!(to.names(), ["a", "a (2)"]);
+        assert_eq!(fs::read(from.0.join("b")).unwrap(), b"1");
+        // And without that, the one that was there is the clip's.
+        let mut found = ["a", "b"].map(|n| to.0.join(n));
+        assert!(move_all(&moves[..2], &tops, &to.0, &mut found));
+        assert_eq!(found, ["a (2)", "b"].map(|n| to.0.join(n)));
     }
 
     /// A bundle with these names, as another device might make it up.

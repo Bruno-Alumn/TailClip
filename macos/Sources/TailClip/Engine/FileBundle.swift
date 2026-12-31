@@ -24,13 +24,13 @@ enum FileBundle {
     }
 
     /// One file or folder of a bundle, by its path from the top, with "/" between folders.
-    private struct Entry: Equatable {
+    struct Entry: Equatable {
         var name: String
         var folder: Bool
         var size: UInt64
     }
 
-    private struct Stored {
+    struct Stored {
         var entry: Entry
         var at: UInt64
         var crc: UInt32
@@ -200,7 +200,7 @@ enum FileBundle {
     // MARK: unpacking
 
     /// What a bundle holds. Throws if it isn't packed as described: it came from another device.
-    private static func read(_ zip: Data) throws -> [Stored] {
+    static func read(_ zip: Data) throws -> [Stored] {
         guard zip.count >= 22 else { throw Damaged() }
         let end = zip.count - 22
         let count = Int(zip.u16(end + 10)), length = Int(zip.u32(end + 12)), start = Int(zip.u32(end + 16))
@@ -248,21 +248,9 @@ enum FileBundle {
         let aside = dir.appendingPathComponent(".\(UUID().uuidString).part"), files = FileManager.default
         defer { try? files.removeItem(at: aside) }
         var found: [URL] = [], moves: [(from: URL, i: Int)] = []
-        // Where the files and folders of `top` are, or would go, and whether they are there. Looking
-        // again would take another clip's for them, if they came in between.
-        func room(_ top: [Stored]) -> (to: URL, there: Bool)? {
-            let (name, folder) = (top[0].entry.name, top[0].entry.folder)
-            for n in 1..<1_000 {
-                let to = dir.appendingPathComponent(numbered(name, n, folder: folder), isDirectory: folder)
-                if found.contains(to) { continue }
-                if (try? files.attributesOfItem(atPath: to.path)) == nil { return (to, false) }
-                if holds(to, top) { return (to, true) }
-            }
-            return nil
-        }
         for (i, top) in tops.enumerated() {
             let name = top[0].entry.name
-            guard let (to, there) = room(top) else { return nil }
+            guard let (to, there) = Storage.placing.withLock({ room(for: top, in: dir, besides: found) }) else { return nil }
             if !there {
                 guard save else { return nil }
                 let from = aside.appendingPathComponent("\(i)")
@@ -274,23 +262,47 @@ enum FileBundle {
             }
             found.append(to)
         }
-        for (n, move) in moves.enumerated() {
-            while true {
+        return moveAll(moves, tops, to: dir, &found) ? found : nil
+    }
+
+    /// Where the files and folders of `top` are, or would go, and whether they are there. Looking
+    /// again would take another clip's for them, if they came in between.
+    private static func room(for top: [Stored], in dir: URL, besides found: [URL?]) -> (to: URL, there: Bool)? {
+        let (name, folder) = (top[0].entry.name, top[0].entry.folder)
+        for n in 1..<1_000 {
+            let to = dir.appendingPathComponent(numbered(name, n, folder: folder), isDirectory: folder)
+            if found.contains(to) { continue }
+            if (try? FileManager.default.attributesOfItem(atPath: to.path)) == nil { return (to, false) }
+            if holds(to, top) { return (to, true) }
+        }
+        return nil
+    }
+
+    /// Moves what was unpacked aside to where it was `found` that it goes, or to the next free
+    /// name. All of it or nothing.
+    static func moveAll(_ moves: [(from: URL, i: Int)], _ tops: [[Stored]], to dir: URL, _ found: inout [URL]) -> Bool {
+        Storage.placing.lock()
+        defer { Storage.placing.unlock() }
+        var moved: [URL] = []
+        next: for (from, i) in moves {
+            for _ in 0..<1_000 {
                 do {
-                    try Storage.moveNew(move.from, found[move.i])
-                    break
+                    try Storage.moveNew(from, found[i])
+                    moved.append(found[i])
+                    continue next
                 } catch {
                     // Another clip's file of that name came first: the next name, then.
-                    guard (error as? POSIXError)?.code == .EEXIST, let next = room(tops[move.i]) else {
-                        for done in moves[..<n] { try? files.removeItem(at: found[done.i]) }
-                        return nil
-                    }
-                    found[move.i] = next.to
-                    if next.there { break }
+                    let others = found.enumerated().map { $0.offset == i ? nil : $0.element }
+                    guard (error as? POSIXError)?.code == .EEXIST, let (to, there) = room(for: tops[i], in: dir, besides: others) else { break }
+                    found[i] = to
+                    // Not one of `moved`: it is another clip's, too.
+                    if there { continue next }
                 }
             }
+            for u in moved { try? FileManager.default.removeItem(at: u) }
+            return false
         }
-        return found
+        return true
     }
 
     /// Whether a ZIP file was packed by TailClip, for one that comes without `Clip.items`: from a
