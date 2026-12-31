@@ -163,7 +163,11 @@ final class Connection: Sendable {
 
     private static func wait(_ socket: Int32, for what: Int32, until end: Date) -> Bool {
         var p = pollfd(fd: socket, events: Int16(what), revents: 0)
-        return poll(&p, 1, Int32(max(0, min(end.timeIntervalSinceNow, 86_400)) * 1000)) > 0
+        while true {
+            let n = poll(&p, 1, Int32(max(0, min(end.timeIntervalSinceNow, 86_400)) * 1000))
+            // A signal that came in between says nothing about the connection.
+            if n >= 0 || errno != EINTR { return n > 0 }
+        }
     }
 
     private static func aside<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {

@@ -1255,7 +1255,7 @@ final class Node {
 
         /// Never more than the clip says there is: a few kB can unpack to gigabytes.
         private func write(_ d: Data) throws {
-            guard here + UInt64(d.count) <= size, let out else { throw Packing.TooMuch() }
+            guard here + UInt64(d.count) <= min(size, maxFile), let out else { throw Packing.TooMuch() }
             try out.write(contentsOf: d)
             here += UInt64(d.count)
         }

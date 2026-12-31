@@ -189,7 +189,7 @@ class Check:
                 wait = next((n for n in top.all() if n.id == "android:id/aerr_wait"), None)
                 if not wait:
                     return top
-                if "TailClip" in top.says():
+                if "tailclip" in top.says().lower():
                     raise Failed(top.says())
                 # Something else of a slow emulator's, from before start() turned such messages off.
                 x, y = wait.middle()

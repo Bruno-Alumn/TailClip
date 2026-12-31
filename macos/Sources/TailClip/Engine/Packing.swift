@@ -19,7 +19,7 @@ struct Accepts: Equatable {
         for word in (header ?? "").split(separator: ",") {
             let word = word.trimmingCharacters(in: .whitespaces).lowercased()
             if word == Packing.name { deflate = true }
-            if word.hasPrefix("file="), let most = Int(word.dropFirst(5)) { file = most }
+            if word.hasPrefix("file="), let most = Int(word.dropFirst(5)), most >= 0 { file = most }
         }
     }
 
