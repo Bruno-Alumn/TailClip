@@ -271,7 +271,8 @@ enum FileBundle {
         let (name, folder) = (top[0].entry.name, top[0].entry.folder)
         for n in 1..<1_000 {
             let to = dir.appendingPathComponent(numbered(name, n, folder: folder), isDirectory: folder)
-            if found.contains(to) { continue }
+            // Most disks take "a" and "A" for the same name.
+            if found.contains(where: { $0?.lastPathComponent.lowercased() == to.lastPathComponent.lowercased() }) { continue }
             if (try? FileManager.default.attributesOfItem(atPath: to.path)) == nil { return (to, false) }
             if holds(to, top) { return (to, true) }
         }

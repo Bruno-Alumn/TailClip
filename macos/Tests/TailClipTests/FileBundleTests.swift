@@ -150,6 +150,15 @@ final class FileBundleTests: XCTestCase {
         XCTAssertEqual(found.map(\.lastPathComponent), ["a (2)", "b"])
     }
 
+    func testNamesThatDifferOnlyInCaseAreTwoFiles() throws {
+        let zip = try XCTUnwrap(FileBundle.pack([try put("A (2).txt", "same"), try put("a.txt", "same")], into: blobs)).file
+        try put("a.txt", "other", in: to)
+        for _ in 0..<2 {
+            XCTAssertEqual(FileBundle.unpack(zip, into: to)?.map(\.lastPathComponent), ["A (2).txt", "a (3).txt"])
+            XCTAssertEqual(names(to).count, 3)
+        }
+    }
+
     func testOnlyOldLeftoversAreRemoved() throws {
         let old = [".\(UUID().uuidString).part", ".mine.part", "a"], new = ".\(UUID().uuidString).part"
         for n in old { try put("\(n)/x", "x", in: to) }

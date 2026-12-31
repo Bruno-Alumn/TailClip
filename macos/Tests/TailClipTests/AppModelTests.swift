@@ -273,6 +273,25 @@ final class AppModelTests: XCTestCase {
         XCTAssertThrowsError(try Storage.save(from.appendingPathComponent("gone"), name: "b", sha: sha, moving: true))
     }
 
+    func testAFileDoesNotGoWithABundleThatIsNotSaved() throws {
+        let from = Storage.supportDir, to = Storage.downloadsDir, same = Data("same".utf8)
+        let a = from.appendingPathComponent("a"), b = from.appendingPathComponent("b"), alone = from.appendingPathComponent("alone")
+        for u in [a, b] { try same.write(to: u) }
+        let tops = try FileBundle.read(Data(contentsOf: XCTUnwrap(FileBundle.pack([a, b], into: from)).file)).map { [$0] }
+        for _ in 0..<500 {
+            for u in [a, alone] { try same.write(to: u) }
+            DispatchQueue.concurrentPerform(iterations: 2) { i in
+                if i == 0 {
+                    var found = ["a", "b"].map { to.appendingPathComponent($0) }
+                    XCTAssertFalse(FileBundle.moveAll([(a, 0), (from.appendingPathComponent("gone"), 1)], tops, to: to, &found))
+                } else {
+                    XCTAssertEqual((try? Storage.save(alone, name: "a", sha: same.sha256Hex, moving: true)).flatMap { try? Data(contentsOf: $0) }, same)
+                }
+            }
+            try FileManager.default.removeItem(at: to.appendingPathComponent("a"))
+        }
+    }
+
     func testLeavingWithoutAKeyForgetsWhatIsKnownToo() throws {
         XCTAssertNotEqual(Storage.service, service, "this would delete this Mac's own key")
         // As when macOS didn't hand over the key: nothing runs, and the state is on the disk.

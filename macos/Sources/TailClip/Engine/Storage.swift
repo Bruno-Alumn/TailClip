@@ -197,6 +197,11 @@ enum Storage {
     /// Where a file called `name` is in ~/Downloads/TailClip, or would go: "a.pdf", "a (2).pdf"
     /// and so on. Also whether it is there, with that SHA-256. Only files of its `size` are read.
     static func findSaved(name: String, sha: String, size: UInt64) -> (URL, exists: Bool) {
+        placing.withLock { lookFor(name: name, sha: sha, size: size) }
+    }
+
+    /// The same for who holds `placing` already.
+    private static func lookFor(name: String, sha: String, size: UInt64) -> (URL, exists: Bool) {
         // Another device chose the name; it must not lead out of this folder.
         let name = safeFileName(name), dir = downloadsDir
         for n in 1..<1000 {
@@ -215,26 +220,30 @@ enum Storage {
         let size = (try FileManager.default.attributesOfItem(atPath: from.path)[.size] as? NSNumber)?.uint64Value ?? 0
         let part = downloadsDir.appendingPathComponent(".\(UUID().uuidString).part")
         defer { try? FileManager.default.removeItem(at: part) }
-        // Straight there, unless it comes from another disk.
-        var file = from, moves = moving
-        while true {
-            let (to, exists) = findSaved(name: name, sha: sha, size: size)
-            if !exists {
-                if !moves {
-                    try FileManager.default.copyItem(at: from, to: part)
-                    (file, moves) = (part, true)
-                }
-                do { try placing.withLock { try moveNew(file, to) } } catch let e as POSIXError where e.code == .EEXIST {
-                    // Another file of that name came first: the next name, then.
-                    continue
-                } catch let e as POSIXError where e.code == .EXDEV && file == from {
-                    moves = false
-                    continue
+        func place(_ file: URL) throws -> URL {
+            // From the look to the move: what is there now can be a bundle's that isn't saved after all.
+            try placing.withLock {
+                while true {
+                    let (to, exists) = lookFor(name: name, sha: sha, size: size)
+                    if exists { return to }
+                    // If another file of that name came first: the next name, then.
+                    do { try moveNew(file, to) } catch let e as POSIXError where e.code == .EEXIST { continue }
+                    return to
                 }
             }
-            if moving { try? FileManager.default.removeItem(at: from) }
-            return to
         }
+        func copied() throws -> URL {
+            let (there, exists) = findSaved(name: name, sha: sha, size: size)
+            if exists { return there }
+            try FileManager.default.copyItem(at: from, to: part)
+            return try place(part)
+        }
+        guard moving else { return try copied() }
+        // Straight there, unless it comes from another disk.
+        let to: URL
+        do { to = try place(from) } catch let e as POSIXError where e.code == .EXDEV { to = try copied() }
+        try? FileManager.default.removeItem(at: from)
+        return to
     }
 
     /// Held while a name is looked for or taken, so that no clip sees another one's half done.

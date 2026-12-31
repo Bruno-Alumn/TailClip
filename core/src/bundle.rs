@@ -362,8 +362,10 @@ fn placing() -> MutexGuard<'static, ()> {
 /// Where the files and folders of `top` are, or would go, and whether they are there. Looking
 /// again would take another clip's for them, if they came in between.
 fn room(dir: &Path, found: &[PathBuf], top: &[Stored]) -> Option<(PathBuf, bool)> {
+    // Most disks take "a" and "A" for the same name.
+    let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
     (1..1_000).map(|n| dir.join(numbered(&top[0].0.name, n, top[0].0.folder))).find_map(|p| match () {
-        _ if found.contains(&p) => None,
+        _ if found.iter().any(|f| lower(f) == lower(&p)) => None,
         _ if fs::symlink_metadata(&p).is_err() => Some((p, false)),
         _ => holds(&p, top).then_some((p, true)),
     })
@@ -470,6 +472,12 @@ fn claim(from: &Path, to: &Path) -> io::Result<()> {
 /// Where a file called `name` is in `dir`, or would go: "a.pdf", "a (2).pdf" and so on. Also
 /// whether it is there, with that SHA-256. With its `size`, only files as long as it are read.
 pub fn find_saved(dir: &Path, name: &str, sha: &str, size: Option<u64>) -> (PathBuf, bool) {
+    let _alone = placing();
+    look_for(dir, name, sha, size)
+}
+
+/// The same for who is `placing` already.
+fn look_for(dir: &Path, name: &str, sha: &str, size: Option<u64>) -> (PathBuf, bool) {
     // Another device chose the name; it must not lead out of this folder.
     let name = &safe_file_name(name);
     for n in 1..1_000 {
@@ -490,16 +498,14 @@ pub fn find_saved(dir: &Path, name: &str, sha: &str, size: Option<u64>) -> (Path
 /// there already, `from` stays as it is; also if this fails, such as from one disk to another.
 pub fn move_in(from: &Path, dir: &Path, name: &str, sha: &str) -> io::Result<PathBuf> {
     let size = fs::metadata(from)?.len();
+    // From the look to the move: what is there now can be a bundle's that isn't saved after all.
+    let _alone = placing();
     loop {
-        let (to, there) = find_saved(dir, name, sha, Some(size));
+        let (to, there) = look_for(dir, name, sha, Some(size));
         if there {
             return Ok(to);
         }
-        let done = {
-            let _alone = placing();
-            move_new(from, &to)
-        };
-        match done {
+        match move_new(from, &to) {
             Ok(()) => return Ok(to),
             // Another file of that name came first: the next name, then.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -949,6 +955,38 @@ mod tests {
         let mut found = ["a", "b"].map(|n| to.0.join(n));
         assert!(move_all(&moves[..2], &tops, &to.0, &mut found));
         assert_eq!(found, ["a (2)", "b"].map(|n| to.0.join(n)));
+    }
+
+    #[test]
+    fn a_file_does_not_go_with_a_bundle_that_is_not_saved() {
+        let (from, blobs) = (Dir::new(), Dir::new());
+        let zip = pack(&[from.put("a", b"same"), from.put("b", b"1")], &blobs.0).unwrap().unwrap().path;
+        let tops: Vec<_> = read_zip(&mut File::open(zip).unwrap()).unwrap().into_iter().map(|e| vec![e]).collect();
+        for _ in 0..500 {
+            let (parts, to, start) = (Dir::new(), Dir::new(), std::sync::Barrier::new(2));
+            let moves = [(parts.put("a", b"same"), 0), (parts.0.join("gone"), 1)];
+            let alone = parts.put("alone", b"same");
+            let saved = std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    assert!(!move_all(&moves, &tops, &to.0, &mut ["a", "b"].map(|n| to.0.join(n))));
+                });
+                start.wait();
+                move_in(&alone, &to.0, "a", &crate::sha256_hex(b"same")).unwrap()
+            });
+            assert_eq!(fs::read(saved).unwrap(), b"same");
+        }
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case_are_two_files() {
+        let (from, blobs, to) = (Dir::new(), Dir::new(), Dir::new());
+        let zip = pack(&[from.put("A (2).txt", b"same"), from.put("a.txt", b"same")], &blobs.0).unwrap().unwrap().path;
+        to.put("a.txt", b"other");
+        for _ in 0..2 {
+            assert_eq!(unpack(&zip, &to.0, true).unwrap(), ["A (2).txt", "a (3).txt"].map(|n| to.0.join(n)));
+            assert_eq!(to.names().len(), 3);
+        }
     }
 
     /// A bundle with these names, as another device might make it up.
