@@ -527,6 +527,7 @@ fn forget_group(config: &Path, blobs: &Path) {
     }
     let _ = std::fs::remove_file(config.join("state.json"));
     core::forget_unreadable(&config.join("group.key"));
+    core::forget_unreadable(&config.join("group.json")); // What 0.29.2 called them.
     core::forget_unreadable(&config.join("state.json"));
     let _ = std::fs::remove_dir_all(blobs);
 }
@@ -1019,12 +1020,16 @@ impl App {
     }
 
     fn create_group(&self) {
-        self.enter_group(GroupKey::generate());
+        if self.node.borrow().is_none() {
+            self.enter_group(GroupKey::generate());
+        }
     }
 
     /// Puts this computer into the group of `key`, unless it is in one. One whose key couldn't be read
-    /// counts too, if it can be read by now. Returns the key of the group it is in then.
-    fn enter_group(&self, key: GroupKey) -> Option<GroupKey> {
+    /// counts too, if it can be read by now, and the welcome window says so. Returns whether it is in
+    /// the group of `key` then.
+    fn enter_group(&self, key: GroupKey) -> bool {
+        let wanted = key.to_b64();
         let running = self.node.borrow().as_ref().map(|n| n.key.clone());
         let now = match running {
             Some(key) => Ok(key),
@@ -1035,7 +1040,9 @@ impl App {
             Ok(_) => SharedString::new(),
             Err(e) => format!("TailClip couldn’t save the key of the group: {e}").into(),
         }));
-        now.ok()
+        let entered = now.as_ref().is_ok_and(|key| key.to_b64() == wanted);
+        self.welcome.set_returned(now.is_ok() && !entered);
+        entered
     }
 
     /// The group's key couldn't be read when the app started. That may be over: then this computer
@@ -1060,15 +1067,13 @@ impl App {
             self.each(|g| g.set_welcome_error("That isn’t a TailClip invite. Copy it again from another device’s Add a Device screen.".into()));
             return;
         };
-        let invited = key.to_b64();
-        let Some(key) = self.enter_group(key) else { return };
-        let other = key.to_b64() != invited;
-        if other {
-            self.each(|g| g.set_welcome_error("This computer is back in the group it was in. To join another one, leave this one first: Settings, Devices.".into()));
+        let entered = self.enter_group(key);
+        if self.node.borrow().is_none() {
+            return;
         }
         self.welcome.set_joined(true);
         self.welcome.set_step(2);
-        if let (Some(seed), Some(node), false) = (seed, self.node.borrow().clone(), other) {
+        if let (Some(seed), Some(node), true) = (seed, self.node.borrow().clone(), entered) {
             self.rt.spawn_blocking(move || {
                 let _ = node.greet(&seed);
             });
@@ -2997,7 +3002,7 @@ mod tests {
         std::fs::write(&own, "the user's").unwrap();
         let node = tailclip_core::Node::open_in(config.clone(), GroupKey::generate(), "here".into());
         std::fs::write(config.join("group.key"), "key").unwrap();
-        for kept in ["state.json", "group.key"].iter().flat_map(|f| core::unreadable(&config.join(f))) {
+        for kept in ["state.json", "group.key", "group.json"].iter().flat_map(|f| core::unreadable(&config.join(f))) {
             std::fs::write(kept, "a pinned text, or a key").unwrap();
         }
         std::fs::write(blobs.join("0123"), "a picture").unwrap();

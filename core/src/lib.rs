@@ -375,7 +375,8 @@ pub fn read_saved(path: &Path) -> Option<std::io::Result<Vec<u8>>> {
 /// What a file is called that couldn't be read, or not all of it, once there is a new one. An
 /// accident can happen more than once, and what an earlier one left may be all there is of it.
 pub fn unreadable(path: &Path) -> [PathBuf; 5] {
-    ["unreadable.json", "unreadable-2.json", "unreadable-3.json", "unreadable-4.json", "unreadable-5.json"].map(|e| path.with_extension(e))
+    let kind = path.extension().unwrap_or_default().to_string_lossy();
+    ["", "-2", "-3", "-4", "-5"].map(|n| path.with_extension(format!("unreadable{n}.{kind}")))
 }
 
 /// Deletes those.
@@ -389,23 +390,29 @@ pub fn forget_unreadable(path: &Path) {
 static NOT_KEPT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Keeps a file that can't be read, or not all of it, under the first such name that is free.
-/// Returns where it is.
+/// Returns where it is: where it was, if it can't be kept yet.
 pub fn keep_unreadable(path: &Path) -> PathBuf {
+    keep(path).ok().flatten().unwrap_or_else(|| path.into())
+}
+
+/// The same. None if there is no such file any more.
+fn keep(path: &Path) -> std::io::Result<Option<PathBuf>> {
     let [names @ .., last] = unreadable(path);
     let kept = names.into_iter().find(|p| matches!(p.try_exists(), Ok(false))).unwrap_or(last);
     // One that nobody may read can still be moved.
-    let done = if matches!(path.try_exists(), Ok(false)) { Ok(()) } else { fs::read(path).and_then(|b| private_write(&kept, &b)).or_else(|_| fs::rename(path, &kept)) };
+    let done = fs::read(path).and_then(|b| private_write(&kept, &b)).or_else(|_| fs::rename(path, &kept));
     let mut not_kept = NOT_KEPT.lock().unwrap();
     not_kept.retain(|p| p != path);
     match done {
         Ok(()) => {
             log(format!("couldn't read all of {}, see {}", path.display(), kept.display()));
-            kept
+            Ok(Some(kept))
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && matches!(path.try_exists(), Ok(false)) => Ok(None),
         Err(e) => {
             log(format!("couldn't read {}, nor keep it: {e}", path.display()));
             not_kept.push(path.into());
-            path.into()
+            Err(e)
         }
     }
 }
@@ -413,13 +420,14 @@ pub fn keep_unreadable(path: &Path) -> PathBuf {
 /// As `private_write`, for a file that `read_saved` reads.
 pub fn save_over(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let not_kept = NOT_KEPT.lock().unwrap().iter().any(|p| p == path);
-    if not_kept && keep_unreadable(path) == path {
-        return Err(std::io::Error::other("the old one is still in use"));
+    if not_kept {
+        keep(path)?;
     }
     private_write(path, data)
 }
 
-/// Replaces a file in one step, readable only by this user from the moment it exists.
+/// Replaces a file in one step, readable only by this user from the moment it exists. What is in it
+/// is on the disk before it takes the old one's place: after a power cut, there is one of the two.
 pub fn private_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
@@ -431,8 +439,20 @@ pub fn private_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         open.mode(0o600);
     }
-    open.open(&tmp)?.write_all(data)?;
-    fs::rename(tmp, path)
+    let written = open.open(&tmp).and_then(|mut f| f.write_all(data).and_then(|()| f.sync_all()));
+    let done = written.and_then(|()| {
+        // On Windows, it can't be replaced while a virus scanner or a backup looks at it.
+        let mut tries = if cfg!(windows) { 10 } else { 0 };
+        loop {
+            match fs::rename(&tmp, path) {
+                Err(_) if tries > 0 => std::thread::sleep(Duration::from_millis(50)),
+                done => return done,
+            }
+            tries -= 1;
+        }
+    });
+    // Half of a file helps nobody, and copied text can be in it.
+    done.inspect_err(|_| drop(fs::remove_file(&tmp)))
 }
 
 /// A file name from another device, made safe to save under: its last path component,
@@ -581,10 +601,7 @@ fn enter_group_in(dir: &Path, key: GroupKey) -> std::io::Result<GroupKey> {
 /// it goes back to where it was, and is returned.
 fn set_key_aside(dir: &Path) -> std::io::Result<Option<GroupKey>> {
     let file = dir.join("group.key");
-    let kept = keep_unreadable(&file);
-    if kept == file {
-        return Err(std::io::Error::other("the old one is still in use"));
-    }
+    let Some(kept) = keep(&file)? else { return Ok(None) };
     let Some(key) = fs::read_to_string(&kept).ok().and_then(|k| GroupKey::from_b64(&k)) else { return Ok(None) };
     fs::rename(kept, file)?;
     Ok(Some(key))
@@ -3897,6 +3914,36 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_replaced_in_one_step_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("tailclip-write-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("folder.json")).unwrap();
+        let file = dir.join("state.json");
+        for text in ["one", "two"] {
+            private_write(&file, text.as_bytes()).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        }
+        assert!(private_write(&dir.join("folder.json"), b"three").is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "nothing is left of what couldn't be saved");
+        // Another program is done with it a moment later.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+            fs::write(dir.join("new"), "").unwrap();
+            assert!(fs::rename(dir.join("new"), &file).is_err(), "it is held");
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    drop(held);
+                });
+                private_write(&file, b"four").unwrap();
+            });
+            assert_eq!(fs::read_to_string(&file).unwrap(), "four");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_key_that_cannot_be_read_is_not_lost() {
         let dir = std::env::temp_dir().join(format!("tailclip-key-{}", uuid::Uuid::new_v4()));
         let file = dir.join("group.key");
@@ -3921,6 +3968,16 @@ mod tests {
         // It can be read again just as it is put aside.
         assert_eq!(set_key_aside(&dir).unwrap().map(|k| k.to_b64()), Some(is_two.clone()));
         assert_eq!((load(), files()), (Ok(Some(is_two.clone())), 1));
+
+        // With no name left, one that is gone isn't taken for the last that was kept.
+        for kept in unreadable(&file) {
+            fs::write(kept, &is_one).unwrap();
+        }
+        delete_key(&dir).unwrap();
+        assert!(set_key_aside(&dir).unwrap().is_none());
+        assert_eq!((load(), files()), (Ok(None), 5));
+        forget_unreadable(&file);
+        assert_eq!(enter(&two), is_two);
 
         // Or while this waits for it, or never: that depends on when the other program is done.
         #[cfg(unix)]

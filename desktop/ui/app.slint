@@ -782,6 +782,8 @@ export component WelcomeWindow inherits Window {
     in-out property <int> step: 0;
     /// With an invite: some other device should be there.
     in-out property <bool> joined;
+    /// Neither with that nor with a new group: the key of the one it was in can be read again.
+    in-out property <bool> returned;
 
     FocusScope {
         focus-on-click: false;
@@ -803,6 +805,7 @@ export component WelcomeWindow inherits Window {
                     wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
                 }
                 if AppState.welcome-error != "" || AppState.key-unread: Problem {
+                    horizontal-alignment: center;
                     text: AppState.welcome-error != "" ? AppState.welcome-error : "TailClip can’t read the key of its group, so nothing is synced. It keeps trying. Join again if this doesn’t go away.";
                 }
                 Button { text: "Join my other devices"; primary: true; clicked => { AppState.welcome-error = ""; root.step = 1; } }
@@ -828,14 +831,14 @@ export component WelcomeWindow inherits Window {
 
             if step == 2: VerticalLayout {
                 spacing: 12px;
-                Text { text: AppState.out-of-reach ? "One last thing" : AppState.starting ? "Connecting…" : "You’re all set"; font-size: 20px; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
+                Text { text: AppState.out-of-reach ? "One last thing" : AppState.starting ? "Connecting…" : root.returned ? "Back in your group" : "You’re all set"; font-size: 20px; font-weight: 600; horizontal-alignment: center; color: Palette.foreground; }
                 Text {
                     text: AppState.tray-hint;
                     wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
                 }
                 // Tailscale is off or missing, or something else keeps this computer from syncing.
                 if AppState.out-of-reach: Text { text: AppState.notice-title + ". " + AppState.notice-text; wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground; accessible-live-region: polite; }
-                if AppState.welcome-error != "": Problem { text: AppState.welcome-error; horizontal-alignment: center; }
+                if root.returned: Text { text: "This computer is back in the group it was in. For another one, leave this one first: Settings, Devices."; wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground; accessible-live-region: polite; }
                 // An old invite, or a device that sleeps: nothing else would say so here.
                 if root.joined && !AppState.out-of-reach && !AppState.starting && !AppState.status-ok: Text { text: "No devices online yet. TailClip connects by itself as soon as one of your other devices is on."; wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground; }
                 HorizontalLayout {

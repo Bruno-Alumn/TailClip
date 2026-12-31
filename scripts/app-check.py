@@ -461,8 +461,8 @@ class Check:
 
     def is_opened_at_login(self, entry):
         """An app that joins a group is from then on."""
-        program, _, rest = entry.removeprefix('"').partition('"')
-        if rest != " --background" or not os.path.exists(program) or not os.path.samefile(program, self.app_path):
+        first, program, rest = (entry.split('"', 2) + ["", ""])[:3]
+        if first or rest != " --background" or not os.path.exists(program) or not os.path.samefile(program, self.app_path):
             raise Failed(f"at login, Windows would start: {entry or 'nothing'}")
 
     def start_daemon(self):
@@ -1185,6 +1185,20 @@ class Check:
         with open(key) as f:
             if f.read() != whole:
                 raise Failed("the group's key was replaced")
+        time.sleep(1)
+        self.screenshot("welcome back in the group")
+        # Whoever doesn't want it opened at login isn't asked again by the next group.
+        self.clip.opens_at_login("")
+        settings()
+        self.clip.click(self.app.pid, "Leave group…", tab="Devices")
+        self.clip.click(self.app.pid, "Leave group")
+        until("the app has ended again", lambda: self.app.poll() is not None, 10)
+        key_is(whole)
+        self.start_app()
+        until("the app is in a group again", lambda: self.call(APP, "/v1/hello"))
+        time.sleep(1)
+        if self.clip.opens_at_login():
+            raise Failed("the app opens at login, though that was off")
         until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
 
     def dark_mode(self):

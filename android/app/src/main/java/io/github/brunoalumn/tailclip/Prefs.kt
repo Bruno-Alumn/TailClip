@@ -4,9 +4,28 @@ import android.content.Context
 import android.os.Build
 import android.provider.Settings
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import org.json.JSONArray
 import org.json.JSONObject
+
+/**
+ * Replaces a file in one step. The new text is on the disk before that: if the phone goes off in
+ * between, the old one is still there.
+ */
+internal fun replace(file: File, text: String) {
+    val new = File(file.path + ".tmp")
+    try {
+        FileOutputStream(new).use {
+            it.write(text.toByteArray())
+            it.fd.sync()
+        }
+        if (!new.renameTo(file)) throw IOException("couldn't replace ${file.name}")
+    } catch (e: IOException) {
+        new.delete()
+        throw e
+    }
+}
 
 /**
  * Pairing and settings, in app-private storage. The token never leaves this file except
@@ -154,7 +173,7 @@ class Prefs(context: Context) {
         get() = runCatching { JSONArray(pinnedFile.readText()) }.getOrNull()?.let { a -> (0 until a.length()).mapNotNull(a::optJSONObject) }.orEmpty()
         set(v) {
             try {
-                if (v.isEmpty()) pinnedFile.delete() else File(pinnedFile.path + ".tmp").let { it.writeText(JSONArray(v).toString()); it.renameTo(pinnedFile) }
+                if (v.isEmpty()) pinnedFile.delete() else replace(pinnedFile, JSONArray(v).toString())
             } catch (_: IOException) {
                 // Storage is full: it is pinned until the next restart.
             }

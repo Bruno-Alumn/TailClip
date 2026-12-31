@@ -3,6 +3,16 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.29.3] - 2026-12-31
+
+What TailClip saves is safer when the power goes out.
+
+### Fixed
+- Windows and Linux: a power cut while TailClip saves no longer damages its settings, its pinned texts or the key of its group. The file from before stays until the new one is on the disk.
+- Android: the same for pinned texts, when the phone switches off just then.
+- Windows: what is saved while a virus scanner or a backup looks at the old file isn't lost. TailClip tries again for half a second.
+- Windows and Linux: when a computer comes back to its old group while you set up another one, the welcome window is headed "Back in your group" instead of "You're all set", and says how to leave.
+
 ## [0.29.2] - 2026-12-31
 
 TailClip holds on to its group's key when it can't be read, and stays away after you leave a group.
