@@ -168,9 +168,19 @@ class WindowsClipboard:
             }
             [Console]::Write($t.Text); $f.Close()""", keys=self.codes(keys))
 
+    def apps_are_light(self, value):
+        """Sets Windows' light (1) or dark (0) mode for apps, or takes it away. Returns what it was."""
+        return self.run("""
+            $at='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize'
+            if (-not (Test-Path $at)) { [void](New-Item $at -Force) }
+            [Console]::Write((Get-ItemProperty $at).AppsUseLightTheme)
+            if ($env:V_value) { Set-ItemProperty $at AppsUseLightTheme ([int]$env:V_value) -Type DWord }
+            else { Remove-ItemProperty $at AppsUseLightTheme -ErrorAction SilentlyContinue }""", value=value)
+
     def click(self, app, name, tab="", tray=False):
         """Clicks the button called `name` in a window of the process `app`, as a screen reader
         would. Before that, it picks the tab called `tab`, or clicks on the app's tray icon.
+        Without a name, that is all.
         Returns False if Windows shows no tray icons."""
         return self.run("""
             Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
@@ -204,10 +214,29 @@ class WindowsClipboard:
                 [void][W.U]::PostMessage($w,6002,[IntPtr]1,[IntPtr]0x202)
             }
             if ($env:V_tab) { (Wait $env:V_tab).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
+            if (-not $env:V_name) { return }
             $e=Wait $env:V_name; $switch=$null
             if ($e.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$switch)) { $switch.Toggle() }
             else { $e.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() }""",
                  app=app, name=name, tab=tab, tray="yes" if tray else "") != "no taskbar"
+
+
+# What a Linux desktop in dark mode tells apps that ask, and nothing else of its portal.
+DARK_PORTAL = """
+from gi.repository import Gio, GLib
+info = Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.freedesktop.portal.Settings">'
+    '<method name="ReadOne"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method>'
+    '<signal name="SettingChanged"><arg type="s"/><arg type="s"/><arg type="v"/></signal></interface></node>').interfaces[0]
+def call(bus, sender, path, interface, method, args, answer):
+    if args.unpack() == ("org.freedesktop.appearance", "color-scheme"):
+        answer.return_value(GLib.Variant("(v)", (GLib.Variant("u", 1),)))
+    else:
+        answer.return_dbus_error("org.freedesktop.portal.Error.NotFound", "not set")
+Gio.bus_own_name(Gio.BusType.SESSION, "org.freedesktop.portal.Desktop", Gio.BusNameOwnerFlags.NONE,
+    lambda bus, name: bus.register_object("/org/freedesktop/portal/desktop", info, call, None, None),
+    lambda bus, name: print("ready", flush=True), None)
+GLib.MainLoop().run()
+"""
 
 
 class X11Clipboard:
@@ -1028,6 +1057,43 @@ class Check:
         time.sleep(3)
         self.screenshot("settings")
 
+    def dark_mode(self):
+        """The same screens on a dark desktop, to look at."""
+        self.app.kill()
+        self.app.wait()
+        before = None
+        if WINDOWS:
+            before = self.clip.apps_are_light(0)
+        else:
+            portal = subprocess.Popen(["/usr/bin/python3", "-c", DARK_PORTAL], stdout=subprocess.PIPE, text=True)
+            self.running.append(portal)
+            if portal.stdout.readline().strip() != "ready":
+                raise Failed("the stand-in for the desktop's portal didn't start")
+        try:
+            self.start_app()
+            until("it answers again", lambda: self.call(APP, "/v1/hello"))
+            until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
+            picture = self.path("dark.png")
+            with open(picture, "wb") as f:
+                f.write(png(320, 200, (40, 120, 200)))
+            self.send(path=picture)
+            for text in ("https://example.com/a/page", "Bring the blue folder on Friday, please"):
+                self.send(text=text)
+                until(f"“{text}” is on the clipboard", lambda: self.clip.text() == text)
+            if self.taskbar if WINDOWS else shutil.which("xdotool"):
+                self.panel_takes("dark panel", "Down", "Escape", before_the_last="dark panel with a clip chosen")
+            subprocess.run([self.app_path], env=self.app_env, timeout=20, check=True)
+            time.sleep(3)
+            self.screenshot("dark settings")
+            if WINDOWS:
+                for tab in ("Devices", "General"):
+                    self.clip.click(self.app.pid, "", tab=tab)
+                    time.sleep(1)
+                    self.screenshot(f"dark settings, {tab}")
+        finally:
+            if WINDOWS:
+                self.clip.apps_are_light(before)
+
     def removed_device_comes_back_by_itself(self):
         """The other device goes away, is taken off the list, and turns up again."""
         def known():
@@ -1113,6 +1179,8 @@ class Check:
         if WINDOWS:
             checks += [self.removed_device_comes_back_by_itself]
         checks += [self.rests]
+        if WINDOWS or os.path.exists("/usr/lib/python3/dist-packages/gi"):
+            checks += [self.dark_mode]
         if not WINDOWS and shutil.which("gdbus"):
             checks += [self.quits_during_a_download]
         if not WINDOWS:  # An app can be stopped there at any point.
