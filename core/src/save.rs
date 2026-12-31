@@ -23,8 +23,8 @@ pub struct Saver {
 struct Last {
     /// The file doesn't have what it should: the disk is full, or another program holds on to it.
     failed: bool,
-    /// A thread is there that tries again.
-    trying: bool,
+    /// How often that began. Each time, a thread tries again until it's over.
+    failures: u64,
     stopped: bool,
 }
 
@@ -56,27 +56,26 @@ impl Saver {
         if !self.unsaved.swap(false, Ordering::SeqCst) && !last.failed {
             return;
         }
+        let before = last.failed;
         self.write(&mut last);
-        if last.failed && !last.trying {
+        if last.failed && !before {
+            last.failures += 1;
             // Only weakly: what nobody uses any more isn't kept for this.
-            let this = Arc::downgrade(self);
-            last.trying = std::thread::Builder::new().spawn(move || {
+            let (this, failure) = (Arc::downgrade(self), last.failures);
+            let _ = std::thread::Builder::new().spawn(move || {
                 let mut wait = AGAIN[0];
                 loop {
                     std::thread::sleep(wait);
                     wait = AGAIN[1].min(wait * 2);
                     let Some(this) = this.upgrade() else { return };
                     let mut last = this.last.lock().unwrap();
-                    if last.failed {
-                        this.unsaved.store(false, Ordering::SeqCst);
-                        this.write(&mut last);
-                    }
-                    if !last.failed {
-                        last.trying = false;
+                    if !last.failed || last.failures != failure {
                         return;
                     }
+                    this.unsaved.store(false, Ordering::SeqCst);
+                    this.write(&mut last);
                 }
-            }).is_ok();
+            });
         }
     }
 
@@ -136,11 +135,11 @@ mod tests {
             fs::create_dir_all(&block).unwrap();
             *text.lock().unwrap() = round;
             saver.soon(());
-            until("it is being tried again", || saver.last.lock().unwrap().trying);
+            until("it is being tried again", || Arc::weak_count(&saver) > 0);
             // Nothing else changes, and nobody asks for it.
             fs::remove_dir(&block).unwrap();
             until("it is saved", || fs::read_to_string(&file).is_ok_and(|t| t == round));
-            until("nobody tries any more", || !saver.last.lock().unwrap().trying);
+            until("nobody tries any more", || Arc::weak_count(&saver) == 0);
         }
         // What changes meanwhile doesn't wait for the next try, and nor does an app that ends.
         fs::create_dir_all(&block).unwrap();
@@ -158,18 +157,18 @@ mod tests {
         let (dir, file, block) = blocked();
         let saver = Saver::new(file.clone(), || Some(b"one".to_vec()));
         saver.soon(());
-        until("it is being tried again", || saver.last.lock().unwrap().trying);
+        until("it is being tried again", || Arc::weak_count(&saver) > 0);
         saver.stop();
         fs::remove_dir(&block).unwrap();
         saver.soon(());
-        until("nobody tries any more", || !saver.last.lock().unwrap().trying && Arc::strong_count(&saver) == 1);
+        until("nobody tries any more", || Arc::weak_count(&saver) == 0 && Arc::strong_count(&saver) == 1);
         assert!(!file.exists());
 
         // Nor for something that is gone.
         fs::create_dir_all(&block).unwrap();
         let saver = Saver::new(file.clone(), || Some(b"one".to_vec()));
         saver.soon(());
-        until("it is being tried again", || saver.last.lock().unwrap().trying);
+        until("it is being tried again", || Arc::weak_count(&saver) > 0);
         let gone = Arc::downgrade(&saver);
         drop(saver);
         until("it is let go", || gone.upgrade().is_none());

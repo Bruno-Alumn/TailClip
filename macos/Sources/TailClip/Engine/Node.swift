@@ -21,8 +21,10 @@ final class Node {
     private let disk = DispatchQueue(label: "tailclip.disk", qos: .utility, autoreleaseFrequency: .workItem)
     /// Held while writing state.json, so an older state never lands on top of a newer one.
     private let saving = NSLock()
-    /// The disk doesn't have what it should, and it is being tried again. Both to use with `saving` held.
-    private var unsaved = false, trying = false
+    /// The disk doesn't have what it should, and how often that began. To use with `saving` held.
+    private var unsaved = false, failures = 0
+    /// Nothing is written any more: this Mac has left the group. The same.
+    private var ended = false
     /// How soon it is tried again. Tests don't wait that long.
     var firstWait: TimeInterval = 5
     let server = HTTPServer()
@@ -273,7 +275,10 @@ final class Node {
         q.sync { networkChange?.cancel(); asking?.cancel() }
         server.stop()
         early.closeAll()
-        disk.sync {}
+        disk.sync {
+            // The last chance for what couldn't be saved.
+            saving.withLock { if unsaved { write() } }
+        }
     }
 
     private func rebind() {
@@ -298,30 +303,34 @@ final class Node {
         }
     }
 
-    private func save() {
-        saving.withLock {
-            let s = q.sync { Storage.Saved(id: myself.id, clock: clock, newest: sharedClip, peers: peerMap.values.map(\.info), hubURL: hub, blobs: blobs, removed: removed, pinned: recents.pinned) }
-            let error = Storage.saveState(s, to: dir)
-            if let error, !unsaved { Log.info("couldn't save, trying again: \(error.localizedDescription)") }
-            if error == nil, unsaved { Log.info("saved after all") }
-            // One that has left would write over what the next group saves.
-            unsaved = error != nil && !q.sync { left }
-            if unsaved, !trying {
-                trying = true
-                tryAgain(in: firstWait)
-            }
+    private func save() { saving.withLock { write() } }
+
+    /// To call with `saving` held.
+    private func write() {
+        guard !ended else { return }
+        let (s, gone) = q.sync { (Storage.Saved(id: myself.id, clock: clock, newest: sharedClip, peers: peerMap.values.map(\.info), hubURL: hub, blobs: blobs, removed: removed, pinned: recents.pinned), left) }
+        let error = Storage.saveState(s, to: dir), before = unsaved
+        // That was the last of a group that this Mac has left. More would get in the way of the next one.
+        ended = gone
+        unsaved = error != nil && !gone
+        if let error, !before { Log.info("couldn't save" + (gone ? "" : ", trying again") + ": \(error.localizedDescription)") }
+        if error == nil, before { Log.info("saved after all") }
+        if unsaved, !before {
+            failures += 1
+            tryAgain(failures, in: firstWait)
         }
     }
 
     /// The disk is full, or nobody may write there. That passes, and what was pinned meanwhile is
-    /// to be there after a restart.
-    private func tryAgain(in wait: TimeInterval) {
+    /// to be there after a restart. This goes on until `failure` is over.
+    private func tryAgain(_ failure: Int, in wait: TimeInterval) {
         disk.asyncAfter(deadline: .now() + wait) { [weak self] in
             guard let self else { return }
-            if saving.withLock({ self.unsaved }) { save() }
+            // Held all the while: nothing is written once `forgetAll` is done.
             saving.withLock {
-                self.trying = self.unsaved
-                if self.trying { self.tryAgain(in: min(wait * 2, 300)) }
+                guard self.unsaved, self.failures == failure else { return }
+                self.write()
+                if self.unsaved { self.tryAgain(failure, in: min(wait * 2, 300)) }
             }
         }
     }

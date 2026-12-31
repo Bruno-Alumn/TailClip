@@ -288,13 +288,36 @@ final class SyncTests: XCTestCase {
             // Nothing else changes.
             await until { Storage.loadState(from: dir).state?.hubURL == name }
         }
-        // One that has left the group writes nothing over what the next one saves.
+        // The app quits before that.
+        a.firstWait = 300
         try allow(0o500)
         a.hubURL = "three"
+        try allow(0o700)
+        a.stop()
+        XCTAssertEqual(Storage.loadState(from: dir).state?.hubURL, "three")
+        // One that leaves the group meanwhile writes nothing over what the next one saves.
+        a.firstWait = 0.05
+        try allow(0o500)
+        a.hubURL = "four"
         a.forgetAll()
         try allow(0o700)
         try await Task.sleep(for: .milliseconds(400))
-        XCTAssertEqual(Storage.loadState(from: dir).state?.hubURL, "two")
+        XCTAssertEqual(Storage.loadState(from: dir).state?.hubURL, "three")
+    }
+
+    /// What was still on its way when this Mac left must not bring the saved state back.
+    func testNothingIsWrittenAfterLeaving() async throws {
+        let dir = tempDir(), file = dir.appendingPathComponent("state.json"), a = Node(key: .generate(), name: "A", dir: dir)
+        a.share(kind: "text", text: "a secret of the group")
+        a.stop()
+        a.forgetAll()
+        XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("secret"))
+        try FileManager.default.removeItem(at: file)
+        a.rename("late")
+        a.hubURL = "late"
+        a.pin(Data("a secret of the group".utf8).sha256Hex, true)
+        a.stop()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
     func testAFileIsFetchedAlsoAfterTheFolderWasDeleted() async throws {

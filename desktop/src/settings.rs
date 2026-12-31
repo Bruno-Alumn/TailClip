@@ -7,7 +7,13 @@ use std::sync::{Arc, LazyLock, Mutex};
 /// The settings as they are to be saved. That can hold the hub's token, so not for other users to
 /// read.
 static NOW: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-static SAVER: LazyLock<Arc<tailclip_core::Saver>> = LazyLock::new(|| tailclip_core::Saver::new(Settings::file(), || Some(NOW.lock().unwrap().clone())));
+static SAVER: LazyLock<Arc<tailclip_core::Saver>> = LazyLock::new(|| {
+    tailclip_core::Saver::new(Settings::file(), || {
+        // Its folder can be deleted while the app runs.
+        app_dir();
+        Some(NOW.lock().unwrap().clone())
+    })
+});
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Settings {
