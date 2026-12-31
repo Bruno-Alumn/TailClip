@@ -108,6 +108,9 @@ clone with `git config core.hooksPath .githooks`.
 - `scripts/web-check.mjs` opens the web app in Chrome, light and dark, on a phone and on a
   computer, and reports low contrast, what sticks out of the page, controls without a name and
   errors. CI keeps its screenshots.
+- `scripts/phone-check.py` runs the real Android app on an emulator against `tailclipd` on the same
+  phone: pairing, clips both ways, and every screen, light, dark and with the largest letters.
+  CI keeps its screenshots. Only on an emulator whose image allows `adb root`, never on a phone.
 - `scripts/mac-move-check.sh` opens the Mac app from a disk image and lets it move to
   Applications. Only on CI: it replaces the TailClip that is installed.
 - `cd hub-rust && cargo test`. On a Mac with a shimmed `cc`, add

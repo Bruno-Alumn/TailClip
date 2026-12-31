@@ -132,6 +132,47 @@ jobs:
       - name: Syncs with the Rust engine
         run: scripts/protocol-check.sh
 
+  # The real app on an emulator, against a second device on the same phone.
+  android-screens:
+    name: Android app (screens)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IMAGE: system-images;android-36;default;x86_64
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+      - name: Emulator
+        run: |
+          # Without this, the emulator has to do without the processor's help.
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          tools=$ANDROID_HOME/cmdline-tools/latest/bin
+          yes | $tools/sdkmanager --install emulator platform-tools "$IMAGE" >/dev/null
+          echo no | $tools/avdmanager create avd -n check -k "$IMAGE" -d pixel_5
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd check -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >emulator.log 2>&1 &
+      - name: Build
+        run: |
+          (cd android && ./gradlew assembleDebug)
+          rustup target add x86_64-unknown-linux-musl
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --locked --manifest-path core/Cargo.toml --target x86_64-unknown-linux-musl --bin tailclipd
+      - name: Syncs, and every screen
+        run: |
+          timeout 300 adb -s emulator-5554 wait-for-device shell 'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 1; done' || { tail -50 emulator.log; exit 1; }
+          python3 scripts/phone-check.py android/app/build/outputs/apk/debug/app-debug.apk core/target/x86_64-unknown-linux-musl/debug/tailclipd shots
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshots-android
+          path: shots
+          if-no-files-found: ignore
+          retention-days: 7
+
   macos:
     name: Mac app
     # Intel on purpose. GitHub runs out of free arm64 Macs at times and then drops the job
