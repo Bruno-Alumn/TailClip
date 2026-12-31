@@ -91,7 +91,7 @@ final class Connection: Sendable {
             _ = fcntl(s, F_SETFL, O_NONBLOCK)
             let begun = withUnsafePointer(to: &to) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
-            } == 0 || errno == EINPROGRESS
+            } == 0 || errno == EINPROGRESS || errno == EINTR  // It goes on after a signal, too.
             guard begun, Self.wait(s, for: POLLOUT, until: Date() + limit), getsockopt(s, SOL_SOCKET, SO_ERROR, &failed, &size) == 0, failed == 0 else {
                 Darwin.close(s)
                 return .failure(URLError(.cannotConnectToHost))

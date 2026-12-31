@@ -3,6 +3,17 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.29.2] - 2026-12-31
+
+TailClip holds on to its group's key when it can't be read, and stays away after you leave a group.
+
+### Fixed
+- Windows and Linux: when the key of the group can't be read, TailClip says so, keeps trying, and comes back by itself. It used to look as if it had never been set up, and starting a new group replaced the key.
+- Windows and Linux: a new group whose key can't be saved is no longer shown as set up. It would have been gone after a restart.
+- Mac, Windows and Linux: after leaving a group, TailClip no longer opens at login with its welcome window. If it did open at login, joining a group turns that on again.
+- Windows: Tailscale is found in a folder with a single "%" in its name.
+- Mac: a signal while a connection begins doesn't end it.
+
 ## [0.29.1] - 2026-12-31
 
 Names of received files stay as they were, and can't pretend to be something else.

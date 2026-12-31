@@ -188,15 +188,15 @@ class WindowsClipboard:
             Start-Sleep 5""")
         self.press("Escape")  # The start menu opens then.
 
-    def keep_from_opening_at_login(self):
-        """An app that joins a group opens at login from then on. GitHub's ARM computers are still
-        logging in while this runs: Windows would start a second TailClip, without the settings of
-        this check, and in the moment between two starts it would take the place of the first."""
-        if self.run("""
+    def opens_at_login(self, value=None):
+        """What Windows starts at login under TailClip's name, "" for nothing. A `value` replaces it."""
+        return self.run("""
             $at='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'
+            if (-not (Test-Path $at)) { [void](New-Item $at) }
             [Console]::Write((Get-ItemProperty $at).TailClip)
-            Remove-ItemProperty $at TailClip -ErrorAction SilentlyContinue""").strip()[-12:] != "--background":
-            raise Failed("the app doesn't open at login")
+            if ($env:V_value) { Set-ItemProperty $at TailClip $env:V_value }
+            elseif ($env:V_change) { Remove-ItemProperty $at TailClip -ErrorAction SilentlyContinue }""",
+                        value=value or "", change="" if value is None else "yes")
 
     def note_what_is_in_front(self, path):
         """Writes to `path` each window that comes to the front, and when: that one takes the keys.
@@ -218,7 +218,7 @@ class WindowsClipboard:
                             StringBuilder title = new StringBuilder(100), kind = new StringBuilder(100);
                             GetWindowText(w, title, 100); GetClassName(w, kind, 100);
                             string name = "?"; try { name = Process.GetProcessById((int)pid).ProcessName; } catch { }
-                            var late = unchecked((uint)Environment.TickCount - ms);
+                            var late = Math.Max(0, unchecked(Environment.TickCount - (int)ms));  // The two clocks can differ by a moment.
                             Console.WriteLine("{0:HH:mm:ss.fff} {1} ({2}, thread {3}) \\"{4}\\" {5}{6}", DateTime.Now.AddMilliseconds(-late), name, pid, thread, title, kind, IsWindowVisible(w) ? "" : ", hidden");
                         }
                         public static void Watch() {
@@ -397,6 +397,7 @@ class Check:
         self.running = []
         self.taskbar = True
         self.token = ""
+        self.at_login = None
 
     def path(self, *parts):
         p = os.path.join(self.dir, *parts)
@@ -421,6 +422,8 @@ class Check:
         return [self.daemon_path, *args], env
 
     def start(self):
+        if WINDOWS:
+            self.at_login = self.clip.opens_at_login()
         if WINDOWS and os.environ.get("CI"):
             self.clip.clear_the_screen()
         if WINDOWS:
@@ -450,7 +453,16 @@ class Check:
         until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
         print(f"   connected {time.monotonic() - started:.1f} s after starting the app")
         if WINDOWS:
-            self.clip.keep_from_opening_at_login()
+            # GitHub's ARM computers are still logging in while this runs: Windows would start a second
+            # TailClip, without the settings of this check, and in the moment between two starts it
+            # would take the place of the first.
+            self.is_opened_at_login(self.clip.opens_at_login(""))
+
+    def is_opened_at_login(self, entry):
+        """An app that joins a group is from then on."""
+        program, _, rest = entry.removeprefix('"').partition('"')
+        if rest != " --background" or not os.path.exists(program) or not os.path.samefile(program, self.app_path):
+            raise Failed(f"at login, Windows would start: {entry or 'nothing'}")
 
     def start_daemon(self):
         cmd, env = self.daemon("run")
@@ -512,6 +524,8 @@ class Check:
         for p in reversed(self.running):
             p.kill()
             p.wait()
+        if self.at_login is not None:
+            self.clip.opens_at_login(self.at_login)
 
     # -------------------------------------------------------------- what is checked
 
@@ -1123,6 +1137,38 @@ class Check:
         time.sleep(3)
         self.screenshot("settings")
 
+    def leaves_the_group(self):
+        """Nothing of it stays, and the app isn't opened at login any more, until it joins again."""
+        def settings():
+            subprocess.run([self.app_path], env=self.app_env, timeout=20, check=True)
+        settings()
+        self.clip.click(self.app.pid, "Open at login", tab="General")
+        until("the app opens at login again", self.clip.opens_at_login)
+        self.is_opened_at_login(self.clip.opens_at_login())
+        self.clip.click(self.app.pid, "Leave group…", tab="Devices")
+        self.clip.click(self.app.pid, "Leave group")
+        until("the app has ended", lambda: self.app.poll() is not None, 10)
+        if self.app.returncode:
+            raise Failed(f"it ended with {self.app.returncode}")
+        if self.clip.opens_at_login():
+            raise Failed("the app still opens at login")
+        if os.path.exists(self.path("app", "group.key")):
+            raise Failed("the group's key is still there")
+        # A key that can't be read isn't one that isn't there: the app waits for it.
+        key = self.path("app", "group.key")
+        with open(key, "w") as f:
+            f.write("half of a k")
+        self.start_app()
+        time.sleep(3)
+        self.screenshot("welcome without its key")
+        with open(self.path("daemon", "group.key")) as f:
+            whole = f.read()
+        with open(key, "w") as f:
+            f.write(whole)
+        until("the app is back in its group", lambda: self.call(APP, "/v1/hello"), 40)
+        until("the app opens at login again", self.clip.opens_at_login)
+        until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
+
     def dark_mode(self):
         """The same screens on a dark desktop, to look at."""
         if WINDOWS:
@@ -1246,6 +1292,8 @@ class Check:
         checks += [self.rests]
         if WINDOWS or os.path.exists("/usr/lib/python3/dist-packages/gi"):
             checks += [self.dark_mode]
+        if WINDOWS:
+            checks += [self.leaves_the_group]
         if not WINDOWS and shutil.which("gdbus"):
             checks += [self.quits_during_a_download]
         if not WINDOWS:  # An app can be stopped there at any point.

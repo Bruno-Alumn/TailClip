@@ -361,6 +361,11 @@ final class AppModel {
         (phase, keyIsLocked) = (.welcome, false)
         // One that was left open stays on its last step.
         WelcomeWindow.close()
+        // Without a group there is nothing to open for. The next group turns it on again.
+        if launchAtLogin {
+            launchAtLogin = false
+            UserDefaults.standard.set(false, forKey: "loginItemOffered")
+        }
     }
 
     var inviteLink: String? {

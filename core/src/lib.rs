@@ -523,19 +523,35 @@ fn prune_all_but(dir: &Path, keep: &[&str]) {
     }
 }
 
-pub fn load_key() -> Option<GroupKey> {
-    GroupKey::from_b64(&fs::read_to_string(config_dir().join("group.key")).ok()?)
+/// The key of the group that this device is in. An error if there is one that can't be read: that
+/// is no reason to begin a new group.
+pub fn load_key() -> std::io::Result<Option<GroupKey>> {
+    load_key_in(&config_dir())
+}
+
+fn load_key_in(dir: &Path) -> std::io::Result<Option<GroupKey>> {
+    let Some(read) = read_saved(&dir.join("group.key")) else { return Ok(None) };
+    let key = GroupKey::from_b64(&String::from_utf8_lossy(&read?));
+    key.map(Some).ok_or_else(|| std::io::Error::other("it isn't a key"))
 }
 
 pub fn save_key(key: &GroupKey) -> std::io::Result<()> {
-    let dir = config_dir();
-    fs::create_dir_all(&dir)?;
+    save_key_in(&config_dir(), key)
+}
+
+/// One that couldn't be read is kept next to it.
+fn save_key_in(dir: &Path, key: &GroupKey) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let file = dir.join("group.key");
+    if load_key_in(dir).is_err() && keep_unreadable(&file) == file {
+        return Err(std::io::Error::other("the old one is still in use"));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
-    private_write(&dir.join("group.key"), key.to_b64().as_bytes())
+    private_write(&file, key.to_b64().as_bytes())
 }
 
 // ---------------------------------------------------------------------------- tailscale
@@ -628,15 +644,16 @@ fn tailscale_of_service() -> Option<PathBuf> {
 fn service_folder(runs: &str, variable: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let program = runs.trim().trim_start_matches('"');
     let end = program.to_ascii_lowercase().find(r"\tailscaled.exe")?;
-    let mut parts = program[..end].split('%');
-    let mut path = parts.next()?.to_string();
+    let (mut path, mut rest) = (String::new(), &program[..end]);
     // A variable is between two percent signs. One that stands for nothing else stays.
-    while let Some(name) = parts.next() {
-        match variable(name) {
-            Some(value) => path += &(value + parts.next().unwrap_or_default()),
-            None => path += &format!("%{name}"),
+    while let Some((before, after)) = rest.split_once('%') {
+        path += before;
+        match after.split_once('%').and_then(|(name, left)| Some((variable(name)?, left))) {
+            Some((value, left)) => (path, rest) = (path + &value, left),
+            None => (path, rest) = (path + "%", after),
         }
     }
+    path += rest;
     // The rest of a path in a drive's root has to keep its backslash.
     let folder = format!(r"{path}\");
     // From a drive's root, or it would depend on the current folder.
@@ -3834,6 +3851,28 @@ mod tests {
     }
 
     #[test]
+    fn a_key_that_cannot_be_read_is_not_lost() {
+        let dir = std::env::temp_dir().join(format!("tailclip-key-{}", uuid::Uuid::new_v4()));
+        let file = dir.join("group.key");
+        let load = || load_key_in(&dir).map(|k| k.map(|k| k.to_b64())).map_err(drop);
+        assert_eq!(load(), Ok(None));
+        let [one, two] = [GroupKey::generate(), GroupKey::generate()];
+        save_key_in(&dir, &one).unwrap();
+        assert_eq!(load(), Ok(Some(one.to_b64())));
+        save_key_in(&dir, &two).unwrap();
+        assert!(!unreadable(&file)[0].exists(), "one that can be read is replaced");
+
+        fs::write(&file, "half of a k").unwrap();
+        assert_eq!(load(), Err(()));
+        save_key_in(&dir, &one).unwrap();
+        assert_eq!(load(), Ok(Some(one.to_b64())));
+        assert_eq!(fs::read_to_string(&unreadable(&file)[0]).unwrap(), "half of a k");
+        forget_unreadable(&file);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn tailscale_is_found_wherever_it_was_installed() {
         let runs = |v: &str| service_folder(v, |name| (name == "SystemDrive").then(|| "D:".to_string()));
         assert_eq!(runs(r#""D:\Meine Größe\Tailscale\tailscaled.exe""#), Some(r"D:\Meine Größe\Tailscale\".into()));
@@ -3841,6 +3880,9 @@ mod tests {
         assert_eq!(runs(r"D:\tailscaled.exe"), Some(r"D:\".into()));
         assert_eq!(runs(r#""%SystemDrive%\Tools\tailscaled.exe""#), Some(r"D:\Tools\".into()));
         assert_eq!(runs(r"D:\100%\a%SystemDrive%b\tailscaled.exe --log=%x% 5%"), Some(r"D:\100%\aD:b\".into()));
+        // One without its second percent sign is no variable.
+        assert_eq!(runs(r"D:\100%SystemDrive\tailscaled.exe"), Some(r"D:\100%SystemDrive\".into()));
+        assert_eq!(runs(r"D:\5%%SystemDrive%\tailscaled.exe"), Some(r"D:\5%D:\".into()));
         for not in [r"C:\other.exe", "", r"%Nothing%\tailscaled.exe", r"Tools\tailscaled.exe", r"\tailscaled.exe", r"\\pc\share\tailscaled.exe"] {
             assert_eq!(runs(not), None, "{not}");
         }

@@ -14,8 +14,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tailclip_core::*;
 
+fn saved_key() -> Option<GroupKey> {
+    load_key().unwrap_or_else(|e| {
+        eprintln!("tailclipd: can't read the group's key: {e}");
+        std::process::exit(1)
+    })
+}
+
 fn key_or_exit() -> GroupKey {
-    load_key().unwrap_or_else(|| {
+    saved_key().unwrap_or_else(|| {
         eprintln!("tailclipd: no group yet. Run `tailclipd init` on one device, or `tailclipd join <link>`.");
         std::process::exit(1)
     })
@@ -56,7 +63,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("init") => {
-            let key = load_key().unwrap_or_else(|| {
+            let key = saved_key().unwrap_or_else(|| {
                 let k = GroupKey::generate();
                 save_key(&k).expect("can't save the group key");
                 k

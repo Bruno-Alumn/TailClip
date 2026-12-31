@@ -800,8 +800,9 @@ export component WelcomeWindow inherits Window {
                     text: "Copy on one device, paste on another. Your devices talk to each other directly over Tailscale, with no server in between.";
                     wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
                 }
-                Button { text: "Join my other devices"; primary: true; clicked => { root.step = 1; } }
-                Button { text: "This is my first device"; clicked => { AppState.create-group(); root.step = 2; } }
+                if AppState.welcome-error != "": Problem { text: AppState.welcome-error; }
+                Button { text: "Join my other devices"; primary: true; clicked => { AppState.welcome-error = ""; root.step = 1; } }
+                Button { text: "This is my first device"; clicked => { AppState.create-group(); if AppState.welcome-error == "" { root.step = 2; } } }
             }
 
             if step == 1: VerticalLayout {

@@ -79,6 +79,8 @@ struct App {
     tray: RefCell<Option<tray::Handle>>,
     firewall_blocked: Cell<bool>,
     node: RefCell<Option<Arc<Node>>>,
+    /// There is a key of a group, and it couldn't be read.
+    key_unread: Cell<bool>,
     settings: RefCell<Settings>,
     /// SHA-256 of the last clip put on (or taken from) this clipboard, so nothing echoes.
     /// Held while writing to the clipboard, so an older clip never lands on a newer one.
@@ -365,6 +367,7 @@ fn main() {
         tray: RefCell::new(None),
         firewall_blocked: Cell::new(false),
         node: RefCell::new(None),
+        key_unread: Cell::new(false),
         settings: RefCell::new(settings),
         last_sha,
         copied,
@@ -464,9 +467,13 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let join = args.iter().position(|a| a == "--join").and_then(|i| args.get(i + 1)).cloned();
     match (core::load_key(), join) {
-        (Some(key), _) => app.start_node(key),
-        (None, Some(link)) => app.join_group(link),
-        (None, None) => {
+        (Ok(Some(key)), _) => app.start_node(key),
+        (_, Some(link)) => app.join_group(link),
+        (Ok(None), None) => show_centred(app.welcome.window()),
+        (Err(e), None) => {
+            core::log(format!("couldn't read the group's key: {e}"));
+            app.key_unread.set(true);
+            app.each(|g| g.set_welcome_error("TailClip can’t read the key of its group, so nothing is synced. It keeps trying. Join again if this doesn’t go away.".into()));
             show_centred(app.welcome.window());
         }
     }
@@ -486,6 +493,7 @@ fn main() {
     app.check_updates(false);
     timer.start(slint::TimerMode::Repeated, Duration::from_secs(30), || {
         with_app(|a| {
+            a.look_for_key();
             a.refresh();
             a.check_updates(false);
             a.update_alone();
@@ -517,6 +525,7 @@ fn main() {
 fn forget_group(config: &Path, blobs: &Path) {
     let _ = std::fs::remove_file(config.join("group.key"));
     let _ = std::fs::remove_file(config.join("state.json"));
+    core::forget_unreadable(&config.join("group.key"));
     core::forget_unreadable(&config.join("state.json"));
     let _ = std::fs::remove_dir_all(blobs);
 }
@@ -1004,8 +1013,35 @@ impl App {
 
     fn create_group(&self) {
         let key = GroupKey::generate();
-        let _ = core::save_key(&key);
-        self.start_node(key);
+        if self.keep_key(&key) {
+            self.start_node(key);
+        }
+    }
+
+    /// Without its key on the disk, this computer would be out of the group after a restart.
+    fn keep_key(&self, key: &GroupKey) -> bool {
+        let saved = core::save_key(key);
+        self.each(|g| g.set_welcome_error(match &saved {
+            Ok(()) => SharedString::new(),
+            Err(e) => format!("TailClip couldn’t save the key of the group: {e}").into(),
+        }));
+        saved.is_ok()
+    }
+
+    /// The group's key couldn't be read when the app started. That may be over.
+    fn look_for_key(&self) {
+        if !self.key_unread.get() {
+            return;
+        }
+        if self.node.borrow().is_some() {
+            return self.key_unread.set(false);
+        }
+        if let Ok(Some(key)) = core::load_key() {
+            self.key_unread.set(false);
+            self.each(|g| g.set_welcome_error(SharedString::new()));
+            let _ = self.welcome.hide();
+            self.start_node(key);
+        }
     }
 
     fn join_group(&self, text: String) {
@@ -1013,11 +1049,10 @@ impl App {
             self.each(|g| g.set_welcome_error("That isn’t a TailClip invite. Copy it again from another device’s Add a Device screen.".into()));
             return;
         };
-        let _ = core::save_key(&key);
+        if !self.keep_key(&key) {
+            return;
+        }
         self.start_node(key);
-        self.each(|g| {
-            g.set_welcome_error(SharedString::new());
-        });
         self.welcome.set_joined(true);
         self.welcome.set_step(2);
         if let (Some(seed), Some(node)) = (seed, self.node.borrow().clone()) {
@@ -1035,6 +1070,12 @@ impl App {
         // The hub goes with the group, or the next group's copies would go there as well.
         self.unpair_hub();
         forget_group(&core::config_dir(), &settings::blob_dir());
+        // Without a group there is nothing to open for. The next group turns it on again.
+        if login_item_enabled() {
+            set_login_item(false);
+            self.settings.borrow_mut().login_offered = false;
+            self.settings.borrow().save();
+        }
         // The node keeps running until then; quitting is the clean way out.
         slint::quit_event_loop().unwrap_or_default();
     }
@@ -2943,8 +2984,8 @@ mod tests {
         std::fs::write(&own, "the user's").unwrap();
         let node = tailclip_core::Node::open_in(config.clone(), GroupKey::generate(), "here".into());
         std::fs::write(config.join("group.key"), "key").unwrap();
-        for kept in core::unreadable(&config.join("state.json")) {
-            std::fs::write(kept, "a pinned text").unwrap();
+        for kept in ["state.json", "group.key"].iter().flat_map(|f| core::unreadable(&config.join(f))) {
+            std::fs::write(kept, "a pinned text, or a key").unwrap();
         }
         std::fs::write(blobs.join("0123"), "a picture").unwrap();
         node.flush();
