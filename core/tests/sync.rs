@@ -2238,10 +2238,14 @@ async fn whatever_is_broken_on_the_way_harms_nothing() {
 /// Sends raw bytes, says that this is all if no answer comes, and returns whatever does.
 async fn exchange(addr: SocketAddr, request: Vec<u8>) -> Vec<u8> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let begin = std::time::Instant::now();
     let mut s = loop {
         match tokio::net::TcpStream::connect(addr).await {
             // Each connection keeps its port for a while after its end, and there are only so many.
-            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => tokio::time::sleep(Duration::from_secs(1)).await,
+            // A computer that is busy enough doesn't get to one in time.
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::TimedOut) && begin.elapsed() < Duration::from_secs(90) => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
             s => break s.unwrap(),
         }
     };
