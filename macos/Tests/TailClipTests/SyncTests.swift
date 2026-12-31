@@ -1870,6 +1870,8 @@ final class SyncTests: XCTestCase {
         let reply = try jsonEncoder.encode(PushReply(accepted: false, newest: newer))
         let o = try await other(of: a, .slowly(Data("HTTP/1.1 200 OK\r\ncontent-length: \(reply.count)\r\nx-tailclip-accept: file=7\r\n\r\n".utf8) + reply))
         defer { o.stop() }
+        // On a busy Mac this takes more than 2 s, and then it is asked whether it is still there.
+        o.hello = .after(0)
         a.getReady()
         a.share(kind: "text", text: "older")
         await until { a.newest?.id == "newer" }
