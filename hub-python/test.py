@@ -129,6 +129,13 @@ def check_linux_agent():
     agent.push_binary = lambda token, data, *_: sent.append(data)
     hint = "x-kde-passwordManagerHint"
 
+    # A desktop that reads markup shows the name as it is.
+    ran, agent.NOTIFY = [], sys.executable
+    agent.subprocess = types.SimpleNamespace(Popen=lambda args, **_: ran.append(args), DEVNULL=None)
+    agent.notify("TailClip", "Q3 & <b>.pdf from Laptop")
+    agent.subprocess = subprocess
+    assert ran[0][-1] == "Q3 &amp; &lt;b&gt;.pdf from Laptop", ran
+
     def copy(**parts):
         board.clear()
         board.update({{"hint": hint, "text": "text/plain", "png": "image/png"}[k]: v for k, v in parts.items()})

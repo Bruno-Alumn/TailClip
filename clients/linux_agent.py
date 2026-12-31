@@ -9,6 +9,7 @@ from pathlib import Path
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote, unquote, urlparse
 import hashlib
+import html
 import itertools
 import json
 import mimetypes
@@ -63,7 +64,8 @@ def read_token() -> str:
 def notify(title: str, body: str):
     try:
         if NOTIFY and os.path.exists(NOTIFY):
-            subprocess.Popen([NOTIFY, "-a", "TailClip", "-t", "3500", title, body],
+            # A desktop may read the text as markup, where "&" begins a sign.
+            subprocess.Popen([NOTIFY, "-a", "TailClip", "-t", "3500", title, html.escape(body, quote=False)],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
         pass
