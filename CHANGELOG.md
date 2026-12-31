@@ -3,13 +3,16 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
-## [Unreleased]
+## [0.29.1] - 2026-12-31
+
+Names of received files stay as they were, and can't pretend to be something else.
 
 ### Fixed
 - Mac: received files keep names with joined emoji or Persian letters in them: "👨‍👩‍👧 trip.png" was saved as "👨_👩_👧 trip.png".
 - Android, Windows and Linux: a received file's name can't hide what kind of file it is. Characters that nobody sees, or that turn the text around, are replaced with "_", as on the Mac.
 - Windows: finding Tailscale outside of its usual folder no longer starts another program, and works when the folder has letters like "ö" in its name.
 - Windows: received files called "COM¹" or "CONIN$", which Windows keeps for itself, are saved with a "_" in front.
+- Mac: what couldn't be read of the saved settings is set aside once, also when it is saved twice at the same moment.
 
 ## [0.29.0] - 2026-12-31
 
