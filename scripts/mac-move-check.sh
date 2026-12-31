@@ -9,6 +9,19 @@ work=$(mktemp -d)
 app=$work/image/TailClip.app
 installed=/Applications/TailClip.app/Contents/MacOS/TailClip
 
+# It takes about a minute. After five, this says what it waits for: CI drops the log of a job that hangs.
+(
+    sleep 300
+    echo "still not done after 5 minutes:"
+    ps -axo pid,ppid,etime,stat,command | grep -E "[T]ailClip|[h]diutil|[d]iskimages|[c]odesign" || true
+    for p in $(pgrep -x TailClip) $(pgrep -x hdiutil) $(pgrep -x codesign); do
+        sample "$p" 1 -mayDie 2>/dev/null | awk '/Thread_/ { n++ } n == 1' | sed 's/^[ +!:|]*//' | tail -45
+    done
+    pkill -9 -x hdiutil; pkill -9 -x TailClip; kill -9 $$
+) &
+watch=$!
+trap 'pkill -P "$watch" 2>/dev/null; kill "$watch" 2>/dev/null || true' EXIT
+
 image() {  # makes and opens one with this version
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp "$1" "$app/Contents/MacOS/TailClip"
@@ -16,9 +29,11 @@ image() {  # makes and opens one with this version
     cp "$root"/macos/Resources/AppIcon.icns "$root"/macos/Resources/MenuIconTemplate*.png "$app/Contents/Resources/"
     /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $2" "$app/Contents/Info.plist"
     codesign --force --sign - "$app"
+    echo "TailClip $2: makes and opens its disk image"
     hdiutil create -quiet -volname TailClip -srcfolder "$work/image" -ov "$work/$2.dmg"
     hdiutil attach -quiet -nobrowse -readonly "$work/$2.dmg"
     ran=$(pgrep -f "$installed" || true)
+    echo "TailClip $2: moves"
     /Volumes/TailClip/TailClip.app/Contents/MacOS/TailClip --move || {
         echo "TailClip $2 couldn't move"
         # What the one that is in the way is doing.

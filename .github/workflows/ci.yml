@@ -133,6 +133,7 @@ jobs:
         working-directory: macos
         run: swift build -c release
       - name: Moves from its disk image to Applications
+        timeout-minutes: 8
         run: scripts/mac-move-check.sh "$(cd macos && swift build -c release --show-bin-path)/TailClip"
 
   # Beside the app's own job, which would take twice as long: the tests are another build.
