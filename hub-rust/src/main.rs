@@ -147,8 +147,9 @@ fn safe_filename(name: &str) -> String {
             '\u{200c}' | '\u{200d}' => c,
             '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => '_',
             '\u{e000}'..='\u{f8ff}' | '\u{feff}' | '\u{fff0}'..='\u{ffff}' | '\u{e0000}'..='\u{10ffff}' => '_',
-            _ if c.is_alphanumeric() || "._- ()+".contains(c) => c,
-            _ if c.is_control() || c.is_ascii() => '_',
+            // What Windows doesn't allow in a name.
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            _ if c.is_control() => '_',
             _ if c.is_whitespace() => ' ',
             _ => c,
         })
@@ -187,14 +188,16 @@ fn shorten_name(name: &str) -> String {
 
 /// `Content-Disposition` for a download. Header values have to be ASCII, so a name
 /// with other letters goes in twice: an ASCII stand-in, and the real name
-/// percent-encoded (RFC 6266), which browsers use when it is there.
+/// percent-encoded (RFC 6266), which browsers use when it is there. So does one with
+/// a sign that some browsers read differently there, such as "%".
 fn content_disposition(disp: &str, fname: &str) -> String {
-    if fname.is_ascii() {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._- ()+,".contains(c);
+    if fname.chars().all(plain) {
         return format!("{disp}; filename=\"{fname}\"");
     }
     let ascii: String = fname
         .chars()
-        .map(|c| if c.is_ascii() { c } else { '_' })
+        .map(|c| if plain(c) { c } else { '_' })
         .collect();
     format!(
         "{disp}; filename=\"{ascii}\"; filename*=UTF-8''{}",
@@ -2351,6 +2354,10 @@ mod tests {
     fn test_safe_filename_sanitizes_traversal() {
         assert_eq!(safe_filename("../../etc/passwd"), "passwd");
         assert_eq!(safe_filename("hello world (1).png"), "hello world (1).png");
+        for name in ["Q3, final & signed.pdf", "Sam's 50% [draft] #2 = ok!.txt", "a;b@c~$d^{e}`.txt"] {
+            assert_eq!(safe_filename(name), name);
+        }
+        assert_eq!(safe_filename("a:b*c?\"d\"<e>|f\\g.txt"), "a_b_c__d__e__f_g.txt");
         assert_eq!(safe_filename("..."), "file.bin");
         assert_eq!(safe_filename(""), "file.bin");
         // Marks on letters are characters of their own on a Mac, and in many scripts everywhere.
@@ -2383,6 +2390,10 @@ mod tests {
         assert_eq!(
             content_disposition("attachment", "report (2).pdf"),
             "attachment; filename=\"report (2).pdf\""
+        );
+        assert_eq!(
+            content_disposition("attachment", "Sam's 50%25; a.pdf"),
+            "attachment; filename=\"Sam_s 50_25_ a.pdf\"; filename*=UTF-8''Sam%27s%2050%2525%3B%20a.pdf"
         );
         let v = content_disposition("inline", "résumé 日本.png");
         assert_eq!(

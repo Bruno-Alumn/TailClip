@@ -70,7 +70,8 @@ def safe_filename(name: str) -> str:
     name = Path(name or "file.bin").name
     # Letters of any script with the marks on them, which some systems write as characters of their own.
     cleaned = "".join(" " if unicodedata.category(c) == "Zs"
-                      else c if c.isalnum() or c in "._- ()+\u200c\u200d" or unicodedata.category(c)[0] in "MS" and ord(c) > 127
+                      else c if c.isalnum() or c in "\u200c\u200d" or " " < c <= "~" and c not in '<>:"/\\|?*'
+                      or unicodedata.category(c)[0] in "MS" and ord(c) > 127
                       else "_" for c in name).strip(" .")
     return shorten_name(cleaned) or "file.bin"
 
@@ -93,10 +94,11 @@ def shorten_name(name: str) -> str:
 
 def content_disposition(disp: str, fname: str) -> str:
     """Header values have to be ASCII, so a name with other letters goes in twice: an
-    ASCII stand-in, and the real name percent-encoded (RFC 6266), which browsers prefer."""
-    if fname.isascii():
+    ASCII stand-in, and the real name percent-encoded (RFC 6266), which browsers prefer. So
+    does one with a sign that some browsers read differently there, such as "%"."""
+    stand_in = "".join(c if c.isascii() and (c.isalnum() or c in "._- ()+,") else "_" for c in fname)
+    if stand_in == fname:
         return f'{disp}; filename="{fname}"'
-    stand_in = "".join(c if c.isascii() else "_" for c in fname)
     return f"{disp}; filename=\"{stand_in}\"; filename*=UTF-8''{quote(fname, safe='')}"
 
 
