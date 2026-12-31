@@ -444,12 +444,13 @@ pub fn safe_file_name(name: &str) -> String {
 fn safe_name(name: &str, windows: bool) -> String {
     let base = name.rsplit(|c| c == '/' || (windows && c == '\\')).next().unwrap_or("");
     let mut s: String =
-        base.chars().map(|c| if c.is_control() || (windows && r#"<>:"|?*"#.contains(c)) { '_' } else { c }).collect();
+        base.chars().map(|c| if c.is_control() || is_unseen(c) || (windows && r#"<>:"|?*"#.contains(c)) { '_' } else { c }).collect();
     if windows {
         s.truncate(s.trim_end_matches([' ', '.']).len());
         let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-        let port = (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.ends_with(|c: char| c.is_ascii_digit());
-        if port || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        // Windows takes these small digits for the others.
+        let port = ["COM", "LPT"].iter().any(|p| stem.strip_prefix(p).is_some_and(|n| n.chars().count() == 1 && n.contains(|c: char| c.is_ascii_digit() || "¹²³".contains(c))));
+        if port || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
             s.insert(0, '_');
         }
     }
@@ -467,6 +468,12 @@ fn safe_name(name: &str, windows: bool) -> String {
         s = "clip".into();
     }
     s
+}
+
+/// What can't be seen in a name, or turns the direction of the text around, so that "exe" stands
+/// where "txt" would. Not the two that join and part letters: Persian and many emoji need them.
+fn is_unseen(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
 fn is_sha256(s: &str) -> bool {
@@ -607,25 +614,30 @@ fn tailscale_folders(path: std::ffi::OsString) -> Vec<PathBuf> {
 fn tailscale_of_service() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let reg = PathBuf::from(std::env::var_os("SystemRoot")?).join(r"System32\reg.exe");
-        let mut cmd = Command::new(reg);
-        cmd.args(["query", r"HKLM\SYSTEM\CurrentControlSet\Services\Tailscale", "/v", "ImagePath"]).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let said = output_within(&mut cmd, Duration::from_secs(5)).ok()??;
-        tailscale_in(&[service_folder(&String::from_utf8_lossy(&said))?])
+        let key = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).open_subkey(r"SYSTEM\CurrentControlSet\Services\Tailscale").ok()?;
+        let runs: String = key.get_value("ImagePath").ok()?;
+        tailscale_in(&[service_folder(&runs, |name| std::env::var(name).ok())?])
     }
     #[cfg(not(windows))]
     None
 }
 
-/// The folder in what `reg query` says of a service: `    ImagePath    REG_EXPAND_SZ    "D:\Tools\Tailscale\tailscaled.exe" -x`.
+/// The folder of the program that a service runs: `"D:\Tools\Tailscale\tailscaled.exe" -x`, also
+/// with variables in it, as in `%ProgramFiles%`.
 #[cfg(any(windows, test))]
-fn service_folder(said: &str) -> Option<PathBuf> {
-    let line = said.lines().find(|l| l.trim_start().starts_with("ImagePath"))?;
-    let program = line.split_once("_SZ")?.1.trim().trim_start_matches('"');
+fn service_folder(runs: &str, variable: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let mut whole = String::new();
+    // Every other part is between two percent signs.
+    for (i, part) in runs.split('%').enumerate() {
+        whole += &if i % 2 == 1 { variable(part)? } else { part.to_string() };
+    }
+    let program = whole.trim().trim_start_matches('"');
     let end = program.to_ascii_lowercase().find(r"\tailscaled.exe")?;
     // The rest of a path in a drive's root has to keep its backslash.
-    Some(PathBuf::from(format!(r"{}\", &program[..end])))
+    let folder = format!(r"{}\", &program[..end]);
+    // From a drive's root, or it would depend on the current folder.
+    let from_root = folder.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && folder[1..].starts_with(r":\");
+    from_root.then(|| folder.into())
 }
 
 /// Tailscale's status from its daemon's own socket, which every user on Linux may read. The
@@ -3272,6 +3284,12 @@ mod tests {
             assert_eq!(safe_name("../../.ssh/authorized_keys", windows), "authorized_keys");
             assert_eq!(safe_name("/etc/passwd", windows), "passwd");
             assert_eq!(safe_name("Müller – 請求書.pdf", windows), "Müller – 請求書.pdf");
+            // Joined by, and parted by, a character that can't be seen.
+            for name in ["👨\u{200d}👩\u{200d}👧 trip.png", "می\u{200c}خواهم.txt"] {
+                assert_eq!(safe_name(name, windows), name);
+            }
+            assert_eq!(safe_name("invoice\u{202e}fdp.exe", windows), "invoice_fdp.exe");
+            assert_eq!(safe_name("a\u{200b}b\u{2066}c\u{feff}d\u{0}.txt", windows), "a_b_c_d_.txt");
             for bad in ["", "..", ".", "dir/", "../.."] {
                 assert_eq!(safe_name(bad, windows), "clip", "{bad:?}");
             }
@@ -3284,6 +3302,9 @@ mod tests {
         assert_eq!(safe_name(r"..\..\evil.exe", true), "evil.exe");
         assert_eq!(safe_name("aux.txt", true), "_aux.txt");
         assert_eq!(safe_name("com1", true), "_com1");
+        assert_eq!(safe_name("LPT².txt", true), "_LPT².txt");
+        assert_eq!(safe_name("conin$", true), "_conin$");
+        assert_eq!(safe_name("com10.txt", true), "com10.txt");
         assert_eq!(safe_name("command.txt", true), "command.txt");
         assert_eq!(safe_name("trailing. ", true), "trailing");
     }
@@ -3810,11 +3831,14 @@ mod tests {
 
     #[test]
     fn tailscale_is_found_wherever_it_was_installed() {
-        let said = |v: &str| service_folder(&format!("\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tailscale\r\n    ImagePath    REG_EXPAND_SZ    {v}\r\n\r\n"));
-        assert_eq!(said(r#""D:\My Tools\Tailscale\tailscaled.exe""#), Some(r"D:\My Tools\Tailscale\".into()));
-        assert_eq!(said(r"D:\Tailscale\Tailscaled.exe --port 1"), Some(r"D:\Tailscale\".into()));
-        assert_eq!(said(r"D:\tailscaled.exe"), Some(r"D:\".into()));
-        assert_eq!((said(r"C:\other.exe"), service_folder("ERROR: The system was unable to find the key.")), (None, None));
+        let runs = |v: &str| service_folder(v, |name| (name == "SystemDrive").then(|| "D:".to_string()));
+        assert_eq!(runs(r#""D:\Meine Größe\Tailscale\tailscaled.exe""#), Some(r"D:\Meine Größe\Tailscale\".into()));
+        assert_eq!(runs(r"D:\Tailscale\Tailscaled.exe --port 1"), Some(r"D:\Tailscale\".into()));
+        assert_eq!(runs(r"D:\tailscaled.exe"), Some(r"D:\".into()));
+        assert_eq!(runs(r#""%SystemDrive%\Tools\tailscaled.exe""#), Some(r"D:\Tools\".into()));
+        for not in [r"C:\other.exe", "", r"%Nothing%\tailscaled.exe", r"Tools\tailscaled.exe", r"\tailscaled.exe", r"\\pc\share\tailscaled.exe"] {
+            assert_eq!(runs(not), None, "{not}");
+        }
 
         let dir = std::env::temp_dir().join(format!("tailclip-test-{}", uuid::Uuid::new_v4()));
         let tool = dir.join("b").join(if cfg!(windows) { "tailscale.exe" } else { "tailscale" });

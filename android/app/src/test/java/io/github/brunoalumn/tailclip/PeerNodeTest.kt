@@ -1037,6 +1037,10 @@ class PeerNodeTest {
         assertEquals("authorized_keys", PeerNode.safeFileName("../../.ssh/authorized_keys"))
         assertEquals("Müller – 請求書.pdf", PeerNode.safeFileName("Müller – 請求書.pdf"))
         assertEquals("a_b", PeerNode.safeFileName("a\u0000b"))
+        // Joined by, and parted by, a character that can't be seen.
+        for (name in listOf("👨\u200D👩\u200D👧 trip.png", "می\u200Cخواهم.txt")) assertEquals(name, PeerNode.safeFileName(name))
+        assertEquals("invoice_fdp.exe", PeerNode.safeFileName("invoice\u202Efdp.exe"))
+        assertEquals("a_b_c_d_.txt", PeerNode.safeFileName("a\u200Bb\u2066c\uFEFFd\u0000.txt"))
         for (bad in listOf("", ".", "..", "a/", "a/..")) assertEquals("clip", PeerNode.safeFileName(bad))
         for (c in listOf("é", "🙂")) {
             val long = PeerNode.safeFileName(c.repeat(300) + ".pdf")

@@ -749,13 +749,14 @@ impl App {
         // Tailscale takes a moment to say whether it is on.
         let unanswered = !listening && node.as_ref().is_some_and(|n| n.is_unanswered());
         let starting = !listening && !unanswered && node.as_ref().is_some_and(|n| n.is_starting());
+        let has_tailscale = !listening && core::has_tailscale();
         let port_taken = listening && node.as_ref().is_some_and(|n| n.port_taken());
         let status = if node.is_none() {
             "Not set up".to_string()
         } else if starting || unanswered {
             "Connecting…".to_string()
         } else if !listening {
-            if core::has_tailscale() { "Tailscale is off" } else { "No Tailscale" }.to_string()
+            if has_tailscale { "Tailscale is off" } else { "No Tailscale" }.to_string()
         } else if port_taken {
             "Can’t receive".to_string()
         } else {
@@ -771,7 +772,7 @@ impl App {
         } else if unanswered {
             Notice::TailscaleSilent
         } else if node.is_some() && !listening {
-            if core::has_tailscale() { Notice::TailscaleOff } else { Notice::NoTailscale }
+            if has_tailscale { Notice::TailscaleOff } else { Notice::NoTailscale }
         } else if port_taken {
             Notice::PortTaken
         } else if self.firewall_blocked.get() {

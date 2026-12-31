@@ -135,17 +135,20 @@ enum Storage {
 
     /// Files that couldn't be kept yet. Nothing is saved over those.
     private static var notKept: Set<URL> = []
-    private static let keeping = NSLock()
+    /// Held from the look at what is there until it is kept: two at once would take the same name.
+    private static let keeping = NSRecursiveLock()
 
     /// Keeps a file that can't be read, or not all of it, under the first of those names that is
     /// free. Returns where it is.
     private static func keep(_ file: URL) -> URL? {
+        keeping.lock()
+        defer { keeping.unlock() }
         let names = unreadable.map { file.deletingLastPathComponent().appendingPathComponent($0) }
         let kept = names.first { !FileManager.default.fileExists(atPath: $0.path) } ?? names.last!
         // One that nobody may read can still be moved.
         let isKept = !FileManager.default.fileExists(atPath: file.path) || copy(file, to: kept) || rename(file.path, kept.path) == 0
         Log.info("couldn't read all of \(file.path)" + (isKept ? ", see \(kept.lastPathComponent)" : ", nor keep it"))
-        keeping.withLock { if isKept { notKept.remove(file) } else { notKept.insert(file) } }
+        if isKept { notKept.remove(file) } else { notKept.insert(file) }
         return isKept ? kept : nil
     }
 
@@ -158,7 +161,7 @@ enum Storage {
     static func saveState(_ s: Saved, to dir: URL) {
         guard let d = try? jsonEncoder.encode(s) else { return }
         let file = dir.appendingPathComponent("state.json")
-        if keeping.withLock({ notKept.contains(file) }), keep(file) == nil { return }
+        guard keeping.withLock({ !notKept.contains(file) || keep(file) != nil }) else { return }
         try? d.write(to: file, options: [.atomic])
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
@@ -174,7 +177,7 @@ enum Storage {
             (u, (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
         }
         for (u, day) in dated where u.pathExtension == "part" && day.timeIntervalSinceNow < -86_400 { try? FileManager.default.removeItem(at: u) }
-        for (u, _) in dated.filter({ $0.0.pathExtension != "part" }).sorted(by: { $0.1 > $1.1 }).dropFirst(keepBlobs - (files.count - dated.count)) {
+        for (u, _) in dated.filter({ $0.0.pathExtension != "part" }).sorted(by: { $0.1 > $1.1 }).dropFirst(max(0, keepBlobs - (files.count - dated.count))) {
             try? FileManager.default.removeItem(at: u)
         }
     }
@@ -184,7 +187,7 @@ enum Storage {
     static func safeFileName(_ name: String) -> String {
         // As Unicode scalars: Swift takes a "/" with an accent on it for another character.
         var s = name.unicodeScalars.split(separator: "/", omittingEmptySubsequences: false).last.map { String($0) } ?? ""
-        s = String(String.UnicodeScalarView(s.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? "_" : $0 }))
+        s = String(String.UnicodeScalarView(s.unicodeScalars.map { isUnseen($0) ? "_" : $0 }))
         if s.utf8.count > 200 {
             let ext = (s as NSString).pathExtension
             let tail = ext.isEmpty || ext.utf8.count > 20 ? "" : ".\(ext)"
@@ -192,6 +195,15 @@ enum Storage {
             s += tail
         }
         return ["", ".", ".."].contains(s) ? "clip" : s
+    }
+
+    /// What can't be seen in a name, or turns the direction of the text around, so that "exe" stands
+    /// where "txt" would. Not the two that join and part letters: Persian and many emoji need them.
+    private static func isUnseen(_ c: Unicode.Scalar) -> Bool {
+        switch c.value {
+        case 0xAD, 0x61C, 0x180E, 0x200B, 0x200E, 0x200F, 0x2028...0x202E, 0x2060...0x206F, 0xFEFF: true
+        default: c.properties.generalCategory == .control
+        }
     }
 
     /// Where a file called `name` is in ~/Downloads/TailClip, or would go: "a.pdf", "a (2).pdf"

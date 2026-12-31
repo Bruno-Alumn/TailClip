@@ -113,7 +113,7 @@ Clip {
   stamp: u64,            hybrid logical clock, see below
   kind: "text"|"image"|"file",
   text?: string,         kind "text" only
-  name?: string,         file name, "image" and "file"
+  name?: string,         file name, "image" and "file", see "Names of files"
   mime?: string,         "image" and "file"
   size: u64,             bytes of the text (UTF-8) or of the file
   sha256: string,        lowercase hex of the text (UTF-8) or of the file
@@ -215,6 +215,15 @@ and unpacks bundles; phones send files, but no folders.
 - **Through a 0.x hub** `items` gets lost. A ZIP file that starts with the 14 bytes every
   bundle starts with (`50 4b 03 04 14 00 00 08 00 00 00 00 21 00`) is unpacked too.
 - `bundle.zip` next to this file is an example. The tests of all three engines use it.
+
+## Names of files
+
+A name is another device's word, and is made safe before anything is saved under it: only what
+follows the last "/" (on Windows, also "\"), at most 200 bytes with its extension kept, and "clip"
+instead of nothing, "." or "..". "_" replaces control characters, what can't be seen, and what turns the
+direction of the text around: U+00AD, U+061C, U+180E, U+200B, U+200E, U+200F, U+2028 to U+202E,
+U+2060 to U+206F and U+FEFF. U+200C and U+200D stay, since Persian and many emoji need them.
+Windows also gets "_" for what it doesn't allow in a name, and in front of those it keeps for itself.
 
 ## Endpoints
 

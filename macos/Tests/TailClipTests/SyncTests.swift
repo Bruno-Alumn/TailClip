@@ -256,6 +256,26 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(try names.dropLast().map { try Data(contentsOf: $0) }, [large] + (1..<4).map { Data("pinned since: \($0)".utf8) })
     }
 
+    func testWhatCantBeReadIsKeptOnceWhenManySaveAtOnce() throws {
+        for _ in 0..<20 {
+            let dir = tempDir(), file = dir.appendingPathComponent("state.json"), old = Data("all that was saved".utf8)
+            func allow(_ fileMode: Int, _ dirMode: Int) throws {
+                for (path, mode) in [(dir.path, 0o700), (file.path, fileMode), (dir.path, dirMode)] { try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: path) }
+            }
+            try old.write(to: file)
+            try allow(0, 0o500)
+            XCTAssertEqual(Storage.loadState(from: dir).unreadable, file)
+            try allow(0o600, 0o700)
+            let new = Storage.Saved(id: "new", clock: 1, newest: nil, peers: [], hubURL: nil, blobs: [], removed: [], pinned: [])
+            DispatchQueue.concurrentPerform(iterations: 8) { _ in Storage.saveState(new, to: dir) }
+            XCTAssertEqual(try Storage.unreadable.compactMap { name in
+                let f = dir.appendingPathComponent(name)
+                return FileManager.default.fileExists(atPath: f.path) ? try Data(contentsOf: f) : nil
+            }, [old])
+            XCTAssertEqual(Storage.loadState(from: dir).state?.id, "new")
+        }
+    }
+
     func testAFileIsFetchedAlsoAfterTheFolderWasDeleted() async throws {
         let key = GroupKey.generate(), a = await device(key, "A"), dir = tempDir(), b = Node(key: key, name: "B", dir: dir)
         let file = tempDir().appendingPathComponent("a.pdf")
@@ -601,6 +621,10 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(Storage.safeFileName("report.pdf"), "report.pdf")
         XCTAssertEqual(Storage.safeFileName("../../.ssh/authorized_keys"), "authorized_keys")
         XCTAssertEqual(Storage.safeFileName("Müller – 請求書.pdf"), "Müller – 請求書.pdf")
+        // Joined by, and parted by, a character that can't be seen.
+        for name in ["👨\u{200D}👩\u{200D}👧 trip.png", "می\u{200C}خواهم.txt"] { XCTAssertEqual(Array(Storage.safeFileName(name).unicodeScalars), Array(name.unicodeScalars)) }
+        XCTAssertEqual(Storage.safeFileName("invoice\u{202E}fdp.exe"), "invoice_fdp.exe")
+        XCTAssertEqual(Storage.safeFileName("a\u{200B}b\u{2066}c\u{FEFF}d\u{0}.txt"), "a_b_c_d_.txt")
         for bad in ["", ".", "..", "dir/", "../.."] { XCTAssertEqual(Storage.safeFileName(bad), "clip", bad) }
         let long = Storage.safeFileName(String(repeating: "é", count: 300) + ".pdf")
         XCTAssertTrue(long.utf8.count <= 200 && long.hasSuffix(".pdf"))

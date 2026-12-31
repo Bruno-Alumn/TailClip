@@ -1730,7 +1730,7 @@ class PeerNode(
 
         /** A file name from another device, made safe to save under: its last path component, at most 200 bytes. */
         fun safeFileName(name: String): String {
-            var s = name.substringAfterLast('/').map { if (it.isISOControl()) '_' else it }.joinToString("")
+            var s = name.substringAfterLast('/').map { if (it.isISOControl() || isUnseen(it)) '_' else it }.joinToString("")
             if (s.toByteArray().size > MAX_NAME) {
                 val ext = s.substringAfterLast('.', "").let { if (it.isEmpty() || it.toByteArray().size > 20) "" else ".$it" }
                 s = s.removeSuffix(ext)
@@ -1738,6 +1738,15 @@ class PeerNode(
                 s += ext
             }
             return if (s in listOf("", ".", "..")) "clip" else s
+        }
+
+        /**
+         * What can't be seen in a name, or turns the direction of the text around, so that "exe" stands
+         * where "txt" would. Not the two that join and part letters: Persian and many emoji need them.
+         */
+        private fun isUnseen(c: Char) = when (c) {
+            '\u00AD', '\u061C', '\u180E', '\u200B', '\u200E', '\u200F', in '\u2028'..'\u202E', in '\u2060'..'\u206F', '\uFEFF' -> true
+            else -> false
         }
 
         /** What goes in `X-TailClip-Key`; derived, so the key itself never travels. */

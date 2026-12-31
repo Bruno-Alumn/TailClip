@@ -25,6 +25,7 @@ foreach ($text in "one", "two", "two", "one", "three") {
 }
 $DownloadsDir = "$DownloadsDir-outside/in"
 Save-Received "../a" ([byte[]]@(1))
+Split-Path -Leaf (Save-Received ".." ([byte[]]@(1)))
 """
 
 
@@ -90,7 +91,8 @@ def windows_agent(tmp: Path):
     folder = tmp / "windows"
     env = {**os.environ, "CHECK_DIR": str(folder), "CHECK_AGENT": str(ROOT / "clients" / "windows_agent.ps1")}
     out = subprocess.run(["pwsh", "-NoProfile", "-Command", POWERSHELL], env=env, check=True, stdout=subprocess.PIPE, text=True).stdout
-    *names, outside = out.splitlines()
+    *names, outside, unnamed = out.splitlines()
+    assert unnamed == "clip", unnamed
     check(folder, names)
     assert Path(outside) == tmp / "windows-outside" / "in" / "a" and Path(outside).exists(), outside
 
