@@ -31,50 +31,56 @@ private struct GeneralTab: View {
         @Bindable var model = model
         Form {
             Section {
-                TextField("Name", text: $name, prompt: Text("Mac"))
-                    .onSubmit { saveName() }
-                    .onDisappear { saveName() }
-                Text("Your other devices see this next to what you copy here.").font(.callout).foregroundStyle(.secondary)
+                // A second text in a label is its hint: under it, and read out with it.
+                TextField(text: $name, prompt: Text("Mac")) {
+                    Text("Name")
+                    Text("Your other devices see this next to what you copy here.")
+                }
+                .onSubmit { saveName() }
+                .onDisappear { saveName() }
                 Toggle("Open at login", isOn: $login).onChange(of: login) { _, v in model.launchAtLogin = v }
-                Picker("Open recent clips with", selection: $model.shortcut) {
+                Picker(selection: $model.shortcut) {
                     ForEach(Shortcut.allCases) { Text($0.label) }
-                }
-                if model.shortcutTaken {
-                    Warning("Another app uses these keys. Choose others.")
-                } else {
+                } label: {
+                    Text("Open recent clips with")
                     Text("From any app: choose a clip with the arrow keys or type to find it, press Return, and paste. ⇧Return leaves out its formatting.")
-                        .font(.callout).foregroundStyle(.secondary)
                 }
+                if model.shortcutTaken { Warning("Another app uses these keys. Choose others.") }
                 if model.shortcut != .off {
-                    Toggle("Paste the clip you choose", isOn: $model.pasteChosen)
+                    Toggle(isOn: $model.pasteChosen) {
+                        Text("Paste the clip you choose")
+                        Text("At once, into the app where you pressed these keys.")
+                    }
                     if model.pasteChosen, !model.mayPaste {
                         HStack {
                             Warning("macOS has to allow it: turn on TailClip under Accessibility.")
                             Spacer()
                             Button("Open Accessibility Settings") { model.openPasteSettings() }
                         }
-                    } else {
-                        Text("At once, into the app where you pressed these keys.").font(.callout).foregroundStyle(.secondary)
                     }
                 }
-                Toggle("Install updates automatically", isOn: $model.autoUpdate)
-                Text("While you aren’t using this Mac. TailClip restarts by itself.").font(.callout).foregroundStyle(.secondary)
+                Toggle(isOn: $model.autoUpdate) {
+                    Text("Install updates automatically")
+                    Text("While you aren’t using this Mac. TailClip restarts by itself.")
+                }
             }
             Section("Syncing") {
                 Toggle("Pause syncing", isOn: $model.paused)
-                Toggle("Sync images and files", isOn: $model.syncFiles)
-                Text("Files up to 150 MB arrive in Downloads › TailClip and on the clipboard. Larger ones, up to 2 GB, wait until you download them. Text always syncs.")
-                    .font(.callout).foregroundStyle(.secondary)
+                Toggle(isOn: $model.syncFiles) {
+                    Text("Sync images and files")
+                    Text("Files up to 150 MB arrive in Downloads › TailClip and on the clipboard. Larger ones, up to 2 GB, wait until you download them. Text always syncs.")
+                }
             }
             Section("Clipboard access") {
-                LabeledContent("Status") {
+                LabeledContent {
                     HStack(spacing: 6) {
                         StatusDot(color: model.access == .allowed ? .green : .orange)
                         Text(accessText)
                     }
+                } label: {
+                    Text("Status")
+                    Text("macOS asks before an app reads what you copy without you pasting. TailClip needs Always Allow to send your copies; receiving works either way.")
                 }
-                Text("macOS asks before an app reads what you copy without you pasting. TailClip needs Always Allow to send your copies; receiving works either way.")
-                    .font(.callout).foregroundStyle(.secondary)
                 if model.access != .allowed {
                     HStack {
                         if model.access == .notAsked { Button("Ask Now") { model.askForClipboardAccess() } }

@@ -128,6 +128,8 @@ struct WelcomeView: View {
                 Text("No devices online yet. TailClip connects by itself as soon as one of your other devices is on.")
                     .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
+            Text("TailClip lives in the menu bar. Add your phone and other computers from **Add a Device** there.")
+                .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             HStack {
                 if model.access != .allowed {
                     Button("Allow Access") {
@@ -139,8 +141,6 @@ struct WelcomeView: View {
                 Button("Done") { WelcomeWindow.close() }.keyboardShortcut(.defaultAction)
             }
             .padding(.top, 4)
-            Text("TailClip lives in the menu bar. Add your phone and other computers from **Add a Device** there.")
-                .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 6)
         }
     }
 }

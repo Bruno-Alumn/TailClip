@@ -36,7 +36,7 @@ enum Snapshot {
             if name == "menu-large" { model.loadLargeFileSampleForSnapshot() }
             if name == "quick" || name == "menu-recent" { model.loadRecentSampleForSnapshot() }
             for (mode, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
-                let host = NSHostingView(rootView: view.frame(width: width))
+                let host = NSHostingView(rootView: view.frame(width: width).background(Color(nsColor: .windowBackgroundColor)))
                 host.appearance = NSAppearance(named: appearance)
                 let size = host.fittingSize
                 let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
