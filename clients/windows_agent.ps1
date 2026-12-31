@@ -82,19 +82,25 @@ function Push-ClipBinary([byte[]]$Bytes, [string]$FileName, [string]$Mime, [stri
     Assert-Success ($Http.SendAsync($req).GetAwaiter().GetResult())
 }
 
-# A path in Downloads\TailClip that doesn't overwrite a different file of the same name
-# ("a.pdf", "a (2).pdf", ...). A file with the same bytes is reused.
-function Get-UniqueDest([string]$FileName, [byte[]]$Bytes) {
+# Puts a received file in Downloads\TailClip, whole or not at all, and never over another one of
+# the same name: "a.pdf", then "a (2).pdf". The same file received again is reused.
+function Save-Received([string]$FileName, [byte[]]$Bytes) {
     $stem = [System.IO.Path]::GetFileNameWithoutExtension($FileName)
     $ext = [System.IO.Path]::GetExtension($FileName)
-    for ($n = 1; $n -lt 1000; $n++) {
-        $name = if ($n -eq 1) { $FileName } else { "$stem ($n)$ext" }
-        $cand = Join-Path $DownloadsDir $name
-        if (-not (Test-Path -LiteralPath $cand)) { return $cand }
-        $fi = Get-Item -LiteralPath $cand
-        if ($fi.Length -eq $Bytes.Length -and (Get-Sha256Hex ([System.IO.File]::ReadAllBytes($cand))) -eq (Get-Sha256Hex $Bytes)) { return $cand }
-    }
-    return (Join-Path $DownloadsDir ("{0}-{1}" -f [DateTime]::Now.Ticks, $FileName))
+    $null = New-Item -ItemType Directory -Force -Path $DownloadsDir
+    $part = Join-Path $DownloadsDir (".{0}.part" -f [Guid]::NewGuid().ToString("N"))
+    try {
+        [System.IO.File]::WriteAllBytes($part, $Bytes)
+        for ($n = 1; ; $n++) {
+            $name = if ($n -eq 1) { $FileName } else { "$stem ($n)$ext" }
+            $dest = Join-Path $DownloadsDir $name
+            # This fails if there is something of that name.
+            try { [System.IO.File]::Move($part, $dest); return $dest }
+            catch { if (-not (Test-Path -LiteralPath $dest)) { throw } }
+            if ((Test-Path -LiteralPath $dest -PathType Leaf) -and (Get-Item -LiteralPath $dest -Force).Length -eq $Bytes.Length -and
+                (Get-Sha256Hex ([System.IO.File]::ReadAllBytes($dest))) -eq (Get-Sha256Hex $Bytes)) { return $dest }
+        }
+    } finally { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
 }
 
 function Get-ScreenshotName { return (Get-Date -Format "'Screenshot 'yyyy-MM-dd' at 'HH.mm.ss'.png'") }
@@ -156,8 +162,7 @@ function Apply-RemoteItem($Item) {
         $id = [Uri]::EscapeDataString([string]$Item.id)
         $fname = if ($Item.filename) { [string]$Item.filename } else { "clip-$id.bin" }
         $bytes = $Http.GetByteArrayAsync("$HubUrl/api/files/$id").GetAwaiter().GetResult()
-        $dest = Get-UniqueDest $fname $bytes
-        if (-not (Test-Path -LiteralPath $dest)) { [System.IO.File]::WriteAllBytes($dest, $bytes) }
+        $dest = Save-Received $fname $bytes
 
         $setAsImage = $false
         if ($Item.kind -eq "image" -and ($Item.mime -like "image/*")) {

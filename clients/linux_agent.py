@@ -9,6 +9,7 @@ from pathlib import Path
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote, unquote, urlparse
 import hashlib
+import itertools
 import json
 import mimetypes
 import os
@@ -20,6 +21,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 CONFIG_DIR = Path(os.environ.get("TAILCLIP_CONFIG_DIR", Path.home() / ".config" / "tailclip"))
 DOWNLOADS_DIR = Path(os.environ.get("TAILCLIP_DOWNLOAD_DIR", Path.home() / "Downloads" / "TailClip"))
@@ -273,6 +275,31 @@ def check_local_clipboard(token: str, again: bool = False):
             return
 
 
+def save_received(fname: str, data: bytes) -> Path:
+    """Puts a received file in Downloads/TailClip, whole or not at all, and never over another
+    one of the same name: "a.pdf", then "a (2).pdf". The same file received again is reused."""
+    DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    name = Path(Path(fname).name or "clip")
+    part = DOWNLOADS_DIR / f".{uuid.uuid4().hex}.part"
+    try:
+        part.write_bytes(data)
+        for n in itertools.count(1):
+            dest = DOWNLOADS_DIR / (name.name if n == 1 else f"{name.stem} ({n}){name.suffix}")
+            try:
+                # Unlike a rename, a link fails if the name is taken.
+                os.link(part, dest)
+                return dest
+            except OSError:
+                if not os.path.lexists(dest):
+                    # Not every file system has links. Without a folder, this fails as well.
+                    os.rename(part, dest)
+                    return dest
+            if dest.is_file() and dest.stat().st_size == len(data) and dest.read_bytes() == data:
+                return dest
+    finally:
+        part.unlink(missing_ok=True)
+
+
 def apply_remote_item(token: str, item: dict):
     global last_sha, suppress_until, waiting
     if not item or item.get("device") == DEVICE:
@@ -300,11 +327,9 @@ def apply_remote_item(token: str, item: dict):
         f"{HUB_URL}/api/files/{quote(item_id)}",
         headers={"X-TailClip-Token": token},
     )
-    DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
-    dest = DOWNLOADS_DIR / fname
     with urllib.request.urlopen(req, timeout=120) as resp:
         data = resp.read()
-    dest.write_bytes(data)
+    dest = save_received(fname, data)
 
     with state_lock:
         suppress_until = time.monotonic() + 2.0
@@ -315,7 +340,7 @@ def apply_remote_item(token: str, item: dict):
     else:
         uri = dest.as_uri() + "\r\n"
         wl_set("text/uri-list", uri.encode("utf-8"))
-        notify("TailClip · File Ready", f"{fname} from {src} — press Cmd+V or check ~/Downloads/TailClip")
+        notify("TailClip · File Ready", f"{dest.name} from {src} — press Cmd+V or check ~/Downloads/TailClip")
 
 
 def when_copied(hub_says: str) -> str:

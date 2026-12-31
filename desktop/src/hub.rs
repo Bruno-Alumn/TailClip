@@ -22,6 +22,8 @@ pub struct Item {
     #[serde(default)]
     pub mime: Option<String>,
     pub sha256: String,
+    #[serde(default)]
+    pub size: Option<u64>,
     pub device: String,
 }
 

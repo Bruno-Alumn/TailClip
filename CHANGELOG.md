@@ -9,6 +9,7 @@ its GitHub release, and the hub shows its bullet points when it offers the updat
 - Android: lists go on behind the bar at the bottom of the screen.
 
 ### Fixed
+- Received files with the same name are all kept, also when several come at once: "screenshot.png", then "screenshot (2).png". The older Linux agent replaced the first one.
 - Windows and Linux: Tailscale is found wherever it was installed.
 - Android: messages after sending show above the keyboard, not behind it. On a phone held sideways, so does what a search finds.
 - Android: a text that waits for your devices to come back no longer stays in the text box as if it hadn't been sent.

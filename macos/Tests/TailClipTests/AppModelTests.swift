@@ -247,6 +247,32 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
     }
 
+    func testFilesOfOneNameAreKeptSideBySide() throws {
+        let from = Storage.supportDir, dir = Storage.downloadsDir
+        // Many at once, each of them twice; some of them moved.
+        let saved = NSMutableArray(array: Array(repeating: NSNull(), count: 24)), lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: 24) { i in
+            let data = Data(repeating: UInt8(i / 2), count: 9), file = from.appendingPathComponent("from-\(i)")
+            try? data.write(to: file)
+            let to = try? Storage.save(file, name: "../screenshot.png", sha: data.sha256Hex, moving: i % 3 == 0)
+            lock.withLock { if let to { saved[i] = to } }
+        }
+        for i in 0..<24 {
+            XCTAssertEqual(try Data(contentsOf: XCTUnwrap(saved[i] as? URL)), Data(repeating: UInt8(i / 2), count: 9))
+            XCTAssertEqual(FileManager.default.fileExists(atPath: from.appendingPathComponent("from-\(i)").path), i % 3 != 0)
+        }
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        XCTAssertTrue(names.allSatisfy { $0.hasPrefix("screenshot") }, "\(names)")
+
+        // Once more, it is the same file. A link that leads nowhere isn't written through.
+        let file = from.appendingPathComponent("from-1"), sha = Data(repeating: 0, count: 9).sha256Hex
+        _ = try Storage.save(file, name: "screenshot.png", sha: sha)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).count, names.count)
+        try FileManager.default.createSymbolicLink(at: dir.appendingPathComponent("a"), withDestinationURL: from.appendingPathComponent("elsewhere"))
+        XCTAssertEqual(try Storage.save(file, name: "a", sha: sha).lastPathComponent, "a (2)")
+        XCTAssertThrowsError(try Storage.save(from.appendingPathComponent("gone"), name: "b", sha: sha, moving: true))
+    }
+
     func testLeavingWithoutAKeyForgetsWhatIsKnownToo() throws {
         XCTAssertNotEqual(Storage.service, service, "this would delete this Mac's own key")
         // As when macOS didn't hand over the key: nothing runs, and the state is on the disk.

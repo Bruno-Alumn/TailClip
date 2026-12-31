@@ -422,7 +422,7 @@ final class AppModel {
                 guard let held = n.heldFile(c.sha256) else { return nil }
                 if !n.isOwnCopy(held) { return [held] }
                 if c.items != nil, let files = FileBundle.unpack(held, into: Storage.downloadsDir, save: false) { return files }
-                let (saved, exists) = Storage.uniqueDownload(name: c.name ?? "clip", sha: c.sha256)
+                let (saved, exists) = Storage.findSaved(name: c.name ?? "clip", sha: c.sha256, size: c.size)
                 return exists ? [saved] : c.isPNG ? [held] : nil
             }
             if let found, node === n, newestFile == nil, n.newest?.sha256 == c.sha256 { (newestFiles, newestFileSha) = (found, c.sha256) }
@@ -770,22 +770,16 @@ final class AppModel {
         guard let node else { return [blob] }
         return await aside {
             if c.items != nil, let files = FileBundle.unpack(blob, into: Storage.downloadsDir) { return files }
-            let (dest, exists) = Storage.uniqueDownload(name: c.name ?? "clip", sha: c.sha256)
-            guard c.isLarge, node.isOwnCopy(blob) else {
-                if exists { return [dest] }
-                do { try FileManager.default.copyItem(at: blob, to: dest) } catch {
-                    Log.info("couldn't save \(dest.lastPathComponent): \(error.localizedDescription)")
-                    // Half of it is no use to anyone.
-                    try? FileManager.default.removeItem(at: dest)
-                    return [blob]
-                }
-                return [dest]
-            }
             // A large one isn't kept twice, or it would go on taking up space once it's deleted there.
-            let moved = exists ? (try? FileManager.default.removeItem(at: blob)) != nil : (try? FileManager.default.moveItem(at: blob, to: dest)) != nil
-            guard moved || exists else { return [blob] }
-            node.moved(c.sha256, to: dest)
-            return [dest]
+            let moving = c.isLarge && node.isOwnCopy(blob), name = c.name ?? "clip"
+            do {
+                let dest = try Storage.save(blob, name: name, sha: c.sha256, moving: moving)
+                if moving { node.moved(c.sha256, to: dest) }
+                return [dest]
+            } catch {
+                Log.info("couldn't save \(name): \(error.localizedDescription)")
+                return [blob]
+            }
         }
     }
 
@@ -876,15 +870,14 @@ final class AppModel {
                     try? FileManager.default.moveItem(at: tmp, to: blob)
                     return (blob, files, UInt32(files.count))
                 }
-                let (dest, exists) = Storage.uniqueDownload(name: name, sha: item.sha256)
-                if !exists {
-                    do { try FileManager.default.moveItem(at: tmp, to: dest) } catch {
-                        Log.info("couldn't save \(dest.lastPathComponent): \(error.localizedDescription)")
-                        try? FileManager.default.removeItem(at: tmp)
-                        return nil
-                    }
+                do {
+                    let dest = try Storage.save(tmp, name: name, sha: item.sha256, moving: true)
+                    return (dest, [dest], nil)
+                } catch {
+                    Log.info("couldn't save \(name): \(error.localizedDescription)")
+                    try? FileManager.default.removeItem(at: tmp)
+                    return nil
                 }
-                return (dest, [dest], nil)
             }
             guard let (dest, files, items) = saved else {
                 notifyUnsaved(name, from: item.device)

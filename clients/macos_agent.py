@@ -12,6 +12,7 @@ from urllib.parse import quote
 from datetime import datetime
 import base64
 import hashlib
+import itertools
 import json
 import mimetypes
 import os
@@ -23,6 +24,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 CONFIG_DIR = Path.home() / ".config" / "tailclip"
 DOWNLOADS_DIR = Path.home() / "Downloads" / "TailClip"
@@ -128,18 +130,29 @@ def load_cfg() -> dict:
     return json.loads(CFG_FILE.read_text())
 
 
-def unique_dest(fname: str, data: bytes) -> Path:
-    """A path in Downloads/TailClip that doesn't overwrite a different file of the same
-    name ("a.pdf", "a (2).pdf", ...). A file with the same bytes is reused."""
-    p = Path(fname)
-    for n in range(1, 1000):
-        cand = DOWNLOADS_DIR / (fname if n == 1 else f"{p.stem} ({n}){p.suffix}")
-        try:
-            if cand.stat().st_size == len(data) and cand.read_bytes() == data:
-                return cand
-        except FileNotFoundError:
-            return cand
-    return DOWNLOADS_DIR / f"{int(time.time())}-{fname}"
+def save_received(fname: str, data: bytes) -> Path:
+    """Puts a received file in Downloads/TailClip, whole or not at all, and never over another
+    one of the same name: "a.pdf", then "a (2).pdf". The same file received again is reused."""
+    DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    name = Path(Path(fname).name or "clip")
+    part = DOWNLOADS_DIR / f".{uuid.uuid4().hex}.part"
+    try:
+        part.write_bytes(data)
+        for n in itertools.count(1):
+            dest = DOWNLOADS_DIR / (name.name if n == 1 else f"{name.stem} ({n}){name.suffix}")
+            try:
+                # Unlike a rename, a link fails if the name is taken.
+                os.link(part, dest)
+                return dest
+            except OSError:
+                if not os.path.lexists(dest):
+                    # Not every file system has links. Without a folder, this fails as well.
+                    os.rename(part, dest)
+                    return dest
+            if dest.is_file() and dest.stat().st_size == len(data) and dest.read_bytes() == data:
+                return dest
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def screenshot_name() -> str:
@@ -314,12 +327,9 @@ def apply_remote(hub: str, token: str, item: dict):
     item_id = item.get("id")
     fname = item.get("filename") or f"clip-{item_id}.bin"
     req = urllib.request.Request(f"{hub}/api/files/{quote(item_id)}", headers={"X-TailClip-Token": token})
-    DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
     with urllib.request.urlopen(req, timeout=120) as r:
         data = r.read()
-    dest = unique_dest(fname, data)
-    if not dest.exists():
-        dest.write_bytes(data)
+    dest = save_received(fname, data)
 
     if kind == "image" and (item.get("mime") == "image/png" or fname.lower().endswith(".png")):
         cc = osascript_jxa(JXA_SET_IMAGE, str(dest))

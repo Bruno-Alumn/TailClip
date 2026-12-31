@@ -204,8 +204,8 @@ fn content_disposition(disp: &str, fname: &str) -> String {
 
 /// Where to save a received file in `dir` without overwriting a different file of the
 /// same name: "report.pdf", then "report (2).pdf", "report (3).pdf"... A file that
-/// already holds the same bytes as `file` is reused.
-fn unique_dest(dir: &Path, fname: &str, file: &Path) -> PathBuf {
+/// already holds the same bytes as `file` is reused: then this also says true.
+fn unique_dest(dir: &Path, fname: &str, file: &Path) -> (PathBuf, bool) {
     let size = fs::metadata(file).map(|m| m.len()).ok();
     let p = Path::new(fname);
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
@@ -218,16 +218,43 @@ fn unique_dest(dir: &Path, fname: &str, file: &Path) -> PathBuf {
         };
         let cand = dir.join(&name);
         match fs::metadata(&cand) {
-            Err(_) => return cand,
+            // A link that leads nowhere is something that is there, too.
+            Err(_) if fs::symlink_metadata(&cand).is_err() => return (cand, false),
+            Err(_) => {}
             Ok(m) if Some(m.len()) == size => {
                 if same_bytes(&cand, file).unwrap_or(false) {
-                    return cand;
+                    return (cand, true);
                 }
             }
             Ok(_) => {}
         }
     }
-    dir.join(format!("{}-{fname}", Uuid::new_v4().simple()))
+    (dir.join(format!("{}-{fname}", Uuid::new_v4().simple())), false)
+}
+
+/// Copies a received file into `dir`: whole or not at all, and never over another one, also if two
+/// of the same name come at once.
+fn save_received(dir: &Path, fname: &str, file: &Path) -> std::io::Result<PathBuf> {
+    let there = |p: &Path| fs::symlink_metadata(p).is_ok();
+    if let (dest, true) = unique_dest(dir, fname, file) {
+        return Ok(dest);
+    }
+    let part = dir.join(format!(".{}.part", Uuid::new_v4().simple()));
+    let saved = copy_file(file, &part).and_then(|()| loop {
+        let (dest, same) = unique_dest(dir, fname, file);
+        if same {
+            return Ok(dest);
+        }
+        // Unlike a rename, a link fails if there is a file of that name by now.
+        match fs::hard_link(&part, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(_) if there(&dest) => {}
+            // Not every file system has links.
+            Err(_) => return fs::rename(&part, &dest).map(|()| dest),
+        }
+    });
+    let _ = fs::remove_file(&part);
+    saved
 }
 
 /// Compares two files piece by piece: they can be larger than the memory.
@@ -1723,9 +1750,9 @@ fn apply_remote_item(
         && (item.mime.as_deref() == Some("image/png") || fname.to_lowercase().ends_with(".png"));
     // The folder may have been deleted since the start.
     let _ = fs::create_dir_all(dl_dir);
-    let dest = unique_dest(dl_dir, &fname, &stored);
-    if !dest.exists() && copy_file(&stored, &dest).is_err() {
-        let _ = fs::remove_file(&dest);
+    let dest = save_received(dl_dir, &fname, &stored);
+    if let Err(e) = &dest {
+        eprintln!("couldn't save {fname} in {}: {e}", dl_dir.display());
         // A picture can still be pasted. Of any other file there is nothing to paste then.
         if !is_png {
             send_notify(
@@ -1747,7 +1774,7 @@ fn apply_remote_item(
                 "It's on your clipboard. Press Ctrl+V to paste.",
             );
         }
-    } else {
+    } else if let Ok(dest) = dest {
         let uri = format!(
             "file://{}\r\n",
             urlencoding::encode(&dest.to_string_lossy()).replace("%2F", "/")
@@ -3270,7 +3297,7 @@ esac
         fs::create_dir_all(&dir).unwrap();
         let dest = |name: &str, bytes: &[u8]| {
             fs::write(dir.join("received"), bytes).unwrap();
-            unique_dest(&dir, name, &dir.join("received"))
+            unique_dest(&dir, name, &dir.join("received")).0
         };
         assert_eq!(dest("a.txt", b"one"), dir.join("a.txt"));
         fs::write(dir.join("a.txt"), b"one").unwrap();
@@ -3282,6 +3309,31 @@ esac
         assert_eq!(dest("README", b"x"), dir.join("README"));
         fs::write(dir.join("README"), b"y").unwrap();
         assert_eq!(dest("README", b"x"), dir.join("README (2)"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_received_files_of_one_name_are_all_kept() {
+        let dir = std::env::temp_dir().join(format!("tailclip-test-{}", Uuid::new_v4().simple()));
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        std::thread::scope(|s| {
+            for i in 0..12u8 {
+                let (from, to) = (from.join(i.to_string()), &to);
+                s.spawn(move || {
+                    fs::write(&from, [i; 9]).unwrap();
+                    let saved = save_received(to, "screenshot.png", &from).unwrap();
+                    assert_eq!(fs::read(&saved).unwrap(), [i; 9]);
+                    assert_eq!(save_received(to, "screenshot.png", &from).unwrap(), saved);
+                });
+            }
+        });
+        let mut found: Vec<u8> = fs::read_dir(&to).unwrap().map(|e| fs::read(e.unwrap().path()).unwrap()[0]).collect();
+        found.sort();
+        assert_eq!(found, (0..12).collect::<Vec<u8>>());
+        assert!(save_received(&to, "a", &from.join("gone")).is_err());
+        assert_eq!(fs::read_dir(&to).unwrap().count(), 12);
         fs::remove_dir_all(&dir).unwrap();
     }
 

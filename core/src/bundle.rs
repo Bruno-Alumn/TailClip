@@ -344,7 +344,7 @@ pub fn unpack(zip: &Path, dir: &Path, save: bool) -> Option<Vec<PathBuf>> {
         }
     }
     // Everything is unpacked aside first, so a full disk leaves no half of it.
-    let aside = dir.join(format!(".{}.part", uuid::Uuid::new_v4().simple()));
+    let aside = part_in(dir);
     let done = place(&mut zip, &tops, dir, &aside, save);
     let _ = fs::remove_dir_all(&aside);
     done
@@ -391,7 +391,8 @@ fn place(zip: &mut (impl Read + Seek), tops: &[Vec<Stored>], dir: &Path, aside: 
 fn move_new(from: &Path, to: &Path) -> io::Result<()> {
     if from.is_file() {
         match fs::hard_link(from, to) {
-            Ok(()) => return fs::remove_file(from),
+            // It is there. The other name goes with the folder it is in, or is left to `tidy`.
+            Ok(()) => return fs::remove_file(from).or(Ok(())),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
             // Not every file system has links, and FAT, on a memory card, doesn't.
             Err(_) => {}
@@ -401,6 +402,59 @@ fn move_new(from: &Path, to: &Path) -> io::Result<()> {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     fs::rename(from, to)
+}
+
+/// Where a file called `name` is in `dir`, or would go: "a.pdf", "a (2).pdf" and so on. Also
+/// whether it is there, with that SHA-256. With its `size`, only files as long as it are read.
+pub fn find_saved(dir: &Path, name: &str, sha: &str, size: Option<u64>) -> (PathBuf, bool) {
+    // Another device chose the name; it must not lead out of this folder.
+    let name = &safe_file_name(name);
+    for n in 1..1_000 {
+        let to = dir.join(numbered(name, n, false));
+        // Also a link that leads nowhere is something that is there.
+        if fs::symlink_metadata(&to).is_err() {
+            return (to, false);
+        }
+        let may_be = fs::metadata(&to).is_ok_and(|m| m.is_file() && size.is_none_or(|s| s == m.len()));
+        if may_be && sha256_file(&to).is_ok_and(|(s, _)| s == sha) {
+            return (to, true);
+        }
+    }
+    (dir.join(format!("{}-{name}", uuid::Uuid::new_v4().simple())), false)
+}
+
+/// Moves a file into `dir`, next to what is there, and says where it is now. If the same file is
+/// there already, `from` stays as it is; also if this fails, such as from one disk to another.
+pub fn move_in(from: &Path, dir: &Path, name: &str, sha: &str) -> io::Result<PathBuf> {
+    let size = fs::metadata(from)?.len();
+    loop {
+        let (to, there) = find_saved(dir, name, sha, Some(size));
+        if there {
+            return Ok(to);
+        }
+        match move_new(from, &to) {
+            Ok(()) => return Ok(to),
+            // Another file of that name came first: the next name, then.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The same with a copy. Nobody sees half of it, and nothing is left of one that fails.
+pub fn copy_in(from: &Path, dir: &Path, name: &str, sha: &str) -> io::Result<PathBuf> {
+    if let (to, true) = find_saved(dir, name, sha, Some(fs::metadata(from)?.len())) {
+        return Ok(to);
+    }
+    let part = part_in(dir);
+    let done = fs::copy(from, &part).and_then(|_| move_in(&part, dir, name, sha));
+    let _ = fs::remove_file(&part);
+    done
+}
+
+/// A name in `dir` for something that isn't complete yet. What is left of it, `tidy` removes.
+pub fn part_in(dir: &Path) -> PathBuf {
+    dir.join(format!(".{}.part", uuid::Uuid::new_v4().simple()))
 }
 
 /// Whether a ZIP file was packed by TailClip, for one that comes without `Clip::items`: from a
@@ -418,7 +472,7 @@ pub fn tidy(dir: &Path) {
         // Another copy of the app may be at it right now.
         let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 3600));
         if ours && old {
-            let _ = fs::remove_dir_all(e.path());
+            let _ = fs::remove_dir_all(e.path()).or_else(|_| fs::remove_file(e.path()));
         }
     }
 }
@@ -639,6 +693,44 @@ mod tests {
         fs::remove_file(&to).unwrap();
         move_new(&from, &to).unwrap();
         assert_eq!((d.names(), fs::read(&to).unwrap()), (vec!["to".to_string()], b"new".to_vec()));
+    }
+
+    #[test]
+    fn files_of_one_name_are_kept_side_by_side() {
+        let (d, from) = (Dir::new(), Dir::new());
+        let sha = |b: &[u8]| hex::encode(Sha256::digest(b));
+        // Many at once, each of them twice.
+        let saved: Vec<PathBuf> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..24u8)
+                .map(|i| {
+                    let (dir, from) = (&d.0, from.put(&i.to_string(), &[i / 2; 9]));
+                    s.spawn(move || if i % 3 == 0 { move_in(&from, dir, "../screenshot.png", &sha(&[i / 2; 9])) } else { copy_in(&from, dir, "screenshot.png", &sha(&[i / 2; 9])) }.unwrap())
+                })
+                .collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for (i, p) in saved.iter().enumerate() {
+            assert_eq!(fs::read(p).unwrap(), [i as u8 / 2; 9]);
+        }
+        assert!(d.names().iter().all(|n| n.starts_with("screenshot")), "{:?}", d.names());
+        assert!((12..=24).contains(&d.names().len()));
+
+        // Once more, it is the same file.
+        let (n, again) = (d.names().len(), from.put("again", &[3; 9]));
+        assert_eq!(fs::read(copy_in(&again, &d.0, "screenshot.png", &sha(&[3; 9])).unwrap()).unwrap(), [3; 9]);
+        assert_eq!(d.names().len(), n);
+        assert!(copy_in(&from.0.join("gone"), &d.0, "a", "").is_err());
+        assert_eq!(d.names().len(), n);
+        assert_eq!(copy_in(&again, &d.0, "README", "?").and(copy_in(&again, &d.0, "README", "?")).unwrap(), d.0.join("README (2)"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_written_through_a_link() {
+        let (d, from) = (Dir::new(), Dir::new());
+        std::os::unix::fs::symlink(from.0.join("elsewhere"), d.0.join("a")).unwrap();
+        assert_eq!(copy_in(&from.put("f", b"new"), &d.0, "a", "?").unwrap(), d.0.join("a (2)"));
+        assert!(!from.0.join("elsewhere").exists());
     }
 
     #[test]

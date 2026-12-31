@@ -194,20 +194,57 @@ enum Storage {
         return ["", ".", ".."].contains(s) ? "clip" : s
     }
 
-    /// A path in ~/Downloads/TailClip that doesn't overwrite a different file of the same
-    /// name ("a.pdf", "a (2).pdf", ...). A file with the same bytes is reused.
-    static func uniqueDownload(name: String, sha: String) -> (URL, exists: Bool) {
+    /// Where a file called `name` is in ~/Downloads/TailClip, or would go: "a.pdf", "a (2).pdf"
+    /// and so on. Also whether it is there, with that SHA-256. Only files of its `size` are read.
+    static func findSaved(name: String, sha: String, size: UInt64) -> (URL, exists: Bool) {
         // Another device chose the name; it must not lead out of this folder.
-        let name = safeFileName(name)
-        let base = (name as NSString).deletingPathExtension
-        let ext = (name as NSString).pathExtension
+        let name = safeFileName(name), dir = downloadsDir
         for n in 1..<1000 {
-            let file = n == 1 ? name : (ext.isEmpty ? "\(base) (\(n))" : "\(base) (\(n)).\(ext)")
-            let url = downloadsDir.appendingPathComponent(file)
-            guard FileManager.default.fileExists(atPath: url.path) else { return (url, false) }
-            if Node.Contents(url)?.sha == sha { return (url, true) }
+            let url = dir.appendingPathComponent(FileBundle.numbered(name, n, folder: false))
+            var now = stat()
+            // Also a link that leads nowhere is something that is there.
+            guard lstat(url.path, &now) == 0 else { return (url, false) }
+            if stat(url.path, &now) == 0, now.st_mode & S_IFMT == S_IFREG, now.st_size == size, Node.Contents(url)?.sha == sha { return (url, true) }
         }
-        return (downloadsDir.appendingPathComponent("\(UUID().uuidString)-\(name)"), false)
+        return (dir.appendingPathComponent("\(UUID().uuidString)-\(name)"), false)
+    }
+
+    /// Puts a file into ~/Downloads/TailClip, next to what is there, and says where it is now.
+    /// Nobody sees half of it. With `moving`, `from` is gone afterwards; if this fails, it stays.
+    static func save(_ from: URL, name: String, sha: String, moving: Bool = false) throws -> URL {
+        let size = (try FileManager.default.attributesOfItem(atPath: from.path)[.size] as? NSNumber)?.uint64Value ?? 0
+        let part = downloadsDir.appendingPathComponent(".\(UUID().uuidString).part")
+        defer { try? FileManager.default.removeItem(at: part) }
+        // Straight there, unless it comes from another disk.
+        var file = from, moves = moving
+        while true {
+            let (to, exists) = findSaved(name: name, sha: sha, size: size)
+            if !exists {
+                if !moves {
+                    try FileManager.default.copyItem(at: from, to: part)
+                    (file, moves) = (part, true)
+                }
+                do { try moveNew(file, to) } catch let e as POSIXError where e.code == .EEXIST {
+                    // Another file of that name came first: the next name, then.
+                    continue
+                } catch let e as POSIXError where e.code == .EXDEV && file == from {
+                    moves = false
+                    continue
+                }
+            }
+            if moving { try? FileManager.default.removeItem(at: from) }
+            return to
+        }
+    }
+
+    /// Moves a file to where nothing is. FileManager looks first, and by then something may be there.
+    private static func moveNew(_ from: URL, _ to: URL) throws {
+        if renamex_np(from.path, to.path, UInt32(RENAME_EXCL)) == 0 { return }
+        guard errno == ENOTSUP else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        // Not every file system can.
+        var now = stat()
+        if lstat(to.path, &now) == 0 { throw POSIXError(.EEXIST) }
+        if rename(from.path, to.path) != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 }
 

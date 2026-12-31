@@ -164,27 +164,6 @@ pub fn free_space() -> Option<u64> {
     None
 }
 
-/// A path in Downloads/TailClip that doesn't overwrite a different file of the same name.
-pub fn unique_download(name: &str, sha: &str) -> (PathBuf, bool) {
-    let dir = downloads_dir();
-    // Another device chose the name; it must not lead out of this folder.
-    let name = &tailclip_core::safe_file_name(name);
-    let p = std::path::Path::new(name);
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file").to_string();
-    let ext = p.extension().and_then(|s| s.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
-    for n in 1..1000 {
-        let file = if n == 1 { name.to_string() } else { format!("{stem} ({n}){ext}") };
-        let cand = dir.join(file);
-        if !cand.exists() {
-            return (cand, false);
-        }
-        if tailclip_core::sha256_file(&cand).is_ok_and(|(s, _)| s == sha) {
-            return (cand, true);
-        }
-    }
-    (dir.join(format!("{}-{name}", chrono::Utc::now().timestamp_millis())), false)
-}
-
 impl Settings {
     fn file() -> PathBuf {
         app_dir().join("app.json")

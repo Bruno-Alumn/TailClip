@@ -37,9 +37,10 @@ check versions 'scripts/check-version.sh'
 check whitespace 'git diff --check "$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD)"'
 check scripts 'python3 -c "
 import ast
-for f in (\"hub-python/server.py\", \"clients/linux_agent.py\", \"clients/macos_agent.py\", \"cli/tailclip\", \"scripts/app-check.py\"): ast.parse(open(f).read(), f)"
+for f in (\"hub-python/server.py\", \"clients/linux_agent.py\", \"clients/macos_agent.py\", \"cli/tailclip\", \"scripts/app-check.py\", \"scripts/agents-check.py\"): ast.parse(open(f).read(), f)"
     for f in deploy/*.sh clients/*.sh scripts/*.sh packaging/linux/*.sh .githooks/*; do sh -n "$f"; done'
 check installers 'scripts/installer-check.sh'
+check agents 'PYTHONDONTWRITEBYTECODE=1 scripts/agents-check.py'
 if has shellcheck; then check shellcheck 'shellcheck -S warning scripts/*.sh packaging/linux/*.sh'; else skip shellcheck "not installed"; fi
 if has gitleaks; then check secrets 'gitleaks git --config .gitleaks.toml --redact --log-opts="origin/main..HEAD"'; else skip secrets "gitleaks isn't installed"; fi
 if has cargo; then

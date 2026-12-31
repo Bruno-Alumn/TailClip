@@ -1407,9 +1407,11 @@ impl App {
         self.rt.spawn_blocking(move || {
             let _busy = busy;
             let name = item.filename.clone().unwrap_or_else(|| "clip".into());
-            let (dest, exists) = settings::unique_download(&name, &item.sha256);
+            let dir = settings::downloads_dir();
+            let (there, exists) = bundle::find_saved(&dir, &name, &item.sha256, item.size);
+            let part = bundle::part_in(&dir);
             if !exists {
-                match h.download(&item, &dest) {
+                match h.download(&item, &part) {
                     Ok(true) => {}
                     Ok(false) => return,
                     Err(e) => {
@@ -1422,16 +1424,23 @@ impl App {
             let kind = if item.kind == "image" { "image" } else { "file" };
             // A hub doesn't say so when a file is several, packed by another of the apps.
             let blob = settings::blob_dir().join(&item.sha256);
-            let several = (kind == "file" && bundle::is_ours(&dest) && std::fs::copy(&dest, &blob).is_ok())
-                .then(|| bundle::unpack(&dest, &settings::downloads_dir(), true))
+            let got = if exists { &there } else { &part };
+            let several = (kind == "file" && bundle::is_ours(got) && std::fs::copy(got, &blob).is_ok())
+                .then(|| bundle::unpack(got, &dir, true))
                 .flatten();
-            if several.is_some() && !exists {
-                let _ = std::fs::remove_file(&dest);
-            }
             let items = several.as_ref().map(|f| f.len() as u32);
-            let (files, dest) = match several {
-                Some(files) => (files, blob),
-                None => (vec![dest.clone()], dest),
+            let saved = match several {
+                Some(files) => Ok((files, blob)),
+                None if exists => Ok((vec![there.clone()], there)),
+                None => bundle::move_in(&part, &dir, &name, &item.sha256).map(|dest| (vec![dest.clone()], dest)),
+            };
+            let _ = std::fs::remove_file(&part);
+            let (files, dest) = match saved {
+                Ok(s) => s,
+                Err(e) => {
+                    core::log(format!("couldn't save a file from the hub: {e}"));
+                    return notify_unsaved(&name, &item.device);
+                }
             };
             if !not_here && put_files(&files, kind == "image" && mime == "image/png", &item.sha256, stamp, &last_sha) == Outcome::Overtaken {
                 return;
@@ -2190,17 +2199,17 @@ fn save_download(c: &Clip, blob: &Path, node: &Node) -> Option<Vec<PathBuf>> {
     if let Some(files) = c.items.and_then(|_| bundle::unpack(blob, &settings::downloads_dir(), true)) {
         return Some(files);
     }
-    let (dest, exists) = settings::unique_download(c.name.as_deref().unwrap_or("clip"), &c.sha256);
+    let (dir, name) = (settings::downloads_dir(), c.name.as_deref().unwrap_or("clip"));
     // A large one isn't kept twice.
     let moves = c.is_large() && blob.starts_with(settings::blob_dir());
-    if !exists && !(moves && std::fs::rename(blob, &dest).is_ok()) {
-        if let Err(e) = std::fs::copy(blob, &dest) {
+    let moved = if moves { bundle::move_in(blob, &dir, name, &c.sha256).ok() } else { None };
+    let dest = match moved.map_or_else(|| bundle::copy_in(blob, &dir, name, &c.sha256), Ok) {
+        Ok(dest) => dest,
+        Err(e) => {
             core::log(format!("couldn't save a file: {e}"));
-            // Half of it is no use to anyone.
-            let _ = std::fs::remove_file(&dest);
             return None;
         }
-    }
+    };
     if moves {
         node.moved(&c.sha256, &dest);
         let _ = std::fs::remove_file(blob);
@@ -2221,7 +2230,8 @@ fn pasteable(c: &Clip, blob: PathBuf, save: Option<&Node>) -> Option<Vec<PathBuf
     if let Some(files) = c.items.and_then(|_| bundle::unpack(&blob, &settings::downloads_dir(), false)) {
         return Some(files);
     }
-    let (dest, exists) = settings::unique_download(c.name.as_deref().unwrap_or("clip"), &c.sha256);
+    let size = blob.metadata().ok().map(|m| m.len());
+    let (dest, exists) = bundle::find_saved(&settings::downloads_dir(), c.name.as_deref().unwrap_or("clip"), &c.sha256, size);
     exists.then(|| vec![dest])
 }
 
