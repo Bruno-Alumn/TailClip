@@ -102,8 +102,8 @@ class Picture:
                 self.width, self.height = struct.unpack("<II", raw[:8])
                 size = self.width * self.height * 4
                 # adb sometimes hands over only a part, and says nothing.
-                if size and len(raw) - size in (12, 16):  # What is in front, by the version of Android.
-                    self.pixels = memoryview(raw)[len(raw) - size:]
+                if size and len(raw) - size == 16:  # What is in front, from Android 9.
+                    self.pixels = memoryview(raw)[16:]
                     return
             time.sleep(0.5)
         raise Failed("no whole picture of the screen")
