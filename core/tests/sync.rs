@@ -2592,7 +2592,7 @@ async fn files_that_never_get_here_arent_asked_for_without_a_pause() {
     let (counts, shas) = (Arc::clone(&asked), [&cut, &wrong, &missing, &good].map(|c| c.sha256.clone()));
     let serving = tokio::spawn(async move {
         loop {
-            let (mut s, head, _) = next_request(&listener).await;
+            let (mut s, head, _) = next_clip(&listener, &[]).await;
             let n = shas.iter().position(|sha| head.contains(sha)).expect("one of the files");
             counts.lock().unwrap().push(n);
             let _ = s.write_all(&match n {
