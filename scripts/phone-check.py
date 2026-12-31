@@ -124,7 +124,8 @@ class Node:
     def __init__(self, e, parent=None):
         self.parent = parent
         self.text, self.name, self.kind = e.get("text", ""), e.get("content-desc", ""), e.get("class", "").split(".")[-1]
-        self.clickable, self.enabled, self.scrolls = (e.get(k) == "true" for k in ("clickable", "enabled", "scrollable"))
+        self.clickable, self.scrolls = (e.get(k) == "true" for k in ("clickable", "scrollable"))
+        self.enabled = e.get("enabled") != "false"  # The outermost one doesn't say.
         self.box = tuple(map(int, re.findall(r"-?\d+", e.get("bounds", "[0,0][0,0]"))))
         self.of_the_app = e.get("package") == APP
         self.children = [Node(c, self) for c in e.findall("node")]
