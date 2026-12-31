@@ -88,6 +88,10 @@ function Save-Received([string]$FileName, [byte[]]$Bytes) {
     $stem = [System.IO.Path]::GetFileNameWithoutExtension($FileName)
     $ext = [System.IO.Path]::GetExtension($FileName)
     $null = New-Item -ItemType Directory -Force -Path $DownloadsDir
+    # Left by a save that was cut off.
+    Get-ChildItem -LiteralPath $DownloadsDir -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^\.[0-9a-f]{32}\.part$' -and $_.LastWriteTime -lt (Get-Date).AddHours(-1) } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
     $part = Join-Path $DownloadsDir (".{0}.part" -f [Guid]::NewGuid().ToString("N"))
     try {
         [System.IO.File]::WriteAllBytes($part, $Bytes)
@@ -97,8 +101,10 @@ function Save-Received([string]$FileName, [byte[]]$Bytes) {
             # This fails if there is something of that name.
             try { [System.IO.File]::Move($part, $dest); return $dest }
             catch { if (-not (Test-Path -LiteralPath $dest)) { throw } }
-            if ((Test-Path -LiteralPath $dest -PathType Leaf) -and (Get-Item -LiteralPath $dest -Force).Length -eq $Bytes.Length -and
-                (Get-Sha256Hex ([System.IO.File]::ReadAllBytes($dest))) -eq (Get-Sha256Hex $Bytes)) { return $dest }
+            try {
+                if ((Test-Path -LiteralPath $dest -PathType Leaf) -and (Get-Item -LiteralPath $dest -Force).Length -eq $Bytes.Length -and
+                    (Get-Sha256Hex ([System.IO.File]::ReadAllBytes($dest))) -eq (Get-Sha256Hex $Bytes)) { return $dest }
+            } catch { } # Whatever can't be read is another file.
         }
     } finally { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
 }

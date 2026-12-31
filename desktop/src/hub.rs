@@ -261,11 +261,9 @@ impl Hub {
             .is_ok()
     }
 
-    /// Fetches an image or file. Returns whether all of it is there.
-    pub fn download(&self, item: &Item, to: &Path) -> std::io::Result<bool> {
-        // Under another name until it is complete and what the hub said it would be.
-        let part = to.with_file_name(format!("{}.part", tailclip_core::safe_file_name(&item.id)));
-        let done = self.download_to(item, &part).and_then(|ok| if ok { std::fs::rename(&part, to).map(|()| true) } else { Ok(false) });
+    /// Fetches an image or file to `part`. Returns whether all of it is there; if not, nothing is.
+    pub fn download(&self, item: &Item, part: &Path) -> std::io::Result<bool> {
+        let done = self.download_to(item, part);
         if !matches!(done, Ok(true)) {
             let _ = std::fs::remove_file(part);
         }

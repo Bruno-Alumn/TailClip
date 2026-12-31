@@ -241,10 +241,15 @@ enum Storage {
     private static func moveNew(_ from: URL, _ to: URL) throws {
         if renamex_np(from.path, to.path, UInt32(RENAME_EXCL)) == 0 { return }
         guard errno == ENOTSUP else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        // Not every file system can.
-        var now = stat()
-        if lstat(to.path, &now) == 0 { throw POSIXError(.EEXIST) }
-        if rename(from.path, to.path) != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        // Not every file system can. Only one can create the name, and then replaces what it created.
+        let made = open(to.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+        guard made >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        close(made)
+        if rename(from.path, to.path) != 0 {
+            let why = errno
+            unlink(to.path)
+            throw POSIXError(POSIXErrorCode(rawValue: why) ?? .EIO)
+        }
     }
 }
 

@@ -47,21 +47,39 @@ def python_agent(name: str, tmp: Path):
     agent.DOWNLOADS_DIR = tmp / name
     check(agent.DOWNLOADS_DIR, in_order(lambda t: agent.save_received("screenshot.png", t.encode()).name))
 
-    # Twenty at once, on a file system with links and on one without.
+    # Also twenty at once, on a file system with links and on one without.
     link = os.link
 
     def no_link(*_):
         raise PermissionError("no links here")
 
-    agent.DOWNLOADS_DIR = tmp / f"{name}-many"
-    with ThreadPoolExecutor(20) as pool:
-        saved = list(pool.map(lambda i: agent.save_received("../a", str(i).encode()), range(20)))
-    assert [p.read_text() for p in saved] == [str(i) for i in range(20)]
-    assert len(list(agent.DOWNLOADS_DIR.iterdir())) == 20 and not (tmp / "a").exists()
+    def many(folder: str):
+        agent.DOWNLOADS_DIR = tmp / folder
+        with ThreadPoolExecutor(20) as pool:
+            saved = list(pool.map(lambda i: agent.save_received("../a", str(i).encode()), range(20)))
+        assert [p.read_text() for p in saved] == [str(i) for i in range(20)]
+        assert len(list(agent.DOWNLOADS_DIR.iterdir())) == 20 and not (tmp / "a").exists()
+
+    many(f"{name}-many")
+
+    # What can't be read is another file, and what was cut off long ago goes.
+    if os.getuid() != 0:
+        locked = agent.DOWNLOADS_DIR / "locked"
+        locked.write_bytes(b"1")
+        locked.chmod(0)
+        assert agent.save_received("locked", b"2").name == "locked (2)"
+    old = agent.DOWNLOADS_DIR / f".{'0a' * 16}.part"
+    old.touch()
+    agent.save_received("b", b"")
+    assert old.exists()
+    os.utime(old, (1, 1))
+    agent.save_received("b", b"")
+    assert not old.exists()
     agent.DOWNLOADS_DIR = tmp / f"{name}-no-links"
     os.link = no_link
     try:
         check(agent.DOWNLOADS_DIR, in_order(lambda t: agent.save_received("screenshot.png", t.encode()).name))
+        many(f"{name}-many-no-links")
     finally:
         os.link = link
 

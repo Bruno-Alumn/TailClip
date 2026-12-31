@@ -395,13 +395,21 @@ fn move_new(from: &Path, to: &Path) -> io::Result<()> {
             Ok(()) => return fs::remove_file(from).or(Ok(())),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
             // Not every file system has links, and FAT, on a memory card, doesn't.
-            Err(_) => {}
+            Err(_) => return claim(from, to),
         }
     }
     if fs::symlink_metadata(to).is_ok() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     fs::rename(from, to)
+}
+
+/// Moves a file without links: only one can create the name, and then replaces what it created.
+fn claim(from: &Path, to: &Path) -> io::Result<()> {
+    File::create_new(to)?;
+    fs::rename(from, to).inspect_err(|_| {
+        let _ = fs::remove_file(to);
+    })
 }
 
 /// Where a file called `name` is in `dir`, or would go: "a.pdf", "a (2).pdf" and so on. Also
@@ -714,6 +722,27 @@ mod tests {
         }
         assert!(d.names().iter().all(|n| n.starts_with("screenshot")), "{:?}", d.names());
         assert!((12..=24).contains(&d.names().len()));
+
+        // Without links, too, only one gets the name.
+        let without = d.0.join("without");
+        let got: usize = std::thread::scope(|s| {
+            let all: Vec<_> = (0..12u8)
+                .map(|i| {
+                    let (from, to) = (from.put(&format!("w{i}"), &[i]), &without);
+                    s.spawn(move || match claim(&from, to) {
+                        Ok(()) => 1,
+                        Err(e) => {
+                            assert_eq!((e.kind(), from.exists()), (io::ErrorKind::AlreadyExists, true));
+                            0
+                        }
+                    })
+                })
+                .collect();
+            all.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        assert_eq!((got, fs::read(&without).unwrap().len()), (1, 1));
+        assert!(claim(&from.0.join("gone"), &d.0.join("b")).is_err() && !d.0.join("b").exists());
+        fs::remove_file(without).unwrap();
 
         // Once more, it is the same file.
         let (n, again) = (d.names().len(), from.put("again", &[3; 9]));

@@ -232,6 +232,18 @@ fn unique_dest(dir: &Path, fname: &str, file: &Path) -> (PathBuf, bool) {
     (dir.join(format!("{}-{fname}", Uuid::new_v4().simple())), false)
 }
 
+/// Removes what `save_received` left in `dir` when the computer or the hub ended in the middle of it.
+fn remove_old_parts(dir: &Path) {
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let ours = name.to_str().and_then(|n| n.strip_prefix('.')?.strip_suffix(".part")).is_some_and(|id| Uuid::parse_str(id).is_ok());
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 3600));
+        if ours && old {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
 /// Copies a received file into `dir`: whole or not at all, and never over another one, also if two
 /// of the same name come at once.
 fn save_received(dir: &Path, fname: &str, file: &Path) -> std::io::Result<PathBuf> {
@@ -239,6 +251,7 @@ fn save_received(dir: &Path, fname: &str, file: &Path) -> std::io::Result<PathBu
     if let (dest, true) = unique_dest(dir, fname, file) {
         return Ok(dest);
     }
+    remove_old_parts(dir);
     let part = dir.join(format!(".{}.part", Uuid::new_v4().simple()));
     let saved = copy_file(file, &part).and_then(|()| loop {
         let (dest, same) = unique_dest(dir, fname, file);
@@ -250,7 +263,18 @@ fn save_received(dir: &Path, fname: &str, file: &Path) -> std::io::Result<PathBu
             Ok(()) => return Ok(dest),
             Err(_) if there(&dest) => {}
             // Not every file system has links.
-            Err(_) => return fs::rename(&part, &dest).map(|()| dest),
+            // Only one can create the name, and then replaces what it created.
+            Err(_) => match fs::File::create_new(&dest) {
+                Ok(_) => {
+                    let moved = fs::rename(&part, &dest);
+                    if moved.is_err() {
+                        let _ = fs::remove_file(&dest);
+                    }
+                    return moved.map(|()| dest);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            },
         }
     });
     let _ = fs::remove_file(&part);
@@ -3332,7 +3356,13 @@ esac
         let mut found: Vec<u8> = fs::read_dir(&to).unwrap().map(|e| fs::read(e.unwrap().path()).unwrap()[0]).collect();
         found.sort();
         assert_eq!(found, (0..12).collect::<Vec<u8>>());
+        // One that was cut off long ago goes, others stay.
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(7200);
+        for name in [format!(".{}.part", Uuid::new_v4().simple()), ".mine.part".into()] {
+            fs::File::create(to.join(name)).unwrap().set_modified(long_ago).unwrap();
+        }
         assert!(save_received(&to, "a", &from.join("gone")).is_err());
+        fs::remove_file(to.join(".mine.part")).unwrap();
         assert_eq!(fs::read_dir(&to).unwrap().count(), 12);
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -135,6 +135,13 @@ def save_received(fname: str, data: bytes) -> Path:
     one of the same name: "a.pdf", then "a (2).pdf". The same file received again is reused."""
     DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
     name = Path(Path(fname).name or "clip")
+    for old in DOWNLOADS_DIR.glob("." + "[0-9a-f]" * 32 + ".part"):
+        # Left by a save that was cut off.
+        try:
+            if time.time() - old.stat().st_mtime > 3600:
+                old.unlink()
+        except OSError:
+            pass
     part = DOWNLOADS_DIR / f".{uuid.uuid4().hex}.part"
     try:
         part.write_bytes(data)
@@ -145,12 +152,24 @@ def save_received(fname: str, data: bytes) -> Path:
                 os.link(part, dest)
                 return dest
             except OSError:
-                if not os.path.lexists(dest):
-                    # Not every file system has links. Without a folder, this fails as well.
-                    os.rename(part, dest)
-                    return dest
-            if dest.is_file() and dest.stat().st_size == len(data) and dest.read_bytes() == data:
-                return dest
+                pass
+            try:
+                # Not every file system has links. Only one can create the name, and then replaces
+                # what it created. Without a folder, this fails as well.
+                open(dest, "xb").close()
+            except FileExistsError:
+                try:
+                    if dest.is_file() and dest.stat().st_size == len(data) and dest.read_bytes() == data:
+                        return dest
+                except OSError:
+                    pass  # Whatever can't be read is another file.
+                continue
+            try:
+                os.replace(part, dest)
+            except OSError:
+                dest.unlink(missing_ok=True)
+                raise
+            return dest
     finally:
         part.unlink(missing_ok=True)
 
