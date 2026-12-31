@@ -30,17 +30,29 @@ async function until(what, done, ms = 15_000) {
 const freePort = () => new Promise((give) => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => give(port)); }); });
 
 const running = [];
+function start(path, args, options) {
+  const p = spawn(path, args, options);
+  running.push(p);
+  p.on("error", (e) => giveUp(`${path} doesn't start: ${e.message}`));
+  return p;
+}
 function stop() {
   for (const p of running) p.kill("SIGKILL");
   rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
+// Whatever is still being waited for, this is the end.
+function giveUp(why) {
+  console.error(`web-check: ${why}`);
+  try { stop(); } finally { process.exit(1); }
+}
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => giveUp("stopped"));
+setTimeout(() => giveUp("not done after 3 minutes"), 180_000).unref();
 
 const port = await freePort();
 const url = `http://127.0.0.1:${port}`;
 async function startHub() {
   const folders = Object.fromEntries(["CONFIG", "DATA", "DOWNLOAD"].map((n) => [`TAILCLIP_${n}_DIR`, join(dir, n)]));
-  const hub = spawn(hubPath, [], { stdio: ["ignore", "ignore", "inherit"], env: { ...process.env, ...folders, XDG_RUNTIME_DIR: dir, TMPDIR: dir, TAILCLIP_HOST: "127.0.0.1", TAILCLIP_PORT: String(port), TAILCLIP_NO_AGENT: "1", TAILCLIP_UPDATE_CHECK: "0", TAILCLIP_AUTO_UPDATE: "0" } });
-  running.push(hub);
+  const hub = start(hubPath, [], { stdio: ["ignore", "ignore", "inherit"], env: { ...process.env, ...folders, XDG_RUNTIME_DIR: dir, TMPDIR: dir, TAILCLIP_HOST: "127.0.0.1", TAILCLIP_PORT: String(port), TAILCLIP_NO_AGENT: "1", TAILCLIP_UPDATE_CHECK: "0", TAILCLIP_AUTO_UPDATE: "0" } });
   await until("the hub answers", () => fetch(url + "/api/health").then((r) => r.ok, () => false));
   return hub;
 }
@@ -56,12 +68,12 @@ const file = (device, platform, name, mime, bytes) => send(device, platform, byt
 // ------------------------------------------------------------------------------- the browser
 
 async function startChrome() {
-  const p = spawn(chrome, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${join(dir, "chrome")}`, "--no-first-run", "--hide-scrollbars", ...(process.env.CI ? ["--no-sandbox"] : []), "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
-  running.push(p);
+  const p = start(chrome, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${join(dir, "chrome")}`, "--no-first-run", "--hide-scrollbars", ...(process.env.CI ? ["--no-sandbox"] : []), "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
   let said = "";
   p.stderr.on("data", (d) => { said += d; });
   const at = await until("Chrome starts", () => /ws:\/\/\S+/.exec(said)?.[0], 30_000);
   const socket = new WebSocket(at);
+  socket.onclose = socket.onerror = () => giveUp("Chrome is gone");
   await new Promise((r) => { socket.onopen = r; });
   const waiting = new Map(), listeners = [];
   let last = 0;
@@ -112,8 +124,10 @@ function look(finger) {
     }
     const scrolls = (() => { for (let p = e.parentElement; p; p = p.parentElement) if (/auto|scroll|hidden|clip/.test(getComputedStyle(p).overflowX)) return true; return false; })();
     if (!scrolls && box.width && (box.right > page.clientWidth + 1 || box.left < -1)) wrong.add(`${name(e)} sticks out of the page`);
-    if (finger && e.matches("button, [role=tab], input:not([type=file]), textarea") && (box.height < 24 || box.width < 24)) wrong.add(`${name(e)} “${(e.ariaLabel || e.textContent).trim().slice(0, 30)}” is ${Math.round(box.width)} × ${Math.round(box.height)} px, too small for a finger`);
-    if (e.matches("button, input:not([type=file]), textarea") && !(e.ariaLabel || e.textContent.trim() || e.labels?.length || e.title || e.getAttribute("aria-labelledby"))) wrong.add(`${name(e)} has no name for a screen reader`);
+    if (s.overflowX !== "visible" && s.textOverflow !== "ellipsis" && e.scrollWidth > e.clientWidth + 1) wrong.add(`what is in ${name(e)} is ${e.scrollWidth} px wide and has ${e.clientWidth}`);
+    if (e.matches("[role=tab][aria-selected=true]") && light(behind(e)) <= light(behind(e.parentElement))) wrong.add(`${name(e)} is the chosen tab, but not the bright one`);
+    if (finger && e.matches("button, a.btn, [role=tab], input:not([type=file]), textarea") && (box.height < 24 || box.width < 24)) wrong.add(`${name(e)} “${(e.ariaLabel || e.textContent).trim().slice(0, 30)}” is ${Math.round(box.width)} × ${Math.round(box.height)} px, too small for a finger`);
+    if (e.matches("button, a, input:not([type=file]), textarea") && !(e.ariaLabel || e.textContent.trim() || e.labels?.length || e.title || e.getAttribute("aria-labelledby"))) wrong.add(`${name(e)} has no name for a screen reader`);
   }
   return [...wrong];
 }
@@ -128,8 +142,15 @@ async function open(browser, { mode, screen, path = "/" }) {
   const { sessionId } = await browser.call("Target.attachToTarget", { targetId, flatten: true });
   const call = (method, params) => browser.call(method, params, sessionId);
   const where = `${screen}, ${mode}`;
-  browser.listen((m) => { if (m.sessionId === sessionId && m.method === "Runtime.exceptionThrown") say(where, m.params.exceptionDetails.exception?.description ?? m.params.exceptionDetails.text); });
+  browser.listen(({ sessionId: from, method, params: { exceptionDetails: thrown, type, args, entry } }) => {
+    if (from !== sessionId) return;
+    if (method === "Runtime.exceptionThrown") say(where, thrown.exception?.description ?? thrown.text);
+    if (method === "Runtime.consoleAPICalled" && type === "error") say(where, args.map((a) => a.description ?? a.value).join(" "));
+    // The wrong token is turned down, and the hub goes away for a moment: both are meant to happen.
+    if (method === "Log.entryAdded" && entry.level === "error" && !/status of 401|net::ERR_/.test(entry.text)) say(where, `${entry.text} ${entry.url ?? ""}`);
+  });
   await call("Runtime.enable");
+  await call("Log.enable");
   await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: phone ? 2 : 1, mobile: phone });
   await call("Emulation.setTouchEmulationEnabled", { enabled: phone });
   await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: mode }, { name: "prefers-reduced-motion", value: "reduce" }] });

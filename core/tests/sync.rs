@@ -2240,7 +2240,9 @@ async fn exchange(addr: SocketAddr, request: Vec<u8>) -> Vec<u8> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let begin = std::time::Instant::now();
     let mut s = loop {
-        match tokio::net::TcpStream::connect(addr).await {
+        // By itself, Linux tries for over two minutes.
+        let tried = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(addr)).await;
+        match tried.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
             // Each connection keeps its port for a while after its end, and there are only so many.
             // A computer that is busy enough doesn't get to one in time.
             Err(e) if matches!(e.kind(), std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::TimedOut) && begin.elapsed() < Duration::from_secs(90) => {

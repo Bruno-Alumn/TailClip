@@ -71,7 +71,7 @@ def safe_filename(name: str) -> str:
     # Letters of any script with the marks on them, which some systems write as characters of their own.
     cleaned = "".join(" " if unicodedata.category(c) == "Zs"
                       else c if c.isalnum() or c in "\u200c\u200d" or " " < c <= "~" and c not in '<>:"/\\|?*'
-                      or unicodedata.category(c)[0] in "MS" and ord(c) > 127
+                      or unicodedata.category(c)[0] in "MPS" and ord(c) > 127
                       else "_" for c in name).strip(" .")
     return shorten_name(cleaned) or "file.bin"
 
