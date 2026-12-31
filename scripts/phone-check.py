@@ -127,6 +127,7 @@ class Node:
         self.clickable, self.scrolls = (e.get(k) == "true" for k in ("clickable", "scrollable"))
         self.enabled = e.get("enabled") != "false"  # The outermost one doesn't say.
         self.box = tuple(map(int, re.findall(r"-?\d+", e.get("bounds", "[0,0][0,0]"))))
+        self.id = e.get("resource-id", "")
         self.of_the_app = e.get("package") == APP
         self.children = [Node(c, self) for c in e.findall("node")]
 
@@ -176,7 +177,15 @@ class Check:
             shell(f"rm -f {THERE}/ui.xml; uiautomator dump {THERE}/ui.xml", check=False)
             xml = adb("exec-out", f"cat {THERE}/ui.xml", check=False)
             if xml.startswith(b"<?xml"):
-                return Node(ET.fromstring(xml))
+                top = Node(ET.fromstring(xml))
+                wait = next((n for n in top.all() if n.id == "android:id/aerr_wait"), None)
+                if not wait:
+                    return top
+                if "TailClip" in top.says():
+                    raise Failed(top.says())
+                # Something else of a slow emulator's, from before start() turned such messages off.
+                x, y = wait.middle()
+                shell(f"input tap {x} {y}")
             time.sleep(0.5)  # Something moves.
         raise Failed("the screen can't be read")
 
@@ -428,6 +437,9 @@ class Check:
         # would call from there. So the other device gets a network of its own, at the end of a cable.
         self.put("network", NETWORK)
         shell(f"sh {THERE}/network")
+        # A freshly started emulator is slow, and would say so on top of the app. Android reads this
+        # setting when its configuration changes, as it does in the next line.
+        shell("settings put global hide_error_dialogs 1")
         shell("cmd overlay enable com.android.internal.systemui.navbar.gestural")
         self.put("tailscale", f"#!/system/bin/sh\necho {shlex.quote(STATUS)}\n")
         self.put("desk", DESK_RUNS)
@@ -435,8 +447,6 @@ class Check:
         shell(f"cd {THERE} && chmod 755 tailclipd tailscale desk && ./desk init >/dev/null")
         for what in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
             shell(f"settings put global {what} 0")
-        # A freshly started emulator is slow, and would say so on top of the app.
-        shell("settings put global hide_error_dialogs 1")
         adb("uninstall", APP, check=False)
         shell("rm -rf /sdcard/Download/TailClip")
         adb("install", "-g", self.apk, timeout=180)
