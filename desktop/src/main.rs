@@ -505,6 +505,7 @@ fn main() {
     if let Some(node) = app.node.take() {
         node.flush();
     }
+    Settings::flush();
     if let Err(e) = ended {
         // The compositor is gone. systemd starts TailClip again for the next one, if it's told.
         core::log(format!("the windows stopped working: {e}"));
@@ -1071,7 +1072,7 @@ impl App {
         if self.node.borrow().is_none() {
             return;
         }
-        self.welcome.set_joined(true);
+        self.welcome.set_joined(entered);
         self.welcome.set_step(2);
         if let (Some(seed), Some(node), true) = (seed, self.node.borrow().clone(), entered) {
             self.rt.spawn_blocking(move || {
@@ -1558,6 +1559,7 @@ impl App {
             s.hub_url = None;
             s.hub_token = None;
             s.save();
+            Settings::flush();
             Settings::forget_unreadable();
         }
         // Nothing more is sent to the hub or taken from it.
@@ -1994,6 +1996,9 @@ impl App {
             let now = ready();
             if let Some(n) = node.as_ref().filter(|_| now) {
                 n.flush();
+            }
+            if now {
+                Settings::flush();
             }
             now
         };

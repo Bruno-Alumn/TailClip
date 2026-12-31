@@ -3,6 +3,18 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.29.4] - 2026-12-31
+
+What can't be saved right now is saved as soon as it can be, and no window waits for it.
+
+### Fixed
+- Mac, Windows and Linux: what is pinned, renamed or removed while the disk is full, or while another program holds on to TailClip's file for longer, is saved once that is over. It used to be gone after a restart, unless something else changed before. On Windows and Linux, the same goes for the settings.
+- Windows: a group's key that turns out to be whole goes back to its place also while a virus scanner looks at it.
+- Windows and Linux: when a computer comes back to its old group while you join another one with an invite, the welcome window no longer adds that no devices are online yet.
+
+### Improved
+- Windows and Linux: pinning, renaming, removing a device and changing a setting no longer wait for the disk. While another program held on to the file, the window could stand still for up to half a second.
+
 ## [0.29.3] - 2026-12-31
 
 What TailClip saves is safer when the power goes out.

@@ -1118,6 +1118,7 @@ fn what_can_be_read_of_the_saved_state_is_kept() {
         std::fs::write(&file, serde_json::to_vec(state).unwrap()).unwrap();
         let _ = std::fs::remove_file(first(&file));
         let again = Node::open_in(dir.clone(), key.clone(), "A".into());
+        again.flush();
         // What can't be read is kept as it was.
         assert_eq!(again.unreadable, (*state != good).then(|| first(&file)));
         assert_eq!(std::fs::read(first(&file)).ok(), (*state != good).then(|| serde_json::to_vec(state).unwrap()));
@@ -1151,8 +1152,11 @@ fn what_can_be_read_of_the_saved_state_is_kept() {
         let again = Node::open_in(dir.clone(), key.clone(), "A".into());
         assert_eq!(again.unreadable, Some(first(&file)), "hidden: {hidden}");
         assert!(first(&file).exists());
+        again.flush();
         // Told once.
-        assert_eq!(Node::open_in(dir.clone(), key.clone(), "A".into()).unreadable, None);
+        let after = Node::open_in(dir.clone(), key.clone(), "A".into());
+        assert_eq!(after.unreadable, None);
+        after.flush();
         std::fs::remove_file(first(&file)).unwrap();
     }
     // Another program holds on to it for a while. Until it is kept, nothing is saved over it.
@@ -1166,6 +1170,7 @@ fn what_can_be_read_of_the_saved_state_is_kept() {
     allow(0, 0o500);
     let again = Node::open_in(dir.clone(), key.clone(), "A".into());
     assert!(again.unreadable.is_some());
+    again.flush();
     allow(0o600, 0o700);
     again.new_text_clip("copied after that".into());
     again.flush();
@@ -1175,13 +1180,17 @@ fn what_can_be_read_of_the_saved_state_is_kept() {
     std::fs::write(first(&file), "x".repeat(5_000)).unwrap();
     for n in 1..5 {
         std::fs::write(&file, format!("pinned since: {n}")).unwrap();
-        assert_eq!(Node::open_in(dir.clone(), key.clone(), "A".into()).unreadable, Some(unreadable(&file)[n].clone()));
+        let again = Node::open_in(dir.clone(), key.clone(), "A".into());
+        assert_eq!(again.unreadable, Some(unreadable(&file)[n].clone()));
+        again.flush();
     }
     let kept = unreadable(&file).map(|f| std::fs::read_to_string(f).unwrap());
     assert_eq!(kept[0].len(), 5_000);
     assert_eq!(kept[1..], [1, 2, 3, 4].map(|n| format!("pinned since: {n}")));
     std::fs::write(&file, "one too many").unwrap();
-    assert!(Node::open_in(dir.clone(), key.clone(), "A".into()).unreadable.is_some());
+    let again = Node::open_in(dir.clone(), key.clone(), "A".into());
+    assert!(again.unreadable.is_some());
+    again.flush();
     assert_eq!(unreadable(&file).map(|f| std::fs::read_to_string(f).unwrap())[..4], kept[..4]);
     forget_unreadable(&file);
     assert!(unreadable(&file).iter().all(|f| !f.exists()));

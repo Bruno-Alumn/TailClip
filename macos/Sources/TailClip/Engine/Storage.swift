@@ -158,12 +158,19 @@ enum Storage {
         return true
     }
 
-    static func saveState(_ s: Saved, to dir: URL) {
-        guard let d = try? jsonEncoder.encode(s) else { return }
+    /// Returns what went wrong, if it isn't on the disk now.
+    @discardableResult
+    static func saveState(_ s: Saved, to dir: URL) -> Error? {
         let file = dir.appendingPathComponent("state.json")
-        guard keeping.withLock({ !notKept.contains(file) || keep(file) != nil }) else { return }
-        try? d.write(to: file, options: [.atomic])
+        do {
+            let d = try jsonEncoder.encode(s)
+            guard keeping.withLock({ !notKept.contains(file) || keep(file) != nil }) else { return CocoaError(.fileWriteNoPermission) }
+            try d.write(to: file, options: [.atomic])
+        } catch {
+            return error
+        }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        return nil
     }
 
     /// How many images and files this Mac keeps for others to fetch.

@@ -2,6 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex};
+
+/// The settings as they are to be saved. That can hold the hub's token, so not for other users to
+/// read.
+static NOW: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static SAVER: LazyLock<Arc<tailclip_core::Saver>> = LazyLock::new(|| tailclip_core::Saver::new(Settings::file(), || Some(NOW.lock().unwrap().clone())));
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Settings {
@@ -189,11 +195,17 @@ impl Settings {
         tailclip_core::forget_unreadable(&Self::file());
     }
 
+    /// The windows don't wait for the disk, see `Saver::soon`.
     pub fn save(&self) {
         if let Ok(b) = serde_json::to_vec_pretty(self) {
-            // Can hold the hub's token, so not for other users to read.
-            let _ = tailclip_core::save_over(&Self::file(), &b);
+            *NOW.lock().unwrap() = b;
+            SAVER.soon(());
         }
+    }
+
+    /// Waits until what was changed is on the disk: something is about to end the app, or relies on it.
+    pub fn flush() {
+        SAVER.flush();
     }
 }
 

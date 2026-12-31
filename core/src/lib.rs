@@ -21,6 +21,9 @@
 pub mod bundle;
 mod early;
 mod packed;
+mod save;
+
+pub use save::Saver;
 
 use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
@@ -375,8 +378,8 @@ pub fn read_saved(path: &Path) -> Option<std::io::Result<Vec<u8>>> {
 /// What a file is called that couldn't be read, or not all of it, once there is a new one. An
 /// accident can happen more than once, and what an earlier one left may be all there is of it.
 pub fn unreadable(path: &Path) -> [PathBuf; 5] {
-    let kind = path.extension().unwrap_or_default().to_string_lossy();
-    ["", "-2", "-3", "-4", "-5"].map(|n| path.with_extension(format!("unreadable{n}.{kind}")))
+    let kind = path.extension().map(|kind| format!(".{}", kind.to_string_lossy())).unwrap_or_default();
+    ["", "-2", "-3", "-4", "-5"].map(|n| path.with_extension(format!("unreadable{n}{kind}")))
 }
 
 /// Deletes those.
@@ -430,7 +433,8 @@ pub fn save_over(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// is on the disk before it takes the old one's place: after a power cut, there is one of the two.
 pub fn private_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
+    // Never the file itself.
+    let tmp = path.with_extension(if path.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("tmp")) { "new.tmp" } else { "tmp" });
     let _ = fs::remove_file(&tmp);
     let mut open = fs::OpenOptions::new();
     open.write(true).create_new(true);
@@ -440,19 +444,22 @@ pub fn private_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
         open.mode(0o600);
     }
     let written = open.open(&tmp).and_then(|mut f| f.write_all(data).and_then(|()| f.sync_all()));
-    let done = written.and_then(|()| {
-        // On Windows, it can't be replaced while a virus scanner or a backup looks at it.
-        let mut tries = if cfg!(windows) { 10 } else { 0 };
-        loop {
-            match fs::rename(&tmp, path) {
-                Err(_) if tries > 0 => std::thread::sleep(Duration::from_millis(50)),
-                done => return done,
-            }
-            tries -= 1;
-        }
-    });
+    let done = written.and_then(|()| replace(&tmp, path));
     // Half of a file helps nobody, and copied text can be in it.
     done.inspect_err(|_| drop(fs::remove_file(&tmp)))
+}
+
+/// Moves a file over another one. On Windows, that doesn't work while a virus scanner or a backup
+/// looks at either.
+fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = if cfg!(windows) { 10 } else { 0 };
+    loop {
+        match fs::rename(from, to) {
+            Err(_) if tries > 0 => std::thread::sleep(Duration::from_millis(50)),
+            done => return done,
+        }
+        tries -= 1;
+    }
 }
 
 /// A file name from another device, made safe to save under: its last path component,
@@ -603,7 +610,7 @@ fn set_key_aside(dir: &Path) -> std::io::Result<Option<GroupKey>> {
     let file = dir.join("group.key");
     let Some(kept) = keep(&file)? else { return Ok(None) };
     let Some(key) = fs::read_to_string(&kept).ok().and_then(|k| GroupKey::from_b64(&k)) else { return Ok(None) };
-    fs::rename(kept, file)?;
+    replace(&kept, &file)?;
     Ok(Some(key))
 }
 
@@ -977,11 +984,8 @@ pub struct Node {
     /// Images and files this device can hand out, newest last.
     blobs: Mutex<Vec<Held>>,
     agent: ureq::Agent,
-    dir: PathBuf,
-    /// Held while writing state.json, so two threads never write it at once.
-    saving: Mutex<()>,
-    /// Something changed that state.json doesn't have yet, see `save_soon`.
-    unsaved: AtomicBool,
+    /// Writes state.json.
+    saver: Arc<Saver>,
     /// See `leave`.
     left: AtomicBool,
     this: Weak<Node>,
@@ -1250,7 +1254,7 @@ impl Node {
             .http_status_as_error(false)
             .build()
             .into();
-        let node = Arc::new_cyclic(|this| Self {
+        let node = Arc::new_cyclic(|this: &Weak<Self>| Self {
             me: Mutex::new(PeerInfo { id, name, platform: platform().into(), addr: String::new(), version: VERSION.into() }),
             token: key.request_token(),
             key,
@@ -1269,9 +1273,10 @@ impl Node {
             blobs: Mutex::new(blobs),
             arriving: Default::default(),
             agent,
-            dir,
-            saving: Mutex::new(()),
-            unsaved: AtomicBool::new(false),
+            saver: Saver::new(file, {
+                let this = this.clone();
+                move || serde_json::to_vec(&this.upgrade()?.saved()).ok()
+            }),
             left: AtomicBool::new(false),
             this: this.clone(),
             awaited: Default::default(),
@@ -1288,7 +1293,7 @@ impl Node {
             fetching: Default::default(),
             unreadable,
         });
-        node.save();
+        node.save_soon();
         node
     }
 
@@ -1341,7 +1346,7 @@ impl Node {
             st.older.truncate(KEEP_RECENT - 1);
         }
         drop(st);
-        self.save();
+        self.save_soon();
         true
     }
 
@@ -1390,37 +1395,26 @@ impl Node {
         }
     }
 
-    fn save(&self) {
-        self.unsaved.store(true, Ordering::SeqCst);
-        self.flush();
-    }
-
-    /// Saves right away, but on another thread: neither the clipboard nor the other devices wait
-    /// for the disk. What changes until it gets there is written along.
+    /// Neither the app's windows, nor the clipboard, nor the other devices wait for the disk.
     fn save_soon(&self) {
-        if self.unsaved.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let write = self.this.upgrade().map(|node| std::thread::Builder::new().spawn(move || node.flush()));
-        if !matches!(write, Some(Ok(_))) {
-            self.flush();
-        }
+        self.saver.soon(self.this.upgrade());
     }
 
-    /// Writes what isn't on disk yet, and waits for it. A copy or a received clip gets there by
-    /// itself a moment later; this is for an app that is about to end.
+    /// Writes what isn't on disk yet, and waits for it. Whatever changes gets there by itself a
+    /// moment later; this is for an app that is about to end.
     pub fn flush(&self) {
-        let _one_at_a_time = self.saving.lock().unwrap();
-        if self.has_left() || !self.unsaved.swap(false, Ordering::SeqCst) {
-            return;
-        }
+        self.saver.flush();
+    }
+
+    /// What belongs on the disk now.
+    fn saved(&self) -> Saved {
         let (blobs, read) = {
             let held = self.blobs.lock().unwrap();
             let blobs = held.iter().filter_map(|b| Some((b.sha.clone(), b.path.to_str()?.to_string()))).collect();
             (blobs, held.iter().filter_map(|b| b.read.filter(|r| r.1).map(|r| (b.sha.clone(), r.0))).collect())
         };
         let st = self.state.lock().unwrap();
-        let saved = Saved {
+        Saved {
             id: self.me().id,
             clock: st.clock,
             newest: st.shared().cloned(),
@@ -1429,18 +1423,15 @@ impl Node {
             read,
             removed: st.removed.clone(),
             pinned: st.pinned.clone(),
-        };
-        drop(st);
-        if let Ok(b) = serde_json::to_vec(&saved) {
-            let _ = save_over(&self.dir.join("state.json"), &b);
         }
     }
 
     /// This device leaves the group, and the app deletes what is on the disk after this. What is
     /// still on its way must not bring any of it back: nothing is written from now on.
     pub fn leave(&self) {
-        let _not_while_writing = self.saving.lock().unwrap();
         self.left.store(true, Ordering::SeqCst);
+        // Waits for what is being written.
+        self.saver.stop();
     }
 
     fn has_left(&self) -> bool {
@@ -1541,7 +1532,7 @@ impl Node {
     /// A clip's image or file is in another place now, where other devices get it from.
     pub fn moved(&self, sha: &str, to: &Path) {
         self.keep_blob(sha, to);
-        self.save();
+        self.save_soon();
     }
 
     /// The version this node reports to peers (the app's, not the library's).
@@ -1558,14 +1549,14 @@ impl Node {
         let gone = st.peers.len() < known;
         drop(st);
         if gone {
-            self.save();
+            self.save_soon();
             let _ = self.events.send(Event::PeersChanged);
         }
     }
 
     pub fn rename(&self, name: &str) {
         self.me.lock().unwrap().name = name.to_string();
-        self.save();
+        self.save_soon();
     }
 
     pub fn hello(&self) -> Hello {
@@ -1696,7 +1687,7 @@ impl Node {
         st.peers.remove(id);
         st.removed.insert(id.to_string());
         drop(st);
-        self.save();
+        self.save_soon();
         let _ = self.events.send(Event::PeersChanged);
     }
 
@@ -1756,7 +1747,7 @@ impl Node {
             log(found);
         }
         if stored || replaced {
-            self.save();
+            self.save_soon();
         }
         if shown || stored || replaced {
             let _ = self.events.send(Event::PeersChanged);
@@ -1986,7 +1977,7 @@ impl Node {
         me.id = uuid::Uuid::new_v4().simple().to_string();
         drop(me);
         log(format!("{} has the ID of this device, which takes a new one", other.name));
-        self.save();
+        self.save_soon();
         self.look_now();
         true
     }
@@ -3527,7 +3518,7 @@ mod tests {
 
     #[test]
     fn a_given_clip_stays_here_and_the_group_goes_on() {
-        let (node, _) = alone();
+        let (node, dir) = alone();
         let mut events = node.events.subscribe();
         let ids = |n: &Node| n.recent().iter().map(|c| c.line.clone()).collect::<Vec<_>>();
         let text = |stamp, s: &str| Clip { id: s.into(), origin: "b".into(), stamp, ..Clip::text(s.into()) };
@@ -3541,7 +3532,7 @@ mod tests {
         // Nobody else hears of it, and it isn't on the disk.
         node.flush();
         assert_eq!(node.hello().newest.unwrap().id, "for all");
-        let disk = fs::read_to_string(node.dir.join("state.json")).unwrap();
+        let disk = fs::read_to_string(dir.join("state.json")).unwrap();
         assert!(disk.contains("for all") && !disk.contains("for me"));
 
         // One from before it is news to the group, but not for the clipboard.
@@ -3749,7 +3740,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(there, "as it was");
-        node.save();
+        node.save_soon();
+        node.flush();
         saved("other", 15);
         let again = Node::open_in(dir.clone(), node.key.clone(), "a".into());
         assert_eq!(again.offered(&clip.sha256), None, "edited while the app wasn't running");
@@ -3851,7 +3843,7 @@ mod tests {
         let (state, key) = (dir.join("state.json"), node.key.clone());
         let end = Instant::now() + Duration::from_secs(10);
         node.new_text_clip("a copy".into());
-        while !fs::read_to_string(&state).unwrap().contains("a copy") {
+        while !fs::read_to_string(&state).is_ok_and(|s| s.contains("a copy")) {
             assert!(Instant::now() < end, "never written");
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -3923,6 +3915,17 @@ mod tests {
             assert_eq!(fs::read_to_string(&file).unwrap(), text);
         }
         assert!(private_write(&dir.join("folder.json"), b"three").is_err());
+        // One that has the name of what it is written to first, or no kind.
+        for name in ["own.tmp", "plain"] {
+            let file = dir.join(name);
+            for text in ["one", "two"] {
+                private_write(&file, text.as_bytes()).unwrap();
+                assert_eq!(fs::read_to_string(&file).unwrap(), text);
+            }
+            fs::remove_file(file).unwrap();
+        }
+        assert_eq!(unreadable(Path::new("a/plain"))[..2], ["a/plain.unreadable", "a/plain.unreadable-2"].map(PathBuf::from));
+        assert_eq!(unreadable(Path::new("a/state.json"))[..2], ["a/state.unreadable.json", "a/state.unreadable-2.json"].map(PathBuf::from));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "nothing is left of what couldn't be saved");
         // Another program is done with it a moment later.
         #[cfg(windows)]
@@ -4246,11 +4249,13 @@ mod tests {
         assert!(!known(&node), "another device still names it");
 
         // The same after a restart.
+        node.flush();
         let node = Node::open_in(dir.clone(), key.clone(), "A".into());
         node.learn(b.clone(), false);
         assert!(!known(&node));
         node.learn(b.clone(), true);
         assert!(known(&node), "it said hello");
+        node.flush();
         let node = Node::open_in(dir.clone(), key, "A".into());
         assert!(known(&node) && node.state.lock().unwrap().removed.is_empty());
         let _ = fs::remove_dir_all(dir);
@@ -4281,6 +4286,7 @@ mod tests {
         let node = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
         let b = PeerInfo { id: "b".into(), name: "B".into(), platform: "linux".into(), addr: "100.64.0.2:8788".into(), version: "1".into() };
         node.learn(b.clone(), true);
+        node.flush();
         let state = dir.join("state.json");
         assert!(fs::read_to_string(&state).unwrap().contains(r#""name":"B""#));
 
@@ -4291,12 +4297,15 @@ mod tests {
         node.learn(b.clone(), true);
         assert!(node.state.lock().unwrap().peers["b"].online);
         assert!(matches!((events.try_recv(), events.try_recv()), (Ok(Event::PeersChanged), Ok(Event::PeersChanged))));
+        node.flush();
         assert!(!state.exists(), "written again with nothing new in it");
 
         node.learn(PeerInfo { name: "B, renamed".into(), ..b.clone() }, true);
+        node.flush();
         assert!(fs::read_to_string(&state).unwrap().contains(r#""name":"B, renamed""#));
         // Another identity at B's address goes, and stays gone after a restart.
         node.learn(PeerInfo { id: "c".into(), name: "C".into(), ..b.clone() }, true);
+        node.flush();
         let saved = fs::read_to_string(&state).unwrap();
         assert!(saved.contains(r#""name":"C""#) && !saved.contains("renamed"), "{saved}");
         let _ = fs::remove_dir_all(dir);

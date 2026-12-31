@@ -276,6 +276,27 @@ final class SyncTests: XCTestCase {
         }
     }
 
+    func testWhatCantBeSavedIsTriedAgainUntilItIs() async throws {
+        let dir = tempDir(), a = Node(key: .generate(), name: "A", dir: dir)
+        a.firstWait = 0.05
+        func allow(_ mode: Int) throws { try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: dir.path) }
+        for name in ["one", "two"] {
+            try allow(0o500)
+            a.hubURL = name
+            XCTAssertNotEqual(Storage.loadState(from: dir).state?.hubURL, name)
+            try allow(0o700)
+            // Nothing else changes.
+            await until { Storage.loadState(from: dir).state?.hubURL == name }
+        }
+        // One that has left the group writes nothing over what the next one saves.
+        try allow(0o500)
+        a.hubURL = "three"
+        a.forgetAll()
+        try allow(0o700)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(Storage.loadState(from: dir).state?.hubURL, "two")
+    }
+
     func testAFileIsFetchedAlsoAfterTheFolderWasDeleted() async throws {
         let key = GroupKey.generate(), a = await device(key, "A"), dir = tempDir(), b = Node(key: key, name: "B", dir: dir)
         let file = tempDir().appendingPathComponent("a.pdf")
