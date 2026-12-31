@@ -544,14 +544,10 @@ pub struct Tailnet {
     pub others: Vec<String>,
 }
 
-fn tailscale_bin() -> String {
-    if let Ok(p) = std::env::var("TAILCLIP_TAILSCALE") {
-        return p;
-    }
-    if cfg!(target_os = "macos") && Command::new("tailscale").arg("version").output().is_err() {
-        return "/Applications/Tailscale.app/Contents/MacOS/Tailscale".into();
-    }
-    find_tailscale().map_or_else(|| "tailscale".into(), |p| p.to_string_lossy().into_owned())
+/// Tailscale's tool, by its whole path. Never by its name alone: the system would then look in
+/// folders where anyone can put a program of that name, such as the current one.
+fn tailscale_bin() -> Option<PathBuf> {
+    std::env::var_os("TAILCLIP_TAILSCALE").map(PathBuf::from).or_else(find_tailscale)
 }
 
 /// Whether Tailscale is on this computer, as far as one can see: it may only be turned off.
@@ -559,35 +555,52 @@ pub fn has_tailscale() -> bool {
     cfg!(target_os = "linux") && Path::new("/var/run/tailscale").exists() || find_tailscale().is_some()
 }
 
-/// Where Tailscale's tool is. It is looked for again if it has gone, and once a minute while there
-/// is none: Windows may have to be asked for that, and the app wants to know each time it is shown.
+/// Where Tailscale's tool is. The usual folders cost little to look at, so that it is found as soon
+/// as it is installed. Windows is only asked for another one once a minute.
 fn find_tailscale() -> Option<PathBuf> {
-    static FOUND: Mutex<Option<(Instant, Option<PathBuf>)>> = Mutex::new(None);
-    let mut found = FOUND.lock().unwrap();
-    match &*found {
+    static OF_SERVICE: Mutex<Option<(Instant, Option<PathBuf>)>> = Mutex::new(None);
+    if let Some(p) = tailscale_in(&tailscale_folders(std::env::var_os("PATH").unwrap_or_default())) {
+        return Some(p);
+    }
+    if cfg!(target_os = "macos") {
+        return Some(PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale")).filter(|p| can_run(p));
+    }
+    let mut asked = OF_SERVICE.lock().unwrap();
+    match &*asked {
         Some((_, Some(p))) if p.is_file() => return Some(p.clone()),
         Some((when, None)) if when.elapsed() < Duration::from_secs(60) => return None,
         _ => {}
     }
-    let now = tailscale_in(&tailscale_folders()).or_else(tailscale_of_service);
-    *found = Some((Instant::now(), now.clone()));
+    let now = tailscale_of_service();
+    *asked = Some((Instant::now(), now.clone()));
     now
 }
 
 fn tailscale_in(folders: &[PathBuf]) -> Option<PathBuf> {
-    folders.iter().map(|f| f.join(if cfg!(windows) { "tailscale.exe" } else { "tailscale" })).find(|p| p.is_file())
+    let name = if cfg!(windows) { "tailscale.exe" } else { "tailscale" };
+    folders.iter().map(|f| f.join(name)).find(|p| can_run(p))
 }
 
-fn tailscale_folders() -> Vec<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::split_paths(&path).filter(|f| f.is_absolute());
+fn can_run(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    p.is_file()
+}
+
+/// The system's own folders come first. On Windows there are no others: `PATH` often has some there
+/// that any program can write to, and the service knows of a Tailscale that is elsewhere.
+fn tailscale_folders(path: std::ffi::OsString) -> Vec<PathBuf> {
     if cfg!(windows) {
         let programs = ["ProgramW6432", "ProgramFiles"].into_iter().filter_map(std::env::var_os).map(|f| PathBuf::from(f).join("Tailscale"));
-        return programs.chain([r"C:\Program Files\Tailscale".into()]).chain(path).collect();
+        return programs.chain([r"C:\Program Files\Tailscale".into()]).filter(|f| f.is_absolute()).collect();
     }
     // The path of an app that the desktop starts can lack some of these. Fedora and Arch keep snaps elsewhere.
     let usual = ["/usr/bin", "/usr/sbin", "/usr/local/bin", "/run/current-system/sw/bin", "/snap/bin", "/var/lib/snapd/snap/bin"];
-    path.chain(usual.map(PathBuf::from)).collect()
+    usual.map(PathBuf::from).into_iter().chain(std::env::split_paths(&path).filter(|f| f.is_absolute())).collect()
 }
 
 /// On Windows, next to the program of Tailscale's service, wherever it was installed.
@@ -648,7 +661,8 @@ fn ask_tailscale() -> Result<Option<Tailnet>, NoAnswer> {
             return Ok(Some(net));
         }
     }
-    let mut cmd = Command::new(tailscale_bin());
+    let Some(tool) = tailscale_bin() else { return Ok(None) };
+    let mut cmd = Command::new(tool);
     cmd.args(["status", "--json"]);
     #[cfg(windows)]
     {
@@ -3810,8 +3824,27 @@ mod tests {
         let folders = ["none", "a", "b"].map(|f| dir.join(f));
         assert_eq!(tailscale_in(&folders), None);
         fs::write(&tool, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(tailscale_in(&folders), None, "it can't be run");
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         assert_eq!(tailscale_in(&folders), Some(tool));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Someone else's program of that name isn't run.
+    #[test]
+    fn tailscale_is_only_looked_for_where_it_belongs() {
+        let mine = std::env::temp_dir().join("tools");
+        let path = std::env::join_paths(["".into(), ".".into(), "bin".into(), mine.clone()]).unwrap();
+        let folders = tailscale_folders(path);
+        assert!(!folders.is_empty() && folders.iter().all(|f| f.is_absolute()), "{folders:?}");
+        // On Windows, not in PATH at all. Elsewhere, only after the system's folders.
+        let at = folders.iter().position(|f| *f == mine);
+        assert_eq!(at, if cfg!(windows) { None } else { Some(folders.len() - 1) });
+        assert!(find_tailscale().is_none_or(|p| p.is_absolute()));
     }
 
     #[tokio::test(flavor = "multi_thread")]

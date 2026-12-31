@@ -357,7 +357,7 @@ def apply_remote_item(token: str, item: dict):
 
     if kind == "image" and (item.get("mime") == "image/png" or fname.lower().endswith(".png")):
         wl_set("image/png", data)
-        notify("TailClip · Image Ready", f"From {src} — press Cmd+V to paste ({fname})")
+        notify("TailClip · Image Ready", f"From {src} — press Cmd+V to paste ({dest.name})")
     else:
         uri = dest.as_uri() + "\r\n"
         wl_set("text/uri-list", uri.encode("utf-8"))

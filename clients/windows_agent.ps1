@@ -85,6 +85,7 @@ function Push-ClipBinary([byte[]]$Bytes, [string]$FileName, [string]$Mime, [stri
 # Puts a received file in Downloads\TailClip, whole or not at all, and never over another one of
 # the same name: "a.pdf", then "a (2).pdf". The same file received again is reused.
 function Save-Received([string]$FileName, [byte[]]$Bytes) {
+    $FileName = [System.IO.Path]::GetFileName($FileName)
     $stem = [System.IO.Path]::GetFileNameWithoutExtension($FileName)
     $ext = [System.IO.Path]::GetExtension($FileName)
     $null = New-Item -ItemType Directory -Force -Path $DownloadsDir

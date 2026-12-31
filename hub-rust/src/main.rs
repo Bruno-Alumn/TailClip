@@ -1704,7 +1704,7 @@ fn put_received(
 fn send_notify(notify_bin: &str, title: &str, body: &str) {
     {
         if let Ok(mut child) = Command::new(notify_bin)
-            .args(["-a", "TailClip", "-t", "3500", title, body])
+            .args(["-a", "TailClip", "-t", "3500", "--", title, body])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
