@@ -209,7 +209,8 @@ class Check:
 
     def swipe(self, up=True):
         x, a, b = self.size[0] // 2, self.size[1] * 8 // 10, self.size[1] * 25 // 100
-        shell(f"input swipe {x} {a if up else b} {x} {b if up else a} 250")
+        # Not so fast that it goes on by itself, past something that would never be seen.
+        shell(f"input swipe {x} {a if up else b} {x} {b if up else a} 700")
         time.sleep(0.6)
 
     def open(self):
