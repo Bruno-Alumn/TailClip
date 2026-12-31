@@ -351,11 +351,21 @@ pub fn unpack(zip: &Path, dir: &Path, save: bool) -> Option<Vec<PathBuf>> {
 }
 
 fn place(zip: &mut (impl Read + Seek), tops: &[Vec<Stored>], dir: &Path, aside: &Path, save: bool) -> Option<Vec<PathBuf>> {
-    let (mut found, mut moves) = (Vec::new(), Vec::new());
+    let (mut found, mut moves) = (Vec::<PathBuf>::new(), Vec::new());
+    // Where the files and folders of `top` are, or would go, and whether they are there. Looking
+    // again would take another clip's for them, if they came in between.
+    let room = |found: &[PathBuf], top: &[Stored]| {
+        let mut names = (1..1_000).map(|n| dir.join(numbered(&top[0].0.name, n, top[0].0.folder)));
+        names.find_map(|p| match () {
+            _ if found.contains(&p) => None,
+            _ if fs::symlink_metadata(&p).is_err() => Some((p, false)),
+            _ => holds(&p, top).then_some((p, true)),
+        })
+    };
     for (i, top) in tops.iter().enumerate() {
-        let (name, folder) = (&top[0].0.name, top[0].0.folder);
-        let to = (1..1_000).map(|n| dir.join(numbered(name, n, folder))).find(|p| !found.contains(p) && (fs::symlink_metadata(p).is_err() || holds(p, top)))?;
-        if fs::symlink_metadata(&to).is_err() {
+        let name = &top[0].0.name;
+        let (to, there) = room(&found, top)?;
+        if !there {
             if !save {
                 return None;
             }
@@ -371,16 +381,24 @@ fn place(zip: &mut (impl Read + Seek), tops: &[Vec<Stored>], dir: &Path, aside: 
                     copy_out(zip, *at, e.size, *crc, &to)?;
                 }
             }
-            moves.push((from, to.clone()));
+            moves.push((from, i));
         }
         found.push(to);
     }
-    for (i, (from, to)) in moves.iter().enumerate() {
-        if move_new(from, to).is_err() {
-            for (from, to) in &moves[..i] {
-                let _ = fs::rename(to, from);
+    for (n, (from, i)) in moves.iter().enumerate() {
+        while let Err(e) = move_new(from, &found[*i]) {
+            // Another clip's file of that name came first: the next name, then.
+            let next = if e.kind() == io::ErrorKind::AlreadyExists { room(&found, &tops[*i]) } else { None };
+            let Some((to, there)) = next else {
+                for (from, i) in &moves[..n] {
+                    let _ = fs::rename(&found[*i], from);
+                }
+                return None;
+            };
+            found[*i] = to;
+            if there {
+                break;
             }
-            return None;
         }
     }
     Some(found)
@@ -398,10 +416,19 @@ fn move_new(from: &Path, to: &Path) -> io::Result<()> {
             Err(_) => return claim(from, to),
         }
     }
-    if fs::symlink_metadata(to).is_ok() {
+    if cfg!(unix) {
+        // Only one can create the folder, and then replaces the empty one.
+        fs::create_dir(to)?;
+        return fs::rename(from, to).inspect_err(|_| {
+            let _ = fs::remove_dir(to);
+        });
+    }
+    let there = || fs::symlink_metadata(to).is_ok();
+    if there() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
-    fs::rename(from, to)
+    // Windows has several errors for a folder that came to be there just now.
+    fs::rename(from, to).map_err(|e| if there() { io::ErrorKind::AlreadyExists.into() } else { e })
 }
 
 /// Moves a file without links: only one can create the name, and then replaces what it created.
@@ -818,6 +845,35 @@ mod tests {
         let p = pack(&[from.0.join("d")], &to.0).unwrap().unwrap();
         let got = unpack(&p.path, &out.0, true).unwrap();
         assert_eq!(fs::read_dir(&got[0]).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn bundles_that_arrive_at_once_are_all_unpacked() {
+        let (from, blobs, to) = (Dir::new(), Dir::new(), Dir::new());
+        // Different files and folders of the same names, each bundle twice.
+        let zips: Vec<_> = (0..8)
+            .map(|i| {
+                let text = i.to_string();
+                let both = [from.put(&format!("{i}/a.txt"), text.as_bytes()), from.put(&format!("{i}/d/x"), text.as_bytes()).parent().unwrap().to_path_buf()];
+                (text, pack(&both, &blobs.0).unwrap().unwrap().path)
+            })
+            .collect();
+        for round in 0..20 {
+            let out = to.0.join(round.to_string());
+            fs::create_dir(&out).unwrap();
+            let start = std::sync::Barrier::new(16);
+            std::thread::scope(|s| {
+                for (text, zip) in zips.iter().chain(&zips) {
+                    s.spawn(|| {
+                        start.wait();
+                        let got = unpack(zip, &out, true).expect("unpacked");
+                        assert_eq!(fs::read_to_string(&got[0]).unwrap(), *text);
+                        assert_eq!(fs::read_to_string(got[1].join("x")).unwrap(), *text);
+                    });
+                }
+            });
+            assert!(fs::read_dir(&out).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with('.')), "nothing else is left behind");
+        }
     }
 
     /// A bundle with these names, as another device might make it up.

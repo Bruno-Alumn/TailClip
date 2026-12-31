@@ -247,26 +247,48 @@ enum FileBundle {
         // Everything is unpacked aside first, so a full disk leaves no half of it.
         let aside = dir.appendingPathComponent(".\(UUID().uuidString).part"), files = FileManager.default
         defer { try? files.removeItem(at: aside) }
-        var found: [URL] = [], moves: [(from: URL, to: URL)] = []
-        for (i, top) in tops.enumerated() {
+        var found: [URL] = [], moves: [(from: URL, i: Int)] = []
+        // Where the files and folders of `top` are, or would go, and whether they are there. Looking
+        // again would take another clip's for them, if they came in between.
+        func room(_ top: [Stored]) -> (to: URL, there: Bool)? {
             let (name, folder) = (top[0].entry.name, top[0].entry.folder)
-            let there = { (u: URL) in (try? files.attributesOfItem(atPath: u.path)) != nil }
-            guard let to = (1..<1_000).lazy.map({ dir.appendingPathComponent(numbered(name, $0, folder: folder), isDirectory: folder) })
-                .first(where: { !found.contains($0) && (!there($0) || holds($0, top)) }) else { return nil }
-            if !there(to) {
+            for n in 1..<1_000 {
+                let to = dir.appendingPathComponent(numbered(name, n, folder: folder), isDirectory: folder)
+                if found.contains(to) { continue }
+                if (try? files.attributesOfItem(atPath: to.path)) == nil { return (to, false) }
+                if holds(to, top) { return (to, true) }
+            }
+            return nil
+        }
+        for (i, top) in tops.enumerated() {
+            let name = top[0].entry.name
+            guard let (to, there) = room(top) else { return nil }
+            if !there {
                 guard save else { return nil }
                 let from = aside.appendingPathComponent("\(i)")
                 do {
                     try files.createDirectory(at: aside, withIntermediateDirectories: true)
                     for e in top { try put(e, from: zip, at: URL(fileURLWithPath: from.path + e.entry.name.dropFirst(name.count))) }
                 } catch { return nil }
-                moves.append((from, to))
+                moves.append((from, i))
             }
             found.append(to)
         }
-        for (i, move) in moves.enumerated() where (try? files.moveItem(at: move.from, to: move.to)) == nil {
-            for done in moves[..<i] { try? files.removeItem(at: done.to) }
-            return nil
+        for (n, move) in moves.enumerated() {
+            while true {
+                do {
+                    try Storage.moveNew(move.from, found[move.i])
+                    break
+                } catch {
+                    // Another clip's file of that name came first: the next name, then.
+                    guard (error as? POSIXError)?.code == .EEXIST, let next = room(tops[move.i]) else {
+                        for done in moves[..<n] { try? files.removeItem(at: found[done.i]) }
+                        return nil
+                    }
+                    found[move.i] = next.to
+                    if next.there { break }
+                }
+            }
         }
         return found
     }

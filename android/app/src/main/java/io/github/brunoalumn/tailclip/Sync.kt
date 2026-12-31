@@ -329,9 +329,12 @@ object Incoming {
         ctx.cacheDir.listFiles { f -> f.name.startsWith(TEMPORARY) && f.name.endsWith(".zip") && f.lastModified() < old }?.forEach { it.delete() }
     }
 
+    /** One after the other: a folder's name is free until its first file is saved. */
+    private val unpacking = Any()
+
     /** Null if it isn't a bundle after all, or is one with nothing but empty folders. Then it's saved as the ZIP it is. */
-    private fun unpack(ctx: Context, zip: File): List<Uri>? {
-        val bundle = FileBundle.of(zip)?.takeIf { it.files.isNotEmpty() } ?: return null
+    private fun unpack(ctx: Context, zip: File): List<Uri>? = synchronized(unpacking) {
+        val bundle = FileBundle.of(zip)?.takeIf { it.files.isNotEmpty() } ?: return@synchronized null
         // A folder keeps its name, or gets a new one if there is one of that name: its files
         // must not end up between others.
         val folders = bundle.files.mapNotNull { it.folder.substringBefore('/').ifEmpty { null } }.distinct().associateWith { freeFolder(ctx, it) }
@@ -347,7 +350,7 @@ object Incoming {
             done.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
             throw e
         }
-        return done
+        done
     }
 
     /** "Photos", or "Photos (2)" if this app saved a folder of that name before. */

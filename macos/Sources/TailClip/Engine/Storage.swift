@@ -237,17 +237,18 @@ enum Storage {
         }
     }
 
-    /// Moves a file to where nothing is. FileManager looks first, and by then something may be there.
-    private static func moveNew(_ from: URL, _ to: URL) throws {
+    /// Moves a file or folder to where nothing is. FileManager looks first, and by then something may be there.
+    static func moveNew(_ from: URL, _ to: URL) throws {
         if renamex_np(from.path, to.path, UInt32(RENAME_EXCL)) == 0 { return }
         guard errno == ENOTSUP else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         // Not every file system can. Only one can create the name, and then replaces what it created.
-        let made = open(to.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+        let folder = from.hasDirectoryPath || (try? from.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        let made = folder ? mkdir(to.path, 0o700) : open(to.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
         guard made >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        close(made)
+        if !folder { close(made) }
         if rename(from.path, to.path) != 0 {
             let why = errno
-            unlink(to.path)
+            _ = folder ? rmdir(to.path) : unlink(to.path)
             throw POSIXError(POSIXErrorCode(rawValue: why) ?? .EIO)
         }
     }

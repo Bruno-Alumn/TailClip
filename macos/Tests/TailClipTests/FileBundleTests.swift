@@ -115,6 +115,24 @@ final class FileBundleTests: XCTestCase {
         XCTAssertFalse(FileBundle.isOurs(root.appendingPathComponent("gone")))
     }
 
+    func testBundlesThatArriveAtOnceAreAllUnpacked() throws {
+        // Different files and folders of the same names, each bundle twice.
+        let zips = try (0..<8).map { i in
+            let both = [try put("\(i)/a.txt", "\(i)"), try put("\(i)/d/x", "\(i)").deletingLastPathComponent()]
+            return try XCTUnwrap(FileBundle.pack(both, into: blobs)).file
+        }
+        for round in 0..<20 {
+            let out = to.appendingPathComponent("\(round)")
+            try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+            DispatchQueue.concurrentPerform(iterations: 16) { n in
+                guard let got = FileBundle.unpack(zips[n % 8], into: out) else { return XCTFail("not unpacked") }
+                XCTAssertEqual(try? String(contentsOf: got[0], encoding: .utf8), "\(n % 8)")
+                XCTAssertEqual(try? String(contentsOf: got[1].appendingPathComponent("x"), encoding: .utf8), "\(n % 8)")
+            }
+            XCTAssertEqual(names(out).filter { $0.hasPrefix(".") }, [], "nothing else is left behind")
+        }
+    }
+
     func testOnlyOldLeftoversAreRemoved() throws {
         let old = [".\(UUID().uuidString).part", ".mine.part", "a"], new = ".\(UUID().uuidString).part"
         for n in old { try put("\(n)/x", "x", in: to) }
