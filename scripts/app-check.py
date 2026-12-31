@@ -234,7 +234,7 @@ def call(bus, sender, path, interface, method, args, answer):
         answer.return_dbus_error("org.freedesktop.portal.Error.NotFound", "not set")
 Gio.bus_own_name(Gio.BusType.SESSION, "org.freedesktop.portal.Desktop", Gio.BusNameOwnerFlags.NONE,
     lambda bus, name: bus.register_object("/org/freedesktop/portal/desktop", info, call, None, None),
-    lambda bus, name: print("ready", flush=True), None)
+    lambda bus, name: print("ready", flush=True), lambda bus, name: print("no name", flush=True))
 GLib.MainLoop().run()
 """
 
@@ -1059,9 +1059,6 @@ class Check:
 
     def dark_mode(self):
         """The same screens on a dark desktop, to look at."""
-        self.app.kill()
-        self.app.wait()
-        before = None
         if WINDOWS:
             before = self.clip.apps_are_light(0)
         else:
@@ -1070,6 +1067,8 @@ class Check:
             if portal.stdout.readline().strip() != "ready":
                 raise Failed("the stand-in for the desktop's portal didn't start")
         try:
+            self.app.kill()
+            self.app.wait()
             self.start_app()
             until("it answers again", lambda: self.call(APP, "/v1/hello"))
             until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
