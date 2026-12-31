@@ -171,40 +171,52 @@ class WindowsClipboard:
     def clear_the_screen(self):
         """Closes what Windows shows a new user, such as its privacy settings on GitHub's ARM
         computers: it covers everything, takes the keys, and hides the taskbar. Once it is gone, a
-        window comes up every now and then that wants to install WSL, and takes the keys too: from
-        here on, systray.exe runs in place of wsl.exe, which does nothing."""
+        window comes up every now and then that wants to install WSL, and OneDrive, which nobody is
+        signed in to, brings a hidden window to the front for an instant. Both take the keys, and
+        the panel closes: from here on, systray.exe runs in their place, which does nothing."""
         self.run("""
             $first=Get-Process WWAHost,UserOOBEBroker -ErrorAction SilentlyContinue
             if (-not $first) { return }
             $at='HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\OOBE'
             [void](New-Item $at -Force); Set-ItemProperty $at DisablePrivacyExperience 1 -Type DWord
-            $at='HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\wsl.exe'
-            [void](New-Item $at -Force); Set-ItemProperty $at Debugger systray.exe
+            foreach ($name in 'wsl.exe','OneDrive.exe') {
+                $at="HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\$name"
+                [void](New-Item $at -Force); Set-ItemProperty $at Debugger systray.exe
+            }
             $first | Stop-Process -Force -ErrorAction SilentlyContinue
+            Get-Process OneDrive -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             Start-Sleep 5""")
         self.press("Escape")  # The start menu opens then.
 
     def note_what_is_in_front(self, path):
-        """Writes to `path` each window that comes to the front, and when: that one takes the keys."""
+        """Writes to `path` each window that comes to the front, and when: that one takes the keys.
+        Windows tells of each, also of one that is gone again at once."""
         with open(path, "w") as f:
             return subprocess.Popen(["powershell", "-NoProfile", "-Command", """
-                $U=Add-Type -PassThru -Name F -Namespace W -MemberDefinition '
-                    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-                    [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr w, out int pid);
-                    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr w, System.Text.StringBuilder s, int max);
-                    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr w, System.Text.StringBuilder s, int max);'
-                $last=$null
-                while ($true) {
-                    $w=$U::GetForegroundWindow()
-                    if ($w -ne $last) {
-                        $last=$w; $id=0; [void]$U::GetWindowThreadProcessId($w,[ref]$id)
-                        $title=New-Object Text.StringBuilder 100; [void]$U::GetWindowText($w,$title,100)
-                        $class=New-Object Text.StringBuilder 100; [void]$U::GetClassName($w,$class,100)
-                        $name=(Get-Process -Id $id -ErrorAction SilentlyContinue).Name
-                        [Console]::WriteLine("$([DateTime]::Now.ToString('HH:mm:ss.fff')) $name ($id) '$title' $class")
-                    }
-                    Start-Sleep -Milliseconds 20
-                }"""], stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+                Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition '
+                    using System; using System.Diagnostics; using System.Runtime.InteropServices; using System.Text;
+                    public static class Front {
+                        delegate void Told(IntPtr hook, uint what, IntPtr w, int obj, int child, uint thread, uint ms);
+                        [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint from, uint to, IntPtr module, Told told, uint pid, uint thread, uint flags);
+                        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w, out uint pid);
+                        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr w);
+                        [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr w, StringBuilder s, int max);
+                        [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr w, StringBuilder s, int max);
+                        static Told told = Note;
+                        static void Note(IntPtr hook, uint what, IntPtr w, int obj, int child, uint thread, uint ms) {
+                            uint pid; GetWindowThreadProcessId(w, out pid);
+                            StringBuilder title = new StringBuilder(100), kind = new StringBuilder(100);
+                            GetWindowText(w, title, 100); GetClassName(w, kind, 100);
+                            string name = "?"; try { name = Process.GetProcessById((int)pid).ProcessName; } catch { }
+                            var late = unchecked((uint)Environment.TickCount - ms);
+                            Console.WriteLine("{0:HH:mm:ss.fff} {1} ({2}, thread {3}) \\"{4}\\" {5}{6}", DateTime.Now.AddMilliseconds(-late), name, pid, thread, title, kind, IsWindowVisible(w) ? "" : ", hidden");
+                        }
+                        public static void Watch() {
+                            SetWinEventHook(3, 3, IntPtr.Zero, told, 0, 0, 0);  // EVENT_SYSTEM_FOREGROUND, of every process.
+                            System.Windows.Forms.Application.Run();
+                        }
+                    }'
+                [Front]::Watch()"""], stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
 
     def apps_are_light(self, value):
         """Sets Windows' light (1) or dark (0) mode for apps, or takes it away. Returns what it was."""
