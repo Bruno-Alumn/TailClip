@@ -78,7 +78,8 @@ class WindowsClipboard:
         r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", head + script],
                            env=env, capture_output=True, timeout=60)
         if r.returncode:
-            raise Failed("PowerShell: " + r.stderr.decode("utf-8", "replace"))
+            # Without a message, the code is all there is: Windows ended it.
+            raise Failed(f"PowerShell ({r.returncode & 0xffffffff:#x}): " + (r.stderr or r.stdout).decode("utf-8", "replace"))
         return r.stdout.decode("utf-8").rstrip("\r\n")
 
     PUT = "$C::SetDataObject($D,$true,20,100)"
@@ -525,7 +526,10 @@ class Check:
             p.kill()
             p.wait()
         if self.at_login is not None:
-            self.clip.opens_at_login(self.at_login)
+            try:
+                self.clip.opens_at_login(self.at_login)
+            except (Failed, OSError, subprocess.SubprocessError) as e:  # What failed before says more.
+                print(f"::warning::app-check: what Windows starts at login wasn't put back ({self.at_login or 'nothing'}): {e}")
 
     # -------------------------------------------------------------- what is checked
 
