@@ -7,6 +7,7 @@ its GitHub release, and the hub shows its bullet points when it offers the updat
 
 ### Changed
 - Android: lists go on behind the bar at the bottom of the screen.
+- Android: with very large letters, the buttons in Settings are below the text instead of beside it, which leaves the text the whole width.
 - Mac: in Settings, each explanation is part of the setting it belongs to, and the window is shorter.
 
 ### Fixed
@@ -16,6 +17,8 @@ its GitHub release, and the hub shows its bullet points when it offers the updat
 - Web app: in dark mode, the chosen tab under "Add a device" is the bright one.
 - Windows and Linux: Tailscale is found wherever it was installed.
 - Android: messages after sending show above the keyboard, not behind it. On a phone held sideways, so does what a search finds.
+- Android: "Clear" above the recent clips is large enough for a finger.
+- The older Linux agent shows "&" in the name of a received file as it is.
 - Android: messages after sharing are short enough to be read whole.
 - Android: a text that waits for your devices to come back no longer stays in the text box as if it hadn't been sent.
 

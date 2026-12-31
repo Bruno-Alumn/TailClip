@@ -420,7 +420,7 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
                             // A hub keeps its own history. Not a TextButton: its height would push the list down.
                             if (!prefs.hubPaired) Text(
                                 stringResource(R.string.clear), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.clip(CircleShape).clickable(role = Role.Button) { P2P.clearRecent(prefs) }.padding(horizontal = 12.dp),
+                                modifier = Modifier.clip(CircleShape).clickable(role = Role.Button) { P2P.clearRecent(prefs) }.padding(start = 12.dp, top = 8.dp, end = 12.dp),
                             )
                         }
                     }
@@ -1226,12 +1226,20 @@ private fun SwitchRow(title: String, help: String, checked: Boolean, onChange: (
 
 @Composable
 private fun ActionRow(title: String, help: String, action: String?, live: Boolean = false, onAction: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
+    val words: @Composable (Modifier) -> Unit = { modifier ->
+        Column(modifier) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
             // `live`: it says what became of a tap, and TalkBack reads it out.
             Text(help, if (live) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+    }
+    // With large letters, a button beside them would leave room for two words in a line.
+    if (action != null && androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.5f) Column(Modifier.fillMaxWidth().padding(16.dp)) {
+        words(Modifier)
+        Spacer(Modifier.height(8.dp))
+        FilledTonalButton(onClick = onAction) { Text(action) }
+    } else Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        words(Modifier.weight(1f))
         if (action != null) {
             Spacer(Modifier.width(12.dp))
             FilledTonalButton(onClick = onAction) { Text(action) }
