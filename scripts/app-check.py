@@ -184,6 +184,28 @@ class WindowsClipboard:
             Start-Sleep 5""")
         self.press("Escape")  # The start menu opens then.
 
+    def note_what_is_in_front(self, path):
+        """Writes to `path` each window that comes to the front, and when: that one takes the keys."""
+        with open(path, "w") as f:
+            return subprocess.Popen(["powershell", "-NoProfile", "-Command", """
+                $U=Add-Type -PassThru -Name F -Namespace W -MemberDefinition '
+                    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+                    [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr w, out int pid);
+                    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr w, System.Text.StringBuilder s, int max);
+                    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr w, System.Text.StringBuilder s, int max);'
+                $last=$null
+                while ($true) {
+                    $w=$U::GetForegroundWindow()
+                    if ($w -ne $last) {
+                        $last=$w; $id=0; [void]$U::GetWindowThreadProcessId($w,[ref]$id)
+                        $title=New-Object Text.StringBuilder 100; [void]$U::GetWindowText($w,$title,100)
+                        $class=New-Object Text.StringBuilder 100; [void]$U::GetClassName($w,$class,100)
+                        $name=(Get-Process -Id $id -ErrorAction SilentlyContinue).Name
+                        [Console]::WriteLine("$([DateTime]::Now.ToString('HH:mm:ss.fff')) $name ($id) '$title' $class")
+                    }
+                    Start-Sleep -Milliseconds 20
+                }"""], stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+
     def apps_are_light(self, value):
         """Sets Windows' light (1) or dark (0) mode for apps, or takes it away. Returns what it was."""
         return self.run("""
@@ -379,6 +401,8 @@ class Check:
     def start(self):
         if WINDOWS and os.environ.get("CI"):
             self.clip.clear_the_screen()
+        if WINDOWS:
+            self.running.append(self.clip.note_what_is_in_front(self.path("in front.log")))
         cmd, env = self.daemon("init")
         invite = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True).stdout.strip()
         self.daemon_log = open(self.path("daemon.log"), "w+")
@@ -1228,7 +1252,7 @@ class Check:
         finally:
             self.stop()
             if bad:
-                for name in ("daemon.log", "app.log"):
+                for name in ("daemon.log", "app.log", "in front.log"):
                     if os.path.exists(self.path(name)):
                         with open(self.path(name), errors="replace") as f:
                             print(f"-- {name}\n{f.read()[-4000:]}")
