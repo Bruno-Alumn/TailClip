@@ -835,6 +835,7 @@ export component WelcomeWindow inherits Window {
                 }
                 // Tailscale is off or missing, or something else keeps this computer from syncing.
                 if AppState.out-of-reach: Text { text: AppState.notice-title + ". " + AppState.notice-text; wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground; accessible-live-region: polite; }
+                if AppState.welcome-error != "": Problem { text: AppState.welcome-error; horizontal-alignment: center; }
                 // An old invite, or a device that sleeps: nothing else would say so here.
                 if root.joined && !AppState.out-of-reach && !AppState.starting && !AppState.status-ok: Text { text: "No devices online yet. TailClip connects by itself as soon as one of your other devices is on."; wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground; }
                 HorizontalLayout {

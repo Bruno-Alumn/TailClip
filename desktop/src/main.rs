@@ -797,7 +797,7 @@ impl App {
         self.notice.set(notice);
         let (notice_title, notice_text, notice_action) = notice.says();
         let in_tray = InTray {
-            status: if settings.paused { "Paused".into() } else { status.clone() },
+            status: if settings.paused && node.is_some() { "Paused".into() } else { status.clone() },
             paused: settings.paused,
             latest: newest.as_ref().filter(|c| c.kind == "text" || newest_file.is_some()).map(core::one_line),
             waiting: newest.as_ref().filter(|_| waiting).map(|c| format!("{}, {}", core::one_line(c), file_size(c.size))),
@@ -1019,37 +1019,27 @@ impl App {
     }
 
     fn create_group(&self) {
-        if self.is_in_group() {
-            return self.each(|g| g.set_welcome_error(SharedString::new()));
-        }
-        let key = GroupKey::generate();
-        if self.keep_key(&key) {
-            self.start_node(key);
-        }
+        self.enter_group(GroupKey::generate());
     }
 
-    /// Without its key on the disk, this computer would be out of the group after a restart.
-    fn keep_key(&self, key: &GroupKey) -> bool {
-        let saved = core::save_key(key);
-        self.each(|g| g.set_welcome_error(match &saved {
-            Ok(()) => SharedString::new(),
+    /// Puts this computer into the group of `key`, unless it is in one. One whose key couldn't be read
+    /// counts too, if it can be read by now. Returns the key of the group it is in then.
+    fn enter_group(&self, key: GroupKey) -> Option<GroupKey> {
+        let running = self.node.borrow().as_ref().map(|n| n.key.clone());
+        let now = match running {
+            Some(key) => Ok(key),
+            // Without its key on the disk, it would be out of the group after a restart.
+            None => core::enter_group(key).inspect(|key| self.start_node(key.clone())),
+        };
+        self.each(|g| g.set_welcome_error(match &now {
+            Ok(_) => SharedString::new(),
             Err(e) => format!("TailClip couldn’t save the key of the group: {e}").into(),
         }));
-        saved.is_ok()
+        now.ok()
     }
 
     /// The group's key couldn't be read when the app started. That may be over: then this computer
-    /// is back in its group. Returns whether it is in one.
-    fn is_in_group(&self) -> bool {
-        if self.key_unread.get() {
-            if let Ok(Some(key)) = core::load_key() {
-                self.start_node(key);
-            }
-        }
-        self.node.borrow().is_some()
-    }
-
-    /// The same every now and then, without holding up the window while something is typed there.
+    /// is back in its group. This doesn't hold up the window while something is typed there.
     fn look_for_key(&self) {
         if self.key_unread.get() {
             self.rt.spawn_blocking(|| {
@@ -1070,19 +1060,15 @@ impl App {
             self.each(|g| g.set_welcome_error("That isn’t a TailClip invite. Copy it again from another device’s Add a Device screen.".into()));
             return;
         };
-        if self.is_in_group() {
-            if self.node.borrow().as_ref().is_some_and(|n| n.key.to_b64() != key.to_b64()) {
-                self.each(|g| g.set_welcome_error("This computer is already in a group. To join another one, leave it first: Settings, Devices.".into()));
-                return;
-            }
-        } else if self.keep_key(&key) {
-            self.start_node(key);
-        } else {
-            return;
+        let invited = key.to_b64();
+        let Some(key) = self.enter_group(key) else { return };
+        let other = key.to_b64() != invited;
+        if other {
+            self.each(|g| g.set_welcome_error("This computer is back in the group it was in. To join another one, leave this one first: Settings, Devices.".into()));
         }
         self.welcome.set_joined(true);
         self.welcome.set_step(2);
-        if let (Some(seed), Some(node)) = (seed, self.node.borrow().clone()) {
+        if let (Some(seed), Some(node), false) = (seed, self.node.borrow().clone(), other) {
             self.rt.spawn_blocking(move || {
                 let _ = node.greet(&seed);
             });

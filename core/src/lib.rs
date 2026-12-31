@@ -535,35 +535,69 @@ fn load_key_in(dir: &Path) -> std::io::Result<Option<GroupKey>> {
     key.map(Some).ok_or_else(|| std::io::Error::other("it isn't a key"))
 }
 
+/// Puts this device into the group of `key`, also if it is in another one. One that couldn't be
+/// read is kept.
 pub fn save_key(key: &GroupKey) -> std::io::Result<()> {
-    save_key_in(&config_dir(), key)
+    let dir = config_dir();
+    if load_key_in(&dir).is_err() {
+        set_key_aside(&dir)?;
+    }
+    write_key(&dir, key)
 }
 
 /// Deletes the group's key. Another program can hold on to it for a moment, as in `read_saved`.
 pub fn delete_key(dir: &Path) -> std::io::Result<()> {
-    let file = dir.join("group.key");
+    let delete = || match fs::remove_file(dir.join("group.key")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    };
     for _ in 0..10 {
-        match fs::remove_file(&file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(50)),
-            _ => return Ok(()),
+        if delete().is_ok() {
+            return Ok(());
         }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    fs::remove_file(&file)
+    delete()
 }
 
-/// One that couldn't be read is kept next to it.
-fn save_key_in(dir: &Path, key: &GroupKey) -> std::io::Result<()> {
-    fs::create_dir_all(dir)?;
+/// Puts this device into the group of `key`, unless it is in one: a key that can be read is never
+/// replaced, also if it couldn't be a moment ago. Returns the key of the group it is in now.
+pub fn enter_group(key: GroupKey) -> std::io::Result<GroupKey> {
+    enter_group_in(&config_dir(), key)
+}
+
+fn enter_group_in(dir: &Path, key: GroupKey) -> std::io::Result<GroupKey> {
+    let old = match load_key_in(dir) {
+        Ok(old) => old,
+        Err(_) => set_key_aside(dir)?,
+    };
+    match old {
+        Some(old) => Ok(old),
+        None => write_key(dir, &key).map(|()| key),
+    }
+}
+
+/// Keeps a key that couldn't be read under another name. If what is kept is a whole key after all,
+/// it goes back to where it was, and is returned.
+fn set_key_aside(dir: &Path) -> std::io::Result<Option<GroupKey>> {
     let file = dir.join("group.key");
-    if load_key_in(dir).is_err() && keep_unreadable(&file) == file {
+    let kept = keep_unreadable(&file);
+    if kept == file {
         return Err(std::io::Error::other("the old one is still in use"));
     }
+    let Some(key) = fs::read_to_string(&kept).ok().and_then(|k| GroupKey::from_b64(&k)) else { return Ok(None) };
+    fs::rename(kept, file)?;
+    Ok(Some(key))
+}
+
+fn write_key(dir: &Path, key: &GroupKey) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
-    private_write(&file, key.to_b64().as_bytes())
+    private_write(&dir.join("group.key"), key.to_b64().as_bytes())
 }
 
 // ---------------------------------------------------------------------------- tailscale
@@ -3867,20 +3901,50 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tailclip-key-{}", uuid::Uuid::new_v4()));
         let file = dir.join("group.key");
         let load = || load_key_in(&dir).map(|k| k.map(|k| k.to_b64())).map_err(drop);
-        assert_eq!(load(), Ok(None));
         let [one, two] = [GroupKey::generate(), GroupKey::generate()];
-        save_key_in(&dir, &one).unwrap();
-        assert_eq!(load(), Ok(Some(one.to_b64())));
-        save_key_in(&dir, &two).unwrap();
-        assert!(!unreadable(&file)[0].exists(), "one that can be read is replaced");
+        let [is_one, is_two] = [one.to_b64(), two.to_b64()];
+        let enter = |key: &GroupKey| enter_group_in(&dir, key.clone()).unwrap().to_b64();
+        let files = || fs::read_dir(&dir).unwrap().count();
+        assert_eq!(load(), Ok(None));
+        assert_eq!(enter(&one), is_one);
+        assert_eq!(load(), Ok(Some(is_one.clone())));
+        assert_eq!(enter(&two), is_one, "it is in a group");
+        assert_eq!((load(), files()), (Ok(Some(is_one.clone())), 1));
 
         fs::write(&file, "half of a k").unwrap();
         assert_eq!(load(), Err(()));
-        save_key_in(&dir, &one).unwrap();
-        assert_eq!(load(), Ok(Some(one.to_b64())));
+        assert_eq!(enter(&two), is_two);
+        assert_eq!(load(), Ok(Some(is_two.clone())));
         assert_eq!(fs::read_to_string(&unreadable(&file)[0]).unwrap(), "half of a k");
         forget_unreadable(&file);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        // It can be read again just as it is put aside.
+        assert_eq!(set_key_aside(&dir).unwrap().map(|k| k.to_b64()), Some(is_two.clone()));
+        assert_eq!((load(), files()), (Ok(Some(is_two.clone())), 1));
+
+        // Or while this waits for it, or never: that depends on when the other program is done.
+        #[cfg(unix)]
+        for done in [0, 100, 300, 450, 500, 550, 700] {
+            use std::os::unix::fs::PermissionsExt;
+            let may = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode));
+            may(0o000).unwrap();
+            let now = std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(done));
+                    let _ = may(0o600);
+                });
+                enter(&one)
+            });
+            assert_eq!(load(), Ok(Some(now.clone())), "after {done} ms");
+            if now != is_two {
+                let kept = &unreadable(&file)[0];
+                fs::set_permissions(kept, fs::Permissions::from_mode(0o600)).unwrap();
+                assert_eq!(fs::read_to_string(kept).unwrap(), is_two, "after {done} ms");
+                fs::rename(kept, &file).unwrap();
+            }
+            assert_eq!((load(), files()), (Ok(Some(is_two.clone())), 1), "after {done} ms");
+        }
+
         delete_key(&dir).unwrap();
         delete_key(&dir).unwrap();
         assert_eq!(load(), Ok(None));
