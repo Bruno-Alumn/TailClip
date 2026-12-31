@@ -7,10 +7,13 @@ its GitHub release, and the hub shows its bullet points when it offers the updat
 
 ### Changed
 - Android: lists go on behind the bar at the bottom of the screen.
+- Mac: in Settings, each explanation is part of the setting it belongs to, and the window is shorter.
 
 ### Fixed
 - Received files with the same name are all kept, also when several come at once: "screenshot.png", then "screenshot (2).png". The older Linux agent replaced the first one.
 - Several files copied together are always unpacked, also when two such copies with files of the same names arrive at once. One could be left as a ZIP, or its files taken for the other's.
+- Files keep their names on the way through a hub: "Q3, final & signed.pdf" arrived as "Q3_ final _ signed.pdf".
+- Web app: in dark mode, the chosen tab under "Add a device" is the bright one.
 - Windows and Linux: Tailscale is found wherever it was installed.
 - Android: messages after sending show above the keyboard, not behind it. On a phone held sideways, so does what a search finds.
 - Android: messages after sharing are short enough to be read whole.

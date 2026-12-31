@@ -168,6 +168,18 @@ class WindowsClipboard:
             }
             [Console]::Write($t.Text); $f.Close()""", keys=self.codes(keys))
 
+    def clear_the_screen(self):
+        """Closes what Windows shows a new user, such as its privacy settings on GitHub's ARM
+        computers: it covers everything, takes the keys, and hides the taskbar."""
+        self.run("""
+            $first=Get-Process WWAHost,UserOOBEBroker -ErrorAction SilentlyContinue
+            if (-not $first) { return }
+            $at='HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\OOBE'
+            [void](New-Item $at -Force); Set-ItemProperty $at DisablePrivacyExperience 1 -Type DWord
+            $first | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep 5""")
+        self.press("Escape")  # The start menu opens then.
+
     def apps_are_light(self, value):
         """Sets Windows' light (1) or dark (0) mode for apps, or takes it away. Returns what it was."""
         return self.run("""
@@ -361,6 +373,8 @@ class Check:
         return [self.daemon_path, *args], env
 
     def start(self):
+        if WINDOWS and os.environ.get("CI"):
+            self.clip.clear_the_screen()
         cmd, env = self.daemon("init")
         invite = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True).stdout.strip()
         self.daemon_log = open(self.path("daemon.log"), "w+")

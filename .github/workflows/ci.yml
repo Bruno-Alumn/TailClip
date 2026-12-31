@@ -90,6 +90,18 @@ jobs:
       - name: cargo test
         working-directory: hub-rust
         run: cargo test --locked
+      # The real page, light and dark, on a phone and on a computer.
+      - name: The web app in Chrome
+        run: |
+          (cd hub-rust && cargo build --locked)
+          node scripts/web-check.mjs hub-rust/target/debug/tailclip-rs shots
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshots-web
+          path: shots
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Scripts parse
         run: |
           python3 -m py_compile hub-python/server.py clients/linux_agent.py clients/macos_agent.py
