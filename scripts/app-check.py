@@ -188,6 +188,16 @@ class WindowsClipboard:
             Start-Sleep 5""")
         self.press("Escape")  # The start menu opens then.
 
+    def keep_from_opening_at_login(self):
+        """An app that joins a group opens at login from then on. GitHub's ARM computers are still
+        logging in while this runs: Windows would start a second TailClip, without the settings of
+        this check, and in the moment between two starts it would take the place of the first."""
+        if self.run("""
+            $at='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'
+            [Console]::Write((Get-ItemProperty $at).TailClip)
+            Remove-ItemProperty $at TailClip -ErrorAction SilentlyContinue""").strip()[-12:] != "--background":
+            raise Failed("the app doesn't open at login")
+
     def note_what_is_in_front(self, path):
         """Writes to `path` each window that comes to the front, and when: that one takes the keys.
         Windows tells of each, also of one that is gone again at once."""
@@ -439,6 +449,8 @@ class Check:
         self.start_app("--join", invite)
         until("the devices find each other", lambda: any(p["online"] for p in self.status()["peers"]), 30)
         print(f"   connected {time.monotonic() - started:.1f} s after starting the app")
+        if WINDOWS:
+            self.clip.keep_from_opening_at_login()
 
     def start_daemon(self):
         cmd, env = self.daemon("run")
