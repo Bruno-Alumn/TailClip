@@ -44,7 +44,12 @@ check agents 'PYTHONDONTWRITEBYTECODE=1 scripts/agents-check.py'
 if has shellcheck; then check shellcheck 'shellcheck -S warning scripts/*.sh packaging/linux/*.sh'; else skip shellcheck "not installed"; fi
 if has gitleaks; then check secrets 'gitleaks git --config .gitleaks.toml --redact --log-opts="origin/main..HEAD"'; else skip secrets "gitleaks isn't installed"; fi
 if has cargo; then
-    check hub 'cd hub-rust && cargo test --locked'
+    if has node && { [ -n "${CHROME:-}" ] || [ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]; }; then
+        check hub '(cd hub-rust && cargo test --locked && cargo build --locked) && node scripts/web-check.mjs hub-rust/target/debug/tailclip-rs'
+    else
+        check hub 'cd hub-rust && cargo test --locked'
+        skip web "needs Node and Chrome"
+    fi
     # One after another: they share a target folder and would only wait for each other.
     check engine 'cd core && cargo test --locked && cargo clippy --locked --all-targets -- -D warnings'
     if rustup target list --installed 2>/dev/null | grep -q x86_64-pc-windows-msvc; then

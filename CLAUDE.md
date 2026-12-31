@@ -105,6 +105,9 @@ clone with `git config core.hooksPath .githooks`.
   `scripts/update-check.ps1` clicks "Update and restart" and waits for the new version.
   A rehearsal also runs `scripts/linux-update-check.sh` in Debian, Ubuntu, Fedora, openSUSE
   and Arch containers, where the app's update helper installs the latest release.
+- `scripts/web-check.mjs` opens the web app in Chrome, light and dark, on a phone and on a
+  computer, and reports low contrast, what sticks out of the page, controls without a name and
+  errors. CI keeps its screenshots.
 - `scripts/mac-move-check.sh` opens the Mac app from a disk image and lets it move to
   Applications. Only on CI: it replaces the TailClip that is installed.
 - `cd hub-rust && cargo test`. On a Mac with a shimmed `cc`, add

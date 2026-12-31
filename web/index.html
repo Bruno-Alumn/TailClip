@@ -30,6 +30,7 @@
   --ok:         #137333;
   --focus:      #1d6fe8;
   --shadow:     rgb(16 24 40 / 0.06);
+  --raised:     #ffffff;
   --danger-ink: #fff;
   --warn:       #8a4b00;
   --warn-soft:  #fff4e5;
@@ -57,6 +58,7 @@
     --ok:         #7ee2a8;
     --focus:      #72cdf6;
     --shadow:     rgb(0 0 0 / 0);
+    --raised:     #343d4e;
     --danger-ink: #2a0b08;
     --warn:       #f5c26b;
     --warn-soft:  #2b2112;
@@ -290,7 +292,7 @@ dialog::backdrop { background: rgb(8 12 20 / 0.42); overflow: hidden; overscroll
   flex: 1; min-height: 34px; border: 0; border-radius: 9px; background: transparent; color: var(--text-2);
   font-size: 14px; font-weight: 600; cursor: pointer;
 }
-.seg button[aria-selected="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px var(--shadow), 0 0 0 1px var(--line); }
+.seg button[aria-selected="true"] { background: var(--raised); color: var(--text); box-shadow: 0 1px 2px var(--shadow), 0 0 0 1px var(--line); }
 .cmd { margin: 0 0 8px; padding: 12px 14px; border-radius: 12px; background: var(--surface-2); }
 .cmd code { display: block; white-space: pre-wrap; word-break: break-all; font-size: 13px; line-height: 1.5; color: var(--text); }
 .cmd-actions { display: flex; gap: 6px; margin: 0 0 12px; }
