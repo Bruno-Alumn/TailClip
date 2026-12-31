@@ -749,7 +749,7 @@ impl App {
         // Tailscale takes a moment to say whether it is on.
         let unanswered = !listening && node.as_ref().is_some_and(|n| n.is_unanswered());
         let starting = !listening && !unanswered && node.as_ref().is_some_and(|n| n.is_starting());
-        let has_tailscale = !listening && core::has_tailscale();
+        let has_tailscale = node.is_some() && !listening && !unanswered && !starting && core::has_tailscale();
         let port_taken = listening && node.as_ref().is_some_and(|n| n.port_taken());
         let status = if node.is_none() {
             "Not set up".to_string()

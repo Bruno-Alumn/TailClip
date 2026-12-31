@@ -626,15 +626,19 @@ fn tailscale_of_service() -> Option<PathBuf> {
 /// with variables in it, as in `%ProgramFiles%`.
 #[cfg(any(windows, test))]
 fn service_folder(runs: &str, variable: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let mut whole = String::new();
-    // Every other part is between two percent signs.
-    for (i, part) in runs.split('%').enumerate() {
-        whole += &if i % 2 == 1 { variable(part)? } else { part.to_string() };
-    }
-    let program = whole.trim().trim_start_matches('"');
+    let program = runs.trim().trim_start_matches('"');
     let end = program.to_ascii_lowercase().find(r"\tailscaled.exe")?;
+    let mut parts = program[..end].split('%');
+    let mut path = parts.next()?.to_string();
+    // A variable is between two percent signs. One that stands for nothing else stays.
+    while let Some(name) = parts.next() {
+        match variable(name) {
+            Some(value) => path += &(value + parts.next().unwrap_or_default()),
+            None => path += &format!("%{name}"),
+        }
+    }
     // The rest of a path in a drive's root has to keep its backslash.
-    let folder = format!(r"{}\", &program[..end]);
+    let folder = format!(r"{path}\");
     // From a drive's root, or it would depend on the current folder.
     let from_root = folder.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && folder[1..].starts_with(r":\");
     from_root.then(|| folder.into())
@@ -3836,6 +3840,7 @@ mod tests {
         assert_eq!(runs(r"D:\Tailscale\Tailscaled.exe --port 1"), Some(r"D:\Tailscale\".into()));
         assert_eq!(runs(r"D:\tailscaled.exe"), Some(r"D:\".into()));
         assert_eq!(runs(r#""%SystemDrive%\Tools\tailscaled.exe""#), Some(r"D:\Tools\".into()));
+        assert_eq!(runs(r"D:\100%\a%SystemDrive%b\tailscaled.exe --log=%x% 5%"), Some(r"D:\100%\aD:b\".into()));
         for not in [r"C:\other.exe", "", r"%Nothing%\tailscaled.exe", r"Tools\tailscaled.exe", r"\tailscaled.exe", r"\\pc\share\tailscaled.exe"] {
             assert_eq!(runs(not), None, "{not}");
         }

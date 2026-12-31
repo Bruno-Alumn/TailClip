@@ -123,7 +123,7 @@ final class Connection: Sendable {
             while done < all.count {
                 guard Self.wait(socket, for: POLLOUT, until: min(Date() + limit, last)) else { throw tooLate() }
                 let n = Darwin.send(socket, all.baseAddress! + done, all.count - done, 0)
-                if n > 0 { done += n } else if errno != EAGAIN { throw URLError(.networkConnectionLost) }
+                if n > 0 { done += n } else if errno != EAGAIN, errno != EINTR { throw URLError(.networkConnectionLost) }
             }
         }
     }
@@ -134,7 +134,7 @@ final class Connection: Sendable {
         while true {
             guard Self.wait(socket, for: POLLIN, until: min(end + Double(all.count) / 100_000, last)) else { throw tooLate() }
             let n = piece.withUnsafeMutableBytes { recv(socket, $0.baseAddress, $0.count, 0) }
-            if n < 0, errno == EAGAIN { continue }
+            if n < 0, errno == EAGAIN || errno == EINTR { continue }
             guard n > 0 else { throw URLError(.networkConnectionLost) }
             all += piece.prefix(n)
             if response == nil {
