@@ -170,12 +170,16 @@ class WindowsClipboard:
 
     def clear_the_screen(self):
         """Closes what Windows shows a new user, such as its privacy settings on GitHub's ARM
-        computers: it covers everything, takes the keys, and hides the taskbar."""
+        computers: it covers everything, takes the keys, and hides the taskbar. Once it is gone, a
+        window comes up every now and then that wants to install WSL, and takes the keys too: from
+        here on, systray.exe runs in place of wsl.exe, which does nothing."""
         self.run("""
             $first=Get-Process WWAHost,UserOOBEBroker -ErrorAction SilentlyContinue
             if (-not $first) { return }
             $at='HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\OOBE'
             [void](New-Item $at -Force); Set-ItemProperty $at DisablePrivacyExperience 1 -Type DWord
+            $at='HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\wsl.exe'
+            [void](New-Item $at -Force); Set-ItemProperty $at Debugger systray.exe
             $first | Stop-Process -Force -ErrorAction SilentlyContinue
             Start-Sleep 5""")
         self.press("Escape")  # The start menu opens then.
