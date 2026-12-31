@@ -96,9 +96,17 @@ def png(width, height, rgb_rows):
 class Picture:
     """What is on the screen."""
     def __init__(self):
-        raw = adb("exec-out", "screencap")
-        self.width, self.height = struct.unpack("<II", raw[:8])
-        self.pixels = memoryview(raw[len(raw) - self.width * self.height * 4:])
+        for _ in range(5):
+            raw = adb("exec-out", "screencap")
+            if len(raw) > 8:
+                self.width, self.height = struct.unpack("<II", raw[:8])
+                size = self.width * self.height * 4
+                # adb sometimes hands over only a part, and says nothing.
+                if size and len(raw) - size in (12, 16):  # What is in front, by the version of Android.
+                    self.pixels = memoryview(raw)[len(raw) - size:]
+                    return
+            time.sleep(0.5)
+        raise Failed("no whole picture of the screen")
 
     def save(self, path):
         row = self.width * 4
