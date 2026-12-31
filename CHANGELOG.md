@@ -3,7 +3,9 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
-## [Unreleased]
+## [0.29.0] - 2026-12-31
+
+Files you receive are never lost to another of the same name, and keep their own names.
 
 ### Changed
 - Android: lists go on behind the bar at the bottom of the screen.
