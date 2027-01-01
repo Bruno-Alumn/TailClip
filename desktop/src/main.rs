@@ -1661,13 +1661,18 @@ impl App {
             let blob = to.node.fetch_blob(&c, &settings::blob_dir());
             // Taken off the list meanwhile: then it isn't wanted any more, here or on another device.
             let listed = || to.node.recent_clip(&c.sha256).is_some();
-            let files = known.filter(same).or_else(|| pasteable(&c, blob.clone().filter(|_| listed())?, Some(&to.node)));
-            let Some(files) = files else {
-                let removed = !listed();
+            let files = if listed() { known.filter(same).or_else(|| pasteable(&c, blob.clone()?, Some(&to.node))) } else { None };
+            if !listed() {
+                // It may have been packed again just now.
+                to.node.drop_copy(&c.sha256, &settings::blob_dir());
                 on_ui(move |a| {
-                    if removed {
-                        return a.refresh();
-                    }
+                    a.recent_note.borrow_mut().take_if(|(s, _)| *s == c.sha256);
+                    a.refresh();
+                });
+                return;
+            }
+            let Some(files) = files else {
+                on_ui(move |a| {
                     notify_gone(&c);
                     *a.recent_note.borrow_mut() = Some((c.sha256, "None of your devices that are on has it any more"));
                     a.refresh();
@@ -1685,6 +1690,9 @@ impl App {
                 there = put_picture_or_files(picture, &files, &last, &last_sha);
             }
             let sha = c.sha256.clone();
+            if !current && !listed() {
+                to.node.drop_copy(&sha, &settings::blob_dir());
+            }
             if current && !paused {
                 let path = blob.filter(|_| c.items.is_some()).unwrap_or_else(|| files[0].clone());
                 send_everywhere(to.node.new_clip_again(c), Some((path, files.clone())), to);

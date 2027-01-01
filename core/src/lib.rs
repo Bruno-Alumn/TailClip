@@ -1025,6 +1025,15 @@ pub struct Node {
     pub unreadable: Option<PathBuf>,
 }
 
+/// See `Node::hold`.
+fn hold_in(blobs: &mut Vec<Held>, sha: &str, path: &Path, read: Option<FileState>, copied: bool) {
+    let known = blobs.iter().find(|b| b.sha == sha).map(|b| b.new);
+    blobs.retain(|b| b.sha != sha);
+    blobs.push(Held { sha: sha.into(), path: path.into(), read: read.map(|then| (then, true)), new: known.unwrap_or(copied) });
+    let extra = blobs.len().saturating_sub(KEEP_BLOBS);
+    blobs.drain(..extra);
+}
+
 /// An image or file that is being fetched or waited for, for as long as this lives. Once its clip is
 /// taken off the list, it is `off`: what is here of it goes, and nobody gets it.
 struct Coming<'a> {
@@ -1540,12 +1549,7 @@ impl Node {
 
     /// `read` is how the file was when it was read.
     fn hold(&self, sha: &str, path: &Path, read: Option<FileState>, copied: bool) {
-        let mut blobs = self.blobs.lock().unwrap();
-        let known = blobs.iter().find(|b| b.sha == sha).map(|b| b.new);
-        blobs.retain(|b| b.sha != sha);
-        blobs.push(Held { sha: sha.into(), path: path.into(), read: read.map(|then| (then, true)), new: known.unwrap_or(copied) });
-        let extra = blobs.len().saturating_sub(KEEP_BLOBS);
-        blobs.drain(..extra);
+        hold_in(&mut self.blobs.lock().unwrap(), sha, path, read, copied);
     }
 
     /// An image or file that is here already was copied or received once more: it counts as new.
@@ -1598,13 +1602,25 @@ impl Node {
     /// A clip's image or file is in another place now, where other devices get it from. Unless it
     /// was removed meanwhile: then they don't.
     pub fn moved(&self, sha: &str, to: &Path) {
-        // Nothing takes it away between the two but what makes room for newer ones, or `remove_recent`.
-        let _coming = self.coming.lock().unwrap();
-        if !self.blobs.lock().unwrap().iter().any(|b| b.sha == sha) {
-            return;
+        let now = file_state(to);
+        {
+            let mut blobs = self.blobs.lock().unwrap();
+            if !blobs.iter().any(|b| b.sha == sha) {
+                return;
+            }
+            hold_in(&mut blobs, sha, to, now, false);
         }
-        self.keep_blob(sha, to);
         self.save_soon();
+    }
+
+    /// For an app that made this device's own copy in `dir` once more while its clip was removed:
+    /// deletes it, unless the clip is back.
+    pub fn drop_copy(&self, sha: &str, dir: &Path) {
+        let st = self.state.lock().unwrap();
+        let wanted = st.listed().chain(&st.behind).any(|c| c.sha256 == sha) || self.blobs.lock().unwrap().iter().any(|b| b.sha == sha);
+        if is_sha256(sha) && !wanted {
+            let _ = fs::remove_file(dir.join(sha));
+        }
     }
 
     /// The version this node reports to peers (the app's, not the library's).
@@ -2226,6 +2242,9 @@ impl Node {
         if let Some(p) = self.local_unless(off, clip, dir) {
             self.used_again(&clip.sha256);
             return if off.load(Ordering::SeqCst) { None } else { Some(p) };
+        }
+        if off.load(Ordering::SeqCst) {
+            return None;
         }
         let sources: Vec<PeerInfo> = {
             let st = self.state.lock().unwrap();
@@ -3704,6 +3723,14 @@ mod tests {
             assert!(Instant::now() < end, "its copy is still there");
             std::thread::sleep(Duration::from_millis(5));
         }
+        // Nor is a copy left that was made once more just then, unless the clip is back.
+        fs::write(&copy, "packed again").unwrap();
+        node.drop_copy(&sha, &blobs);
+        assert!(!copy.exists());
+        assert!(node.accept(Clip { id: "again".into(), stamp: u64::MAX / 2, ..clip }, "received"));
+        fs::write(&copy, "packed again").unwrap();
+        node.drop_copy(&sha, &blobs);
+        assert!(copy.exists());
         let _ = fs::remove_dir_all(dir);
     }
 

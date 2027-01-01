@@ -721,7 +721,16 @@ final class SyncTests: XCTestCase {
             XCTAssertEqual(status, 404)
             await until { !FileManager.default.fileExists(atPath: copy.path) }
             XCTAssertFalse(FileManager.default.fileExists(atPath: copy.path))
+            // Nor is a copy left that was made once more just then.
+            try Data("packed again".utf8).write(to: copy)
+            b.dropCopy(sha)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: copy.path))
         }
+        // Unless the clip is back.
+        try Data("packed again".utf8).write(to: copy)
+        b.share(kind: "file", file: large, name: "large", mime: "x/y")
+        b.dropCopy(sha)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copy.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: large.path), "what was copied stays where it is")
     }
 

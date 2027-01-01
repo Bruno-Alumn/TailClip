@@ -1387,6 +1387,8 @@ class PeerNode(
     fun fetchBlob(clip: JSONObject, waitsMs: List<Long>, asked: Boolean = false, allowed: () -> Boolean = { true }): File? {
         coming(clip) { coming ->
             val seen = waiting.withLock { stirs }
+            // Called off before this, nothing would wake it later.
+            if (coming.off) return null
             fetchBlob(clip, coming)?.let { return it }
             val origin = clip.optString("origin")
             awaited += origin

@@ -1376,7 +1376,9 @@ final class Node {
     }
 
     private func fetchBlob(_ clip: Clip, _ it: Coming, retryingAfter waits: [TimeInterval], askedFor: Bool) async -> URL? {
+        // Called off before this, nothing would wake it later.
         var seen = q.sync { stirs }
+        if q.sync(execute: { it.off }) { return nil }
         if let url = await fetchBlob(clip, it) { return url }
         for wait in waits {
             let end = Date().addingTimeInterval(wait)
@@ -1407,6 +1409,15 @@ final class Node {
         }
         guard isHeld else { return }
         save()
+    }
+
+    /// For when this Mac's own copy was made once more while its clip was removed: deletes it, unless
+    /// the clip is back.
+    func dropCopy(_ sha: String) {
+        q.sync {
+            guard isSha256(sha), behind?.sha256 != sha, !recents.clips.contains(where: { $0.sha256 == sha }), !blobs.contains(where: { $0.sha == sha }) else { return }
+            try? FileManager.default.removeItem(at: blobDir.appendingPathComponent(sha))
+        }
     }
 
     /// Makes an image or file available to other devices, in place of the oldest one.

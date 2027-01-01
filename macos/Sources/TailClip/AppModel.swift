@@ -935,13 +935,17 @@ final class AppModel {
                 return
             }
             // Taken off the list meanwhile, it doesn't go to Downloads either.
-            guard node.recent.contains(where: { $0.sha256 == c.sha256 }) else { return }
+            let listed = { node.recent.contains { $0.sha256 == c.sha256 } }
+            guard listed() else { return }
             // What was copied here is still where it was, or is a picture without a file.
             let ours = c.origin == node.me.id && c.isPNG
             var files = [held]
             if let from = bundled[c.sha256], await aside({ FileBundle.pack(from, into: Storage.blobDir)?.contents.sha == c.sha256 }) { files = from }
             else if node.isOwnCopy(held), !ours { files = await download(held, as: c) }
-            guard await put(files, mine, asPicture: c.isPNG) == .done, self.node === node else { return }
+            let outcome = await put(files, mine, asPicture: c.isPNG)
+            // It may have been packed again just now.
+            if !listed() { await aside { node.dropCopy(c.sha256) } }
+            guard outcome == .done, self.node === node else { return }
             defer { then() }
             guard !paused else { lastSha = ""; return }
             guard syncFiles else { return }
