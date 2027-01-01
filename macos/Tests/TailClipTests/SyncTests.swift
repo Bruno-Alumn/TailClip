@@ -696,6 +696,35 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(try got.map { try Data(contentsOf: $0) }, data)
     }
 
+    func testAClipThatIsRemovedWhileItsFileIsReadIsNotOfferedAgain() async throws {
+        let b = await device(.generate(), "B"), blobs = dirs.last!.appendingPathComponent("blobs")
+        // It takes a while to read, but no space.
+        let large = tempDir().appendingPathComponent("large")
+        FileManager.default.createFile(atPath: large.path, contents: nil)
+        let h = try FileHandle(forWritingTo: large)
+        try h.truncate(atOffset: 400_000_000)
+        try h.close()
+        let sha = try XCTUnwrap(Node.Contents(large)).sha
+        let copy = blobs.appendingPathComponent(sha)
+        try FileManager.default.copyItem(at: large, to: copy)
+        for file in [copy, large] {
+            let clip = try XCTUnwrap(b.share(kind: "file", file: file, name: "large", mime: "x/y"))
+            b.share(kind: "text", text: "newer")
+            async let reading = b.fetchBlob(clip)
+            await until { b.isFetching }
+            XCTAssertTrue(b.removeRecent(sha))
+            let got = await reading
+            XCTAssertNil(got)
+            // Nor where it was moved to just then.
+            b.moved(sha, to: large)
+            let status = try await get(b, "/v1/blob/\(sha)").0.statusCode
+            XCTAssertEqual(status, 404)
+            await until { !FileManager.default.fileExists(atPath: copy.path) }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: copy.path))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: large.path), "what was copied stays where it is")
+    }
+
     func testNoFileStaysAfterLeaving() async throws {
         let b = await device(.generate(), "B"), dir = dirs.last!, blobs = dir.appendingPathComponent("blobs")
         let mine = try file(10), theirs = try file(20), late = try file(30)

@@ -171,8 +171,19 @@ final class QuickList {
         let clips = clips, i = clip.map { c in clips.firstIndex { $0.id == c.id } ?? -1 } ?? selected
         guard clips.indices.contains(i), model.canRemove(clips[i]) else { return false }
         if clips.count > 1 { select(i + 1 < clips.count ? i + 1 : i - 1) } else { chosen = nil }
+        if model.fetching == clips[i].id { calledOff = clips[i].id }
         model.removeRecent(clips[i])
         return true
+    }
+
+    /// The one that was removed while it was fetched.
+    @ObservationIgnored private var calledOff: AppModel.Recent.ID?
+
+    /// An older image or file is no longer on its way. Nothing was copied if it was removed.
+    func fetched(_ before: AppModel.Recent.ID?, _ now: AppModel.Recent.ID?) {
+        guard let before, now == nil else { return }
+        defer { calledOff = nil }
+        if model.recentNote == nil, calledOff != before { done() }
     }
 
     @discardableResult
@@ -260,8 +271,6 @@ struct QuickView: View {
             if let first = list.clips.first { say(first) }
         }
         .onChange(of: model.recentNote ?? list.note) { announce($1) }
-        .onChange(of: model.fetching) { before, now in
-            if before != nil, now == nil, model.recentNote == nil { list.done() }
-        }
+        .onChange(of: model.fetching) { list.fetched($0, $1) }
     }
 }

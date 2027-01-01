@@ -10,6 +10,7 @@ A clip that is taken off the list stays away, also while its file is still on it
 ### Fixed
 - Removing a clip ends the download of its picture or file, which saves the rest of the data. The file used to arrive all the same, and your other devices could get it from there again.
 - A picture or file that you clicked to copy again and then removed or cleared before it was there no longer lands on the clipboard and on top of the list of all your devices.
+- A file that was removed while TailClip was still reading it, or saving it to Downloads, is no longer offered to your other devices.
 - Mac: in the list that the shortcut opens, a clip is chosen again after the only one that was found is removed.
 
 ## [0.30.0] - 2027-01-01

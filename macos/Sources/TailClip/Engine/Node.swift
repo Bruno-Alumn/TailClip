@@ -1160,9 +1160,15 @@ final class Node {
         guard isSha256(clip.sha256) else { return nil }
         if let here = held(clip.sha256) {
             let file = URL(fileURLWithPath: here.path)
-            keepBlob(clip.sha256, file, here)
-            // Reading a large one takes a while, and the list may have been cleared since.
-            if FileManager.default.fileExists(atPath: file.path) { return q.sync { it.off } ? nil : file }
+            // Reading a large one takes a while. In one step: removed meanwhile, it isn't held again.
+            let wanted = q.sync {
+                guard !it.off else { return false }
+                hold(clip.sha256, file, here)
+                return true
+            }
+            guard wanted else { return nil }
+            // The list may have been cleared since, too.
+            if FileManager.default.fileExists(atPath: file.path) { return file }
         }
         let dest = blobDir.appendingPathComponent(clip.sha256)
         let sources = q.sync { () -> [PeerInfo] in
@@ -1391,9 +1397,15 @@ final class Node {
         await fetchBlob(clip, retryingAfter: [5, 15, 60, 300, 900, 86_400], askedFor: askedFor)
     }
 
-    /// An image or file is in another place now, where other devices get it from.
+    /// An image or file is in another place now, where other devices get it from. Unless it was
+    /// removed meanwhile: then they don't.
     func moved(_ sha: String, to file: URL) {
-        keepBlob(sha, file)
+        let isHeld = q.sync {
+            guard blobs.contains(where: { $0.sha == sha }) else { return false }
+            hold(sha, file)
+            return true
+        }
+        guard isHeld else { return }
         save()
     }
 

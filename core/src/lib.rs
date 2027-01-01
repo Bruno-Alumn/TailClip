@@ -1595,8 +1595,14 @@ impl Node {
         }
     }
 
-    /// A clip's image or file is in another place now, where other devices get it from.
+    /// A clip's image or file is in another place now, where other devices get it from. Unless it
+    /// was removed meanwhile: then they don't.
     pub fn moved(&self, sha: &str, to: &Path) {
+        // Nothing takes it away between the two but what makes room for newer ones, or `remove_recent`.
+        let _coming = self.coming.lock().unwrap();
+        if !self.blobs.lock().unwrap().iter().any(|b| b.sha == sha) {
+            return;
+        }
         self.keep_blob(sha, to);
         self.save_soon();
     }
@@ -2175,6 +2181,10 @@ impl Node {
     /// Where a clip's image or file is on this device, if it is still what it was: a file
     /// copied here may have been changed or deleted since.
     pub fn local_blob(&self, clip: &Clip, dir: &Path) -> Option<PathBuf> {
+        self.local_unless(&Coming::new(self, &clip.sha256).off, clip, dir)
+    }
+
+    fn local_unless(&self, off: &AtomicBool, clip: &Clip, dir: &Path) -> Option<PathBuf> {
         let state = |p: &Path| file_state(p).filter(|now| now.0 == clip.size && p.is_file());
         let known = self.blobs.lock().unwrap().iter().find(|b| b.sha == clip.sha256).map(|b| (b.path.clone(), b.read));
         // Nothing was written to it since it was last read, so it needn't be read again.
@@ -2186,6 +2196,11 @@ impl Node {
         let known = known.map(|(p, _)| p);
         for p in known.iter().chain(&Some(dir.join(&clip.sha256))) {
             let Some(now) = state(p).filter(|_| sha256_file(p).is_ok_and(|(sha, _)| sha == clip.sha256)) else { continue };
+            // Reading a large one takes a while. In one step: removed meanwhile, it isn't held again.
+            let _coming = self.coming.lock().unwrap();
+            if off.load(Ordering::SeqCst) {
+                return None;
+            }
             if known.as_ref() != Some(p) {
                 self.hold(&clip.sha256, p, Some(now), false);
             } else if let Some(b) = self.blobs.lock().unwrap().iter_mut().find(|b| b.sha == clip.sha256 && b.path == *p) {
@@ -2208,7 +2223,7 @@ impl Node {
             return None;
         }
         let dest = dir.join(&clip.sha256);
-        if let Some(p) = self.local_blob(clip, dir) {
+        if let Some(p) = self.local_unless(off, clip, dir) {
             self.used_again(&clip.sha256);
             return if off.load(Ordering::SeqCst) { None } else { Some(p) };
         }
@@ -3650,6 +3665,45 @@ mod tests {
         assert!(node.remove_recent(&shared.sha256, &blobs));
         assert_eq!(lines()[..2], ["for me", "password"]);
         assert!(node.hello().newest.unwrap().sha256 == shared.sha256 && node.offered(&shared.sha256).is_some());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_clip_that_is_removed_while_its_file_is_read_is_not_offered_again() {
+        let (node, dir) = alone();
+        let blobs = dir.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        // It takes a while to read, but no space.
+        let (large, size) = (dir.join("large"), 400_000_000);
+        fs::File::create(&large).unwrap().set_len(size).unwrap();
+        let sha = sha256_file(&large).unwrap().0;
+        let copy = blobs.join(&sha);
+        fs::rename(&large, &copy).unwrap();
+        fs::File::options().append(true).open(&copy).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(120)).unwrap();
+        let clip = Clip { id: "l".into(), origin: "b".into(), stamp: 1, ..Clip::file("file", "l".into(), "x/y".into(), sha.clone(), size) };
+        assert!(node.accept(clip.clone(), "received"));
+        node.new_text_clip("newer".into());
+        let reading = std::thread::spawn({
+            let (node, clip, blobs) = (Arc::clone(&node), clip.clone(), blobs.clone());
+            move || node.fetch_blob(&clip, &blobs)
+        });
+        let end = Instant::now() + Duration::from_secs(20);
+        while node.coming.lock().unwrap().is_empty() {
+            assert!(Instant::now() < end && !reading.is_finished());
+            std::thread::yield_now();
+        }
+        assert!(node.remove_recent(&sha, &blobs));
+        assert_eq!(reading.join().unwrap(), None);
+        assert!(node.offered(&sha).is_none());
+        // Nor where it was moved to just then.
+        let saved = dir.join("saved");
+        fs::write(&saved, "saved").unwrap();
+        node.moved(&sha, &saved);
+        assert!(node.offered(&sha).is_none());
+        while copy.exists() {
+            assert!(Instant::now() < end, "its copy is still there");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let _ = fs::remove_dir_all(dir);
     }
 

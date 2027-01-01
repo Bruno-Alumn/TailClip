@@ -182,11 +182,18 @@ final class AppModelTests: XCTestCase {
             Thread.sleep(forTimeInterval: 1)
             return serve(r)
         }
-        let clip = app.recent[0]
-        app.copyAgain(clip.id)
+        let clip = app.recent[0], list = QuickList(app)
+        var closed = false
+        list.done = { closed = true }
+        XCTAssertTrue(list.choose(1))
         await fulfillment(of: [asked], timeout: 5)
-        app.removeRecent(clip)
+        XCTAssertEqual(app.fetching, clip.id)
+        XCTAssertTrue(list.remove(clip))
         await until { self.app.fetching == nil }
+        list.fetched(clip.id, nil)
+        XCTAssertFalse(closed, "nothing was copied")
+        list.fetched("another", nil)
+        XCTAssertTrue(closed)
         try await Task.sleep(for: .milliseconds(1500))
         XCTAssertEqual(onClipboard, "later")
         XCTAssertEqual(phone.newest?.text, "later")

@@ -1659,9 +1659,9 @@ impl App {
                 None => core::sha256_file(&p[0]).is_ok_and(|(s, _)| s == c.sha256),
             };
             let blob = to.node.fetch_blob(&c, &settings::blob_dir());
-            let files = known.filter(same).or_else(|| pasteable(&c, blob.clone()?, Some(&to.node)));
             // Taken off the list meanwhile: then it isn't wanted any more, here or on another device.
             let listed = || to.node.recent_clip(&c.sha256).is_some();
+            let files = known.filter(same).or_else(|| pasteable(&c, blob.clone().filter(|_| listed())?, Some(&to.node)));
             let Some(files) = files else {
                 let removed = !listed();
                 on_ui(move |a| {

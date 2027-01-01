@@ -934,6 +934,8 @@ final class AppModel {
                 if awaited == mine { awaited = nil; recentNote = "Couldn’t get “\(c.line)”. None of your devices that are on has it any more." }
                 return
             }
+            // Taken off the list meanwhile, it doesn't go to Downloads either.
+            guard node.recent.contains(where: { $0.sha256 == c.sha256 }) else { return }
             // What was copied here is still where it was, or is a picture without a file.
             let ours = c.origin == node.me.id && c.isPNG
             var files = [held]

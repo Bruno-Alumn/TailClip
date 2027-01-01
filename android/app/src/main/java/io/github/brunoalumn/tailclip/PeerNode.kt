@@ -1427,14 +1427,13 @@ class PeerNode(
 
     /** Forgets one of the recent clips, and deletes this phone's copy of its file. If that is on its way, it ends. False if it can't be removed. Blocking. */
     fun removeRecent(sha: String): Boolean {
-        var now = System.currentTimeMillis()
-        if (!recent.remove(sha)) return false
-        // For who waits for a device that has it, too.
-        if (synchronized(coming) { coming.filter { it.sha == sha }.onEach { it.off = true } }.isNotEmpty()) {
-            stir()
-            // It may have got there a moment ago.
-            now = System.currentTimeMillis()
+        // In one step: what was fetched is in its place by now, or never gets there.
+        val (ended, now) = synchronized(coming) {
+            if (!recent.remove(sha)) return false
+            coming.filter { it.sha == sha }.onEach { it.off = true } to System.currentTimeMillis()
         }
+        // For who waits for a device that has it.
+        if (ended.isNotEmpty()) stir()
         sweep(setOf(sha), now) { it == sha }
         return true
     }
