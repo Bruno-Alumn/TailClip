@@ -714,6 +714,8 @@ private suspend fun copyAgain(ctx: Context, clip: Clip, say: (String) -> Unit) {
     }
     // Other apps can only paste a file they can open, and Downloads is where they can.
     val uris = save(ctx, clip, say) ?: return
+    // Taken off the list meanwhile, it isn't wanted any more, here or on another device.
+    if (!P2P.has(clip)) return
     Incoming.setClipboard(ctx, withContext(Dispatchers.IO) { Incoming.clipData(ctx, clip.title, uris) })
     say(ctx.getString(R.string.copied))
     // The copy kept for other devices may be gone while the one in Downloads is still there.
@@ -756,7 +758,7 @@ private suspend fun save(ctx: Context, clip: Clip, say: (String) -> Unit): List<
             saving.remove(clip.sha256)
         }
     }
-    if (uris == null) say(if (why?.let(Incoming::isFull) == true) ctx.getString(R.string.err_no_room) else whyMissing(ctx))
+    if (uris == null && (Prefs(ctx).hubPaired || P2P.has(clip))) say(if (why?.let(Incoming::isFull) == true) ctx.getString(R.string.err_no_room) else whyMissing(ctx))
     return uris
 }
 

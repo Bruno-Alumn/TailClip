@@ -170,7 +170,7 @@ final class QuickList {
     func remove(_ clip: AppModel.Recent? = nil) -> Bool {
         let clips = clips, i = clip.map { c in clips.firstIndex { $0.id == c.id } ?? -1 } ?? selected
         guard clips.indices.contains(i), model.canRemove(clips[i]) else { return false }
-        select(i + 1 < clips.count ? i + 1 : i - 1)
+        if clips.count > 1 { select(i + 1 < clips.count ? i + 1 : i - 1) } else { chosen = nil }
         model.removeRecent(clips[i])
         return true
     }

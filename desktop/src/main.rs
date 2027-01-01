@@ -1660,8 +1660,14 @@ impl App {
             };
             let blob = to.node.fetch_blob(&c, &settings::blob_dir());
             let files = known.filter(same).or_else(|| pasteable(&c, blob.clone()?, Some(&to.node)));
+            // Taken off the list meanwhile: then it isn't wanted any more, here or on another device.
+            let listed = || to.node.recent_clip(&c.sha256).is_some();
             let Some(files) = files else {
+                let removed = !listed();
                 on_ui(move |a| {
+                    if removed {
+                        return a.refresh();
+                    }
                     notify_gone(&c);
                     *a.recent_note.borrow_mut() = Some((c.sha256, "None of your devices that are on has it any more"));
                     a.refresh();
@@ -1672,7 +1678,7 @@ impl App {
             let mut last = last_sha.lock().unwrap();
             // Something newer came while it was fetched, or was copied here, a password even:
             // that stays.
-            let current = to.node.newest().map(|n| n.id) == newest && *last == last_then && CHANGES.load(Ordering::SeqCst) == changes;
+            let current = listed() && to.node.newest().map(|n| n.id) == newest && *last == last_then && CHANGES.load(Ordering::SeqCst) == changes;
             let mut there = false;
             if current {
                 last.clone_from(&c.sha256);

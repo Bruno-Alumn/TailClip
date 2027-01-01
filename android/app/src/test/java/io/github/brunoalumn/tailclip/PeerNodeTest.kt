@@ -627,6 +627,33 @@ class PeerNodeTest {
         assertEquals(listOf("password", "newest", "other", "first"), a.recent)
     }
 
+    @Test fun `a clip that is removed while its file comes stays away`() {
+        val b = device("B")
+        val data = some(300_000, 3)
+        Held(b).use { held ->
+            // Whether the rest comes, or the device that has the file is waited for.
+            for (waits in listOf(false, true)) {
+                val clip = clipOf(data).put("id", "f$waits").put("stamp", System.currentTimeMillis() + 1)
+                b.node.recent.add(clip)
+                b.node.recent.add(JSONObject().put("id", "n$waits").put("kind", "text").put("text", "newer").put("sha256", PeerNode.sha256Hex("newer".toByteArray())))
+                var got: File? = File("nothing yet")
+                val coming = thread { got = if (waits) b.node.fetchBlob(clip, listOf(60_000L), asked = true) else b.node.fetchBlob(clip) }
+                val (head, s) = held.next()
+                assertTrue(head, "/v1/blob/" in head)
+                val all = answer("200 OK", data)
+                if (waits) s.use { it.getOutputStream().write(answer("404 Not Found", ByteArray(0))) } else s.getOutputStream().run { write(all, 0, 100_000); flush() }
+                Thread.sleep(300)
+                assertTrue(b.node.removeRecent(clip.optString("sha256")))
+                if (!waits) runCatching { s.getOutputStream().write(all, 100_000, all.size - 100_000) }
+                coming.join(10_000)
+                assertFalse("it still waits", coming.isAlive)
+                s.close()
+                assertNull(got)
+                assertEquals(emptyList<String>(), b.blobDir.list().orEmpty().toList())
+            }
+        }
+    }
+
     @Test fun `nothing of the group stays after leaving it`() {
         val b = device("B")
         val data = some(100_000, 3)

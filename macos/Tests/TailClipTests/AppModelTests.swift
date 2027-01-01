@@ -163,6 +163,37 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(phone.newest?.text, "my own copy")
     }
 
+    func testAClipThatIsRemovedWhileItIsFetchedDoesNotComeBack() async throws {
+        let file = dir.appendingPathComponent("private.txt")
+        try Data("private".utf8).write(to: file)
+        // Not along with its clip, nor by itself after that.
+        mac.fetchesFiles = false
+        app.syncFiles = false
+        await mac.greet(phone.me.addr)
+        phone.share(kind: "file", file: file, name: "private.txt", mime: "text/plain")
+        await until { self.app.newest?.name == "private.txt" }
+        copy("later")
+        await until { self.phone.newest?.text == "later" && self.app.recent.first?.line == "private.txt" }
+        app.syncFiles = true
+        let serve = phone.server.handler, asked = expectation(description: "it was asked for")
+        phone.server.handler = { r in
+            guard r.path.contains("/v1/blob/") else { return serve(r) }
+            asked.fulfill()
+            Thread.sleep(forTimeInterval: 1)
+            return serve(r)
+        }
+        let clip = app.recent[0]
+        app.copyAgain(clip.id)
+        await fulfillment(of: [asked], timeout: 5)
+        app.removeRecent(clip)
+        await until { self.app.fetching == nil }
+        try await Task.sleep(for: .milliseconds(1500))
+        XCTAssertEqual(onClipboard, "later")
+        XCTAssertEqual(phone.newest?.text, "later")
+        XCTAssertNil(app.recentNote)
+        XCTAssertEqual(app.recent.map(\.line), ["start"])
+    }
+
     func testItConnectsWhileACopyIsReadUnlessTheAppIsTurnedOff() async throws {
         let other = try NWListener.local()
         var connections = 0

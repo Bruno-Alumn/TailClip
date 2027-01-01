@@ -1254,14 +1254,29 @@ class PeerNode(
             .sortedWith(compareBy({ !it.second }, { -it.third })).filterIndexed { i, (f, latest, day) -> !latest && (i >= KEEP_BLOBS - 1 || f.length() > MAX_UNASKED) && day < album }.forEach { it.first.delete() }
     }
 
-    /** Fetches an announced image or file: from its origin first, then from anyone who has it. */
-    fun fetchBlob(clip: JSONObject): File? = Busy.during { store.awake { fetch(clip) } }
+    /**
+     * An image or file that is being fetched or waited for. Once its clip is taken off the list, it
+     * is `off`: what is here of it goes, and nobody gets it.
+     */
+    private class Coming(val sha: String) { @Volatile var off = false }
+    private val coming = mutableListOf<Coming>()
 
-    private fun fetch(clip: JSONObject): File? {
+    private inline fun <T> coming(clip: JSONObject, fetch: (Coming) -> T): T {
+        val it = Coming(clip.optString("sha256"))
+        synchronized(coming) { coming += it }
+        try { return fetch(it) } finally { synchronized(coming) { coming -= it } }
+    }
+
+    /** Fetches an announced image or file: from its origin first, then from anyone who has it. */
+    fun fetchBlob(clip: JSONObject): File? = coming(clip) { fetchBlob(clip, it) }
+
+    private fun fetchBlob(clip: JSONObject, it: Coming): File? = Busy.during { store.awake { fetch(clip, it) } }
+
+    private fun fetch(clip: JSONObject, coming: Coming): File? {
         val sha = clip.optString("sha256")
         if (!SHA256.matches(sha)) return null
         // After a power cut, a file can be there without all that was written to it.
-        blob(sha)?.takeIf { it.length() == clip.optLong("size") }?.let { return it }
+        blob(sha)?.takeIf { it.length() == clip.optLong("size") }?.let { return it.takeUnless { coming.off } }
         val sources = peers.value.values.filter { it.info.addr.isNotEmpty() }
             .sortedWith(compareBy({ it.info.id != clip.optString("origin") }, { !it.online }))
         store.blobDir.mkdirs()
@@ -1275,10 +1290,13 @@ class PeerNode(
             it.renameTo(part)
         }
         try {
-            if (sources.any { fetch(clip, sha, it.info, part) } && !hasLeft) return keep(part, sha).file
+            if (sources.any { !coming.off && fetch(clip, sha, it.info, part, coming) } && !hasLeft) {
+                // In one step: whoever calls it off finds it in its place, or it never gets there.
+                synchronized(this.coming) { if (!coming.off) return keep(part, sha).file }
+            }
         } finally {
             arriving.update { it - sha }
-            if (hasLeft || part.length() <= left.length() || !part.renameTo(left)) part.delete()
+            if (hasLeft || coming.off || part.length() <= left.length() || !part.renameTo(left)) part.delete()
         }
         return null
     }
@@ -1296,10 +1314,10 @@ class PeerNode(
     val arriving = MutableStateFlow<Map<String, Int>>(emptyMap())
 
     /** Fetches what is missing of a clip's file into `part`. Returns whether it is all there, and the right one. */
-    private fun fetch(clip: JSONObject, sha: String, p: PeerInfo, part: File): Boolean =
-        Awaited(p).use { awaited -> fetch(clip, sha, p, part, awaited).also { awaited.fetched(it) } }
+    private fun fetch(clip: JSONObject, sha: String, p: PeerInfo, part: File, coming: Coming): Boolean =
+        Awaited(p).use { awaited -> fetch(clip, sha, p, part, coming, awaited).also { awaited.fetched(it) } }
 
-    private fun fetch(clip: JSONObject, sha: String, p: PeerInfo, part: File, awaited: Awaited): Boolean {
+    private fun fetch(clip: JSONObject, sha: String, p: PeerInfo, part: File, coming: Coming, awaited: Awaited): Boolean {
         val size = clip.optLong("size")
         var here = part.length().takeIf { it < size } ?: 0
         // Read once, on its way to the disk, unless an earlier try left some of it there.
@@ -1330,6 +1348,7 @@ class PeerNode(
                     while (true) {
                         val n = from.read(buf)
                         if (n < 0) break
+                        if (coming.off) { c.disconnect(); return false }
                         awaited.heard()
                         // More than was announced, or, most likely, no space left.
                         if (here + n > size || runCatching { out.write(buf, 0, n) }.isFailure) { part.delete(); return false }
@@ -1366,14 +1385,16 @@ class PeerNode(
      * it isn't `allowed`.
      */
     fun fetchBlob(clip: JSONObject, waitsMs: List<Long>, asked: Boolean = false, allowed: () -> Boolean = { true }): File? {
-        val seen = waiting.withLock { stirs }
-        fetchBlob(clip)?.let { return it }
-        val origin = clip.optString("origin")
-        awaited += origin
-        try { return await(clip, seen, waitsMs, asked, allowed) } finally { awaited -= origin }
+        coming(clip) { coming ->
+            val seen = waiting.withLock { stirs }
+            fetchBlob(clip, coming)?.let { return it }
+            val origin = clip.optString("origin")
+            awaited += origin
+            try { return await(clip, coming, seen, waitsMs, asked, allowed) } finally { awaited -= origin }
+        }
     }
 
-    private fun await(clip: JSONObject, since: Int, waitsMs: List<Long>, asked: Boolean, allowed: () -> Boolean): File? {
+    private fun await(clip: JSONObject, coming: Coming, since: Int, waitsMs: List<Long>, asked: Boolean, allowed: () -> Boolean): File? {
         var seen = since
         for (wait in waitsMs) {
             var left = TimeUnit.MILLISECONDS.toNanos(wait)
@@ -1382,8 +1403,8 @@ class PeerNode(
                     while (stirs == seen && left > 0) left = stirred.awaitNanos(left)
                     (stirs != seen).also { seen = stirs }
                 }
-                if (!running || !asked && !isLatest(clip.optString("sha256"))) return null
-                if (allowed()) fetchBlob(clip)?.let { return it }
+                if (!running || coming.off || !asked && !isLatest(clip.optString("sha256"))) return null
+                if (allowed()) fetchBlob(clip, coming)?.let { return it }
                 if (!again) break
             }
         }
@@ -1404,10 +1425,16 @@ class PeerNode(
         sweep(recent.clear(), now) { true }
     }
 
-    /** Forgets one of the recent clips, and deletes this phone's copy of its file. False if it can't be removed. Blocking. */
+    /** Forgets one of the recent clips, and deletes this phone's copy of its file. If that is on its way, it ends. False if it can't be removed. Blocking. */
     fun removeRecent(sha: String): Boolean {
-        val now = System.currentTimeMillis()
+        var now = System.currentTimeMillis()
         if (!recent.remove(sha)) return false
+        // For who waits for a device that has it, too.
+        if (synchronized(coming) { coming.filter { it.sha == sha }.onEach { it.off = true } }.isNotEmpty()) {
+            stir()
+            // It may have got there a moment ago.
+            now = System.currentTimeMillis()
+        }
         sweep(setOf(sha), now) { it == sha }
         return true
     }

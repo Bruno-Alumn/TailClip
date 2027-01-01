@@ -93,6 +93,17 @@ final class Node {
     /// How many images and files are being fetched right now, not only waited for.
     private var fetches = 0
     var isFetching: Bool { q.sync { fetches > 0 } }
+    /// An image or file that is being fetched or waited for. Once its clip is taken off the list, it is
+    /// `off`: what is here of it goes, and nobody gets it.
+    private final class Coming {
+        let sha: String
+        var off = false
+        /// What is asking a device for it right now.
+        var asking: Task<Bool, Never>?
+        init(_ sha: String) { self.sha = sha }
+    }
+    private var coming: [Coming] = []
+
     /// How much of the large files that are on their way is here, in percent, by SHA-256.
     private var arriving: [String: Int] = [:]
     /// How much of this clip's file has arrived, in percent, while a large one is on its way.
@@ -182,12 +193,18 @@ final class Node {
     }
 
     /// Forgets one of the recent clips, as `clearRecent` does with all of them. On this Mac only.
-    /// Returns false if it can't be removed.
+    /// If its image or file is on its way, that ends. Returns false if it can't be removed.
     @discardableResult
     func removeRecent(_ sha: String) -> Bool {
         let (done, gone): (Bool, Bool) = q.sync {
             guard recents.canRemove(sha) else { return (false, false) }
             recents.remove(sha)
+            for c in coming where c.sha == sha {
+                c.off = true
+                c.asking?.cancel()
+                // For who waits for a device that has it.
+                stir()
+            }
             // The group's newest clip, behind one that was for this Mac alone: the others may ask for it.
             guard behind?.sha256 != sha else { return (true, false) }
             blobs.removeAll { $0.sha == sha }
@@ -1127,6 +1144,17 @@ final class Node {
 
     /// Fetches an image or file announced by a clip, from its origin first, then anyone.
     func fetchBlob(_ clip: Clip) async -> URL? {
+        await fetching(clip) { await self.fetchBlob(clip, $0) }
+    }
+
+    private func fetching(_ clip: Clip, _ fetch: (Coming) async -> URL?) async -> URL? {
+        let it = Coming(clip.sha256)
+        q.sync { coming.append(it) }
+        defer { q.sync { coming.removeAll { $0 === it } } }
+        return await fetch(it)
+    }
+
+    private func fetchBlob(_ clip: Clip, _ it: Coming) async -> URL? {
         q.sync { fetches += 1 }
         defer { q.sync { fetches -= 1 } }
         guard isSha256(clip.sha256) else { return nil }
@@ -1134,7 +1162,7 @@ final class Node {
             let file = URL(fileURLWithPath: here.path)
             keepBlob(clip.sha256, file, here)
             // Reading a large one takes a while, and the list may have been cleared since.
-            if FileManager.default.fileExists(atPath: file.path) { return file }
+            if FileManager.default.fileExists(atPath: file.path) { return q.sync { it.off } ? nil : file }
         }
         let dest = blobDir.appendingPathComponent(clip.sha256)
         let sources = q.sync { () -> [PeerInfo] in
@@ -1154,12 +1182,20 @@ final class Node {
             try? fm.moveItem(at: l, to: part)
         }
         var found = false
-        for p in sources where !found { found = await fetch(clip, from: p, into: part) }
+        for p in sources where !found {
+            let asking = q.sync { () -> Task<Bool, Never>? in
+                guard !it.off else { return nil }
+                it.asking = Task { await self.fetch(clip, from: p, into: part) }
+                return it.asking
+            }
+            guard let asking else { break }
+            found = await withTaskCancellationHandler { await asking.value } onCancel: { asking.cancel() }
+        }
         if q.sync(execute: { arriving.removeValue(forKey: clip.sha256) != nil }) { changed() }
         // In one step: who fetched the same file a moment ago may be reading it. After this Mac has
         // left the group, nothing stays.
         let kept = q.sync {
-            guard found, !self.left, Darwin.rename(part.path, dest.path) == 0 else { return false }
+            guard found, !self.left, !it.off, Darwin.rename(part.path, dest.path) == 0 else { return false }
             hold(clip.sha256, dest)
             return true
         }
@@ -1167,7 +1203,7 @@ final class Node {
             save()
             return dest
         }
-        if found || q.sync(execute: { self.left }) || Self.size(part) <= Self.size(left) || Darwin.rename(part.path, left.path) != 0 { try? fm.removeItem(at: part) }
+        if found || q.sync(execute: { self.left || it.off }) || Self.size(part) <= Self.size(left) || Darwin.rename(part.path, left.path) != 0 { try? fm.removeItem(at: part) }
         return nil
     }
 
@@ -1330,15 +1366,19 @@ final class Node {
     /// device that has it may be asleep or still reconnecting. Also tries as soon as a device
     /// comes back. Stops once a newer clip arrives, unless someone asked for this one.
     func fetchBlob(_ clip: Clip, retryingAfter waits: [TimeInterval], askedFor: Bool = false) async -> URL? {
+        await fetching(clip) { await self.fetchBlob(clip, $0, retryingAfter: waits, askedFor: askedFor) }
+    }
+
+    private func fetchBlob(_ clip: Clip, _ it: Coming, retryingAfter waits: [TimeInterval], askedFor: Bool) async -> URL? {
         var seen = q.sync { stirs }
-        if let url = await fetchBlob(clip) { return url }
+        if let url = await fetchBlob(clip, it) { return url }
         for wait in waits {
             let end = Date().addingTimeInterval(wait)
             while true {
                 let stirred = await nap(until: end, since: seen)
                 seen = q.sync { stirs }
-                guard askedFor || newest?.id == clip.id else { return nil }
-                if let url = await fetchBlob(clip) { return url }
+                guard askedFor || newest?.id == clip.id, !q.sync(execute: { it.off }) else { return nil }
+                if let url = await fetchBlob(clip, it) { return url }
                 if !stirred { break }
             }
         }

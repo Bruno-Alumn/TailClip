@@ -662,6 +662,40 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(b.recent.map(\.line), ["password", "newest", "other"])
     }
 
+    func testAClipThatIsRemovedWhileItsFileComesStaysAway() async throws {
+        let b = await device(.generate(), "B"), blobs = dirs.last!.appendingPathComponent("blobs")
+        func there() -> [String] { (try? FileManager.default.contentsOfDirectory(atPath: blobs.path)) ?? [] }
+        let data = try file(300_000).data
+        // One file that stops halfway, one that is all there by then, and one that is waited for.
+        for (answer, askedFor) in [(Other.Answer.stuck(whole(data).prefix(100_000)), false), (.held(whole(data)), false), (.status(404, ""), true)] {
+            let clip = fileClip(data, stamp: b.stampNow() + 1)
+            b.accept(clip, how: "test")
+            b.share(kind: "text", text: "newer")
+            let o = try await other(of: b, answer), before = o.requests.count
+            async let coming = askedFor ? b.fetchBlobPatiently(clip, askedFor: true) : b.fetchBlob(clip)
+            await until { o.requests.dropFirst(before).contains { $0.head.contains("/v1/blob/") } }
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertTrue(b.removeRecent(clip.sha256))
+            let removed = Date()
+            o.release()
+            let got = await coming
+            XCTAssertNil(got)
+            XCTAssertLessThan(Date().timeIntervalSince(removed), 4, "it waited for the rest")
+            XCTAssertEqual(there(), [])
+            XCTAssertNil(b.heldFile(clip.sha256))
+            o.stop()
+        }
+        // Received once more, it comes.
+        let clip = fileClip(data, stamp: b.stampNow() + 1), o = try await other(of: b, .held(whole(data)))
+        defer { o.stop() }
+        b.accept(clip, how: "test")
+        async let coming = b.fetchBlob(clip)
+        await until { o.requests.last?.head.contains("/v1/blob/") == true }
+        o.release()
+        let got = await coming
+        XCTAssertEqual(try got.map { try Data(contentsOf: $0) }, data)
+    }
+
     func testNoFileStaysAfterLeaving() async throws {
         let b = await device(.generate(), "B"), dir = dirs.last!, blobs = dir.appendingPathComponent("blobs")
         let mine = try file(10), theirs = try file(20), late = try file(30)

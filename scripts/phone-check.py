@@ -392,13 +392,17 @@ class Check:
         def arrives(text):
             self.desk("send", text)
             self.shows(text.strip()[:40], exact=False)
-        for text in ("https://example.com/a/rather/long/path/to/a/page?with=a&query=that-goes-on-and-on", "A text that stays", "Gate B22, 14:35"):
+        for text in ("https://example.com/a/rather/long/path/to/a/page?with=a&query=that-goes-on-and-on", "Something private", "A text that stays", "Gate B22, 14:35"):
             arrives(text)
         self.tap("A text that stays", long=True)
         self.shows("Remove from the list")
         self.look("the menu of a clip")
         self.tap("Pin")
         self.shows("Unpin")
+        self.tap("Something private", long=True)
+        self.tap("Remove from the list")
+        until("the clip is off the list", lambda: not self.find("Something private"))
+        self.shows("A text that stays")
         arrives("A longer text that is cut off somewhere sensible. " * 20)
         time.sleep(4)  # The message goes away.
         self.everywhere(self.home_and_settings)

@@ -254,6 +254,9 @@ object P2P {
         return reached
     }
 
+    /** Whether a clip is still in the list, and wasn't taken off it meanwhile. */
+    fun has(clip: Clip) = recent.has(clip.sha256)
+
     private fun find(clip: Clip) = recent.clips.find { it.optString("id") == clip.id }
 
     /** Where the bytes of a peer's image or file come from. */

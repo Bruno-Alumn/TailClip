@@ -684,6 +684,61 @@ async fn what_is_on_its_way_leaves_nothing_after_leaving() {
     assert!(!a.dir.join("state.json").exists() && !blobs.exists());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clip_that_is_removed_while_its_file_comes_stays_away() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let listener = known(&a).await;
+    let blobs = a.dir.join("blobs");
+    let data = vec![7u8; 300_000];
+    let file = Clip { id: "f".into(), origin: "b".into(), stamp: 1, ..Clip::file("file", "f".into(), String::new(), sha256_hex(&data), data.len() as u64) };
+    let wait = Duration::from_secs(30);
+    for (asked_for, whole) in [(false, true), (false, false), (true, false)] {
+        a.node.accept_given(file.clone());
+        a.node.new_text_clip("newer".into());
+        let (node, clip, dir) = (Arc::clone(&a.node), file.clone(), blobs.clone());
+        let got = tokio::spawn(async move {
+            if asked_for {
+                return node.fetch_blob_asked_for(&clip, &dir).await;
+            }
+            tokio::task::spawn_blocking(move || node.fetch_blob(&clip, &dir)).await.unwrap()
+        });
+        let (mut s, _) = listener.accept().await.unwrap();
+        read_request(&mut s).await;
+        let all = answer("200 OK", &[], &data);
+        s.write_all(&all[..100_000]).await.unwrap();
+        assert!(a.node.remove_recent(&file.sha256, &blobs));
+        // Whether the rest comes at once, or only some of it: nobody reads all of a large file for nothing.
+        s.write_all(&all[100_000..if whole { all.len() } else { 200_000 }]).await.unwrap();
+        assert_eq!(tokio::time::timeout(wait, got).await.expect("it waits for the rest").unwrap(), None);
+        let _ = tokio::time::timeout(wait, s.read_to_end(&mut Vec::new())).await.expect("the connection stays open");
+        assert!(a.node.local_blob(&file, &blobs).is_none() && std::fs::read_dir(&blobs).unwrap().count() == 0);
+        let info = a.node.state.lock().unwrap().peers["fake"].info.clone();
+        a.node.learn(info, true);
+    }
+
+    // So does one that waits for a device that has it. Removed and received once more, it comes.
+    a.node.accept_given(file.clone());
+    a.node.new_text_clip("newer".into());
+    let (node, clip, dir) = (Arc::clone(&a.node), file.clone(), blobs.clone());
+    let waits = tokio::spawn(async move { node.fetch_blob_asked_for(&clip, &dir).await });
+    let (mut s, _) = listener.accept().await.unwrap();
+    read_request(&mut s).await;
+    s.write_all(&answer("404 Not Found", &[], b"")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(a.node.remove_recent(&file.sha256, &blobs));
+    assert_eq!(tokio::time::timeout(Duration::from_secs(3), waits).await.expect("it still waits").unwrap(), None);
+    a.node.accept_given(file.clone());
+    let again = async {
+        let (mut s, _) = listener.accept().await.unwrap();
+        read_request(&mut s).await;
+        s.write_all(&answer("200 OK", &[], &data)).await.unwrap();
+    };
+    let (got, _) = tokio::join!(a.fetch(&file), again);
+    assert!(got.is_some_and(|p| std::fs::read(p).unwrap() == data));
+    let _ = std::fs::remove_dir_all(&a.dir);
+}
+
 /// A device that isn't one of ours: it answers each request with the next of `answers`, and
 /// returns what it was sent, the head in lower case and the body. `b` knows it as "fake".
 async fn fake(b: &Device, answers: Vec<Vec<u8>>) -> (String, tokio::task::JoinHandle<Vec<(String, Vec<u8>)>>) {

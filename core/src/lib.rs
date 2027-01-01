@@ -1016,10 +1016,34 @@ pub struct Node {
     stirs: tokio::sync::watch::Sender<u64>,
     /// How many images and files are being fetched right now.
     fetching: std::sync::atomic::AtomicUsize,
+    /// The images and files that are being fetched or waited for, by SHA-256, and whether that was
+    /// called off, see `Coming`.
+    coming: Mutex<Vec<(String, Arc<AtomicBool>)>>,
     /// How much of the large files that are on their way is here, in percent, by SHA-256.
     arriving: Mutex<HashMap<String, u8>>,
     /// If not all that was saved could be read: where the old file is.
     pub unreadable: Option<PathBuf>,
+}
+
+/// An image or file that is being fetched or waited for, for as long as this lives. Once its clip is
+/// taken off the list, it is `off`: what is here of it goes, and nobody gets it.
+struct Coming<'a> {
+    node: &'a Node,
+    off: Arc<AtomicBool>,
+}
+
+impl<'a> Coming<'a> {
+    fn new(node: &'a Node, sha: &str) -> Self {
+        let off = Arc::new(AtomicBool::new(false));
+        node.coming.lock().unwrap().push((sha.into(), Arc::clone(&off)));
+        Self { node, off }
+    }
+}
+
+impl Drop for Coming<'_> {
+    fn drop(&mut self) {
+        self.node.coming.lock().unwrap().retain(|(_, off)| !Arc::ptr_eq(off, &self.off));
+    }
 }
 
 /// A file that came along with a clip which may still be turned down. Then it goes again.
@@ -1295,6 +1319,7 @@ impl Node {
             silent: Default::default(),
             stirs: tokio::sync::watch::channel(0).0,
             fetching: Default::default(),
+            coming: Default::default(),
             unreadable,
         });
         node.save_soon();
@@ -1376,22 +1401,30 @@ impl Node {
     }
 
     /// Forgets one of the recent clips, as `clear_recent` does with all of them. On this device only.
-    /// Returns false if it can't be removed.
+    /// If its image or file is on its way, that ends. Returns false if it can't be removed.
     pub fn remove_recent(&self, sha: &str, dir: &Path) -> bool {
-        let still_shared = {
+        // In one step: copied or received again a moment later, it is a new one.
+        let (gone, ended): (Option<HashSet<String>>, usize) = {
             let mut st = self.state.lock().unwrap();
             if !st.can_remove(sha) {
                 return false;
             }
             st.older.retain(|c| c.sha256 != sha);
-            st.behind.as_ref().is_some_and(|c| c.sha256 == sha)
+            let coming = self.coming.lock().unwrap();
+            let ended = coming.iter().filter(|(s, _)| s == sha).map(|(_, off)| off.store(true, Ordering::SeqCst)).count();
+            drop(coming);
+            // The group's newest clip, behind one that was for this device alone, stays: the others may ask for it.
+            let over = st.behind.as_ref().is_none_or(|c| c.sha256 != sha);
+            (over.then(|| self.blobs.lock().unwrap().extract_if(.., |b| b.sha == sha).map(|b| b.sha).collect()), ended)
         };
-        // The group's newest clip, behind one that was for this device alone: the others may ask for it.
-        if still_shared {
-            return true;
+        if ended > 0 {
+            // For who waits for a device that has it.
+            self.stir();
         }
-        let gone = self.blobs.lock().unwrap().extract_if(.., |b| b.sha == sha).map(|b| b.sha).collect();
-        self.save_soon();
+        let Some(gone) = gone else { return true };
+        if !gone.is_empty() {
+            self.save_soon();
+        }
         if let (Some(node), dir, sha, now) = (self.this.upgrade(), dir.to_path_buf(), sha.to_string(), std::time::SystemTime::now()) {
             let _ = std::thread::Builder::new().spawn(move || node.sweep(&dir, |s| s == sha, &gone, now));
         }
@@ -2167,13 +2200,17 @@ impl Node {
 
     /// Fetches an announced image or file into `dir/<sha256>`: from its origin first, then any peer.
     pub fn fetch_blob(&self, clip: &Clip, dir: &Path) -> Option<PathBuf> {
+        self.fetch_unless(&Coming::new(self, &clip.sha256).off, clip, dir)
+    }
+
+    fn fetch_unless(&self, off: &AtomicBool, clip: &Clip, dir: &Path) -> Option<PathBuf> {
         if self.has_left() || !is_sha256(&clip.sha256) {
             return None;
         }
         let dest = dir.join(&clip.sha256);
         if let Some(p) = self.local_blob(clip, dir) {
             self.used_again(&clip.sha256);
-            return Some(p);
+            return if off.load(Ordering::SeqCst) { None } else { Some(p) };
         }
         let sources: Vec<PeerInfo> = {
             let st = self.state.lock().unwrap();
@@ -2192,7 +2229,7 @@ impl Node {
             let _ = fs::rename(p, &part);
         }
         let me = self.me().addr;
-        let found = sources.into_iter().filter(|p| stays_inside(&p.addr, &me, sent_from)).any(|p| self.fetch_from(&p, clip, &part));
+        let found = sources.into_iter().filter(|p| stays_inside(&p.addr, &me, sent_from)).any(|p| self.fetch_from(&p, clip, &part, off));
         if self.arriving.lock().unwrap().remove(&clip.sha256).is_some() {
             let _ = self.events.send(Event::Arriving);
         }
@@ -2201,8 +2238,18 @@ impl Node {
             let _ = fs::remove_file(&part);
             return None;
         }
-        if found && fs::rename(&part, &dest).is_ok() {
+        // In one step: whoever calls it off finds it among those that are held, or it never gets there.
+        let coming = self.coming.lock().unwrap();
+        if off.load(Ordering::SeqCst) {
+            let _ = fs::remove_file(&part);
+            return None;
+        }
+        let kept = found && fs::rename(&part, &dest).is_ok();
+        if kept {
             self.keep_blob(&clip.sha256, &dest);
+        }
+        drop(coming);
+        if kept {
             self.save_soon();
             self.prune(dir, &clip.sha256);
             return Some(dest);
@@ -2215,17 +2262,17 @@ impl Node {
 
     /// Fetches what is missing of a clip's file into `part`. Returns whether it is all there, and
     /// the right one.
-    fn fetch_from(&self, from: &PeerInfo, clip: &Clip, part: &Path) -> bool {
-        if self.has_left() {
+    fn fetch_from(&self, from: &PeerInfo, clip: &Clip, part: &Path, off: &AtomicBool) -> bool {
+        if self.has_left() || off.load(Ordering::SeqCst) {
             return false;
         }
         let Some(awaited) = self.this.upgrade().map(|node| Awaited::new(node, from.clone())) else { return false };
-        let all = self.fetch_awaited(from, clip, part, &awaited);
+        let all = self.fetch_awaited(from, clip, part, off, &awaited);
         awaited.fetched(all);
         all
     }
 
-    fn fetch_awaited(&self, PeerInfo { id, addr, .. }: &PeerInfo, clip: &Clip, part: &Path, awaited: &Awaited) -> bool {
+    fn fetch_awaited(&self, PeerInfo { id, addr, .. }: &PeerInfo, clip: &Clip, part: &Path, off: &AtomicBool, awaited: &Awaited) -> bool {
         let mut here = part.metadata().map_or(0, |m| m.len());
         if here >= clip.size {
             here = 0;
@@ -2283,7 +2330,7 @@ impl Node {
         loop {
             match reader.read(&mut buf) {
                 // The app only ends once nothing is being fetched any more.
-                Ok(_) if self.has_left() => return false,
+                Ok(_) if self.has_left() || off.load(Ordering::SeqCst) => return false,
                 Ok(0) => break,
                 Ok(n) => {
                     awaited.heard();
@@ -2356,17 +2403,18 @@ impl Node {
 
     async fn fetch_until(self: &Arc<Self>, clip: &Clip, dir: &Path, waits: &[Duration], over: impl Fn() -> bool) -> Option<PathBuf> {
         let mut stirs = self.stirs.subscribe();
-        if let Some(path) = self.try_fetch(clip, dir).await {
+        let coming = Coming::new(self, &clip.sha256);
+        if let Some(path) = self.try_fetch(&coming, clip, dir).await {
             return Some(path);
         }
         for wait in waits {
             let end = tokio::time::Instant::now() + *wait;
             loop {
                 let stirred = tokio::time::timeout_at(end, stirs.changed()).await.is_ok();
-                if over() {
+                if over() || coming.off.load(Ordering::SeqCst) {
                     return None;
                 }
-                if let Some(path) = self.try_fetch(clip, dir).await {
+                if let Some(path) = self.try_fetch(&coming, clip, dir).await {
                     return Some(path);
                 }
                 if !stirred {
@@ -2388,10 +2436,10 @@ impl Node {
         self.fetch_until(clip, dir, &PATIENTLY, || false).await
     }
 
-    async fn try_fetch(self: &Arc<Self>, clip: &Clip, dir: &Path) -> Option<PathBuf> {
-        let (node, clip, dir) = (Arc::clone(self), clip.clone(), dir.to_path_buf());
+    async fn try_fetch(self: &Arc<Self>, coming: &Coming<'_>, clip: &Clip, dir: &Path) -> Option<PathBuf> {
+        let (node, off, clip, dir) = (Arc::clone(self), Arc::clone(&coming.off), clip.clone(), dir.to_path_buf());
         self.fetching.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let got = tokio::task::spawn_blocking(move || node.fetch_blob(&clip, &dir)).await;
+        let got = tokio::task::spawn_blocking(move || node.fetch_unless(&off, &clip, &dir)).await;
         self.fetching.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         got.ok().flatten()
     }

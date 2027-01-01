@@ -967,11 +967,15 @@ final class AppModel {
     func removeRecent(_ clip: Recent) {
         guard node?.removeRecent(clip.sha) == true else { return }
         recentNote = nil
+        // If its image or file was on its way: it isn't wanted any more, here or on another device.
+        if awaited?.sha == clip.sha { awaited = nil }
     }
 
     func clearRecent() {
         recentNote = nil
+        let coming = fetching.flatMap { id in node?.recent.first { $0.id == id }?.sha256 }
         node?.clearRecent()
+        if let coming, awaited?.sha == coming, node?.recent.contains(where: { $0.sha256 == coming }) == false { awaited = nil }
     }
 
     func openLink() {
