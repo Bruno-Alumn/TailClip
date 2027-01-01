@@ -75,6 +75,9 @@
     <string name="pinned">Pinned. It stays at the top of the list.</string>
     <string name="unpinned">Unpinned</string>
     <string name="cant_pin">That text is too long to pin, or too many are pinned already</string>
+    <string name="more">More</string>
+    <string name="remove_clip">Remove from the list</string>
+    <string name="removed">Removed from this phone’s list</string>
     <string name="save">Save</string>
     <string name="copied">Copied</string>
     <string name="copy_too_long">That text is too long for Android’s clipboard</string>

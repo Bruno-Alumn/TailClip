@@ -8,7 +8,11 @@ enum Snapshot {
     /// Made when it is drawn, as the panel is when it opens: it is as tall as there are clips then.
     private struct Quick: View {
         @Environment(AppModel.self) private var model
-        var body: some View { QuickView(list: QuickList(model)) }
+        var body: some View {
+            let list = QuickList(model)
+            list.select(2)
+            return QuickView(list: list)
+        }
     }
 
     static func run(to dir: String) {

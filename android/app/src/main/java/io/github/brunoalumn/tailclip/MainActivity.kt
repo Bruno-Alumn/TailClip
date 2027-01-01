@@ -72,6 +72,7 @@ import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.FileCopy
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Folder
@@ -85,6 +86,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
@@ -138,6 +141,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -726,6 +730,11 @@ private suspend fun pin(ctx: Context, clip: Clip, say: (String) -> Unit) {
     say(ctx.getString(if (!done) R.string.cant_pin else if (clip.pinned) R.string.unpinned else R.string.pinned))
 }
 
+/** Takes a clip off the list, and says so. */
+private suspend fun remove(ctx: Context, clip: Clip, say: (String) -> Unit) {
+    if (withContext(Dispatchers.IO) { P2P.remove(Prefs(ctx), clip) }) say(ctx.getString(R.string.removed))
+}
+
 /** The files that are being saved, by SHA-256. A second tap must not fetch one twice. */
 private val saving = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
@@ -889,11 +898,13 @@ private fun ClipRow(clip: Clip, again: Boolean, scope: CoroutineScope, say: (Str
         else if (clip.isText) copyText(ctx, clip, say)
         else scope.launch { saveAndOpen(ctx, clip, say) }
     }
+    // Closed again when the row shows another clip: nobody should remove one they didn't hold.
+    var menu by remember(clip.id) { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth().combinedClickable(
             onClick = act, onClickLabel = stringResource(if (clip.isText) R.string.copy else R.string.save),
-            onLongClickLabel = if (again && clip.isText) stringResource(if (clip.pinned) R.string.unpin else R.string.pin) else null,
-            onLongClick = if (again && clip.isText) { { scope.launch { pin(ctx, clip, say) } } } else null,
+            onLongClickLabel = if (again) stringResource(R.string.more) else null,
+            onLongClick = if (again) { { menu = true } } else null,
         ).padding(horizontal = 14.dp, vertical = 10.dp).heightIn(min = 52.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -921,6 +932,18 @@ private fun ClipRow(clip: Clip, again: Boolean, scope: CoroutineScope, say: (Str
             if (clip.isText) Icons.Outlined.ContentCopy else Icons.Outlined.FileDownload, null,
             tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 8.dp).size(20.dp),
         )
+        DropdownMenu(menu, onDismissRequest = { menu = false }, offset = DpOffset(14.dp, 0.dp)) {
+            if (clip.isText) DropdownMenuItem(
+                text = { Text(stringResource(if (clip.pinned) R.string.unpin else R.string.pin)) },
+                leadingIcon = { Icon(Icons.Outlined.PushPin, null) },
+                onClick = { menu = false; scope.launch { pin(ctx, clip, say) } },
+            )
+            if (!clip.pinned) DropdownMenuItem(
+                text = { Text(stringResource(R.string.remove_clip)) },
+                leadingIcon = { Icon(Icons.Outlined.Delete, null) },
+                onClick = { menu = false; scope.launch { remove(ctx, clip, say) } },
+            )
+        }
     }
 }
 

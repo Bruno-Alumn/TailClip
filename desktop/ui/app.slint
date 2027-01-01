@@ -24,6 +24,7 @@ export struct RecentRow {
     meta: string,
     pinned: bool,
     can-pin: bool,
+    can-remove: bool,
 }
 
 export global AppState {
@@ -105,6 +106,8 @@ export global AppState {
     // A key that may be part of a search. Returns whether it is.
     callback type-key(string) -> bool;
     callback clear-recent();
+    // Takes one of the clips before the newest off the list.
+    callback remove-recent(string);
     // Pins one of the clips, or unpins it. "" is the newest.
     callback pin(string);
     callback close-panel();
@@ -162,9 +165,10 @@ component Dot inherits Rectangle {
     background: fill;
 }
 
-// Keeps a text in the list of clips. Reached with Tab from its row.
-component PinButton inherits Rectangle {
-    in property <bool> pinned;
+// Something to do with a clip in the list. Reached with Tab from its row.
+component RowButton inherits Rectangle {
+    in property <image> symbol;
+    in property <float> strength: 0.55;
     callback clicked();
     callback focused();
     // An arrow key was pressed: one row down (1) or up (-1).
@@ -175,7 +179,7 @@ component PinButton inherits Rectangle {
     background: area.has-hover ? Palette.foreground.with-alpha(0.09) : transparent;
     accessible-role: button;
     in property <string> label;
-    accessible-label: (root.pinned ? "Unpin " : "Pin ") + root.label;
+    accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
     border-width: keys.has-focus ? 2px : 0px;
     border-color: Palette.foreground.with-alpha(0.8);
@@ -191,13 +195,14 @@ component PinButton inherits Rectangle {
         }
     }
     Image {
-        source: root.pinned ? @image-url("../assets/ui/pinned.svg") : @image-url("../assets/ui/pin.svg");
+        source: root.symbol;
         width: 14px;
         height: 14px;
-        colorize: Palette.foreground.with-alpha(root.pinned ? 0.75 : 0.55);
+        colorize: Palette.foreground.with-alpha(root.strength);
     }
     area := TouchArea { clicked => { root.clicked(); } }
     out property <bool> has-keyboard: keys.has-focus;
+    out property <bool> pointed: area.has-hover || keys.has-focus;
 }
 
 // A row that can be clicked, or reached with Tab and chosen with Enter or Space.
@@ -213,6 +218,8 @@ component PanelRow inherits Rectangle {
     callback step(int);
     // Ctrl+P.
     callback pin();
+    // Delete.
+    callback remove();
     // The mouse is over the row, or it has the keyboard.
     out property <bool> pointed: area.has-hover || keys.has-focus;
     public function take-focus() { keys.focus(); }
@@ -234,6 +241,7 @@ component PanelRow inherits Rectangle {
             if (event.text == Key.DownArrow) { root.step(1); return accept; }
             if (event.text == Key.UpArrow) { root.step(-1); return accept; }
             if (event.text == "p" && event.modifiers.control && !event.modifiers.alt) { root.pin(); return accept; }
+            if (event.text == Key.Delete) { root.remove(); return accept; }
             return reject;
         }
     }
@@ -317,6 +325,7 @@ component RecentClips inherits VerticalLayout {
                 clicked => { AppState.copy-recent(clip.sha, false); }
                 plain => { AppState.copy-recent(clip.sha, true); }
                 pin => { AppState.pin(clip.sha); }
+                remove => { AppState.remove-recent(clip.sha); }
                 step(by) => { root.at = clamp(i + by, 0, AppState.recent.length - 1); }
                 left => { if (root.at == i) { root.at = -1; } }
                 focused => {
@@ -325,21 +334,35 @@ component RecentClips inherits VerticalLayout {
                 }
                 if row.in-view: VerticalLayout {
                     padding-left: 12px;
-                    padding-right: clip.can-pin ? 40px : 12px;
+                    padding-right: 12px + (clip.can-pin ? 28px : 0px) + (remove-button.visible ? 28px : 0px);
                     alignment: center;
                     spacing: 1px;
                     Text { text: clip.line; overflow: elide; color: Palette.foreground; }
                     Text { text: clip.meta; font-size: 11px; overflow: elide; color: Palette.foreground.with-alpha(0.6); }
                 }
-                pin-button := PinButton {
+                pin-button := RowButton {
                     x: parent.width - self.width - 8px;
                     visible: clip.can-pin;
-                    pinned: clip.pinned;
-                    label: clip.line;
+                    symbol: clip.pinned ? @image-url("../assets/ui/pinned.svg") : @image-url("../assets/ui/pin.svg");
+                    strength: clip.pinned ? 0.75 : 0.55;
+                    label: (clip.pinned ? "Unpin " : "Pin ") + clip.line;
                     clicked => {
                         // The row goes to another place, and the keyboard with it.
                         if (self.has-keyboard) { root.at = i; row.take-focus(); }
                         AppState.pin(clip.sha);
+                    }
+                    focused => { root.show(i); }
+                    step(by) => { root.at = clamp(i + by, 0, AppState.recent.length - 1); }
+                }
+                // Only in the row that is used: nobody should hit it by accident.
+                remove-button := RowButton {
+                    x: parent.width - self.width - (clip.can-pin ? 36px : 8px);
+                    visible: clip.can-remove && (row.pointed || pin-button.pointed || self.pointed);
+                    symbol: @image-url("../assets/ui/remove.svg");
+                    label: "Remove " + clip.line;
+                    clicked => {
+                        if (self.has-keyboard) { root.at = i; row.take-focus(); }
+                        AppState.remove-recent(clip.sha);
                     }
                     focused => { root.show(i); }
                     step(by) => { root.at = clamp(i + by, 0, AppState.recent.length - 1); }

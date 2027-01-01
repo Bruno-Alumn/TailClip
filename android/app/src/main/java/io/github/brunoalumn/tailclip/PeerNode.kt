@@ -153,6 +153,14 @@ class Recent {
         entries = all.take(MAX_CLIPS).filterIndexed { i, e -> total += e.textBytes; i == 0 || e.textBytes == 0 || total <= MAX_TEXT_BYTES }
     }
 
+    /** Takes a clip off the list. Not the newest, which the other devices may still ask for, nor a pinned one: false then. */
+    @Synchronized
+    fun remove(sha: String): Boolean {
+        if (isPinned(sha) || entries.drop(1).none { it.clip.optString("sha256") == sha }) return false
+        entries = entries.filter { it.clip.optString("sha256") != sha }
+        return true
+    }
+
     /** Leaves only the newest, and what is pinned. Returns the SHA-256 of what went. */
     @Synchronized
     fun clear(): Set<String> {
@@ -1393,12 +1401,24 @@ class PeerNode(
      */
     fun clearRecent() {
         val now = System.currentTimeMillis()
-        val gone = recent.clear()
+        sweep(recent.clear(), now) { true }
+    }
+
+    /** Forgets one of the recent clips, and deletes this phone's copy of its file. False if it can't be removed. Blocking. */
+    fun removeRecent(sha: String): Boolean {
+        val now = System.currentTimeMillis()
+        if (!recent.remove(sha)) return false
+        sweep(setOf(sha), now) { it == sha }
+        return true
+    }
+
+    /** Deletes the copies that are `over`, by their SHA-256, unless they are needed: those that are `gone` from the list since `now`, and older ones. */
+    private fun sweep(gone: Set<String>, now: Long, over: (String) -> Boolean) {
         store.blobDir.listFiles()?.forEach { f ->
             val sha = f.name.substringBefore('.')
             val settled = if (f.name in gone || f.name == "$sha.part") 0 else 60_000
             // Copied or received once more meanwhile, it stays.
-            if (SHA256.matches(sha) && sha !in given && !isLatest(sha) && !recent.has(sha) && f.lastModified() + settled <= now) f.delete()
+            if (SHA256.matches(sha) && over(sha) && sha !in given && !isLatest(sha) && !recent.has(sha) && f.lastModified() + settled <= now) f.delete()
         }
     }
 

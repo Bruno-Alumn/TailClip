@@ -146,7 +146,7 @@ class WindowsClipboard:
             }""", keys=self.codes(keys))
 
     def codes(self, keys):
-        codes = {**{c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz"}, "shift": 0x10, "ctrl": 0x11, "alt": 0x12, "Down": 0x28, "Return": 0x0D, "BackSpace": 0x08, "Escape": 0x1B}
+        codes = {**{c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz"}, "shift": 0x10, "ctrl": 0x11, "alt": 0x12, "Down": 0x28, "Return": 0x0D, "BackSpace": 0x08, "Delete": 0x2E, "Escape": 0x1B}
         return " ".join("+".join(str(codes[k]) for k in together.split("+")) for together in keys)
 
     def typed_into_a_window(self, *keys):
@@ -1052,6 +1052,16 @@ class Check:
         if "<b>" in self.clip.html() or "html" in self.copied_here("the daemon has it too", kind="text", text="the budget"):
             raise Failed("the formatting is still there")
 
+    def older_clip_is_removed(self):
+        """Delete takes the chosen clip off the list, and the next one is chosen."""
+        for text in ("what came before", "a secret", "something harmless"):
+            self.send(text=text)
+            until(f"“{text}” is on the clipboard", lambda: self.clip.text() == text)
+        if WINDOWS and not self.taskbar:
+            return
+        self.panel_takes("panel before removing", "Down", "Delete", "Return", before_the_last="panel without the removed clip")
+        until("the one below it is on the clipboard", lambda: self.clip.text() == "what came before")
+
     def pinned_text_stays_at_the_top(self):
         for text in ("my address", "what came after"):
             self.send(text=text)
@@ -1313,7 +1323,7 @@ class Check:
                   self.late_file_arrives_with_its_device, self.large_file_waits, self.long_text]
         if WINDOWS or shutil.which("xdotool"):
             # A pinned text comes first in the list, so that one is last.
-            checks += [self.older_clip_is_chosen_with_the_keyboard, *([self.chosen_clip_is_pasted] if WINDOWS else []), self.pinned_text_stays_at_the_top]
+            checks += [self.older_clip_is_chosen_with_the_keyboard, self.older_clip_is_removed, *([self.chosen_clip_is_pasted] if WINDOWS else []), self.pinned_text_stays_at_the_top]
         if self.clip.set_secret:
             checks += [self.password_stays, self.app_that_was_turned_off_keeps_its_copies, self.cells_are_text, self.formatted_text_leaves]
         if not WINDOWS and shutil.which("dunstctl"):  # A notification service that takes orders.

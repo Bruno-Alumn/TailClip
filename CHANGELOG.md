@@ -3,6 +3,19 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.30.0] - 2027-01-01
+
+Take a single clip off the list, without clearing all of it.
+
+### Added
+- Remove one of your recent clips, such as a code or something private. Its picture or file goes too: TailClip's copy is deleted, and your other devices can't get it from this one any more. Files of your own and those in Downloads stay. It is removed on this device only, and the latest clip and pinned ones stay.
+  - Mac: point at the clip and click the ✕. In the list that the shortcut opens, ⌘⌫ removes the chosen one.
+  - Windows and Linux: point at the clip and click the ✕, or press Delete on the chosen one.
+  - Android: hold the clip and choose **Remove from the list**.
+
+### Changed
+- Android: holding a clip opens a menu with **Pin** and **Remove from the list**. It used to pin a text right away.
+
 ## [0.29.5] - 2027-01-01
 
 Pinned texts on Android stay pinned, also when the phone's storage is full.

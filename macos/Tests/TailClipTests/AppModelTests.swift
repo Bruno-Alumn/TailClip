@@ -1074,6 +1074,30 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(list.clips.map(\.line), ["apple two", "apple one", "start"])
     }
 
+    func testAClipIsTakenOffTheListWithTheKeyboard() async {
+        for t in ["one", "two", "three"] {
+            copy(t)
+            await until { self.app.newest?.text == t }
+        }
+        let list = QuickList(app)
+        XCTAssertEqual(list.clips.map(\.line), ["three", "two", "one", "start"])
+        XCTAssertFalse(list.remove(), "the latest stays")
+        list.select(1)
+        XCTAssertTrue(list.remove())
+        await until { self.app.recent.count == 2 }
+        XCTAssertEqual(list.clips.map(\.line), ["three", "one", "start"])
+        XCTAssertEqual(list.selected, 1, "the next one is chosen")
+        XCTAssertTrue(list.pin())
+        await until { self.app.recent.first?.pinned == true }
+        XCTAssertFalse(list.remove(), "a pinned one stays")
+        // The last one: the one above is chosen then.
+        XCTAssertTrue(list.remove(list.clips[2]))
+        await until { self.app.recent.count == 1 }
+        XCTAssertEqual(list.clips.map(\.line), ["three", "one"])
+        XCTAssertEqual(list.selected, 1)
+        XCTAssertEqual(onClipboard, "three")
+    }
+
     /// The rows that aren't in view don't exist, and a list can't scroll to those by itself.
     func testASearchStartsAtTheTopOfTheList() async throws {
         for i in 0..<40 { mac.share(kind: "text", text: "clip \(i)") }

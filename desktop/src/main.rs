@@ -550,6 +550,7 @@ impl App {
             typed
         });
         g.on_pin(|sha| with_app(|a| a.pin(&sha)));
+        g.on_remove_recent(|sha| with_app(|a| a.remove_recent(&sha)));
         g.on_clear_recent(|| with_app(|a| a.clear_recent()));
         g.on_close_panel(|| with_app(|a| {
             let _ = a.flyout.hide();
@@ -842,6 +843,7 @@ impl App {
                 }
                 _ => format!("{} · {}", c.origin_name, relative_time(&c.created_at)).into(),
             },
+            can_remove: node.as_ref().is_some_and(|n| n.can_remove(&c.sha256)),
             line: c.line.into(),
             sha: c.sha256.into(),
             pinned: c.pinned,
@@ -1707,6 +1709,21 @@ impl App {
             if let Some(c) = n.recent().into_iter().find(|c| sha.is_empty() || c.sha256 == sha) {
                 n.pin(&c.sha256, !c.pinned);
             }
+        }
+        self.refresh();
+    }
+
+    /// Forgets one of the recent clips. If its row has the keyboard, the next one gets it, or the
+    /// one above if it was the last.
+    fn remove_recent(&self, sha: &str) {
+        if !self.node.borrow().as_ref().is_some_and(|n| n.remove_recent(sha, &settings::blob_dir())) {
+            return;
+        }
+        self.recent_note.borrow_mut().take_if(|(s, _)| s == sha);
+        let panel = self.flyout.global::<AppState>();
+        let (at, rows) = (panel.get_at(), slint::Model::row_count(&*self.recent) as i32);
+        if rows > 1 && usize::try_from(at).ok().and_then(|i| slint::Model::row_data(&*self.recent, i)).is_some_and(|r| r.sha == sha) {
+            panel.set_at(if at + 1 < rows { at + 1 } else { at - 1 });
         }
         self.refresh();
     }

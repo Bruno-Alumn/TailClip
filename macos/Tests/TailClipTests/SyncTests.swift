@@ -629,6 +629,39 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(Storage.loadState(from: dir).state?.blobs?.map(\.sha), [newest.data.sha256Hex])
     }
 
+    func testOneRecentClipCanBeRemoved() async throws {
+        let b = await device(.generate(), "B"), dir = dirs.last!, blobs = dir.appendingPathComponent("blobs")
+        func sha(_ s: String) -> String { Data(s.utf8).sha256Hex }
+        for name in ["secret", "other"] {
+            let copy = blobs.appendingPathComponent(sha(name))
+            try Data(name.utf8).write(to: copy)
+            b.share(kind: "file", file: copy, name: name, mime: "x/y")
+        }
+        // The user's own file is only forgotten.
+        let mine = try file(10)
+        b.share(kind: "file", file: mine.url, name: "mine", mime: "x/y")
+        for text in ["password", "address", "newest"] { b.share(kind: "text", text: text) }
+        b.pin(sha("address"), true)
+        for stays in ["newest", "address", "nothing"] { XCTAssertFalse(b.removeRecent(sha(stays)), stays) }
+        for gone in [sha("password"), sha("secret"), mine.data.sha256Hex] {
+            XCTAssertTrue(b.removeRecent(gone))
+            XCTAssertFalse(b.removeRecent(gone), "it is gone already")
+        }
+        XCTAssertEqual(b.recent.map(\.line), ["newest", "address", "other"])
+        func status(_ sha: String) async throws -> Int { try await get(b, "/v1/blob/\(sha)").0.statusCode }
+        let (gone, own, kept) = try await (status(sha("secret")), status(mine.data.sha256Hex), status(sha("other")))
+        XCTAssertEqual([gone, own, kept], [404, 404, 200])
+        func there() -> [String] { (try? FileManager.default.contentsOfDirectory(atPath: blobs.path)) ?? [] }
+        await until { there() == [sha("other")] }
+        XCTAssertEqual(there(), [sha("other")])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: mine.url.path))
+        // Unpinned, it can go. Copied again, a clip is back.
+        b.pin(sha("address"), false)
+        XCTAssertTrue(b.removeRecent(sha("address")))
+        b.share(kind: "text", text: "password")
+        XCTAssertEqual(b.recent.map(\.line), ["password", "newest", "other"])
+    }
+
     func testNoFileStaysAfterLeaving() async throws {
         let b = await device(.generate(), "B"), dir = dirs.last!, blobs = dir.appendingPathComponent("blobs")
         let mine = try file(10), theirs = try file(20), late = try file(30)

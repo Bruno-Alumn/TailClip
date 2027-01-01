@@ -395,6 +395,9 @@ class Check:
         for text in ("https://example.com/a/rather/long/path/to/a/page?with=a&query=that-goes-on-and-on", "A text that stays", "Gate B22, 14:35"):
             arrives(text)
         self.tap("A text that stays", long=True)
+        self.shows("Remove from the list")
+        self.look("the menu of a clip")
+        self.tap("Pin")
         self.shows("Unpin")
         arrives("A longer text that is cut off somewhere sensible. " * 20)
         time.sleep(4)  # The message goes away.

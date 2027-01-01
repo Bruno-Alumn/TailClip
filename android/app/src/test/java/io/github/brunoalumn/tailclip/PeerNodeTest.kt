@@ -604,6 +604,29 @@ class PeerNodeTest {
         assertEquals(setOf(given, newest, coming, arriving), a.files)
     }
 
+    @Test fun `one recent clip can be removed`() {
+        val (a, _) = pair()
+        fun send(name: String) = a.node.sendFile(name.byteInputStream(), name, "x/y", null).first
+        fun status(sha: String) = ask(a, "GET /v1/blob/$sha").status
+        val (secret, other) = send("secret") to send("other")
+        for (text in listOf("password", "address", "newest")) a.node.sendText(text)
+        fun sha(text: String) = a.node.recent.clips.first { it.optString("text") == text }.optString("sha256")
+        assertTrue(a.node.recent.pin(sha("address"), true))
+        for (stays in listOf(sha("newest"), sha("address"), "ab".repeat(32))) assertFalse(a.node.removeRecent(stays))
+        for (gone in listOf(sha("password"), secret)) {
+            assertTrue(a.node.removeRecent(gone))
+            assertFalse("it is gone already", a.node.removeRecent(gone))
+        }
+        assertEquals(listOf("newest", "address", "other", "first"), a.recent)
+        assertEquals(listOf(404, 200), listOf(secret, other).map(::status))
+        assertEquals(setOf(other), a.files)
+        // Unpinned, it can go. Sent again, a clip is back.
+        val address = sha("address")
+        assertTrue(a.node.recent.pin(address, false) && a.node.removeRecent(address))
+        a.node.sendText("password")
+        assertEquals(listOf("password", "newest", "other", "first"), a.recent)
+    }
+
     @Test fun `nothing of the group stays after leaving it`() {
         val b = device("B")
         val data = some(100_000, 3)

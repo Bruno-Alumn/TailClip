@@ -58,6 +58,12 @@ struct RecentClips {
         latest = kept
     }
 
+    /// Not the newest clip, which the other devices may still ask for, nor a pinned one.
+    func canRemove(_ sha: String) -> Bool { !isPinned(sha) && latest.dropFirst().contains { $0.sha256 == sha } }
+
+    /// Forgets this one, if it can be removed.
+    mutating func remove(_ sha: String) { if canRemove(sha) { latest.removeAll { $0.sha256 == sha } } }
+
     /// Forgets all but the newest clip and what is pinned.
     mutating func clear() { latest = Array(latest.prefix(1)) }
 }

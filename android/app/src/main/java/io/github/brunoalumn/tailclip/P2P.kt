@@ -228,6 +228,13 @@ object P2P {
         return done
     }
 
+    /** Takes a clip off this phone's list. Blocking. False if it can't be removed. */
+    fun remove(prefs: Prefs, clip: Clip): Boolean {
+        val done = node?.removeRecent(clip.sha256) ?: recent.remove(clip.sha256)
+        publish(prefs)
+        return done
+    }
+
     /** Empties the list of recent clips down to the newest and what is pinned, and deletes TailClip's copies of their files. */
     fun clearRecent(prefs: Prefs) {
         kotlin.concurrent.thread(name = "tailclip-clear") {

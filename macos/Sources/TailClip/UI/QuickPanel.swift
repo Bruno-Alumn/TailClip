@@ -64,6 +64,8 @@ enum QuickPanel {
 
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
             if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, event.charactersIgnoringModifiers == "p" { return list?.pin() ?? false }
+            // While something is typed, it empties the field, as everywhere.
+            if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, Int(event.keyCode) == kVK_Delete, list?.search.isEmpty == true { return list?.remove() ?? false }
             if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, let n = event.charactersIgnoringModifiers.flatMap({ Int($0) }) {
                 return list?.choose(n - 1) ?? false
             }
@@ -164,6 +166,15 @@ final class QuickList {
         return true
     }
 
+    /// Takes the chosen clip off the list. The next one is chosen then, or the one above the last.
+    func remove(_ clip: AppModel.Recent? = nil) -> Bool {
+        let clips = clips, i = clip.map { c in clips.firstIndex { $0.id == c.id } ?? -1 } ?? selected
+        guard clips.indices.contains(i), model.canRemove(clips[i]) else { return false }
+        select(i + 1 < clips.count ? i + 1 : i - 1)
+        model.removeRecent(clips[i])
+        return true
+    }
+
     @discardableResult
     func choose(_ i: Int, plain: Bool = false) -> Bool {
         let clips = clips
@@ -218,7 +229,7 @@ struct QuickView: View {
                     // Only the rows in view are made.
                     LazyVStack(spacing: 0) {
                         ForEach(Array(clips.enumerated()), id: \.element.id) { i, clip in
-                            RecentRow(clip: clip, fetching: model.fetching == clip.id, arriving: clip.id == model.newest?.id ? model.arriving : model.arrivingOlder[clip.id], selected: selected == i, pin: { model.togglePin(clip.id) }) { list.choose(i) }
+                            RecentRow(clip: clip, fetching: model.fetching == clip.id, arriving: clip.id == model.newest?.id ? model.arriving : model.arrivingOlder[clip.id], selected: selected == i, pin: { model.togglePin(clip.id) }, remove: model.canRemove(clip) ? { _ = list.remove(clip) } : nil) { list.choose(i) }
                                 .onHover { if $0 { list.point(at: i) } }
                                 .help(i < 9 ? "Copy (⌘\(i + 1))" : "Copy")
                         }

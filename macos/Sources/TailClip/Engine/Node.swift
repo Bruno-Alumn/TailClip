@@ -177,17 +177,41 @@ final class Node {
         let now = Date()
         disk.async { [self] in
             save()
-            sweep(but: kept, gone: gone, since: now)
+            sweep({ !kept.contains($0) }, gone: gone, since: now)
         }
     }
 
-    /// Deletes this Mac's own copies but the `kept` ones: those that are `gone` from the list since
+    /// Forgets one of the recent clips, as `clearRecent` does with all of them. On this Mac only.
+    /// Returns false if it can't be removed.
+    @discardableResult
+    func removeRecent(_ sha: String) -> Bool {
+        let (done, gone): (Bool, Bool) = q.sync {
+            guard recents.canRemove(sha) else { return (false, false) }
+            recents.remove(sha)
+            // The group's newest clip, behind one that was for this Mac alone: the others may ask for it.
+            guard behind?.sha256 != sha else { return (true, false) }
+            blobs.removeAll { $0.sha == sha }
+            unsent.remove(sha)
+            return (true, true)
+        }
+        if done { changed() }
+        let now = Date()
+        if gone {
+            disk.async { [self] in
+                save()
+                sweep({ $0 == sha }, gone: [sha], since: now)
+            }
+        }
+        return done
+    }
+
+    /// Deletes this Mac's own copies that are `over`, by their SHA-256: those that are `gone` from the list since
     /// `then`, and what else has been there for a while. What isn't held yet but was written a moment
     /// ago is about to be, or is still on its way.
-    private func sweep(but kept: Set<String>, gone: Set<String>, since then: Date) {
+    private func sweep(_ over: (String) -> Bool, gone: Set<String>, since then: Date) {
         for file in (try? FileManager.default.contentsOfDirectory(at: blobDir, includingPropertiesForKeys: nil)) ?? [] {
             let name = file.lastPathComponent, sha = String(name.prefix { $0 != "." })
-            guard isSha256(sha), !kept.contains(sha) else { continue }
+            guard isSha256(sha), over(sha) else { continue }
             let settled: TimeInterval = gone.contains(name) || name == "\(sha).part" ? 0 : 60
             guard let day = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date, day + settled <= then else { continue }
             // Copied or received once more meanwhile, it stays.

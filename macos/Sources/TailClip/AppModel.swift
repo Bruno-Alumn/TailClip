@@ -287,7 +287,7 @@ final class AppModel {
         recent = ([("text", "TailClip Ltd, 1 Example Street, London", "MacBook Pro", 9000)] + older).enumerated().map { i, c in
             let when = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-60 * c.minutes))
             return Recent(Clip(id: "r\(i)", origin: "", originName: c.from, stamp: 0, kind: c.kind, text: c.kind == "text" ? c.contents : nil,
-                               name: c.kind == "text" ? nil : c.contents, size: 0, sha256: "", createdAt: when), pinned: i == 0)
+                               name: c.kind == "text" ? nil : c.contents, size: 0, sha256: "r\(i)", createdAt: when), pinned: i == 0)
         }
     }
 
@@ -958,6 +958,15 @@ final class AppModel {
     func togglePin(_ id: Recent.ID) {
         guard let node, let c = node.recent.first(where: { $0.id == id }) else { return }
         node.pin(c.sha256, !node.pinned.contains(c.sha256))
+    }
+
+    /// Whether a clip in the list can be taken off it: not the latest, nor a pinned one.
+    func canRemove(_ clip: Recent) -> Bool { !clip.pinned && clip.id != newest?.id }
+
+    /// Takes one clip off the list, on this Mac only.
+    func removeRecent(_ clip: Recent) {
+        guard node?.removeRecent(clip.sha) == true else { return }
+        recentNote = nil
     }
 
     func clearRecent() {

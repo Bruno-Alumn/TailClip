@@ -216,7 +216,7 @@ struct MenuView: View {
     }
 
     private func row(_ clip: AppModel.Recent) -> RecentRow {
-        RecentRow(clip: clip, fetching: model.fetching == clip.id, arriving: model.arrivingOlder[clip.id], pin: { model.togglePin(clip.id) }) { model.copyAgain(clip.id) }
+        RecentRow(clip: clip, fetching: model.fetching == clip.id, arriving: model.arrivingOlder[clip.id], pin: { model.togglePin(clip.id) }, remove: model.canRemove(clip) ? { model.removeRecent(clip) } : nil) { model.copyAgain(clip.id) }
     }
 
     @ViewBuilder private func thumb(_ c: Clip) -> some View {
@@ -261,6 +261,8 @@ struct RecentRow: View {
     /// Chosen with the keyboard, where that is possible. The mouse then moves the choice.
     var selected: Bool?
     var pin: () -> Void
+    /// Nil if it can't be taken off the list.
+    var remove: (() -> Void)?
     var perform: () -> Void
     @State private var pointed = false
     private var hover: Bool { selected ?? pointed }
@@ -285,13 +287,13 @@ struct RecentRow: View {
                 Spacer(minLength: 0)
                 if fetching {
                     ProgressView().controlSize(.mini)
-                } else if hover {
+                } else if hover, remove == nil {
                     Image(systemName: "doc.on.doc").font(.system(size: 11)).foregroundStyle(.white)
                 }
             }
             .foregroundStyle(hover ? .white : .primary)
             .padding(.leading, 8)
-            .padding(.trailing, clip.canPin ? 30 : 8)
+            .padding(.trailing, 8 + (clip.canPin ? 22 : 0) + (hover && remove != nil ? 22 : 0))
             .frame(height: Self.height)
             .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(hover ? Color.selection : .clear))
             .contentShape(Rectangle())
@@ -301,20 +303,32 @@ struct RecentRow: View {
         .accessibilityValue(arriving.map { "\($0)% received" } ?? (fetching ? "Fetching" : ""))
         .accessibilityHint("Copies it again, here and on your other devices")
         .accessibilityAddTraits(selected == true ? .isSelected : [])
-        .accessibilityActions { if clip.canPin { Button(clip.pinned ? "Unpin" : "Pin", action: pin) } }
+        .accessibilityActions {
+            if clip.canPin { Button(clip.pinned ? "Unpin" : "Pin", action: pin) }
+            if let remove { Button("Remove from the list", action: remove) }
+        }
         .overlay(alignment: .trailing) {
-            if clip.canPin, clip.pinned || hover {
-                Button(action: pin) {
-                    Image(systemName: clip.pinned ? "pin.fill" : "pin").font(.system(size: 11)).foregroundStyle(hover ? .white : .secondary)
-                        .frame(width: 26, height: Self.height).contentShape(Rectangle())
+            HStack(spacing: 0) {
+                if hover, let remove {
+                    button("xmark", "Remove from the list", remove).help("Remove from the list on this Mac")
                 }
-                .buttonStyle(.plain)
-                .padding(.trailing, 2)
-                .help(clip.pinned ? "Unpin" : "Pin: keep it in the list, also after a restart")
-                .accessibilityLabel(clip.pinned ? "Unpin" : "Pin")
+                if clip.canPin, clip.pinned || hover {
+                    button(clip.pinned ? "pin.fill" : "pin", clip.pinned ? "Unpin" : "Pin", pin)
+                        .help(clip.pinned ? "Unpin" : "Pin: keep it in the list, also after a restart")
+                }
             }
+            .padding(.trailing, 2)
         }
         .onHover { pointed = $0 }
+    }
+
+    private func button(_ symbol: String, _ label: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(hover ? .white : .secondary)
+                .frame(width: 24, height: Self.height).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 }
 

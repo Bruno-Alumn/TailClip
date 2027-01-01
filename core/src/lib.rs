@@ -876,6 +876,10 @@ impl State {
         self.newest.iter().chain(pinned).chain(self.older.iter().filter(|c| !self.is_pinned(&c.sha256)))
     }
 
+    fn can_remove(&self, sha: &str) -> bool {
+        !self.is_pinned(sha) && self.older.iter().any(|c| c.sha256 == sha)
+    }
+
     fn is_pinned(&self, sha: &str) -> bool {
         self.pinned.iter().any(|c| c.sha256 == sha)
     }
@@ -1362,17 +1366,46 @@ impl Node {
         let gone = self.blobs.lock().unwrap().extract_if(.., |b| !kept.contains(&b.sha)).map(|b| b.sha).collect();
         self.save_soon();
         let (Some(node), dir, now) = (self.this.upgrade(), dir.to_path_buf(), std::time::SystemTime::now()) else { return };
-        let _ = std::thread::Builder::new().spawn(move || node.sweep(&dir, &kept, &gone, now));
+        let _ = std::thread::Builder::new().spawn(move || node.sweep(&dir, |sha| !kept.iter().any(|k| k == sha), &gone, now));
     }
 
-    /// Deletes the copies in `dir` but the `kept` ones: those that are `gone` from the list since
-    /// `then`, and what else has been there for a while. What isn't held yet but was written a moment
-    /// ago is about to be, or is still on its way.
-    fn sweep(&self, dir: &Path, kept: &[String], gone: &HashSet<String>, then: std::time::SystemTime) {
+    /// Whether this clip can be taken off the list: not the newest one, which the other devices may
+    /// still ask for, nor a pinned one.
+    pub fn can_remove(&self, sha: &str) -> bool {
+        self.state.lock().unwrap().can_remove(sha)
+    }
+
+    /// Forgets one of the recent clips, as `clear_recent` does with all of them. On this device only.
+    /// Returns false if it can't be removed.
+    pub fn remove_recent(&self, sha: &str, dir: &Path) -> bool {
+        let still_shared = {
+            let mut st = self.state.lock().unwrap();
+            if !st.can_remove(sha) {
+                return false;
+            }
+            st.older.retain(|c| c.sha256 != sha);
+            st.behind.as_ref().is_some_and(|c| c.sha256 == sha)
+        };
+        // The group's newest clip, behind one that was for this device alone: the others may ask for it.
+        if still_shared {
+            return true;
+        }
+        let gone = self.blobs.lock().unwrap().extract_if(.., |b| b.sha == sha).map(|b| b.sha).collect();
+        self.save_soon();
+        if let (Some(node), dir, sha, now) = (self.this.upgrade(), dir.to_path_buf(), sha.to_string(), std::time::SystemTime::now()) {
+            let _ = std::thread::Builder::new().spawn(move || node.sweep(&dir, |s| s == sha, &gone, now));
+        }
+        true
+    }
+
+    /// Deletes the copies in `dir` that are `over`, by their SHA-256: those that are `gone` from the
+    /// list since `then`, and what else has been there for a while. What isn't held yet but was written
+    /// a moment ago is about to be, or is still on its way.
+    fn sweep(&self, dir: &Path, over: impl Fn(&str) -> bool, gone: &HashSet<String>, then: std::time::SystemTime) {
         for e in fs::read_dir(dir).into_iter().flatten().flatten() {
             let (Ok(name), Ok(meta)) = (e.file_name().into_string(), e.metadata()) else { continue };
             let sha = name.split('.').next().unwrap_or("");
-            if !meta.is_file() || !is_sha256(sha) || kept.iter().any(|k| k == sha) {
+            if !meta.is_file() || !is_sha256(sha) || !over(sha) {
                 continue;
             }
             let settled = if gone.contains(&name) || name.ends_with(&format!("{sha}.part")) { Duration::ZERO } else { Duration::from_secs(60) };
@@ -3513,6 +3546,62 @@ mod tests {
         node.flush();
         let again = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
         assert!(again.offered(&copied.sha256).is_none() && again.offered(&shared).is_some());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn one_recent_clip_can_be_removed() {
+        let (node, dir) = alone();
+        let blobs = dir.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        let lines = || node.recent().iter().map(|c| c.line.clone()).collect::<Vec<_>>();
+        let file = |stamp, data: &str| {
+            let sha = sha256_hex(data.as_bytes());
+            fs::write(blobs.join(&sha), data).unwrap();
+            Clip { id: data.into(), origin: "b".into(), stamp, ..Clip::file("file", data.into(), "x/y".into(), sha, data.len() as u64) }
+        };
+        let (secret, other) = (file(1, "secret.pdf"), file(2, "other.pdf"));
+        for c in [&secret, &other] {
+            assert!(node.accept(c.clone(), "received") && node.fetch_blob(c, &blobs).is_some());
+        }
+        // The user's own file is only forgotten.
+        let mine = dir.join("mine.txt");
+        fs::write(&mine, "mine").unwrap();
+        let mine_sha = node.new_file_clip("file", &mine, "mine.txt".into(), "text/plain".into()).unwrap().sha256;
+        for text in ["password", "address", "newest"] {
+            node.new_text_clip(text.into());
+        }
+        let sha = |s: &str| sha256_hex(s.as_bytes());
+        assert!(node.pin(&sha("address"), true));
+
+        for (stays, why) in [(sha("newest"), "the newest"), (sha("address"), "pinned"), (sha("nothing"), "not there")] {
+            assert!(!node.can_remove(&stays) && !node.remove_recent(&stays, &blobs), "{why}");
+        }
+        for gone in [&sha("password"), &secret.sha256, &mine_sha] {
+            assert!(node.can_remove(gone) && node.remove_recent(gone, &blobs));
+            assert!(!node.remove_recent(gone, &blobs), "it is gone already");
+        }
+        assert_eq!(lines(), ["newest", "address", "other.pdf"]);
+        assert!(node.find("password").is_empty());
+        assert_eq!([&secret.sha256, &mine_sha, &other.sha256].map(|s| node.offered(s).is_some()), [false, false, true]);
+        let end = Instant::now() + Duration::from_secs(20);
+        while blobs.join(&secret.sha256).exists() {
+            assert!(Instant::now() < end, "its copy is still there");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(blobs.join(&other.sha256).exists() && mine.exists());
+        // Unpinned, it can go. Copied or received again, a clip is back.
+        assert!(node.pin(&sha("address"), false) && node.remove_recent(&sha("address"), &blobs));
+        node.new_text_clip("password".into());
+        assert_eq!(lines(), ["password", "newest", "other.pdf"]);
+
+        // The group's newest leaves the list, but the others can still have it.
+        let shared = file(u64::MAX / 2, "shared");
+        assert!(node.accept(shared.clone(), "received") && node.fetch_blob(&shared, &blobs).is_some());
+        node.accept_given(Clip { id: "g".into(), origin: "b".into(), stamp: 1, ..Clip::text("for me".into()) });
+        assert!(node.remove_recent(&shared.sha256, &blobs));
+        assert_eq!(lines()[..2], ["for me", "password"]);
+        assert!(node.hello().newest.unwrap().sha256 == shared.sha256 && node.offered(&shared.sha256).is_some());
         let _ = fs::remove_dir_all(dir);
     }
 

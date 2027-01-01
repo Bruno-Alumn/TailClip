@@ -44,6 +44,7 @@ server to keep running.
 - Share from Android to one device only: each of your devices has its own icon in the share menu.
 - Each app lists your last 50 clips, so you can copy an older one again, and finds one when you type a few letters of it. On a computer, a keyboard shortcut of your choice opens them from any app.
 - Pin a text you paste often, and it stays at the top of that list, also after a restart.
+- Take a single clip off that list, such as a code or something private.
 - Cells from a spreadsheet arrive as text you can edit, not as a picture.
 - Copy a web address on one device and open it on another with one click.
 
@@ -151,6 +152,7 @@ replaced.
 | **Settings › General › Paste the clip you choose** (Mac and Windows) | Off by default. The clip you choose with that shortcut goes straight into the app you are in. macOS asks you to allow TailClip under Accessibility first |
 | **Settings › Apps** (Mac) or **Settings › General › Send copies from** (Windows) | Turn an app off, and what you copy in it stays on that computer. An app is listed once you have copied something in it. Two ways around it stay open: Universal Clipboard takes the copy to your other Mac, which sends it, and picked again from Windows' clipboard history (Win+V) it counts as copied in the app you are in |
 | **Pin** under the latest clip, or the pin on an older one (hold it on Android) | Keeps a text at the top of the list on this device, until you unpin it |
+| The **✕** on an older clip, <kbd>⌘</kbd><kbd>⌫</kbd> (Mac) or <kbd>Delete</kbd> (Windows, Linux); hold it on Android | Takes that clip off the list on this device, and deletes TailClip's own copy of its file |
 | **Pause Syncing** | Stops sending and receiving until you turn it back on |
 | **Settings › Devices** | Shows your devices, who's online, and the code for adding another. **Remove** takes an old device off the list |
 
