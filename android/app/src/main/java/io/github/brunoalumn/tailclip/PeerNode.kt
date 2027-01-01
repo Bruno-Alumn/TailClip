@@ -1140,12 +1140,12 @@ class PeerNode(
 
     /**
      * Sends text to every peer, or `to` one, with its formatting unless that is too long.
-     * Blocking; returns whether a device has it.
+     * Blocking; returns whether a device has it. For `again` see `share`.
      */
-    fun sendText(text: String, html: String? = null, to: PeerInfo? = null): Boolean {
+    fun sendText(text: String, html: String? = null, to: PeerInfo? = null, again: String? = null): Boolean {
         val bytes = text.toByteArray()
         if (bytes.size > MAX_TEXT) throw TooLarge()
-        return share(sha256Hex(bytes), bytes.size.toLong(), to) {
+        return share(sha256Hex(bytes), bytes.size.toLong(), to, again = again) {
             put("kind", "text").put("text", text)
             if (!html.isNullOrEmpty() && bytes.size <= MAX_RICH_TEXT && utf8Size(html) <= MAX_HTML) put("html", html)
         }
@@ -1192,7 +1192,7 @@ class PeerNode(
      */
     fun sendAgain(clip: JSONObject): Boolean? {
         val kind = clip.optString("kind")
-        if (kind == "text") return sendText(clip.optString("text"), clip.optStringOrNull("html"))
+        if (kind == "text") return sendText(clip.optString("text"), clip.optStringOrNull("html"), again = clip.optString("sha256"))
         val file = fetchBlob(clip, emptyList(), asked = true) ?: return null
         synchronized(coming) {
             if (!recent.has(file.name)) return null

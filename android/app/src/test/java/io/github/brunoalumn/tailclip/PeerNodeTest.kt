@@ -675,6 +675,17 @@ class PeerNodeTest {
         // B still has it in its list.
         assertEquals(sha to true, b.node.sendFile("photo".byteInputStream(), "photo.png", "image/png", again = sha))
         assertEquals("photo.png", a.applied.last().getString("name"))
+        // Or after that, just before the others are told. A text neither.
+        assertTrue(a.node.sendText("newest"))
+        assertEquals(sha to false, a.node.sendFile("photo".byteInputStream(), "photo.png", "image/png", again = sha) { assertTrue(a.node.removeRecent(it)) })
+        assertNull(a.node.blob(sha))
+        val text = a.node.recent.clips.first { it.optString("text") == "newer" }
+        assertTrue(a.node.removeRecent(text.getString("sha256")))
+        assertEquals(false, a.node.sendAgain(text))
+        assertEquals(listOf("newest", "first"), a.recent)
+        assertEquals("newest", b.text)
+        assertEquals(true, a.node.sendAgain(a.node.recent.clips.last()))
+        assertEquals("first", b.text)
     }
 
     @Test fun `nothing of the group stays after leaving it`() {

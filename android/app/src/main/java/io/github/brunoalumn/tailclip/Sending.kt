@@ -107,10 +107,13 @@ object Outgoing {
         return Result(if (error == null) 1 else 0, error, later)
     }
 
-    /** To the group and the hub, or `to` one device only. `again` is the clip in the list that it is, by SHA-256: if that was taken off the list meanwhile, nobody gets it. */
+    /**
+     * To the group and the hub, or `to` one device only. `again` is the clip in the list that it is, by
+     * SHA-256: that goes to the group, or to nobody if it was taken off the list meanwhile.
+     */
     fun sendUris(ctx: Context, uris: List<Uri>, to: PeerNode.PeerInfo? = null, again: String? = null, progress: (Int) -> Unit = {}): Result = Busy.during {
         val latest = Prefs(ctx).latest.takeIf { to == null }
-        val hub = Prefs(ctx).hub().takeIf { to == null }
+        val hub = Prefs(ctx).hub().takeIf { to == null && again == null }
         val node = node(ctx)
         if (hub == null && node == null) return Result(0, ctx.getString(R.string.err_not_paired))
         if (node != null && uris.size > 1) sendTogether(ctx, node, hub, uris, to, again)?.let { return it }
