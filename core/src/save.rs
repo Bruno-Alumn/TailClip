@@ -3,7 +3,7 @@
 use crate::{log, save_over};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 /// How soon a file that couldn't be saved is tried again, and how long that gets if it keeps failing.
@@ -17,6 +17,24 @@ pub struct Saver {
     unsaved: AtomicBool,
     /// Held while writing, so two threads never write at once.
     last: Mutex<Last>,
+    /// Ends the wait for the next try. Apart from the rest, as what waits doesn't keep that.
+    over: Arc<Over>,
+}
+
+/// The failure that is over, or a later one: nobody is to try again for it.
+#[derive(Default)]
+struct Over(Mutex<u64>, Condvar);
+
+impl Over {
+    fn with(&self, failure: u64) {
+        *self.0.lock().unwrap() = failure;
+        self.1.notify_all();
+    }
+
+    /// Whether `failure` isn't over after this time.
+    fn goes_on(&self, failure: u64, wait: Duration) -> bool {
+        self.1.wait_timeout_while(self.0.lock().unwrap(), wait, |over| *over < failure).unwrap().1.timed_out()
+    }
 }
 
 #[derive(Default)]
@@ -25,24 +43,26 @@ struct Last {
     failed: bool,
     /// How often that began. Each time, a thread tries again until it's over.
     failures: u64,
+    /// That thread is there.
+    trying: bool,
     stopped: bool,
 }
 
 impl Saver {
     pub fn new(path: PathBuf, now: impl Fn() -> Option<Vec<u8>> + Send + Sync + 'static) -> Arc<Self> {
-        Arc::new(Self { path, now: Box::new(now), unsaved: AtomicBool::new(false), last: Default::default() })
+        Arc::new(Self { path, now: Box::new(now), unsaved: AtomicBool::new(false), last: Default::default(), over: Default::default() })
     }
 
     /// Saves right away, but on another thread. What changes until it gets to the disk is written
     /// along. `needed` is what `now` can't do without: it stays until then.
-    pub fn soon(self: &Arc<Self>, needed: impl Send + 'static) {
+    pub fn soon(self: &Arc<Self>, needed: impl Clone + Send + 'static) {
         if self.unsaved.swap(true, Ordering::SeqCst) {
             return;
         }
-        let this = self.clone();
+        let (this, kept) = (self.clone(), needed.clone());
         let write = std::thread::Builder::new().spawn(move || {
             this.flush();
-            drop(needed);
+            drop(kept);
         });
         if write.is_err() {
             self.flush();
@@ -56,26 +76,25 @@ impl Saver {
         if !self.unsaved.swap(false, Ordering::SeqCst) && !last.failed {
             return;
         }
-        let before = last.failed;
         self.write(&mut last);
-        if last.failed && !before {
+        if last.failed && !last.trying {
             last.failures += 1;
             // Only weakly: what nobody uses any more isn't kept for this.
-            let (this, failure) = (Arc::downgrade(self), last.failures);
-            let _ = std::thread::Builder::new().spawn(move || {
-                let mut wait = AGAIN[0];
-                loop {
-                    std::thread::sleep(wait);
-                    wait = AGAIN[1].min(wait * 2);
-                    let Some(this) = this.upgrade() else { return };
-                    let mut last = this.last.lock().unwrap();
-                    if !last.failed || last.failures != failure {
-                        return;
-                    }
-                    this.unsaved.store(false, Ordering::SeqCst);
-                    this.write(&mut last);
-                }
-            });
+            let (this, over, failure) = (Arc::downgrade(self), self.over.clone(), last.failures);
+            last.trying = std::thread::Builder::new().spawn(move || Self::try_again(&this, &over, failure)).is_ok();
+        }
+    }
+
+    fn try_again(this: &Weak<Self>, over: &Over, failure: u64) {
+        let mut wait = AGAIN[0];
+        while over.goes_on(failure, wait) {
+            wait = AGAIN[1].min(wait * 2);
+            let Some(this) = this.upgrade() else { return };
+            let mut last = this.last.lock().unwrap();
+            if last.failed && last.failures == failure {
+                this.unsaved.store(false, Ordering::SeqCst);
+                this.write(&mut last);
+            }
         }
     }
 
@@ -83,23 +102,32 @@ impl Saver {
     pub fn stop(&self) {
         let mut last = self.last.lock().unwrap();
         last.stopped = true;
-        last.failed = false;
+        self.write(&mut last);
     }
 
     fn write(&self, last: &mut Last) {
         let before = last.failed;
-        last.failed = false;
-        let Some(data) = (!last.stopped).then(|| (self.now)()).flatten() else { return };
-        match save_over(&self.path, &data) {
-            Ok(()) if before => log(format!("{} is saved after all", self.path.display())),
-            Ok(()) => {}
-            Err(e) => {
-                last.failed = true;
-                if !before {
-                    log(format!("couldn't save {}, trying again: {e}", self.path.display()));
+        let data = (!last.stopped).then(|| (self.now)()).flatten();
+        let any = data.is_some();
+        let error = data.and_then(|data| save_over(&self.path, &data).err());
+        last.failed = error.is_some();
+        match error {
+            Some(e) if !before => log(format!("couldn't save {}, trying again: {e}", self.path.display())),
+            None if before => {
+                last.trying = false;
+                self.over.with(last.failures);
+                if any {
+                    log(format!("{} is saved after all", self.path.display()));
                 }
             }
+            _ => {}
         }
+    }
+}
+
+impl Drop for Saver {
+    fn drop(&mut self) {
+        self.over.with(u64::MAX);
     }
 }
 
@@ -150,6 +178,32 @@ mod tests {
         saver.flush();
         assert_eq!(fs::read_to_string(&file).unwrap(), "three");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failure_gets_its_thread_later_if_there_was_none_to_be_had() {
+        let (dir, file, block) = blocked();
+        let saver = Saver::new(file.clone(), || Some(b"one".to_vec()));
+        // As it is once starting one has failed.
+        saver.last.lock().unwrap().failed = true;
+        saver.soon(());
+        until("it is being tried again", || saver.last.lock().unwrap().trying);
+        fs::remove_dir(&block).unwrap();
+        until("it is saved", || file.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nobody_waits_for_a_try_that_is_not_needed_any_more() {
+        let over = Arc::new(Over::default());
+        assert!(over.goes_on(1, Duration::from_millis(1)));
+        let waits = over.clone();
+        let waiting = std::thread::spawn(move || waits.goes_on(1, Duration::from_secs(300)));
+        over.with(1);
+        until("it ends", || waiting.is_finished());
+        assert!(!waiting.join().unwrap());
+        assert!(!over.goes_on(1, Duration::from_secs(300)), "also if it was over before");
+        assert!(over.goes_on(2, Duration::from_millis(1)), "the next failure is another matter");
     }
 
     #[test]

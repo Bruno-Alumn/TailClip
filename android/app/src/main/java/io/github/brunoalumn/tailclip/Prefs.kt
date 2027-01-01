@@ -3,11 +3,13 @@ package io.github.brunoalumn.tailclip
 import android.content.Context
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.concurrent.thread
 
 /**
  * Replaces a file in one step. The new text is on the disk before that: if the phone goes off in
@@ -24,6 +26,51 @@ internal fun replace(file: File, text: String) {
     } catch (e: IOException) {
         new.delete()
         throw e
+    }
+}
+
+/**
+ * Saves with `write`, and if that fails, tries again until it is done: storage is full, and that
+ * passes. `lock` is held while it writes.
+ */
+internal class Saver(private val lock: Any, private val firstWaitMs: Long = 5_000, private val write: () -> Unit) {
+    /** What is on the disk isn't what should be there. */
+    var failed = false
+        private set
+    /** How often that began. Each time, a thread tries again until it's over. */
+    private var failures = 0
+
+    fun save() = synchronized(lock) {
+        val before = failed
+        attempt()
+        if (failed && !before) tryAgain(++failures)
+    }
+
+    /** There is nothing to save any more. */
+    fun forget() = synchronized(lock) { failed = false }
+
+    private fun tryAgain(failure: Int) {
+        thread(isDaemon = true, name = "tailclip-save") {
+            var wait = firstWaitMs
+            while (true) {
+                Thread.sleep(wait)
+                wait = minOf(wait * 2, 300_000)
+                synchronized(lock) {
+                    if (failed && failures == failure) attempt()
+                    if (!failed || failures != failure) return@thread
+                }
+            }
+        }
+    }
+
+    private fun attempt() {
+        failed = try {
+            write()
+            false
+        } catch (e: IOException) {
+            if (!failed) Log.w("TailClip", "couldn't save, trying again: ${e.message}")
+            true
+        }
     }
 }
 
@@ -169,15 +216,14 @@ class Prefs(context: Context) {
 
     /** The pinned texts, a JSON array. In a file of its own for the same reasons. */
     private val pinnedFile by lazy { File(app.noBackupFilesDir, "p2p-pinned.json") }
-    var p2pPinned: List<JSONObject>
+    val p2pPinned: List<JSONObject>
         get() = runCatching { JSONArray(pinnedFile.readText()) }.getOrNull()?.let { a -> (0 until a.length()).mapNotNull(a::optJSONObject) }.orEmpty()
-        set(v) {
-            try {
-                if (v.isEmpty()) pinnedFile.delete() else replace(pinnedFile, JSONArray(v).toString())
-            } catch (_: IOException) {
-                // Storage is full: it is pinned until the next restart.
-            }
-        }
+
+    /** Throws if they can't be saved, as when storage is full. */
+    fun savePinned(v: List<JSONObject>) {
+        if (v.isNotEmpty()) replace(pinnedFile, JSONArray(v).toString())
+        else if (!pinnedFile.delete() && pinnedFile.exists()) throw IOException("couldn't delete ${pinnedFile.name}")
+    }
 
     var p2pPeers: String?
         get() = sp.getString("p2p_peers", null)
@@ -190,7 +236,7 @@ class Prefs(context: Context) {
         sp.edit().remove("p2p_key").remove("p2p_seed").remove("p2p_clock").remove("p2p_newest").remove("p2p_peers").remove("p2p_removed").apply()
         p2pNewest = null
         p2pLastApplied = null
-        p2pPinned = emptyList()
+        runCatching { savePinned(emptyList()) }
     }
 
     fun hub(): Hub? {

@@ -3,6 +3,14 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.29.5] - 2027-01-01
+
+Pinned texts on Android stay pinned, also when the phone's storage is full.
+
+### Fixed
+- Android: a text that is pinned or unpinned while storage is full is saved once there is space again, as on the other devices since 0.29.4. It used to be forgotten at the next restart, or as soon as the sync service started again.
+- Windows and Linux: what couldn't be saved is also tried again if the computer was too busy to start that the first time.
+
 ## [0.29.4] - 2026-12-31
 
 What can't be saved right now is saved as soon as it can be, and no window waits for it.

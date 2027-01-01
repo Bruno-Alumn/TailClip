@@ -51,6 +51,8 @@ object P2P {
     private val publishing = Any()
     /** Outlives the node, which goes when the sync service restarts. */
     private val recent = Recent()
+    /** Saves the pinned texts. */
+    private var pins: Saver? = null
     private var asked = 0L
     private var askedPhones = true
     private var targets: ShareTargets? = null
@@ -96,7 +98,8 @@ object P2P {
         val ctx = context.applicationContext
         val prefs = Prefs(ctx)
         if (prefs.p2pKey == null) return null
-        if (node == null) recent.restore(prefs.p2pPinned)
+        // What couldn't be saved yet is only here.
+        if (node == null && pins?.failed != true) recent.restore(prefs.p2pPinned)
         val shown = targets ?: ShareTargets(ctx).also { targets = it }
         val n = node ?: try {
             PeerNode(
@@ -211,6 +214,7 @@ object P2P {
         blobs(ctx).deleteRecursively()
         prefs.leaveP2P()
         recent.forget()
+        pins?.forget()
         targets?.show(emptyList())
         if (!prefs.hubPaired) SyncState.status.value = SyncStatus()
     }
@@ -219,7 +223,7 @@ object P2P {
     @Synchronized
     fun pin(prefs: Prefs, clip: Clip, on: Boolean): Boolean {
         val done = recent.pin(clip.sha256, on)
-        prefs.p2pPinned = recent.pinned
+        (pins ?: Saver(this) { prefs.savePinned(recent.pinned) }.also { pins = it }).save()
         publish(prefs)
         return done
     }

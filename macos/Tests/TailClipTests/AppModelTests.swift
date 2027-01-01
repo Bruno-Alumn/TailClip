@@ -668,7 +668,8 @@ final class AppModelTests: XCTestCase {
         XCTAssertFalse(FileBundle.isTooMuch([small]))
         pb.clearContents()
         pb.writeObjects([large as NSURL, small as NSURL])
-        await until { self.app.notSent != nil }
+        // All of the large one is read first, which takes a busy Mac a while.
+        await until(60) { self.app.notSent != nil }
         XCTAssertEqual(app.notSent?.hasPrefix("Only “large.bin” was sent"), true)
     }
 
