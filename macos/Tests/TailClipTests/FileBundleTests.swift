@@ -37,7 +37,11 @@ final class FileBundleTests: XCTestCase {
     private let known = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../docs/design/bundle.zip").standardizedFileURL
 
     func testTheSameFilesGiveTheSameBytesAsInRust() throws {
-        let p = try XCTUnwrap(FileBundle.pack(try sample(), into: blobs))
+        let files = try sample()
+        let sha = FileBundle.sha(of: files, in: blobs)
+        XCTAssertEqual(try? FileManager.default.contentsOfDirectory(atPath: blobs.path), [], "only to compare it")
+        let p = try XCTUnwrap(FileBundle.pack(files, into: blobs))
+        XCTAssertEqual(sha, p.contents.sha)
         XCTAssertEqual(p.name, "a.txt and 2 more.zip")
         XCTAssertEqual(p.items, 3)
         XCTAssertEqual(try Data(contentsOf: p.file), try Data(contentsOf: known))

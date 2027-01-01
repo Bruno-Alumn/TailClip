@@ -56,6 +56,15 @@ enum FileBundle {
         return Packed(file: file, contents: contents, name: title + ".zip", items: UInt32(names.count), unreadable: all.unreadable)
     }
 
+    /// The SHA-256 of what `pack` would make of these. None of it stays in `dir`.
+    static func sha(of urls: [URL], in dir: URL) -> String? {
+        guard let all = try? collect(urls), !all.names.isEmpty else { return nil }
+        let part = dir.appendingPathComponent("\(UUID().uuidString).part")
+        defer { try? FileManager.default.removeItem(at: part) }
+        guard (try? write(all.entries, to: part)) != nil else { return nil }
+        return Node.Contents(part)?.sha
+    }
+
     /// Whether `pack` turns these down because they are too large together, or too many.
     static func isTooMuch(_ urls: [URL]) -> Bool {
         do { _ = try collect(urls) } catch { return true }

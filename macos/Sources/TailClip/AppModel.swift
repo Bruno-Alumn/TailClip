@@ -930,7 +930,7 @@ final class AppModel {
                 if awaited == mine { awaited = nil; recentNote = "There isn’t enough free space on this Mac for “\(c.line)”." }
                 return
             }
-            guard let held = await node.fetchBlob(c) else {
+            guard let held = await node.fetchListed(c) else {
                 if awaited == mine { awaited = nil; recentNote = "Couldn’t get “\(c.line)”. None of your devices that are on has it any more." }
                 return
             }
@@ -940,12 +940,9 @@ final class AppModel {
             // What was copied here is still where it was, or is a picture without a file.
             let ours = c.origin == node.me.id && c.isPNG
             var files = [held]
-            if let from = bundled[c.sha256], await aside({ FileBundle.pack(from, into: Storage.blobDir)?.contents.sha == c.sha256 }) { files = from }
+            if let from = bundled[c.sha256], await aside({ FileBundle.sha(of: from, in: Storage.blobDir) == c.sha256 }) { files = from }
             else if node.isOwnCopy(held), !ours { files = await download(held, as: c) }
-            let outcome = await put(files, mine, asPicture: c.isPNG)
-            // It may have been packed again just now.
-            if !listed() { await aside { node.dropCopy(c.sha256) } }
-            guard outcome == .done, self.node === node else { return }
+            guard await put(files, mine, asPicture: c.isPNG) == .done, self.node === node, listed() else { return }
             defer { then() }
             guard !paused else { lastSha = ""; return }
             guard syncFiles else { return }

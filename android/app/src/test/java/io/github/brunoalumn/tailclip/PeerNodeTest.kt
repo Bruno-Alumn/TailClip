@@ -654,6 +654,29 @@ class PeerNodeTest {
         }
     }
 
+    @Test fun `a clip that was removed is not fetched or sent again`() {
+        val (a, b) = pair()
+        a.node.sendFile("photo".byteInputStream(), "photo.png", "image/png")
+        val photo = a.node.newest!!
+        val sha = photo.getString("sha256")
+        a.node.sendText("newer")
+        // Removed while it is read once more, from Downloads.
+        val read = object : java.io.ByteArrayInputStream("photo".toByteArray()) {
+            override fun read(to: ByteArray, off: Int, len: Int) = super.read(to, off, len).also { if (it < 0) assertTrue(a.node.removeRecent(sha)) }
+        }
+        assertEquals(sha to false, a.node.sendFile(read, "photo.png", "image/png", again = sha))
+        assertNull(a.node.blob(sha))
+        // Or just before that, though its bytes are at hand.
+        File(a.blobDir, sha).writeText("photo")
+        assertNull(a.node.sendAgain(photo))
+        assertNull(a.node.fetchBlob(photo, listOf(60_000L), asked = true))
+        assertEquals(listOf("newer", "first"), a.recent)
+        assertEquals("newer", b.text)
+        // B still has it in its list.
+        assertEquals(sha to true, b.node.sendFile("photo".byteInputStream(), "photo.png", "image/png", again = sha))
+        assertEquals("photo.png", a.applied.last().getString("name"))
+    }
+
     @Test fun `nothing of the group stays after leaving it`() {
         val b = device("B")
         val data = some(100_000, 3)
@@ -2407,7 +2430,7 @@ class PeerNodeTest {
                 }
             }
             fun times(n: Int) = asked.count { it == n }
-            val others = listOf(wrong, missing).map { thread(isDaemon = true) { b.node.fetchBlob(it, listOf(60_000L), asked = true) } }
+            val others = listOf(wrong, missing).onEach { b.node.recent.add(it) }.map { thread(isDaemon = true) { b.node.fetchBlob(it, listOf(60_000L), asked = true) } }
             b.node.accept(cut, "test")
             var got: File? = null
             val tries = thread(isDaemon = true) { got = b.node.fetchBlob(cut, listOf(400L, 400L, 400L)) }

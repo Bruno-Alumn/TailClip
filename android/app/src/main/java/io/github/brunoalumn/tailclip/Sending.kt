@@ -107,12 +107,13 @@ object Outgoing {
         return Result(if (error == null) 1 else 0, error, later)
     }
 
-    fun sendUris(ctx: Context, uris: List<Uri>, to: PeerNode.PeerInfo? = null, progress: (Int) -> Unit = {}): Result = Busy.during {
+    /** To the group and the hub, or `to` one device only. `again` is the clip in the list that it is, by SHA-256: if that was taken off the list meanwhile, nobody gets it. */
+    fun sendUris(ctx: Context, uris: List<Uri>, to: PeerNode.PeerInfo? = null, again: String? = null, progress: (Int) -> Unit = {}): Result = Busy.during {
         val latest = Prefs(ctx).latest.takeIf { to == null }
         val hub = Prefs(ctx).hub().takeIf { to == null }
         val node = node(ctx)
         if (hub == null && node == null) return Result(0, ctx.getString(R.string.err_not_paired))
-        if (node != null && uris.size > 1) sendTogether(ctx, node, hub, uris, to)?.let { return it }
+        if (node != null && uris.size > 1) sendTogether(ctx, node, hub, uris, to, again)?.let { return it }
         var sent = 0
         var unreadable = 0
         for ((i, uri) in uris.withIndex()) {
@@ -125,7 +126,7 @@ object Outgoing {
                 val mime = ctx.contentResolver.getType(uri)
                     ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
                     ?: "application/octet-stream"
-                val reached = node != null && open(ctx, uri).use { node.sendFile(it, name, mime, to, sending) }.second
+                val reached = node != null && open(ctx, uri).use { node.sendFile(it, name, mime, to, again, sending) }.second
                 if (hub != null) {
                     val clip = open(ctx, uri).use { hub.sendFile(it, name, mime, size) }
                     if (node == null) sending(clip.sha256)
@@ -160,13 +161,13 @@ object Outgoing {
     }
 
     /** Sends files as one clip, so that all of them can be pasted at once. Null if they are too much for that. */
-    private fun sendTogether(ctx: Context, node: PeerNode, hub: Hub?, uris: List<Uri>, to: PeerNode.PeerInfo?): Result? {
+    private fun sendTogether(ctx: Context, node: PeerNode, hub: Hub?, uris: List<Uri>, to: PeerNode.PeerInfo?, again: String?): Result? {
         val latest = Prefs(ctx).latest.takeIf { to == null }
         var sha = ""
         var packed = FileBundle.Packed("", 0, 0)
         val error = try {
             val files = uris.map { uri -> FileBundle.Source(nameAndSize(ctx, uri).first) { open(ctx, uri) } }
-            val sent = node.sendFiles(files, to) { sha = it; latest?.sending(it) } ?: return null
+            val sent = node.sendFiles(files, to, again) { sha = it; latest?.sending(it) } ?: return null
             packed = sent.packed
             // The hub gets the same file: devices that use both can tell that it is one clip.
             if (hub != null) sent.file.inputStream().use { hub.sendFile(it, packed.name, "application/zip", sent.file.length()) }

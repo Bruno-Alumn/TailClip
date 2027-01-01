@@ -1654,17 +1654,17 @@ impl App {
         let (last_then, changes) = (last_sha.lock().unwrap().clone(), CHANGES.load(Ordering::SeqCst));
         self.rt.spawn_blocking(move || {
             let same = |p: &Vec<PathBuf>| match c.items {
-                // Packed again, they give the same bytes if nothing in them has changed.
-                Some(_) => bundle::pack(p, &settings::blob_dir()).is_ok_and(|b| b.is_some_and(|b| b.sha256 == c.sha256)),
+                // Packed again, they give the same bytes if nothing in them has changed. The other
+                // devices get those if there is no copy left.
+                Some(_) => bundle::pack_aside(p, &settings::blob_dir())
+                    .is_ok_and(|b| b.is_some_and(|b| to.node.keep_again(&b.sha256, &b.path, &settings::blob_dir()) && b.sha256 == c.sha256)),
                 None => core::sha256_file(&p[0]).is_ok_and(|(s, _)| s == c.sha256),
             };
-            let blob = to.node.fetch_blob(&c, &settings::blob_dir());
+            let blob = to.node.fetch_listed(&c, &settings::blob_dir());
             // Taken off the list meanwhile: then it isn't wanted any more, here or on another device.
             let listed = || to.node.recent_clip(&c.sha256).is_some();
             let files = if listed() { known.filter(same).or_else(|| pasteable(&c, blob.clone()?, Some(&to.node))) } else { None };
             if !listed() {
-                // It may have been packed again just now.
-                to.node.drop_copy(&c.sha256, &settings::blob_dir());
                 on_ui(move |a| {
                     a.recent_note.borrow_mut().take_if(|(s, _)| *s == c.sha256);
                     a.refresh();
@@ -1690,12 +1690,12 @@ impl App {
                 there = put_picture_or_files(picture, &files, &last, &last_sha);
             }
             let sha = c.sha256.clone();
-            if !current && !listed() {
-                to.node.drop_copy(&sha, &settings::blob_dir());
-            }
             if current && !paused {
-                let path = blob.filter(|_| c.items.is_some()).unwrap_or_else(|| files[0].clone());
-                send_everywhere(to.node.new_clip_again(c), Some((path, files.clone())), to);
+                // What was packed again is in its place.
+                let path = if c.items.is_some() { blob.unwrap_or_else(|| settings::blob_dir().join(&sha)) } else { files[0].clone() };
+                if let Some(clip) = to.node.listed_clip_again(c) {
+                    send_everywhere(clip, Some((path, files.clone())), to);
+                }
             }
             drop(last);
             on_ui(move |a| {

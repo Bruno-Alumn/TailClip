@@ -1147,6 +1147,15 @@ final class Node {
         await fetching(clip) { await self.fetchBlob(clip, $0) }
     }
 
+    /// The same for a clip that someone chose in the list: nothing is fetched if it was taken off
+    /// the list, also if that was just before this.
+    func fetchListed(_ clip: Clip) async -> URL? {
+        await fetching(clip) { it in
+            guard self.recent.contains(where: { $0.sha256 == clip.sha256 }) else { return nil }
+            return await self.fetchBlob(clip, it)
+        }
+    }
+
     private func fetching(_ clip: Clip, _ fetch: (Coming) async -> URL?) async -> URL? {
         let it = Coming(clip.sha256)
         q.sync { coming.append(it) }
@@ -1409,15 +1418,6 @@ final class Node {
         }
         guard isHeld else { return }
         save()
-    }
-
-    /// For when this Mac's own copy was made once more while its clip was removed: deletes it, unless
-    /// the clip is back.
-    func dropCopy(_ sha: String) {
-        q.sync {
-            guard isSha256(sha), behind?.sha256 != sha, !recents.clips.contains(where: { $0.sha256 == sha }), !blobs.contains(where: { $0.sha == sha }) else { return }
-            try? FileManager.default.removeItem(at: blobDir.appendingPathComponent(sha))
-        }
     }
 
     /// Makes an image or file available to other devices, in place of the oldest one.

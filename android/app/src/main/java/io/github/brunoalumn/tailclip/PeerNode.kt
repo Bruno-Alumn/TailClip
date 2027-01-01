@@ -1093,19 +1093,24 @@ class PeerNode(
      * Makes a clip of something from this phone and sends it to every peer. Returns true as
      * soon as one has it, while the others still get theirs, or false once nobody took it.
      * Given `to` one device only, it leaves alone what this phone and the others go by. `new` is
-     * its file, if no other device can have that yet: a small one goes along.
+     * its file, if no other device can have that yet: a small one goes along. `again` is the clip in
+     * the list that it was made from, by SHA-256: if that was taken off the list meanwhile, nobody gets it.
      */
-    private fun share(sha: String, size: Long, to: PeerInfo?, new: File? = null, fill: JSONObject.() -> Unit): Boolean {
-        val clip = synchronized(lock) {
-            // While the file was read, or the one before it was sent.
-            if (hasLeft) return false
-            clock = maxOf(System.currentTimeMillis(), afterClock())
-            store.clock = clock
-            JSONObject().put("id", UUID.randomUUID().toString().replace("-", "")).put("origin", store.id)
-                .put("origin_name", store.name).put("stamp", clock).put("size", size).put("sha256", sha)
-                .put("created_at", java.time.Instant.now().toString()).apply(fill)
-                .also { if (to != null) it.put("to", to.id) else { newestClip = it; behind = null; recent.add(it) } }
+    private fun share(sha: String, size: Long, to: PeerInfo?, new: File? = null, again: String? = null, fill: JSONObject.() -> Unit): Boolean {
+        // In one step: it is off the list before this, or the newest after it, which can't be taken off.
+        val clip = synchronized(coming) {
+            if (again == null || recent.has(again)) synchronized(lock) {
+                // While the file was read, or the one before it was sent.
+                if (hasLeft) return false
+                clock = maxOf(System.currentTimeMillis(), afterClock())
+                store.clock = clock
+                JSONObject().put("id", UUID.randomUUID().toString().replace("-", "")).put("origin", store.id)
+                    .put("origin_name", store.name).put("stamp", clock).put("size", size).put("sha256", sha)
+                    .put("created_at", java.time.Instant.now().toString()).apply(fill)
+                    .also { if (to != null) it.put("to", to.id) else { newestClip = it; behind = null; recent.add(it) } }
+            } else null
         }
+        if (clip == null) return false
         val body = body(clip)
         val along = new?.takeIf { size in 1..MAX_ALONG }
         if (to != null) given += sha else given -= sha
@@ -1149,28 +1154,31 @@ class PeerNode(
     /**
      * Keeps a copy of an image or file for peers to fetch, and announces it. Blocking; returns its
      * SHA-256 and whether a device knows. `announcing` gets the SHA-256 before anyone else does.
+     * For `again` see `share`.
      */
-    fun sendFile(input: InputStream, name: String, mime: String, to: PeerInfo? = null, announcing: (String) -> Unit = {}): Pair<String, Boolean> {
-        val kept = store(input, MAX_FILE) ?: throw TooLarge()
+    fun sendFile(input: InputStream, name: String, mime: String, to: PeerInfo? = null, again: String? = null, announcing: (String) -> Unit = {}): Pair<String, Boolean> {
+        val kept = store(input, MAX_FILE, again) ?: throw TooLarge()
         val sha = kept.file.name
+        if (!kept.wanted) return sha to false
         announcing(sha)
         val kind = if (mime.startsWith("image/")) "image" else "file"
-        return sha to share(sha, kept.file.length(), to, kept.new) { put("kind", kind).put("name", name).put("mime", mime) }
+        return sha to share(sha, kept.file.length(), to, kept.new, again) { put("kind", kind).put("name", name).put("mime", mime) }
     }
 
     /** What became of files sent together. */
     class Together(val file: File, val packed: FileBundle.Packed, val reached: Boolean)
 
     /** Like `sendFile`, for several files as one clip. Null if they are too much for that; then nothing was sent. */
-    fun sendFiles(files: List<FileBundle.Source>, to: PeerInfo? = null, announcing: (String) -> Unit = {}): Together? {
+    fun sendFiles(files: List<FileBundle.Source>, to: PeerInfo? = null, again: String? = null, announcing: (String) -> Unit = {}): Together? {
         store.blobDir.mkdirs()
         val part = File.createTempFile("blob", ".part", store.blobDir)
         try {
             val packed = FileBundle.pack(files, part) ?: return null
-            val kept = keep(part, hash(part))
+            val kept = keep(part, hash(part), again)
             val file = kept.file
+            if (!kept.wanted) return Together(file, packed, false)
             announcing(file.name)
-            return Together(file, packed, share(file.name, file.length(), to, kept.new) {
+            return Together(file, packed, share(file.name, file.length(), to, kept.new, again) {
                 put("kind", "file").put("name", packed.name).put("mime", "application/zip").put("items", packed.items)
             })
         } finally {
@@ -1185,10 +1193,13 @@ class PeerNode(
     fun sendAgain(clip: JSONObject): Boolean? {
         val kind = clip.optString("kind")
         if (kind == "text") return sendText(clip.optString("text"), clip.optStringOrNull("html"))
-        val file = fetchBlob(clip) ?: return null
-        // As good as new: the clean-up goes by age.
-        file.setLastModified(System.currentTimeMillis())
-        return share(file.name, file.length(), null) { put("kind", kind).put("name", clip.optString("name")).put("mime", clip.optString("mime")).putOpt("items", clip.opt("items")) }
+        val file = fetchBlob(clip, emptyList(), asked = true) ?: return null
+        synchronized(coming) {
+            if (!recent.has(file.name)) return null
+            // As good as new: the clean-up goes by age.
+            file.setLastModified(System.currentTimeMillis())
+        }
+        return share(file.name, file.length(), null, again = file.name) { put("kind", kind).put("name", clip.optString("name")).put("mime", clip.optString("mime")).putOpt("items", clip.opt("items")) }
     }
 
     // ------------------------------------------------------------------ images and files
@@ -1196,8 +1207,8 @@ class PeerNode(
     /** An image or file this phone holds, by SHA-256. */
     fun blob(sha: String): File? = if (SHA256.matches(sha)) File(store.blobDir, sha).takeIf { it.isFile } else null
 
-    /** Copies a stream into the blob folder. Null if it's longer than `limit`. */
-    private fun store(input: InputStream, limit: Long): Kept? {
+    /** Copies a stream into the blob folder. Null if it's longer than `limit`. For `again` see `keep`. */
+    private fun store(input: InputStream, limit: Long, again: String?): Kept? {
         store.blobDir.mkdirs()
         val part = File.createTempFile("blob", ".part", store.blobDir)
         try {
@@ -1214,7 +1225,7 @@ class PeerNode(
                     out.write(buf, 0, n)
                 }
             }
-            return keep(part, hex(digest.digest()))
+            return keep(part, hex(digest.digest()), again)
         } finally {
             part.delete()
         }
@@ -1229,18 +1240,23 @@ class PeerNode(
         return hex(digest.digest())
     }
 
-    /** A file in its place, named by its SHA-256. `new` is the same, unless it was sent or received before. */
-    private class Kept(val file: File, val new: File?)
+    /** A file in its place, named by its SHA-256, if it is `wanted`. `new` is the same, unless it was sent or received before. */
+    private class Kept(val file: File, val new: File?, val wanted: Boolean = true)
 
-    /** Gives a finished file its place among those for other devices. */
-    private fun keep(part: File, sha: String): Kept {
+    /**
+     * Gives a finished file its place among those for other devices. `again` is the clip in the list
+     * that it was made from: if that was taken off the list meanwhile, the place stays as it is.
+     */
+    private fun keep(part: File, sha: String, again: String? = null): Kept = synchronized(coming) {
         val file = File(store.blobDir, sha)
+        // In one step: a removal after this finds it in its place.
+        if (again != null && !recent.has(again)) return Kept(file, null, wanted = false)
         val known = file.exists() || recent.has(sha)
         if (!part.renameTo(file)) throw IOException("couldn't keep the file")
         file.setLastModified(System.currentTimeMillis())
         clearOut(file)
         if (hasLeft) file.delete()
-        return Kept(file, file.takeUnless { known })
+        Kept(file, file.takeUnless { known })
     }
 
     /** Makes room after `file` came. */
@@ -1380,15 +1396,16 @@ class PeerNode(
     /**
      * Fetches an announced image or file, trying again after each of `waitsMs`: the device
      * that has it may be asleep or still reconnecting. Also tries as soon as a device comes
-     * back. Stops once a newer clip arrives, unless someone `asked` for this one, but not for the
-     * same file sent again or for something that was given to this phone only. Skips a try while
-     * it isn't `allowed`.
+     * back. Stops once a newer clip arrives, but not for the same file sent again or for something
+     * that was given to this phone only, nor if someone `asked` for this one in the list: then
+     * nothing is fetched if it was taken off the list just before this. Skips a try while it isn't
+     * `allowed`.
      */
     fun fetchBlob(clip: JSONObject, waitsMs: List<Long>, asked: Boolean = false, allowed: () -> Boolean = { true }): File? {
         coming(clip) { coming ->
             val seen = waiting.withLock { stirs }
             // Called off before this, nothing would wake it later.
-            if (coming.off) return null
+            if (coming.off || asked && !recent.has(coming.sha)) return null
             fetchBlob(clip, coming)?.let { return it }
             val origin = clip.optString("origin")
             awaited += origin
@@ -1427,7 +1444,10 @@ class PeerNode(
         sweep(recent.clear(), now) { true }
     }
 
-    /** Forgets one of the recent clips, and deletes this phone's copy of its file. If that is on its way, it ends. False if it can't be removed. Blocking. */
+    /**
+     * Forgets one of the recent clips, and deletes this phone's copy of its file. If that is on its
+     * way, it ends. False if it can't be removed. Blocking.
+     */
     fun removeRecent(sha: String): Boolean {
         // In one step: what was fetched is in its place by now, or never gets there.
         val (ended, now) = synchronized(coming) {

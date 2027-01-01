@@ -3,7 +3,7 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
-## [0.30.1] - 2027-01-01
+## [0.30.1] - 2027-01-02
 
 A clip that is taken off the list stays away, also while its file is still on its way.
 

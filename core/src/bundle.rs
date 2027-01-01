@@ -43,21 +43,22 @@ struct Entry {
 /// Packs files and folders into `dir`, under the SHA-256 of the result. None if there is
 /// nothing to pack or too much of it.
 pub fn pack(paths: &[PathBuf], dir: &Path) -> io::Result<Option<Packed>> {
+    let Some(packed) = pack_aside(paths, dir)? else { return Ok(None) };
+    let path = dir.join(&packed.sha256);
+    fs::rename(&packed.path, &path).inspect_err(|_| drop(fs::remove_file(&packed.path)))?;
+    Ok(Some(Packed { path, ..packed }))
+}
+
+/// The same under a name that nobody looks for, to see first whether it is wanted.
+pub fn pack_aside(paths: &[PathBuf], dir: &Path) -> io::Result<Option<Packed>> {
     let Ok(Collected { names, entries, unreadable, .. }) = collect(paths) else { return Ok(None) };
     if names.is_empty() {
         return Ok(None);
     }
     fs::create_dir_all(dir)?;
     let part = dir.join(format!("{}.part", uuid::Uuid::new_v4().simple()));
-    let made = write_zip(&part, &entries).and_then(|(sha256, size)| {
-        let path = dir.join(&sha256);
-        fs::rename(&part, &path)?;
-        Ok(Packed { path, sha256, size, name: format!("{}.zip", title(&names)), items: names.len() as u32, unreadable })
-    });
-    if made.is_err() {
-        let _ = fs::remove_file(&part);
-    }
-    made.map(Some)
+    let (sha256, size) = write_zip(&part, &entries).inspect_err(|_| drop(fs::remove_file(&part)))?;
+    Ok(Some(Packed { path: part, sha256, size, name: format!("{}.zip", title(&names)), items: names.len() as u32, unreadable }))
 }
 
 fn title(names: &[String]) -> String {
