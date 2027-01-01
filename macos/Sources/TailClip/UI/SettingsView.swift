@@ -3,7 +3,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
-    @AppStorage("settingsTab") private var tab = "general"
+    @AppStorage("settingsTab", store: Storage.settings) private var tab = "general"
 
     /// The window is as tall as what is in it, but stays on a small screen, with its title and tabs.
     private var most: CGFloat { min(760, (NSScreen.main?.visibleFrame.height ?? 800) - 100) }

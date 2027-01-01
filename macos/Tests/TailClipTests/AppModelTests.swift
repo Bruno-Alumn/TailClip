@@ -6,7 +6,8 @@ import XCTest
 @testable import TailClip
 
 /// The app between a clipboard of its own and a real node on 127.0.0.1, with another device
-/// across from it. What it receives goes to a folder of its own, not this Mac's Downloads.
+/// across from it. What it receives and saves goes to a folder of its own, not this Mac's Downloads
+/// and settings.
 @MainActor
 final class AppModelTests: XCTestCase {
     private var pb: NSPasteboard!
@@ -16,6 +17,7 @@ final class AppModelTests: XCTestCase {
     private var phone: Node!
     private var dir: URL!
     private var folders: (downloads: URL, support: URL)!
+    private var own: OwnSettings!
     private let service = Storage.service
     private var hub: HTTPServer?
     /// The app things are copied in.
@@ -36,10 +38,8 @@ final class AppModelTests: XCTestCase {
         await mac.greet(phone.me.addr)
         pb = NSPasteboard.withUniqueName()
         watcher = PasteboardWatcher(pb, idle: { 0 }, inFront: { [unowned self] in front })
-        forgetSettings()
+        own = OwnSettings(in: dir)
         app = AppModel(watcher: watcher, phase: .running)
-        app.paused = false
-        app.syncFiles = true
         app.connect(mac)
         watcher.start()
         copy("start")
@@ -55,14 +55,8 @@ final class AppModelTests: XCTestCase {
         mac.stop()
         phone.stop()
         pb.releaseGlobally()
-        forgetSettings()
+        own.giveBack()
         try? FileManager.default.removeItem(at: dir)
-    }
-
-    /// The settings these tests change are saved with the test tool's: a run that was stopped
-    /// halfway would leave them to the next one.
-    private func forgetSettings() {
-        for setting in ["paused", "syncFiles", "silentApps"] { UserDefaults.standard.removeObject(forKey: setting) }
     }
 
     private func until(_ timeout: TimeInterval = 5, _ done: () -> Bool) async {
@@ -635,6 +629,19 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(pasted, ["start"], "macOS doesn't allow it")
         XCTAssertNotNil(Shortcut.Paste.keyCode(for: "v"))
         XCTAssertNil(Shortcut.Paste.keyCode(for: "vv"))
+    }
+
+    func testTheShortcutIsThereAfterARestartAlsoIfAnotherAppHasIt() {
+        XCTAssertEqual(app.shortcut, .off)
+        app.shortcut = .controlOption
+        XCTAssertFalse(app.shortcutTaken)
+        own.areTaken = true
+        app.shortcut = .controlCommand
+        XCTAssertTrue(app.shortcutTaken)
+        XCTAssertEqual(own.asked, [.controlOption, .controlCommand])
+        let next = AppModel(watcher: PasteboardWatcher(NSPasteboard.withUniqueName()), phase: .running)
+        XCTAssertEqual(next.shortcut, .controlCommand)
+        XCTAssertEqual(own.asked.count, 2, "only the app takes them when it starts")
     }
 
     func testWhatIsCopiedInAnAppThatWasTurnedOffStaysHere() async {

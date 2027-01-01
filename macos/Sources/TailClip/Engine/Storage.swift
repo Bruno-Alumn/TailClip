@@ -2,11 +2,14 @@ import Darwin
 import Foundation
 import Security
 
-/// Where TailClip keeps things: the group key in the Keychain, everything else in
-/// Application Support, received files in ~/Downloads/TailClip.
+/// Where TailClip keeps things: the group key in the Keychain, the settings in its preferences,
+/// everything else in Application Support, received files in ~/Downloads/TailClip.
 enum Storage {
     /// Tests put a name of their own here, to stay away from the real keys.
     static var service = "io.github.brunoalumn.tailclip"
+
+    /// Tests bring settings of their own.
+    static var settings = UserDefaults.standard
 
     /// Tests put a folder of their own here.
     static var support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]

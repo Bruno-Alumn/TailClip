@@ -6,6 +6,19 @@ import XCTest
 /// What the screens say, read the way VoiceOver reads them.
 @MainActor
 final class ScreenTests: XCTestCase {
+    private var own: OwnSettings!
+    private let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tailclip-test-\(UUID().uuidString)")
+
+    override func setUp() async throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        own = OwnSettings(in: dir)
+    }
+
+    override func tearDown() async throws {
+        own.giveBack()
+        try? FileManager.default.removeItem(at: dir)
+    }
+
     private func words(_ view: some View, _ model: AppModel) throws -> [String] {
         // SwiftUI only describes a screen once something like VoiceOver asks for it.
         NSApplication.shared.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))

@@ -75,7 +75,7 @@ final class AppModel {
     private(set) var updateNote: String?
     var paused: Bool {
         didSet {
-            UserDefaults.standard.set(paused, forKey: "paused")
+            Storage.settings.set(paused, forKey: "paused")
             // What gets copied while paused isn't seen, so the last clip may be gone from the clipboard.
             if paused { (lastSha, awaited) = ("", nil) }
             watch()
@@ -84,14 +84,14 @@ final class AppModel {
     }
     var syncFiles: Bool {
         didSet {
-            UserDefaults.standard.set(syncFiles, forKey: "syncFiles")
+            Storage.settings.set(syncFiles, forKey: "syncFiles")
             node?.fetchesFiles = fetchesFiles
         }
     }
     private var fetchesFiles: Bool { syncFiles && !paused }
     /// Apps whose copies stay on this Mac.
     private(set) var silentApps: [PasteboardWatcher.Source] {
-        didSet { UserDefaults.standard.set(try? JSONEncoder().encode(silentApps), forKey: "silentApps") }
+        didSet { Storage.settings.set(try? JSONEncoder().encode(silentApps), forKey: "silentApps") }
     }
     /// Apps that something was copied in since TailClip started, the latest first.
     private var usedApps: [PasteboardWatcher.Source] = []
@@ -122,21 +122,21 @@ final class AppModel {
     /// Install updates without being asked, while nobody uses the Mac.
     var autoUpdate: Bool {
         didSet {
-            UserDefaults.standard.set(autoUpdate, forKey: "autoUpdate")
+            Storage.settings.set(autoUpdate, forKey: "autoUpdate")
             watchForQuiet()
         }
     }
     /// Opens the recent clips from any app.
     var shortcut: Shortcut {
         didSet {
-            UserDefaults.standard.set(shortcut.rawValue, forKey: "shortcut")
+            Storage.settings.set(shortcut.rawValue, forKey: "shortcut")
             shortcutTaken = !shortcut.register()
         }
     }
     /// Pastes the clip that is chosen there into the app those keys were pressed in.
     var pasteChosen: Bool {
         didSet {
-            UserDefaults.standard.set(pasteChosen, forKey: "pasteChosen")
+            Storage.settings.set(pasteChosen, forKey: "pasteChosen")
             if pasteChosen, !oldValue, !Shortcut.Paste.isAllowed { Shortcut.Paste.ask() }
             mayPaste = Shortcut.Paste.isAllowed
         }
@@ -147,7 +147,7 @@ final class AppModel {
     private(set) var shortcutTaken = false
     var deviceName: String {
         didSet {
-            UserDefaults.standard.set(deviceName, forKey: "deviceName")
+            Storage.settings.set(deviceName, forKey: "deviceName")
             node?.rename(deviceName)
         }
     }
@@ -201,13 +201,13 @@ final class AppModel {
         let watcher = watcher ?? PasteboardWatcher()
         self.watcher = watcher
         self.phase = phase ?? (Storage.loadKey() == nil ? .welcome : .running)
-        paused = UserDefaults.standard.bool(forKey: "paused")
-        syncFiles = UserDefaults.standard.object(forKey: "syncFiles") as? Bool ?? true
-        autoUpdate = UserDefaults.standard.bool(forKey: "autoUpdate")
-        silentApps = UserDefaults.standard.data(forKey: "silentApps").flatMap { try? JSONDecoder().decode([PasteboardWatcher.Source].self, from: $0) } ?? []
-        pasteChosen = UserDefaults.standard.bool(forKey: "pasteChosen")
-        shortcut = UserDefaults.standard.string(forKey: "shortcut").flatMap(Shortcut.init) ?? .off
-        deviceName = UserDefaults.standard.string(forKey: "deviceName") ?? Host.current().localizedName ?? "Mac"
+        paused = Storage.settings.bool(forKey: "paused")
+        syncFiles = Storage.settings.object(forKey: "syncFiles") as? Bool ?? true
+        autoUpdate = Storage.settings.bool(forKey: "autoUpdate")
+        silentApps = Storage.settings.data(forKey: "silentApps").flatMap { try? JSONDecoder().decode([PasteboardWatcher.Source].self, from: $0) } ?? []
+        pasteChosen = Storage.settings.bool(forKey: "pasteChosen")
+        shortcut = Storage.settings.string(forKey: "shortcut").flatMap(Shortcut.init) ?? .off
+        deviceName = Storage.settings.string(forKey: "deviceName") ?? Host.current().localizedName ?? "Mac"
         watcher.onCopy = { [weak self] c in self?.copiedHere(c) }
         watcher.willRead = { [weak self] app, isText in
             guard let self, isText || syncFiles, app.map(isSilent) != true else { return }
@@ -364,7 +364,7 @@ final class AppModel {
         // Without a group there is nothing to open for. The next group turns it on again.
         if launchAtLogin {
             launchAtLogin = false
-            UserDefaults.standard.set(false, forKey: "loginItemOffered")
+            Storage.settings.set(false, forKey: "loginItemOffered")
         }
     }
 
@@ -386,8 +386,8 @@ final class AppModel {
         // A menu bar app that syncs in the background should start with the Mac; the
         // user can turn it off in Settings. Only asked once, on first setup.
         // Not for a copy on the disk image, which is gone after a restart.
-        if !UserDefaults.standard.bool(forKey: "loginItemOffered"), !Self.isPassing(Bundle.main.bundlePath) {
-            UserDefaults.standard.set(true, forKey: "loginItemOffered")
+        if !Storage.settings.bool(forKey: "loginItemOffered"), !Self.isPassing(Bundle.main.bundlePath) {
+            Storage.settings.set(true, forKey: "loginItemOffered")
             launchAtLogin = true
         }
         let n = Node(key: key, name: deviceName)
@@ -1067,7 +1067,7 @@ final class AppModel {
         // TailClip is only the active app while its panel or a window is in use.
         guard !updating, !NSApp.isActive, let any = CGEventType(rawValue: ~0) else { return }
         let unused = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: any)
-        let tried = UserDefaults.standard.string(forKey: "autoTried")
+        let tried = Storage.settings.string(forKey: "autoTried")
         guard Updater.mayStartAlone(release.version, tried: tried, offline: updateOffline.map { Date().timeIntervalSince($0) }, unused: unused) else { return }
         // Someone may be waiting for a file at another device.
         installUpdate { [self] in
@@ -1077,7 +1077,7 @@ final class AppModel {
             guard Updater.mayStartAlone(release.version, tried: nil, offline: nil, unused: unused) else { return false }
             // Written down before it starts, so that one that doesn't work isn't tried again after a
             // restart, and not earlier: a download that was cut off says nothing about the update.
-            UserDefaults.standard.set(release.version, forKey: "autoTried")
+            Storage.settings.set(release.version, forKey: "autoTried")
             return true
         }
     }

@@ -72,19 +72,22 @@ enum Shortcut: String, CaseIterable, Identifiable {
     /// Has macOS call `QuickPanel.toggle` when these keys are pressed, in place of those chosen
     /// before. This needs no permission: the app hears of these keys only. Returns false if
     /// another app has them.
-    @MainActor func register() -> Bool {
-        if let old = Self.registered { UnregisterEventHotKey(old) }
-        Self.registered = nil
-        guard self != .off else { return true }
-        if !Self.listening {
+    @MainActor func register() -> Bool { Self.take(self) }
+
+    /// Tests take no keys from the apps on this Mac.
+    @MainActor static var take: (Shortcut) -> Bool = { keys in
+        if let old = registered { UnregisterEventHotKey(old) }
+        registered = nil
+        guard keys != .off else { return true }
+        if !listening {
             var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
             InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
                 MainActor.assumeIsolated { QuickPanel.toggle(pastes: true) }
                 return noErr
             }, 1, &pressed, nil, nil)
-            Self.listening = true
+            listening = true
         }
         let id = EventHotKeyID(signature: 0x5443_4C50, id: 1) // "TCLP"
-        return RegisterEventHotKey(UInt32(kVK_ANSI_V), UInt32(modifiers), id, GetApplicationEventTarget(), 0, &Self.registered) == noErr
+        return RegisterEventHotKey(UInt32(kVK_ANSI_V), UInt32(keys.modifiers), id, GetApplicationEventTarget(), 0, &registered) == noErr
     }
 }

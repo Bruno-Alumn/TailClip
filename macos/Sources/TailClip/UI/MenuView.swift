@@ -245,7 +245,7 @@ struct MenuView: View {
     }
 
     private func openSettingsTab(_ tab: String) {
-        UserDefaults.standard.set(tab, forKey: "settingsTab")
+        Storage.settings.set(tab, forKey: "settingsTab")
         openSettings()
         NSApp.activate(ignoringOtherApps: true)
     }
