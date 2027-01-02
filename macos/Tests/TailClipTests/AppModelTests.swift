@@ -1300,8 +1300,8 @@ final class AppModelTests: XCTestCase {
         await until { self.app.recent.count == 1 }
         XCTAssertEqual(app.recent.map(\.line), ["my address"])
 
-        let state = dir.appendingPathComponent("mac/state.json")
-        await until { (try? String(contentsOf: state, encoding: .utf8))?.contains("something else") == true }
+        let newestFile = dir.appendingPathComponent("mac/newest.json")
+        await until { (try? String(contentsOf: newestFile, encoding: .utf8))?.contains("something else") == true }
         let again = Node(key: mac.key, name: "Mac", dir: dir.appendingPathComponent("mac"))
         XCTAssertEqual(again.recent.map(\.line), ["something else", "my address"])
         // For the others it is a clip like any other.

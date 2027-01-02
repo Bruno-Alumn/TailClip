@@ -10,9 +10,7 @@ use std::time::Duration;
 const AGAIN: [Duration; 2] = if cfg!(test) { [Duration::from_millis(20), Duration::from_millis(40)] } else { [Duration::from_secs(5), Duration::from_secs(300)] };
 
 pub struct Saver {
-    path: PathBuf,
-    /// What belongs in the file now. None if there is nothing to save any more.
-    now: Box<dyn Fn() -> Option<Vec<u8>> + Send + Sync>,
+    label: String,
     /// Something changed that the file doesn't have yet, and someone is about to write it.
     unsaved: AtomicBool,
     /// Held while writing, so two threads never write at once.
@@ -37,8 +35,9 @@ impl Over {
     }
 }
 
-#[derive(Default)]
 struct Last {
+    /// Writes what belongs on disk now. None if there is nothing to save any more.
+    writer: Box<dyn FnMut() -> Option<std::io::Result<()>> + Send>,
     /// The file doesn't have what it should: the disk is full, or another program holds on to it.
     failed: bool,
     /// How often that began. Each time, a thread tries again until it's over.
@@ -50,7 +49,17 @@ struct Last {
 
 impl Saver {
     pub fn new(path: PathBuf, now: impl Fn() -> Option<Vec<u8>> + Send + Sync + 'static) -> Arc<Self> {
-        Arc::new(Self { path, now: Box::new(now), unsaved: AtomicBool::new(false), last: Default::default(), over: Default::default() })
+        let label = path.display().to_string();
+        Self::with_writer(label, move || now().map(|data| save_over(&path, &data)))
+    }
+
+    pub(crate) fn with_writer(label: String, writer: impl FnMut() -> Option<std::io::Result<()>> + Send + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            label,
+            unsaved: AtomicBool::new(false),
+            last: Mutex::new(Last { writer: Box::new(writer), failed: false, failures: 0, trying: false, stopped: false }),
+            over: Default::default(),
+        })
     }
 
     /// Saves right away, but on another thread. What changes until it gets to the disk is written
@@ -107,17 +116,17 @@ impl Saver {
 
     fn write(&self, last: &mut Last) {
         let before = last.failed;
-        let data = (!last.stopped).then(|| (self.now)()).flatten();
-        let any = data.is_some();
-        let error = data.and_then(|data| save_over(&self.path, &data).err());
+        let result = (!last.stopped).then(|| (last.writer)()).flatten();
+        let any = result.is_some();
+        let error = result.and_then(Result::err);
         last.failed = error.is_some();
         match error {
-            Some(e) if !before => log(format!("couldn't save {}, trying again: {e}", self.path.display())),
+            Some(e) if !before => log(format!("couldn't save {}, trying again: {e}", self.label)),
             None if before => {
                 last.trying = false;
                 self.over.with(last.failures);
                 if any {
-                    log(format!("{} is saved after all", self.path.display()));
+                    log(format!("{} is saved after all", self.label));
                 }
             }
             _ => {}

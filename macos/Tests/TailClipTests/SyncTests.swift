@@ -184,8 +184,9 @@ final class SyncTests: XCTestCase {
     func testWhatCanBeReadOfTheSavedStateIsKept() async throws {
         let dir = tempDir(), file = dir.appendingPathComponent("state.json")
         let clips = try ["one", "two"].map { try XCTUnwrap(Node(key: GroupKey.generate(), name: "X", dir: tempDir()).share(kind: "text", text: $0)) }
-        Storage.saveState(.init(id: "me", clock: 7, newest: clips[1], peers: ["b", "c"].map { PeerInfo(id: $0, name: $0, platform: "linux", addr: "127.0.0.1:1", version: "") },
-                                hubURL: "http://hub", blobs: ["a", "b"].map { .init(sha: $0, path: dir.path) }, removed: ["d", "e"], pinned: clips), to: dir)
+        let full = Storage.Saved(id: "me", clock: 7, newest: clips[1], peers: ["b", "c"].map { PeerInfo(id: $0, name: $0, platform: "linux", addr: "127.0.0.1:1", version: "") },
+                                 hubURL: "http://hub", blobs: ["a", "b"].map { .init(sha: $0, path: dir.path) }, removed: ["d", "e"], pinned: clips)
+        Storage.saveState(full, to: dir)
         let good = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
         // How much of it there is with this.
         func after(_ state: [String: Any]) throws -> [String: Int] {
@@ -202,9 +203,10 @@ final class SyncTests: XCTestCase {
                     "blobs": s.blobs?.count ?? 0, "removed": s.removed?.count ?? 0, "pinned": s.pinned?.count ?? 0]
         }
         let all = ["id": 1, "clock": 1, "newest": 1, "peers": 2, "hubURL": 1, "blobs": 2, "removed": 2, "pinned": 2]
+        let metaKeys = Set(["id", "clock", "peers", "hubURL", "blobs", "removed"])
         XCTAssertEqual(try after(good), all)
-        XCTAssertEqual(Set(good.keys), Set(all.keys))
-        for field in all.keys {
+        XCTAssertEqual(Set(good.keys), metaKeys)
+        for field in metaKeys {
             var bad = good, left = all
             (bad[field], left[field]) = (-1.5, 0)
             XCTAssertEqual(try after(bad), left, field)
@@ -212,6 +214,35 @@ final class SyncTests: XCTestCase {
             list[0] = ["id": 7]
             (bad[field], left[field]) = (list, 1)
             XCTAssertEqual(try after(bad), left, "one of \(field)")
+        }
+        // Corrupting one element of pinned.json keeps the other pinned clip and quarantines pinned.json.
+        XCTAssertEqual(try after(good), all)
+        let pinnedURL = dir.appendingPathComponent("pinned.json"), pinnedKept = dir.appendingPathComponent("pinned.unreadable.json")
+        let goodPinned = try Data(contentsOf: pinnedURL)
+        var pinnedList = try XCTUnwrap(JSONSerialization.jsonObject(with: goodPinned) as? [Any])
+        pinnedList[0] = ["id": 7]
+        let badPinned = try JSONSerialization.data(withJSONObject: pinnedList)
+        try badPinned.write(to: pinnedURL)
+        let (partialPinned, pinnedUnreadable) = Storage.loadState(from: dir)
+        XCTAssertEqual(pinnedUnreadable, pinnedKept)
+        XCTAssertEqual(try Data(contentsOf: pinnedKept), badPinned)
+        XCTAssertEqual(partialPinned?.pinned?.count, 1)
+        XCTAssertEqual(partialPinned?.newest, clips[1])
+        XCTAssertEqual(partialPinned?.id, "me")
+        try goodPinned.write(to: pinnedURL)
+        try? FileManager.default.removeItem(at: pinnedKept)
+        // Legacy monolithic state.json also keeps readable fields when newest or pinned is damaged.
+        let legacyDir = tempDir(), legacyFile = legacyDir.appendingPathComponent("state.json")
+        let legacyGood = try XCTUnwrap(JSONSerialization.jsonObject(with: jsonEncoder.encode(full)) as? [String: Any])
+        for field in ["newest", "pinned"] {
+            var bad = legacyGood
+            bad[field] = -1.5
+            try JSONSerialization.data(withJSONObject: bad).write(to: legacyFile)
+            let (s, u) = Storage.loadState(from: legacyDir)
+            XCTAssertNotNil(u, field)
+            XCTAssertEqual(s?.id, "me", field)
+            XCTAssertEqual(s?.newest == nil, field == "newest", field)
+            XCTAssertEqual(s?.pinned?.count ?? 0, field == "pinned" ? 0 : 2, field)
         }
         // A device without an ID gets one, and what is copied next doesn't count as older.
         _ = try after(good.merging(["id": 7, "clock": "x"]) { $1 })
@@ -308,17 +339,16 @@ final class SyncTests: XCTestCase {
 
     /// What was still on its way when this Mac left must not bring the saved state back.
     func testNothingIsWrittenAfterLeaving() async throws {
-        let dir = tempDir(), file = dir.appendingPathComponent("state.json"), a = Node(key: .generate(), name: "A", dir: dir)
+        let dir = tempDir(), a = Node(key: .generate(), name: "A", dir: dir)
         a.share(kind: "text", text: "a secret of the group")
         a.stop()
         a.forgetAll()
-        XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("secret"))
-        try FileManager.default.removeItem(at: file)
+        for name in Storage.stateFiles { XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path), name) }
         a.rename("late")
         a.hubURL = "late"
         a.pin(Data("a secret of the group".utf8).sha256Hex, true)
         a.stop()
-        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        for name in Storage.stateFiles { XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path), name) }
     }
 
     func testAFileIsFetchedAlsoAfterTheFolderWasDeleted() async throws {
@@ -859,7 +889,7 @@ final class SyncTests: XCTestCase {
         let got = await coming
         XCTAssertNil(got)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path), [])
-        XCTAssertEqual(Storage.loadState(from: dir).state?.blobs, [])
+        XCTAssertNil(Storage.loadState(from: dir).state)
     }
 
     func testAnAddressThatIsntOneIsHarmless() async {
@@ -1140,7 +1170,10 @@ final class SyncTests: XCTestCase {
         await until { a.newest != nil }
         // Written as a new file each time.
         func written() throws -> Int? { try FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent("state.json").path)[.systemFileNumber] as? Int }
-        await until { Storage.loadState(from: dir).state?.newest != nil }
+        await until {
+            let s = Storage.loadState(from: dir).state
+            return s?.newest != nil && s?.clock == a.newest?.stamp
+        }
         let before = try written()
         let port = await sleep(b)
         await a.catchUp()
@@ -1176,9 +1209,11 @@ final class SyncTests: XCTestCase {
         for n in [a, b] { XCTAssertEqual(n.recent.compactMap(\.text), ["sent first", "sent third", "received second"]) }
 
         a.stop()
-        let saved = try String(contentsOf: dir.appendingPathComponent("state.json"), encoding: .utf8)
-        XCTAssertTrue(saved.contains("sent first"))
-        XCTAssertFalse(saved.contains("received second") || saved.contains("sent third"))
+        let savedState = try String(contentsOf: dir.appendingPathComponent("state.json"), encoding: .utf8)
+        let savedNewest = try String(contentsOf: dir.appendingPathComponent("newest.json"), encoding: .utf8)
+        XCTAssertTrue(savedNewest.contains("sent first"))
+        XCTAssertFalse(savedState.contains("sent first") || savedState.contains("received second") || savedState.contains("sent third"))
+        XCTAssertFalse(savedNewest.contains("received second") || savedNewest.contains("sent third"))
         XCTAssertEqual(Node(key: key, name: "A", dir: dir).recent.compactMap(\.text), ["sent first"])
         b.clearRecent()
         XCTAssertEqual(b.recent.compactMap(\.text), ["sent first"])
@@ -2613,5 +2648,146 @@ final class SyncTests: XCTestCase {
         a.remove("other")
         XCTAssertTrue(a.peers.isEmpty)
         XCTAssertEqual(a.taken(by: "other"), Accepts())
+    }
+
+    func testLegacyMonolithicStateMigratesToSplitFiles() throws {
+        let dir = tempDir()
+        let scratch = Node(key: .generate(), name: "S", dir: tempDir())
+        let pinnedClip = try XCTUnwrap(scratch.share(kind: "text", text: "pinned legacy"))
+        let newestClip = try XCTUnwrap(scratch.share(kind: "text", text: "newest legacy"))
+        scratch.stop()
+        let peer = PeerInfo(id: "peer-1", name: "Phone", platform: "android", addr: "100.64.0.2:8788", version: "0.32.0")
+        let legacy = Storage.Saved(id: "legacy-node-id", clock: newestClip.stamp, newest: newestClip, peers: [peer],
+                                   hubURL: "http://100.64.0.9:8787", blobs: [], removed: ["gone-peer"], pinned: [pinnedClip])
+        try jsonEncoder.encode(legacy).write(to: dir.appendingPathComponent("state.json"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("newest.json").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("pinned.json").path))
+
+        let node = Node(key: .generate(), name: "Mac", dir: dir)
+        node.stop()
+        XCTAssertNil(node.unreadable)
+        XCTAssertEqual(node.me.id, "legacy-node-id")
+        XCTAssertEqual(node.peers.map(\.info), [peer])
+        XCTAssertEqual(node.hubURL, "http://100.64.0.9:8787")
+        XCTAssertEqual(node.newest, newestClip)
+        XCTAssertEqual(node.pinned, [pinnedClip.sha256])
+        XCTAssertEqual(node.recent.compactMap(\.text), ["newest legacy", "pinned legacy"])
+
+        // Split files are now on disk and state.json no longer embeds newest or pinned.
+        for name in Storage.stateFiles { XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path), name) }
+        let meta = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("state.json"))) as? [String: Any])
+        XCTAssertNil(meta["newest"])
+        XCTAssertNil(meta["pinned"])
+
+        // A subsequent restart loads cleanly from the split files.
+        let again = Node(key: .generate(), name: "Mac", dir: dir)
+        again.stop()
+        XCTAssertNil(again.unreadable)
+        XCTAssertEqual(again.me.id, "legacy-node-id")
+        XCTAssertEqual(again.peers.map(\.info), [peer])
+        XCTAssertEqual(again.hubURL, "http://100.64.0.9:8787")
+        XCTAssertEqual(again.newest, newestClip)
+        XCTAssertEqual(again.pinned, [pinnedClip.sha256])
+    }
+
+    func testCorruptNewestJsonIsQuarantinedWhilePreservingStateAndPinned() throws {
+        let dir = tempDir(), node = Node(key: .generate(), name: "Mac", dir: dir)
+        let peer = PeerInfo(id: "peer-1", name: "Linux", platform: "linux", addr: "100.64.0.3:8788", version: "0.33.0")
+        node.learn(peer, seen: true)
+        node.hubURL = "http://100.64.0.8:8787"
+        let pinnedClip = try XCTUnwrap(node.share(kind: "text", text: "keep pinned"))
+        node.pin(pinnedClip.sha256, true)
+        _ = try XCTUnwrap(node.share(kind: "text", text: "current newest"))
+        node.stop()
+        let id = node.me.id
+
+        let newestURL = dir.appendingPathComponent("newest.json")
+        let corrupt = Data("{not valid json".utf8)
+        try corrupt.write(to: newestURL)
+
+        let recovered = Node(key: .generate(), name: "Mac", dir: dir)
+        recovered.stop()
+        let kept = dir.appendingPathComponent("newest.unreadable.json")
+        XCTAssertEqual(recovered.unreadable, kept)
+        XCTAssertEqual(try Data(contentsOf: kept), corrupt)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: newestURL.path))
+        XCTAssertEqual(recovered.me.id, id)
+        XCTAssertEqual(recovered.peers.map(\.info), [peer])
+        XCTAssertEqual(recovered.hubURL, "http://100.64.0.8:8787")
+        XCTAssertNil(recovered.newest)
+        XCTAssertEqual(recovered.pinned, [pinnedClip.sha256])
+        XCTAssertEqual(recovered.recent.compactMap(\.text), ["keep pinned"])
+
+        // Quarantined once: the next restart is clean and still has state + pinned.
+        let next = Node(key: .generate(), name: "Mac", dir: dir)
+        next.stop()
+        XCTAssertNil(next.unreadable)
+        XCTAssertEqual(next.me.id, id)
+        XCTAssertEqual(next.peers.map(\.info), [peer])
+        XCTAssertEqual(next.pinned, [pinnedClip.sha256])
+    }
+
+    func testMetadataUpdatesDoNotTouchNewestOrPinnedFiles() async throws {
+        struct FileStat: Equatable { let ino: UInt64, sec: Int, nsec: Int }
+        func statOf(_ url: URL) throws -> FileStat {
+            var st = stat()
+            XCTAssertEqual(stat(url.path, &st), 0, url.lastPathComponent)
+            return FileStat(ino: UInt64(st.st_ino), sec: st.st_mtimespec.tv_sec, nsec: st.st_mtimespec.tv_nsec)
+        }
+
+        let dir = tempDir(), node = Node(key: .generate(), name: "Mac", dir: dir)
+        let oldFile = try file(128)
+        let oldClip = try XCTUnwrap(node.share(kind: "file", file: oldFile.url, name: "old.bin", mime: "application/octet-stream"))
+        let pinnedClip = try XCTUnwrap(node.share(kind: "text", text: "pinned body"))
+        node.pin(pinnedClip.sha256, true)
+        let newestClip = try XCTUnwrap(node.share(kind: "text", text: "newest body"))
+
+        let stateURL = dir.appendingPathComponent("state.json")
+        let newestURL = dir.appendingPathComponent("newest.json")
+        let pinnedURL = dir.appendingPathComponent("pinned.json")
+        await until {
+            let s = Storage.loadState(from: dir).state
+            return s?.clock == newestClip.stamp && s?.newest?.text == "newest body" && s?.pinned?.count == 1 && s?.blobs?.count == 1
+        }
+        let state0 = try statOf(stateURL), newest0 = try statOf(newestURL), pinned0 = try statOf(pinnedURL)
+
+        // learn() updates state.json without touching newest.json or pinned.json.
+        node.learn(PeerInfo(id: "peer-1", name: "Linux", platform: "linux", addr: "100.64.0.4:8788", version: "0.33.0"), seen: true)
+        await until { Storage.loadState(from: dir).state?.peers.map(\.id) == ["peer-1"] }
+        let state1 = try statOf(stateURL)
+        XCTAssertNotEqual(state1.ino, state0.ino)
+        XCTAssertEqual(try statOf(newestURL), newest0)
+        XCTAssertEqual(try statOf(pinnedURL), pinned0)
+
+        // rename() and removeRecent() leave newest.json and pinned.json untouched; removeRecent() updates state.json.
+        node.rename("Mac Renamed")
+        XCTAssertTrue(node.removeRecent(oldClip.sha256))
+        await until { Storage.loadState(from: dir).state?.blobs?.isEmpty == true }
+        let state2 = try statOf(stateURL)
+        XCTAssertNotEqual(state2.ino, state1.ino)
+        XCTAssertEqual(try statOf(newestURL), newest0)
+        XCTAssertEqual(try statOf(pinnedURL), pinned0)
+
+        node.stop()
+        XCTAssertEqual(try statOf(newestURL), newest0)
+        XCTAssertEqual(try statOf(pinnedURL), pinned0)
+    }
+
+    func testForgetAllRemovesSplitStateFiles() throws {
+        let dir = tempDir(), node = Node(key: .generate(), name: "Mac", dir: dir)
+        let pinnedClip = try XCTUnwrap(node.share(kind: "text", text: "pinned secret"))
+        node.pin(pinnedClip.sha256, true)
+        _ = try XCTUnwrap(node.share(kind: "text", text: "newest secret"))
+        node.stop()
+        let backup = dir.appendingPathComponent("newest.unreadable.json")
+        try Data("old".utf8).write(to: backup)
+
+        for name in Storage.stateFiles { XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path), name) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backup.path))
+
+        node.forgetAll()
+        for name in Storage.stateFiles { XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path), name) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backup.path))
+        XCTAssertNil(Storage.loadState(from: dir).state)
     }
 }

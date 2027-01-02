@@ -30,7 +30,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -316,18 +316,26 @@ pub fn config_dir() -> PathBuf {
     }
 }
 
-#[derive(Serialize, Default)]
+#[derive(Serialize, Deserialize, Default)]
 struct Saved {
+    #[serde(default)]
     id: String,
+    #[serde(default)]
     clock: u64,
+    #[serde(default, skip_serializing)]
     newest: Option<Clip>,
+    #[serde(default)]
     peers: Vec<PeerInfo>,
     /// Images and files this device can hand out (SHA-256 and path), newest last.
+    #[serde(default)]
     blobs: Vec<(String, String)>,
     /// How those files were when they had these contents, by SHA-256.
-    read: HashMap<String, FileState>,
+    #[serde(default)]
+    read: BTreeMap<String, FileState>,
     /// IDs of the devices taken off the list, see `Node::remove`.
-    removed: HashSet<String>,
+    #[serde(default)]
+    removed: BTreeSet<String>,
+    #[serde(default, skip_serializing)]
     pinned: Vec<Clip>,
 }
 
@@ -335,6 +343,9 @@ impl Saved {
     /// Reads what can be read. One thing that is missing or makes no sense must not cost the
     /// device its ID, or someone their pinned texts. Also returns whether that was all of it.
     fn from_json(json: &[u8]) -> (Self, bool) {
+        if let Ok(saved) = serde_json::from_slice::<Self>(json) {
+            return (saved, true);
+        }
         fn one<T: serde::de::DeserializeOwned>(v: serde_json::Value, all: &Cell<bool>) -> Option<T> {
             let there = !v.is_null();
             let read = serde_json::from_value(v).ok();
@@ -359,6 +370,107 @@ impl Saved {
             pinned: each(take("pinned"), all),
         };
         (saved, all.get())
+    }
+}
+
+fn load_newest(json: &[u8]) -> (Option<Clip>, bool) {
+    match serde_json::from_slice::<Clip>(json) {
+        Ok(clip) => (Some(clip), true),
+        Err(_) => (None, false),
+    }
+}
+
+fn load_pinned(json: &[u8]) -> (Vec<Clip>, bool) {
+    if let Ok(clips) = serde_json::from_slice::<Vec<Clip>>(json) {
+        return (clips, true);
+    }
+    match serde_json::from_slice::<Vec<serde_json::Value>>(json) {
+        Ok(items) => {
+            let mut clips = Vec::with_capacity(items.len());
+            let mut all = true;
+            for item in items {
+                match serde_json::from_value::<Clip>(item) {
+                    Ok(clip) => clips.push(clip),
+                    Err(_) => all = false,
+                }
+            }
+            (clips, all)
+        }
+        Err(_) => (Vec::new(), false),
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum DiskState {
+    /// On-disk state is not known to match a clean snapshot (corrupt or failed write).
+    Unknown,
+    /// Known absent on disk.
+    Absent,
+    /// Known present on disk with these exact bytes (by SHA-256).
+    Present([u8; 32]),
+}
+
+fn bytes_hash(data: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+/// Persists `state.json`, `newest.json`, and `pinned.json` independently so routine metadata
+/// updates never rewrite large clip payloads, and legacy migration stays crash-safe.
+struct SplitStore {
+    state_path: PathBuf,
+    newest_path: PathBuf,
+    pinned_path: PathBuf,
+    state_disk: DiskState,
+    newest_disk: DiskState,
+    pinned_disk: DiskState,
+}
+
+impl SplitStore {
+    fn sync(&mut self, node: &Node) -> std::io::Result<()> {
+        let (saved, newest, pinned) = node.snapshot();
+        let newest_bytes = newest.as_ref().map(serde_json::to_vec).transpose().map_err(std::io::Error::other)?;
+        let pinned_bytes = (!pinned.is_empty()).then(|| serde_json::to_vec(&pinned)).transpose().map_err(std::io::Error::other)?;
+        let state_bytes = serde_json::to_vec(&saved).map_err(std::io::Error::other)?;
+
+        // Write & sync newest.json and pinned.json BEFORE replacing state.json so a crash
+        // mid-migration from a monolithic legacy state.json never loses data.
+        Self::sync_optional(&self.newest_path, newest_bytes.as_deref(), &mut self.newest_disk)?;
+        Self::sync_optional(&self.pinned_path, pinned_bytes.as_deref(), &mut self.pinned_disk)?;
+        Self::sync_required(&self.state_path, &state_bytes, &mut self.state_disk)?;
+        Ok(())
+    }
+
+    fn sync_optional(path: &Path, desired: Option<&[u8]>, disk: &mut DiskState) -> std::io::Result<()> {
+        match desired {
+            Some(bytes) => Self::sync_required(path, bytes, disk),
+            None => {
+                if *disk == DiskState::Absent {
+                    return Ok(());
+                }
+                if let Err(e) = remove_over(path) {
+                    *disk = DiskState::Unknown;
+                    return Err(e);
+                }
+                *disk = DiskState::Absent;
+                Ok(())
+            }
+        }
+    }
+
+    fn sync_required(path: &Path, bytes: &[u8], disk: &mut DiskState) -> std::io::Result<()> {
+        let hash = bytes_hash(bytes);
+        if *disk == DiskState::Present(hash) {
+            return Ok(());
+        }
+        if let Err(e) = save_over(path, bytes) {
+            *disk = DiskState::Unknown;
+            return Err(e);
+        }
+        *disk = DiskState::Present(hash);
+        Ok(())
     }
 }
 
@@ -429,12 +541,51 @@ pub fn save_over(path: &Path, data: &[u8]) -> std::io::Result<()> {
     private_write(path, data)
 }
 
+/// Removes a file that `read_saved` reads, keeping it aside first if it was marked unreadable.
+fn remove_over(path: &Path) -> std::io::Result<()> {
+    let not_kept = NOT_KEPT.lock().unwrap().iter().any(|p| p == path);
+    if not_kept {
+        keep(path)?;
+    }
+    remove_file_retrying(path)
+}
+
+fn remove_file_retrying(path: &Path) -> std::io::Result<()> {
+    let mut tries = if cfg!(windows) { 10 } else { 0 };
+    loop {
+        match fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) if tries > 0 => std::thread::sleep(Duration::from_millis(50)),
+            done => return done,
+        }
+        tries -= 1;
+    }
+}
+
+fn tmp_path(path: &Path) -> PathBuf {
+    // Never the file itself.
+    path.with_extension(if path.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("tmp")) { "new.tmp" } else { "tmp" })
+}
+
+/// Deletes `state.json`, `newest.json`, `pinned.json`, and any `.tmp` or `.unreadable*` siblings.
+pub fn forget_state(dir: &Path) {
+    let paths = [dir.join("state.json"), dir.join("newest.json"), dir.join("pinned.json")];
+    {
+        let mut not_kept = NOT_KEPT.lock().unwrap();
+        not_kept.retain(|p| !paths.iter().any(|target| target == p));
+    }
+    for path in &paths {
+        let _ = remove_file_retrying(path);
+        let _ = fs::remove_file(tmp_path(path));
+        forget_unreadable(path);
+    }
+}
+
 /// Replaces a file in one step, readable only by this user from the moment it exists. What is in it
 /// is on the disk before it takes the old one's place: after a power cut, there is one of the two.
 pub fn private_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    // Never the file itself.
-    let tmp = path.with_extension(if path.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("tmp")) { "new.tmp" } else { "tmp" });
+    let tmp = tmp_path(path);
     let _ = fs::remove_file(&tmp);
     let mut open = fs::OpenOptions::new();
     open.write(true).create_new(true);
@@ -988,7 +1139,9 @@ pub struct Node {
     /// Images and files this device can hand out, newest last.
     blobs: Mutex<Vec<Held>>,
     agent: ureq::Agent,
-    /// Writes state.json.
+    /// Where state.json, newest.json, and pinned.json live.
+    dir: PathBuf,
+    /// Writes state.json, newest.json, and pinned.json.
     saver: Arc<Saver>,
     /// See `leave`.
     left: AtomicBool,
@@ -1175,7 +1328,7 @@ impl Awaited {
         let asked = Instant::now();
         // Liveness probes only check reachability, so ask the peer to omit clip bodies.
         let my_id = node.me().id;
-        let have = if my_id.len() <= 200 && my_id.bytes().all(|b| b.is_ascii_graphic()) {
+        let have = if !my_id.is_empty() && my_id.len() <= 200 && my_id.bytes().all(|b| b.is_ascii_graphic()) {
             format!("{}-{my_id}", i64::MAX)
         } else {
             format!("{}-probe", i64::MAX)
@@ -1268,12 +1421,55 @@ impl Node {
     /// Opens a node that keeps its state in `dir`.
     pub fn open_in(dir: PathBuf, key: GroupKey, name: String) -> Arc<Self> {
         let _ = fs::create_dir_all(&dir);
-        let file = dir.join("state.json");
-        let (saved, all) = match read_saved(&file) {
-            None => (Saved::default(), true),
-            Some(read) => read.map_or((Saved::default(), false), |b| Saved::from_json(&b)),
+        let state_path = dir.join("state.json");
+        let newest_path = dir.join("newest.json");
+        let pinned_path = dir.join("pinned.json");
+
+        let (mut saved, state_ok, state_disk) = match read_saved(&state_path) {
+            None => (Saved::default(), true, DiskState::Absent),
+            Some(Ok(bytes)) => {
+                let (saved, ok) = Saved::from_json(&bytes);
+                let disk = if ok { DiskState::Present(bytes_hash(&bytes)) } else { DiskState::Unknown };
+                (saved, ok, disk)
+            }
+            Some(Err(_)) => (Saved::default(), false, DiskState::Unknown),
         };
-        let unreadable = (!all).then(|| keep_unreadable(&file));
+
+        // Load newest.json if present; fall back to legacy state.json only when newest.json does not exist.
+        let (newest_ok, newest_disk) = match read_saved(&newest_path) {
+            None => (true, DiskState::Absent),
+            Some(Ok(bytes)) => {
+                let (newest, ok) = load_newest(&bytes);
+                saved.newest = newest;
+                let disk = if ok { DiskState::Present(bytes_hash(&bytes)) } else { DiskState::Unknown };
+                (ok, disk)
+            }
+            Some(Err(_)) => {
+                saved.newest = None;
+                (false, DiskState::Unknown)
+            }
+        };
+
+        // Load pinned.json if present; fall back to legacy state.json only when pinned.json does not exist.
+        let (pinned_ok, pinned_disk) = match read_saved(&pinned_path) {
+            None => (true, DiskState::Absent),
+            Some(Ok(bytes)) => {
+                let (pinned, ok) = load_pinned(&bytes);
+                saved.pinned = pinned;
+                let disk = if ok { DiskState::Present(bytes_hash(&bytes)) } else { DiskState::Unknown };
+                (ok, disk)
+            }
+            Some(Err(_)) => {
+                saved.pinned = Vec::new();
+                (false, DiskState::Unknown)
+            }
+        };
+
+        let bad_state = (!state_ok).then(|| keep_unreadable(&state_path));
+        let bad_pinned = (!pinned_ok).then(|| keep_unreadable(&pinned_path));
+        let bad_newest = (!newest_ok).then(|| keep_unreadable(&newest_path));
+        let unreadable = bad_state.or(bad_pinned).or(bad_newest);
+
         let id = Some(saved.id).filter(|id| !id.is_empty()).unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
         let mut peers = HashMap::new();
         for p in saved.peers {
@@ -1298,13 +1494,15 @@ impl Node {
             .http_status_as_error(false)
             .build()
             .into();
+        let label = state_path.display().to_string();
+        let mut store = SplitStore { state_path, newest_path, pinned_path, state_disk, newest_disk, pinned_disk };
         let node = Arc::new_cyclic(|this: &Weak<Self>| Self {
             me: Mutex::new(PeerInfo { id, name, platform: platform().into(), addr: String::new(), version: VERSION.into() }),
             token: key.request_token(),
             key,
             state: Mutex::new(State {
                 clock: saved.clock.max(saved.newest.as_ref().map_or(0, |c| c.stamp)),
-                removed: saved.removed,
+                removed: saved.removed.into_iter().collect(),
                 pinned: saved.pinned,
                 newest: saved.newest,
                 behind: None,
@@ -1317,9 +1515,10 @@ impl Node {
             blobs: Mutex::new(blobs),
             arriving: Default::default(),
             agent,
-            saver: Saver::new(file, {
+            dir,
+            saver: Saver::with_writer(label, {
                 let this = this.clone();
-                move || serde_json::to_vec(&this.upgrade()?.saved()).ok()
+                move || this.upgrade().map(|node| store.sync(&node))
             }),
             left: AtomicBool::new(false),
             this: this.clone(),
@@ -1496,32 +1695,46 @@ impl Node {
         self.saver.flush();
     }
 
-    /// What belongs on the disk now.
-    fn saved(&self) -> Saved {
+    /// What belongs on the disk now, split into metadata, shared newest clip, and pinned clips.
+    fn snapshot(&self) -> (Saved, Option<Clip>, Vec<Clip>) {
+        let id = self.me().id;
         let (blobs, read) = {
             let held = self.blobs.lock().unwrap();
             let blobs = held.iter().filter_map(|b| Some((b.sha.clone(), b.path.to_str()?.to_string()))).collect();
-            (blobs, held.iter().filter_map(|b| b.read.filter(|r| r.1).map(|r| (b.sha.clone(), r.0))).collect())
+            let read = held.iter().filter_map(|b| b.read.filter(|r| r.1).map(|r| (b.sha.clone(), r.0))).collect();
+            (blobs, read)
         };
         let st = self.state.lock().unwrap();
-        Saved {
-            id: self.me().id,
+        let mut peers: Vec<PeerInfo> = st.peers.values().map(|p| p.info.clone()).collect();
+        peers.sort_by(|a, b| a.id.cmp(&b.id));
+        let saved = Saved {
+            id,
             clock: st.clock,
-            newest: st.shared().cloned(),
-            peers: st.peers.values().map(|p| p.info.clone()).collect(),
+            newest: None,
+            peers,
             blobs,
             read,
-            removed: st.removed.clone(),
-            pinned: st.pinned.clone(),
-        }
+            removed: st.removed.iter().cloned().collect(),
+            pinned: Vec::new(),
+        };
+        let newest = st.shared().cloned();
+        let pinned = st.pinned.clone();
+        (saved, newest, pinned)
+    }
+
+    /// Stops saving and deletes `state.json`, `newest.json`, `pinned.json`, and any `.tmp` or
+    /// `.unreadable*` siblings in this node's folder.
+    pub fn forget_all(&self) {
+        self.left.store(true, Ordering::SeqCst);
+        // Waits for what is being written.
+        self.saver.stop();
+        forget_state(&self.dir);
     }
 
     /// This device leaves the group, and the app deletes what is on the disk after this. What is
     /// still on its way must not bring any of it back: nothing is written from now on.
     pub fn leave(&self) {
-        self.left.store(true, Ordering::SeqCst);
-        // Waits for what is being written.
-        self.saver.stop();
+        self.forget_all();
     }
 
     fn has_left(&self) -> bool {
@@ -3710,7 +3923,9 @@ mod tests {
         // Never on disk, and down to the newest when cleared.
         node.flush();
         let state = fs::read_to_string(dir.join("state.json")).unwrap();
-        assert!(state.contains("copy 7") && !state.contains("copy 11"), "{state}");
+        let newest = fs::read_to_string(dir.join("newest.json")).unwrap();
+        assert!(!state.contains("copy 7") && !state.contains("copy 11"), "{state}");
+        assert!(newest.contains("copy 7") && !newest.contains("copy 11"), "{newest}");
         node.clear_recent(&dir);
         assert_eq!(lines(), ["copy 7"]);
         assert_eq!(node.recent_clip(&sha256_hex(b"copy 11")), None);
@@ -3972,8 +4187,10 @@ mod tests {
         // Nobody else hears of it, and it isn't on the disk.
         node.flush();
         assert_eq!(node.hello().newest.unwrap().id, "for all");
-        let disk = fs::read_to_string(dir.join("state.json")).unwrap();
-        assert!(disk.contains("for all") && !disk.contains("for me"));
+        let state_disk = fs::read_to_string(dir.join("state.json")).unwrap();
+        let newest_disk = fs::read_to_string(dir.join("newest.json")).unwrap();
+        assert!(!state_disk.contains("for all") && !state_disk.contains("for me"));
+        assert!(newest_disk.contains("for all") && !newest_disk.contains("for me"));
 
         // One from before it is news to the group, but not for the clipboard.
         assert!(!node.accept(text(9, "old"), "received"));
@@ -4280,10 +4497,10 @@ mod tests {
     #[test]
     fn what_is_copied_gets_to_the_disk_by_itself() {
         let (node, dir) = alone();
-        let (state, key) = (dir.join("state.json"), node.key.clone());
+        let (newest, key) = (dir.join("newest.json"), node.key.clone());
         let end = Instant::now() + Duration::from_secs(10);
         node.new_text_clip("a copy".into());
-        while !fs::read_to_string(&state).is_ok_and(|s| s.contains("a copy")) {
+        while !fs::read_to_string(&newest).is_ok_and(|s| s.contains("a copy")) {
             assert!(Instant::now() < end, "never written");
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -4907,6 +5124,212 @@ mod tests {
         node.remove("b");
         assert!(!node.others.lock().unwrap().contains_key("b"));
         assert!(!node.slow.lock().unwrap().contains_key("b"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_monolithic_state_migrates_into_split_files() {
+        let dir = std::env::temp_dir().join(format!("tailclip-migrate-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let key = GroupKey::generate();
+        let peer = PeerInfo { id: "peer-1".into(), name: "Phone".into(), platform: "android".into(), addr: "100.64.0.2:8788".into(), version: "0.32.0".into() };
+        let newest = Clip { id: "n1".into(), origin: "peer-1".into(), origin_name: "Phone".into(), stamp: 123_456, ..Clip::text("from 0.32".into()) };
+        let pin1 = Clip { id: "p1".into(), origin: "legacy-id".into(), origin_name: "A".into(), stamp: 100, ..Clip::text("pin one".into()) };
+        let pin2 = Clip { id: "p2".into(), origin: "legacy-id".into(), origin_name: "A".into(), stamp: 101, ..Clip::text("pin two".into()) };
+        let legacy = serde_json::json!({
+            "id": "legacy-id",
+            "clock": 123_456u64,
+            "newest": newest,
+            "peers": [peer],
+            "blobs": [],
+            "read": {},
+            "removed": ["gone-peer"],
+            "pinned": [pin1, pin2],
+        });
+        fs::write(dir.join("state.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(!dir.join("newest.json").exists() && !dir.join("pinned.json").exists());
+
+        let node = Node::open_in(dir.clone(), key.clone(), "A".into());
+        node.flush();
+        assert_eq!(node.unreadable, None);
+        assert_eq!(node.me().id, "legacy-id");
+        assert_eq!(node.state.lock().unwrap().clock, 123_456);
+        assert!(node.state.lock().unwrap().peers.contains_key("peer-1"));
+        assert!(node.state.lock().unwrap().removed.contains("gone-peer"));
+        assert_eq!(node.newest().as_ref().and_then(|c| c.text.as_deref()), Some("from 0.32"));
+        let pinned: Vec<String> = node.recent().into_iter().filter(|r| r.pinned).map(|r| r.line).collect();
+        assert_eq!(pinned, ["pin one", "pin two"]);
+
+        // Split files are on disk, and state.json no longer embeds newest or pinned.
+        let state_raw = fs::read_to_string(dir.join("state.json")).unwrap();
+        assert!(!state_raw.contains("from 0.32") && !state_raw.contains("pin one"), "{state_raw}");
+        let state_val: serde_json::Value = serde_json::from_str(&state_raw).unwrap();
+        assert!(state_val.get("newest").is_none() && state_val.get("pinned").is_none());
+        let disk_newest: Clip = serde_json::from_slice(&fs::read(dir.join("newest.json")).unwrap()).unwrap();
+        assert_eq!(disk_newest.text.as_deref(), Some("from 0.32"));
+        let disk_pinned: Vec<Clip> = serde_json::from_slice(&fs::read(dir.join("pinned.json")).unwrap()).unwrap();
+        assert_eq!(disk_pinned.len(), 2);
+
+        // Simulate a crash mid-migration: newest.json already written with newer data, pinned.json
+        // missing, and state.json still legacy monolithic.
+        let after_split = Clip { id: "n2".into(), origin: "peer-1".into(), origin_name: "Phone".into(), stamp: 200_000, ..Clip::text("after split".into()) };
+        fs::write(dir.join("state.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        fs::write(dir.join("newest.json"), serde_json::to_vec(&after_split).unwrap()).unwrap();
+        fs::remove_file(dir.join("pinned.json")).unwrap();
+        let resumed = Node::open_in(dir.clone(), key.clone(), "A".into());
+        resumed.flush();
+        assert_eq!(resumed.unreadable, None);
+        assert_eq!(resumed.newest().as_ref().and_then(|c| c.text.as_deref()), Some("after split"));
+        let resumed_pinned: Vec<String> = resumed.recent().into_iter().filter(|r| r.pinned).map(|r| r.line).collect();
+        assert_eq!(resumed_pinned, ["pin one", "pin two"]);
+        assert!(dir.join("pinned.json").exists());
+
+        // Unpinning all clips removes pinned.json.
+        assert!(resumed.pin(&sha256_hex(b"pin one"), false));
+        assert!(resumed.pin(&sha256_hex(b"pin two"), false));
+        resumed.flush();
+        assert!(!dir.join("pinned.json").exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_newest_is_quarantined_without_losing_state_or_pinned() {
+        let dir = std::env::temp_dir().join(format!("tailclip-corrupt-newest-{}", uuid::Uuid::new_v4()));
+        let key = GroupKey::generate();
+        let node = Node::open_in(dir.clone(), key.clone(), "A".into());
+        let id = node.me().id;
+        node.learn(PeerInfo { id: "peer-1".into(), name: "Peer".into(), platform: "linux".into(), addr: "100.64.0.2:8788".into(), version: "1".into() }, true);
+        let pinned_clip = node.new_text_clip("keep me".into());
+        assert!(node.pin(&pinned_clip.sha256, true));
+        node.new_text_clip("latest".into());
+        node.flush();
+
+        let newest_file = dir.join("newest.json");
+        fs::write(&newest_file, b"{corrupt json").unwrap();
+
+        let again = Node::open_in(dir.clone(), key.clone(), "A".into());
+        again.flush();
+        assert_eq!(again.unreadable, Some(unreadable(&newest_file)[0].clone()));
+        assert_eq!(fs::read(&unreadable(&newest_file)[0]).unwrap(), b"{corrupt json");
+        assert_eq!(again.me().id, id);
+        assert!(again.state.lock().unwrap().peers.contains_key("peer-1"));
+        assert_eq!(again.newest(), None);
+        let pinned: Vec<String> = again.recent().into_iter().filter(|r| r.pinned).map(|r| r.line).collect();
+        assert_eq!(pinned, ["keep me"]);
+        assert!(!newest_file.exists(), "corrupt newest.json should be removed once quarantined");
+
+        // Subsequent restart reports no corruption and preserves state and pinned.
+        let after = Node::open_in(dir.clone(), key, "A".into());
+        assert_eq!(after.unreadable, None);
+        assert_eq!(after.me().id, id);
+        assert!(after.state.lock().unwrap().peers.contains_key("peer-1"));
+        assert_eq!(after.recent().into_iter().filter(|r| r.pinned).count(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn metadata_updates_do_not_rewrite_newest_or_pinned() {
+        let dir = std::env::temp_dir().join(format!("tailclip-write-amp-{}", uuid::Uuid::new_v4()));
+        let blobs = dir.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        let node = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
+
+        let pinned_clip = node.new_text_clip("pinned text".into());
+        assert!(node.pin(&pinned_clip.sha256, true));
+        let old_file = dir.join("old.txt");
+        let keep_file = dir.join("keep.txt");
+        fs::write(&old_file, "old payload").unwrap();
+        fs::write(&keep_file, "keep payload").unwrap();
+        let old_clip = node.new_file_clip("file", &old_file, "old.txt".into(), "text/plain".into()).unwrap();
+        let keep_clip = node.new_file_clip("file", &keep_file, "keep.txt".into(), "text/plain".into()).unwrap();
+        node.new_text_clip("newest text".into());
+        node.flush();
+
+        let state_file = dir.join("state.json");
+        let newest_file = dir.join("newest.json");
+        let pinned_file = dir.join("pinned.json");
+        assert!(state_file.exists() && newest_file.exists() && pinned_file.exists());
+
+        // Backdate mtimes so any accidental rewrite produces a clearly different timestamp.
+        let past = std::time::SystemTime::now() - Duration::from_secs(60);
+        for f in [&newest_file, &pinned_file] {
+            fs::File::options().write(true).open(f).unwrap().set_modified(past).unwrap();
+        }
+
+        #[cfg(unix)]
+        let stamp = |p: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::metadata(p).unwrap();
+            (m.modified().unwrap(), m.ino())
+        };
+        #[cfg(not(unix))]
+        let stamp = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+
+        let newest_before = stamp(&newest_file);
+        let pinned_before = stamp(&pinned_file);
+
+        node.learn(PeerInfo { id: "p1".into(), name: "Peer One".into(), platform: "linux".into(), addr: "100.64.0.9:8788".into(), version: "1".into() }, true);
+        node.flush();
+        assert!(fs::read_to_string(&state_file).unwrap().contains("Peer One"));
+        assert_eq!(stamp(&newest_file), newest_before, "learn() must not rewrite newest.json");
+        assert_eq!(stamp(&pinned_file), pinned_before, "learn() must not rewrite pinned.json");
+
+        node.rename("Renamed Device");
+        node.flush();
+        assert_eq!(stamp(&newest_file), newest_before, "rename() must not rewrite newest.json");
+        assert_eq!(stamp(&pinned_file), pinned_before, "rename() must not rewrite pinned.json");
+
+        assert!(node.remove_recent(&old_clip.sha256, &blobs));
+        node.flush();
+        assert!(!fs::read_to_string(&state_file).unwrap().contains(&old_clip.sha256));
+        assert_eq!(stamp(&newest_file), newest_before, "remove_recent() must not rewrite newest.json");
+        assert_eq!(stamp(&pinned_file), pinned_before, "remove_recent() must not rewrite pinned.json");
+
+        let moved_file = dir.join("moved.txt");
+        fs::rename(&keep_file, &moved_file).unwrap();
+        node.moved(&keep_clip.sha256, &moved_file);
+        node.flush();
+        assert!(fs::read_to_string(&state_file).unwrap().contains("moved.txt"));
+        assert_eq!(stamp(&newest_file), newest_before, "moved() must not rewrite newest.json");
+        assert_eq!(stamp(&pinned_file), pinned_before, "moved() must not rewrite pinned.json");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn forget_all_deletes_all_state_files_and_stops_saving() {
+        let dir = std::env::temp_dir().join(format!("tailclip-forget-all-{}", uuid::Uuid::new_v4()));
+        let node = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
+        let pin = node.new_text_clip("pin me".into());
+        assert!(node.pin(&pin.sha256, true));
+        node.new_text_clip("newest".into());
+        node.flush();
+
+        let state_file = dir.join("state.json");
+        let newest_file = dir.join("newest.json");
+        let pinned_file = dir.join("pinned.json");
+        assert!(state_file.exists() && newest_file.exists() && pinned_file.exists());
+
+        // Create leftover .tmp and .unreadable siblings for all three files.
+        for f in [&state_file, &newest_file, &pinned_file] {
+            fs::write(tmp_path(f), b"tmp").unwrap();
+            fs::write(&unreadable(f)[0], b"bad").unwrap();
+        }
+
+        node.forget_all();
+        for f in [&state_file, &newest_file, &pinned_file] {
+            assert!(!f.exists(), "{} should be removed", f.display());
+            assert!(!tmp_path(f).exists(), "tmp for {} should be removed", f.display());
+            assert!(unreadable(f).iter().all(|u| !u.exists()), "unreadable for {} should be removed", f.display());
+        }
+
+        // Subsequent mutations must not recreate any state files.
+        let again = node.new_text_clip("after forget".into());
+        node.pin(&again.sha256, true);
+        node.flush();
+        assert!(!state_file.exists() && !newest_file.exists() && !pinned_file.exists());
+
         let _ = fs::remove_dir_all(dir);
     }
 }

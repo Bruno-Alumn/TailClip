@@ -3,6 +3,18 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.33.0] - 2027-01-02
+
+Lighter state saving on desktop and more resilient multi-file unpacking on Android.
+
+### Changed
+- Mac, Windows and Linux: device metadata, the latest clip, and pinned texts are now saved in separate files (`state.json`, `newest.json`, `pinned.json`) so routine updates no longer rewrite megabytes of text on disk. Existing single-file state migrates automatically on startup, and a damaged file is set aside without losing the others.
+- Android: multi-file bundles now stay open through a single file handle while unpacking, avoiding repeated opens and surviving cache cleanup mid-unpack.
+
+### Fixed
+- Android: reusing a recently downloaded file refreshes its timestamp so cache cleanup does not evict it while it is still active.
+- Mac: a device that comes back online via a clip send wakes pending retries right away.
+
 ## [0.32.0] - 2027-01-02
 
 Faster file transfers, lighter health checks, and less disk work on every platform.

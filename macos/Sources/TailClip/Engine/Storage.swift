@@ -26,10 +26,21 @@ enum Storage {
         return d
     }
 
+    /// Deletes the saved state files (and any unreadable backups) in `dir`.
+    static func forgetGroup(in dir: URL) {
+        keeping.withLock {
+            for file in stateFiles + allUnreadable {
+                let url = dir.appendingPathComponent(file)
+                try? FileManager.default.removeItem(at: url)
+                if !FileManager.default.fileExists(atPath: url.path) { notKept.remove(url) }
+            }
+        }
+    }
+
     /// Deletes what is known of the group's devices and clips, and TailClip's own copies of what
     /// was copied and received, not what is in Downloads.
     static func forgetGroup() {
-        for file in ["state.json"] + unreadable { try? FileManager.default.removeItem(at: supportDir.appendingPathComponent(file)) }
+        forgetGroup(in: supportDir)
         try? FileManager.default.removeItem(at: blobDir)
     }
 
@@ -138,20 +149,151 @@ enum Storage {
         }
     }
 
+    static let stateFile = "state.json"
+    static let newestFile = "newest.json"
+    static let pinnedFile = "pinned.json"
+    static let stateFiles = [stateFile, newestFile, pinnedFile]
+
+    /// Raw on-disk status of an optional sidecar file (`newest.json` or `pinned.json`) as loaded.
+    enum SavedBytes: Equatable, Sendable {
+        case absent
+        case data(Data)
+    }
+
+    struct Loaded {
+        var state: Saved?
+        var unreadable: URL?
+        /// Non-nil when `state.json` existed and decoded cleanly without gaps or legacy clip fields.
+        var stateBytes: Data?
+        /// Non-nil when `newest.json` on disk already matches `state?.newest`.
+        var newestBytes: SavedBytes?
+        /// Non-nil when `pinned.json` on disk already matches `state?.pinned`.
+        var pinnedBytes: SavedBytes?
+    }
+
+    /// Metadata-only projection written to `state.json`, with sorted `peers` and `removed` so
+    /// encoded bytes are deterministic across mutations.
+    private struct Meta: Encodable {
+        var id: String
+        var clock: UInt64
+        var peers: [PeerInfo]
+        var hubURL: String?
+        var blobs: [Blob]?
+        var removed: [String]?
+
+        init(_ s: Saved) {
+            id = s.id
+            clock = s.clock
+            peers = s.peers.sorted { $0.id < $1.id }
+            hubURL = s.hubURL
+            blobs = s.blobs
+            removed = s.removed.map { $0.sorted() }
+        }
+    }
+
+    /// Encodes `state.json` metadata without `newest` or `pinned`.
+    static func encodeMeta(_ s: Saved) throws -> Data {
+        try jsonEncoder.encode(Meta(s))
+    }
+
+    /// Encodes `newest.json` or `pinned.json`. `Clip` has no dictionary or set fields, so omitting
+    /// `.sortedKeys` avoids unnecessary key sorting on multi-MB clips.
+    static func encodeClip<T: Encodable>(_ value: T) throws -> Data {
+        try JSONEncoder().encode(value)
+    }
+
+    /// Loads `state.json`, `newest.json`, and `pinned.json` independently, falling back to legacy
+    /// inline `newest`/`pinned` in `state.json` when the split sidecar files are not present yet.
+    static func load(from dir: URL) -> Loaded {
+        let stateURL = dir.appendingPathComponent(stateFile)
+        let newestURL = dir.appendingPathComponent(newestFile)
+        let pinnedURL = dir.appendingPathComponent(pinnedFile)
+        let fm = FileManager.default
+        var unreadable: URL?
+        func note(_ file: URL) {
+            let kept = keep(file) ?? file
+            if unreadable == nil { unreadable = kept }
+        }
+
+        var state: Saved?
+        var stateBytes: Data?
+        if fm.fileExists(atPath: stateURL.path) {
+            let gaps = Gaps(), decoder = JSONDecoder()
+            decoder.userInfo[Gaps.key] = gaps
+            let raw = try? Data(contentsOf: stateURL)
+            state = raw.flatMap { try? decoder.decode(Saved.self, from: $0) }
+            if state == nil || gaps.found {
+                note(stateURL)
+            } else if state?.newest == nil, state?.pinned == nil {
+                stateBytes = raw
+            }
+        }
+
+        var newest: Clip?
+        var newestBytes: SavedBytes?
+        if fm.fileExists(atPath: newestURL.path) {
+            let raw = try? Data(contentsOf: newestURL)
+            if let raw, let clip = try? JSONDecoder().decode(Clip.self, from: raw) {
+                newest = clip
+                newestBytes = .data(raw)
+            } else {
+                note(newestURL)
+                newest = state?.newest
+            }
+        } else {
+            newest = state?.newest
+            if newest == nil { newestBytes = .absent }
+        }
+
+        var pinned: [Clip]?
+        var pinnedBytes: SavedBytes?
+        if fm.fileExists(atPath: pinnedURL.path) {
+            let gaps = Gaps(), decoder = JSONDecoder()
+            decoder.userInfo[Gaps.key] = gaps
+            let raw = try? Data(contentsOf: pinnedURL)
+            let items = raw.flatMap { try? decoder.decode([Readable<Clip>].self, from: $0) }
+            if let items {
+                let good = items.compactMap(\.it)
+                pinned = good
+                if gaps.found {
+                    note(pinnedURL)
+                } else if !good.isEmpty {
+                    pinnedBytes = raw.map(SavedBytes.data)
+                }
+            } else {
+                note(pinnedURL)
+                pinned = state?.pinned
+            }
+        } else {
+            pinned = state?.pinned
+            if pinned?.isEmpty ?? true { pinnedBytes = .absent }
+        }
+
+        if state != nil {
+            state?.newest = newest
+            state?.pinned = pinned
+        } else if newest != nil || !(pinned?.isEmpty ?? true) {
+            state = Saved(id: "", clock: 0, newest: newest, peers: [], hubURL: nil, blobs: nil, removed: nil, pinned: pinned)
+        }
+        return Loaded(state: state, unreadable: unreadable, stateBytes: stateBytes, newestBytes: newestBytes, pinnedBytes: pinnedBytes)
+    }
+
     /// Also returns where the old file is, if not all of it could be read: the next one replaces it.
     static func loadState(from dir: URL) -> (state: Saved?, unreadable: URL?) {
-        let file = dir.appendingPathComponent("state.json")
-        guard FileManager.default.fileExists(atPath: file.path) else { return (nil, nil) }
-        let gaps = Gaps(), decoder = JSONDecoder()
-        decoder.userInfo[Gaps.key] = gaps
-        let state = (try? Data(contentsOf: file)).flatMap { try? decoder.decode(Saved.self, from: $0) }
-        guard state == nil || gaps.found else { return (state, nil) }
-        return (state, keep(file) ?? file)
+        let loaded = load(from: dir)
+        return (loaded.state, loaded.unreadable)
+    }
+
+    static func unreadableNames(for base: String) -> [String] {
+        ["", "-2", "-3", "-4", "-5"].map { "\(base).unreadable\($0).json" }
     }
 
     /// What the file is called then. An accident can happen more than once, and what an earlier one
     /// left may be all there is of it.
-    static let unreadable = ["", "-2", "-3", "-4", "-5"].map { "state.unreadable\($0).json" }
+    static let unreadable = unreadableNames(for: "state")
+
+    /// All unreadable backup names across the split state files.
+    static let allUnreadable = ["state", "newest", "pinned"].flatMap(unreadableNames(for:))
 
     /// Files that couldn't be kept yet. Nothing is saved over those.
     private static var notKept: Set<URL> = []
@@ -163,7 +305,8 @@ enum Storage {
     private static func keep(_ file: URL) -> URL? {
         keeping.lock()
         defer { keeping.unlock() }
-        let names = unreadable.map { file.deletingLastPathComponent().appendingPathComponent($0) }
+        let base = file.deletingPathExtension().lastPathComponent
+        let names = unreadableNames(for: base).map { file.deletingLastPathComponent().appendingPathComponent($0) }
         let kept = names.first { !FileManager.default.fileExists(atPath: $0.path) } ?? names.last!
         // One that nobody may read can still be moved.
         let isKept = !FileManager.default.fileExists(atPath: file.path) || copy(file, to: kept) || rename(file.path, kept.path) == 0
@@ -178,19 +321,57 @@ enum Storage {
         return true
     }
 
-    /// Returns what went wrong, if it isn't on the disk now.
-    @discardableResult
-    static func saveState(_ s: Saved, to dir: URL) -> Error? {
-        let file = dir.appendingPathComponent("state.json")
+    /// Writes `data` atomically to `file` with 0600 permissions, keeping any unreadable file first.
+    static func writeFile(_ data: Data, to file: URL) -> Error? {
         do {
-            let d = try jsonEncoder.encode(s)
             guard keeping.withLock({ !notKept.contains(file) || keep(file) != nil }) else { return CocoaError(.fileWriteNoPermission) }
-            try d.write(to: file, options: [.atomic])
+            try data.write(to: file, options: [.atomic])
         } catch {
             return error
         }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         return nil
+    }
+
+    /// Removes `file` if it exists, keeping any unreadable file first.
+    static func removeFile(_ file: URL) -> Error? {
+        guard keeping.withLock({ !notKept.contains(file) || keep(file) != nil }) else { return CocoaError(.fileWriteNoPermission) }
+        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+        do {
+            try FileManager.default.removeItem(at: file)
+        } catch let e as CocoaError where e.code == .fileNoSuchFile {
+            return nil
+        } catch {
+            return error
+        }
+        return nil
+    }
+
+    /// Returns what went wrong, if it isn't on the disk now.
+    /// Writes `newest.json` and `pinned.json` before atomically replacing `state.json`, so a crash
+    /// mid-migration from a legacy monolithic `state.json` never loses data.
+    @discardableResult
+    static func saveState(_ s: Saved, to dir: URL) -> Error? {
+        do {
+            let newest = try s.newest.map { try encodeClip($0) }
+            let pinned = try (s.pinned.flatMap { $0.isEmpty ? nil : $0 }).map { try encodeClip($0) }
+            let meta = try encodeMeta(s)
+            let newestURL = dir.appendingPathComponent(newestFile)
+            if let newest {
+                if let e = writeFile(newest, to: newestURL) { return e }
+            } else if let e = removeFile(newestURL) {
+                return e
+            }
+            let pinnedURL = dir.appendingPathComponent(pinnedFile)
+            if let pinned {
+                if let e = writeFile(pinned, to: pinnedURL) { return e }
+            } else if let e = removeFile(pinnedURL) {
+                return e
+            }
+            return writeFile(meta, to: dir.appendingPathComponent(stateFile))
+        } catch {
+            return error
+        }
     }
 
     /// How many images and files this Mac keeps for others to fetch.

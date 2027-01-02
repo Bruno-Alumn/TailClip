@@ -681,7 +681,7 @@ async fn what_is_on_its_way_leaves_nothing_after_leaving() {
     assert!(nobody(&listener).await);
     // Nothing is written on another thread either.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!a.dir.join("state.json").exists() && !blobs.exists());
+    assert!(!a.dir.join("state.json").exists() && !a.dir.join("newest.json").exists() && !a.dir.join("pinned.json").exists() && !blobs.exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1145,6 +1145,7 @@ fn saving_from_many_threads_keeps_the_state_readable() {
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(dir.join("state.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(dir.join("newest.json")).unwrap().permissions().mode() & 0o777, 0o600);
     }
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1191,14 +1192,28 @@ fn what_can_be_read_of_the_saved_state_is_kept() {
         let mut bad = good.clone();
         bad[field] = serde_json::json!(-1.5);
         let is = |f: &str| usize::from(field == f);
-        assert_eq!(after(&bad), (field != "id", field != "newest", 2 - 2 * is("peers"), 2 - 2 * is("pinned"), 2 - 2 * is("blobs")), "{field}");
+        assert_eq!(after(&bad), (field != "id", true, 2 - 2 * is("peers"), 2, 2 - 2 * is("blobs")), "{field}");
     }
-    for field in ["peers", "pinned", "blobs"] {
+    for field in ["peers", "blobs"] {
         let mut bad = good.clone();
         bad[field][0] = serde_json::json!({"id": 7});
         let is = |f: &str| usize::from(field == f);
-        assert_eq!(after(&bad), (true, true, 2 - is("peers"), 2 - is("pinned"), 2 - is("blobs")), "one of the {field}");
+        assert_eq!(after(&bad), (true, true, 2 - is("peers"), 2, 2 - is("blobs")), "one of the {field}");
     }
+    // Partial corruption of pinned.json preserves the valid pinned entries and state/newest.
+    let pinned_file = dir.join("pinned.json");
+    let good_pinned = std::fs::read(&pinned_file).unwrap();
+    let mut bad_pinned: serde_json::Value = serde_json::from_slice(&good_pinned).unwrap();
+    bad_pinned[0] = serde_json::json!({"id": 7});
+    std::fs::write(&pinned_file, serde_json::to_vec(&bad_pinned).unwrap()).unwrap();
+    let again = Node::open_in(dir.clone(), key.clone(), "A".into());
+    again.flush();
+    assert_eq!(again.unreadable, Some(first(&pinned_file)));
+    assert_eq!(again.me().id, node.me().id);
+    assert!(again.newest().is_some());
+    assert_eq!(again.recent().iter().filter(|r| r.pinned).count(), 1);
+    forget_unreadable(&pinned_file);
+    std::fs::write(&pinned_file, &good_pinned).unwrap();
     // None of it, or nobody may read it.
     forget_unreadable(&file);
     for hidden in [false, true] {
@@ -1231,7 +1246,8 @@ fn what_can_be_read_of_the_saved_state_is_kept() {
     again.new_text_clip("copied after that".into());
     again.flush();
     assert_eq!(std::fs::read_to_string(first(&file)).unwrap(), "all that was saved, for a moment out of reach");
-    assert!(std::fs::read_to_string(&file).unwrap().contains("copied after that"));
+    assert!(std::fs::read_to_string(&file).unwrap().contains(&again.me().id));
+    assert!(std::fs::read_to_string(dir.join("newest.json")).unwrap().contains("copied after that"));
     // A second accident doesn't cost that one, nor what was saved since. There can be a lot more in the first.
     std::fs::write(first(&file), "x".repeat(5_000)).unwrap();
     for n in 1..5 {

@@ -2713,7 +2713,7 @@ class PeerNodeTest {
             val names = Incoming.withZip(clip, localSource, cache) { zip ->
                 assertEquals(local, zip)
                 assertEquals(emptyList<String>(), cache.list()!!.toList())
-                FileBundle.of(zip)!!.files.map { it.path }
+                FileBundle.of(zip)!!.use { it.files.map { f -> f.path } }
             }
             assertEquals(listOf("a.txt", "b.txt"), names)
             assertTrue("local blob is preserved", local.isFile)
@@ -2722,7 +2722,7 @@ class PeerNodeTest {
             val fallbackNames = Incoming.withZip(clip, streamSource, cache) { zip ->
                 assertEquals(cache, zip.parentFile)
                 assertTrue(zip != local)
-                FileBundle.of(zip)!!.files.map { it.path }
+                FileBundle.of(zip)!!.use { it.files.map { f -> f.path } }
             }
             assertEquals(listOf("a.txt", "b.txt"), fallbackNames)
             assertEquals("temp zip deleted", emptyList<String>(), cache.list()!!.toList())
@@ -2779,5 +2779,28 @@ class PeerNodeTest {
             allowWrite.countDown()
             node.stop()
         }
+    }
+
+    @Test fun `fetching an aged cached blob refreshes its timestamp so cleanup keeps it`() {
+        val (a, _) = pair()
+        val data = "aged cached blob".toByteArray()
+        val agedSha = a.node.sendFile(data.inputStream(), "aged.bin", "application/octet-stream").first
+        val agedClip = a.node.newest!!
+        val others = (1..5).map { i -> a.node.sendFile("other $i".byteInputStream(), "$i.bin", "application/octet-stream").first }
+
+        val now = System.currentTimeMillis()
+        val agedFile = a.node.blob(agedSha)!!
+        agedFile.setLastModified(now - 7_200_000)
+        others.forEach { a.node.blob(it)!!.setLastModified(now - 3_600_000) }
+
+        val fetched = a.node.fetchBlob(agedClip)
+        assertEquals(agedFile, fetched)
+        assertTrue("timestamp refreshed", agedFile.lastModified() > System.currentTimeMillis() - 60_000)
+
+        // Trigger clearOut with enough newer blobs that an unrefreshed aged blob would be evicted.
+        repeat(5) { i -> a.node.sendFile("newer $i".byteInputStream(), "n$i.bin", "application/octet-stream") }
+        assertNotNull("aged blob preserved by clearOut", a.node.blob(agedSha))
+        assertArrayEquals(data, a.node.blob(agedSha)!!.readBytes())
+        assertTrue("older untouched blobs were cleared out", others.any { a.node.blob(it) == null })
     }
 }

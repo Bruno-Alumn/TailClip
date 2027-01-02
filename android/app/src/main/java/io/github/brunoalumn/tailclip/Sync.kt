@@ -351,23 +351,25 @@ object Incoming {
 
     /** Null if it isn't a bundle after all, or is one with nothing but empty folders. Then it's saved as the ZIP it is. */
     private fun unpack(ctx: Context, zip: File): List<Uri>? = synchronized(unpacking) {
-        val bundle = FileBundle.of(zip)?.takeIf { it.files.isNotEmpty() } ?: return@synchronized null
-        // A folder keeps its name, or gets a new one if there is one of that name: its files
-        // must not end up between others.
-        val folders = bundle.files.mapNotNull { it.folder.substringBefore('/').ifEmpty { null } }.distinct().associateWith { freeFolder(ctx, it) }
-        val done = mutableListOf<Uri>()
-        try {
-            for (f in bundle.files) {
-                val top = f.folder.substringBefore('/')
-                val folder = if (top.isEmpty()) "" else "/" + folders[top] + f.folder.removePrefix(top)
-                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
-                done += bundle.open(f).use { save(ctx, f.name, mime, folder, it) }
+        FileBundle.of(zip)?.use { bundle ->
+            if (bundle.files.isEmpty()) return@use null
+            // A folder keeps its name, or gets a new one if there is one of that name: its files
+            // must not end up between others.
+            val folders = bundle.files.mapNotNull { it.folder.substringBefore('/').ifEmpty { null } }.distinct().associateWith { freeFolder(ctx, it) }
+            val done = mutableListOf<Uri>()
+            try {
+                for (f in bundle.files) {
+                    val top = f.folder.substringBefore('/')
+                    val folder = if (top.isEmpty()) "" else "/" + folders[top] + f.folder.removePrefix(top)
+                    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
+                    done += bundle.open(f).use { save(ctx, f.name, mime, folder, it) }
+                }
+            } catch (e: Exception) {
+                done.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
+                throw e
             }
-        } catch (e: Exception) {
-            done.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
-            throw e
+            done
         }
-        done
     }
 
     /** "Photos", or "Photos (2)" if this app saved a folder of that name before. */

@@ -543,10 +543,9 @@ fn forget_group(config: &Path, blobs: &Path) {
     if let Err(e) = core::delete_key(config) {
         core::log(format!("couldn't delete the group's key: {e}"));
     }
-    let _ = std::fs::remove_file(config.join("state.json"));
+    core::forget_state(config);
     core::forget_unreadable(&config.join("group.key"));
     core::forget_unreadable(&config.join("group.json")); // What 0.29.2 called them.
-    core::forget_unreadable(&config.join("state.json"));
     let _ = std::fs::remove_dir_all(blobs);
 }
 
@@ -3139,13 +3138,24 @@ mod tests {
         }
         std::fs::write(&own, "the user's").unwrap();
         let node = tailclip_core::Node::open_in(config.clone(), GroupKey::generate(), "here".into());
+        let mut clip = core::Clip::text("a clip".into());
+        clip.stamp = 1;
+        clip.origin = "other".into();
+        let sha = clip.sha256.clone();
+        assert!(node.accept(clip, "test"));
+        assert!(node.pin(&sha, true));
         std::fs::write(config.join("group.key"), "key").unwrap();
-        for kept in ["state.json", "group.key", "group.json"].iter().flat_map(|f| core::unreadable(&config.join(f))) {
+        for kept in ["state.json", "newest.json", "pinned.json", "group.key", "group.json"]
+            .iter()
+            .flat_map(|f| core::unreadable(&config.join(f)))
+        {
             std::fs::write(kept, "a pinned text, or a key").unwrap();
         }
         std::fs::write(blobs.join("0123"), "a picture").unwrap();
         node.flush();
         assert!(config.join("state.json").exists());
+        assert!(config.join("newest.json").exists());
+        assert!(config.join("pinned.json").exists());
 
         forget_group(&config, &blobs);
         assert_eq!(std::fs::read_dir(&config).unwrap().count(), 0);

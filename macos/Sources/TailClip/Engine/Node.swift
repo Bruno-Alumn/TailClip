@@ -19,7 +19,7 @@ final class Node {
     private let q = DispatchQueue(label: "tailclip.node")
     /// Writes what was copied here to disk, while the clip is on its way already.
     private let disk = DispatchQueue(label: "tailclip.disk", qos: .utility, autoreleaseFrequency: .workItem)
-    /// Held while writing state.json, so an older state never lands on top of a newer one.
+    /// Held while writing state files, so an older state never lands on top of a newer one.
     private let saving = NSLock()
     /// Coalesces rapid async saves so at most one write is queued on `disk` at a time.
     private let pendingLock = NSLock()
@@ -28,6 +28,14 @@ final class Node {
     private var unsaved = false, failures = 0
     /// Nothing is written any more: this Mac has left the group. The same.
     private var ended = false
+    /// Last bytes written to (or loaded cleanly from) `state.json`, `newest.json`, `pinned.json`.
+    /// To use with `saving` held (on `disk`, except during `init`).
+    private var lastSavedState: Data?
+    private var lastSavedNewest: Storage.SavedBytes?
+    private var lastSavedPinned: Storage.SavedBytes?
+    /// Last clip values matching `lastSavedNewest`/`lastSavedPinned`, avoiding multi-MB re-encoding.
+    private var lastSavedNewestClip: Clip?
+    private var lastSavedPinnedClips: [Clip]?
     /// How soon it is tried again. Tests don't wait that long.
     var firstWait: TimeInterval = 5
     let server = HTTPServer()
@@ -125,8 +133,14 @@ final class Node {
         self.dir = dir
         token = key.requestToken
         try? FileManager.default.createDirectory(at: dir.appendingPathComponent("blobs"), withIntermediateDirectories: true)
-        let saved: Storage.Saved?
-        (saved, unreadable) = Storage.loadState(from: dir)
+        let loaded = Storage.load(from: dir)
+        let saved = loaded.state
+        unreadable = loaded.unreadable
+        lastSavedState = loaded.stateBytes
+        lastSavedNewest = loaded.newestBytes
+        lastSavedPinned = loaded.pinnedBytes
+        lastSavedNewestClip = loaded.newestBytes != nil ? saved?.newest : nil
+        lastSavedPinnedClips = loaded.pinnedBytes != nil ? (saved?.pinned ?? []) : nil
         myself = PeerInfo(id: saved.flatMap { $0.id.isEmpty ? nil : $0.id } ?? newID(),
                           name: name, platform: platformName, version: appVersion)
         clock = max(saved?.clock ?? 0, saved?.newest?.stamp ?? 0)
@@ -372,16 +386,75 @@ final class Node {
     private func write() {
         guard !ended else { return }
         let (s, gone) = q.sync { (Storage.Saved(id: myself.id, clock: clock, newest: sharedClip, peers: peerMap.values.map(\.info), hubURL: hub, blobs: blobs, removed: removed, pinned: recents.pinned), left) }
-        let error = Storage.saveState(s, to: dir), before = unsaved
-        // That was the last of a group that this Mac has left. More would get in the way of the next one.
-        ended = gone
-        unsaved = error != nil && !gone
-        if let error, !before { Log.info("couldn't save" + (gone ? "" : ", trying again") + ": \(error.localizedDescription)") }
+        if gone {
+            // That was the last of a group that this Mac has left. More would get in the way of the next one.
+            ended = true
+            unsaved = false
+            return
+        }
+        let error = saveSplit(s), before = unsaved
+        unsaved = error != nil
+        if let error, !before { Log.info("couldn't save, trying again: \(error.localizedDescription)") }
         if error == nil, before { Log.info("saved after all") }
         if unsaved, !before {
             failures += 1
             tryAgain(failures, in: firstWait)
         }
+    }
+
+    /// Writes only the split state files whose payload changed, always persisting `newest.json`
+    /// and `pinned.json` before atomically replacing `state.json`. To call with `saving` held.
+    private func saveSplit(_ s: Storage.Saved) -> Error? {
+        if lastSavedNewest == nil || s.newest != lastSavedNewestClip {
+            let desired: Storage.SavedBytes
+            do {
+                desired = try s.newest.map { .data(try Storage.encodeClip($0)) } ?? .absent
+            } catch {
+                return error
+            }
+            if desired != lastSavedNewest {
+                let url = dir.appendingPathComponent(Storage.newestFile)
+                let error = switch desired {
+                case .data(let data): Storage.writeFile(data, to: url)
+                case .absent: Storage.removeFile(url)
+                }
+                if let error { return error }
+                lastSavedNewest = desired
+            }
+            lastSavedNewestClip = s.newest
+        }
+
+        let pinned = s.pinned ?? []
+        if lastSavedPinned == nil || pinned != lastSavedPinnedClips {
+            let desired: Storage.SavedBytes
+            do {
+                desired = pinned.isEmpty ? .absent : .data(try Storage.encodeClip(pinned))
+            } catch {
+                return error
+            }
+            if desired != lastSavedPinned {
+                let url = dir.appendingPathComponent(Storage.pinnedFile)
+                let error = switch desired {
+                case .data(let data): Storage.writeFile(data, to: url)
+                case .absent: Storage.removeFile(url)
+                }
+                if let error { return error }
+                lastSavedPinned = desired
+            }
+            lastSavedPinnedClips = pinned
+        }
+
+        let meta: Data
+        do {
+            meta = try Storage.encodeMeta(s)
+        } catch {
+            return error
+        }
+        if meta != lastSavedState {
+            if let error = Storage.writeFile(meta, to: dir.appendingPathComponent(Storage.stateFile)) { return error }
+            lastSavedState = meta
+        }
+        return nil
     }
 
     /// The disk is full, or nobody may write there. That passes, and what was pinned meanwhile is
@@ -643,7 +716,18 @@ final class Node {
         files.getAllTasks { $0.forEach { $0.cancel() } }
         // The group's images and files, and copies of this Mac's own.
         for file in (try? FileManager.default.contentsOfDirectory(at: blobDir, includingPropertiesForKeys: nil)) ?? [] { try? FileManager.default.removeItem(at: file) }
-        disk.sync { save() }
+        disk.sync {
+            saving.withLock {
+                ended = true
+                unsaved = false
+                lastSavedState = nil
+                lastSavedNewest = nil
+                lastSavedPinned = nil
+                lastSavedNewestClip = nil
+                lastSavedPinnedClips = nil
+                Storage.forgetGroup(in: dir)
+            }
+        }
         changed()
     }
 
@@ -1121,7 +1205,7 @@ final class Node {
         awaited?.end()
         switch resp.statusCode {
         case 200:
-            isBack(p.id, heard: true)
+            if isBack(p.id, heard: true) { q.sync { stir() } }
             Log.info("sent to \(p.name) in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
             if let reply = try? JSONDecoder().decode(PushReply.self, from: data), let newer = reply.newest {
                 accept(newer, how: "\(p.name) had newer")

@@ -1,8 +1,8 @@
 package io.github.brunoalumn.tailclip
 
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.File
-import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
@@ -15,7 +15,7 @@ import java.util.zip.CRC32
  * Several files, or a folder, sent as one clip: a ZIP file packed as docs/design/protocol.md
  * says under "Several files and folders". Phones send files this way, but no folders.
  */
-class FileBundle private constructor(private val zip: File, val files: List<Entry>) {
+class FileBundle private constructor(private val file: RandomAccessFile, val files: List<Entry>) : Closeable {
     /** A file, by its path from the top of the bundle. */
     class Entry(val path: String, val size: Long, internal val at: Long, internal val crc: Long) {
         val name get() = path.substringAfterLast('/')
@@ -23,34 +23,31 @@ class FileBundle private constructor(private val zip: File, val files: List<Entr
         val folder get() = path.substringBeforeLast('/', "")
     }
 
+    override fun close() = file.close()
+
     /** A file's bytes. Throws at their end if they aren't what was packed. */
-    fun open(e: Entry): InputStream {
-        val from = zip.inputStream()
-        try {
-            var skipped = 0L
-            while (skipped < e.at) skipped += from.skip(e.at - skipped).also { if (it <= 0) throw IOException("the bundle ends early") }
-        } catch (x: IOException) {
-            from.close()
-            throw x
-        }
-        return object : FilterInputStream(from) {
-            private var left = e.size
-            private val sum = CRC32()
+    fun open(e: Entry): InputStream = object : InputStream() {
+        private val channel = file.channel
+        private var pos = e.at
+        private var left = e.size
+        private val sum = CRC32()
+        private val one = ByteArray(1)
 
-            override fun read(): Int = ByteArray(1).let { if (read(it, 0, 1) < 0) -1 else it[0].toInt() and 0xFF }
+        override fun read(): Int = if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 0xFF
 
-            override fun read(b: ByteArray, off: Int, len: Int): Int {
-                if (len == 0) return 0
-                if (left == 0L) {
-                    if (sum.value != e.crc) throw IOException("${e.name} is damaged")
-                    return -1
-                }
-                val n = super.read(b, off, minOf(len.toLong(), left).toInt())
-                if (n < 0) throw IOException("the bundle ends early")
-                left -= n
-                sum.update(b, off, n)
-                return n
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (off < 0 || len < 0 || len > b.size - off) throw IndexOutOfBoundsException()
+            if (len == 0) return 0
+            if (left == 0L) {
+                if (sum.value != e.crc) throw IOException("${e.name} is damaged")
+                return -1
             }
+            val n = channel.read(ByteBuffer.wrap(b, off, minOf(len.toLong(), left).toInt()), pos)
+            if (n < 0) throw IOException("the bundle ends early")
+            pos += n
+            left -= n
+            sum.update(b, off, n)
+            return n
         }
     }
 
@@ -160,10 +157,21 @@ class FileBundle private constructor(private val zip: File, val files: List<Entr
         }
 
         /** Null if it isn't packed as described: it came from another device. */
-        fun of(zip: File): FileBundle? = try {
-            RandomAccessFile(zip, "r").use(::list)?.let { FileBundle(zip, it) }
-        } catch (_: IOException) {
-            null
+        fun of(zip: File): FileBundle? {
+            val file = try {
+                RandomAccessFile(zip, "r")
+            } catch (_: IOException) {
+                return null
+            }
+            return try {
+                list(file)?.let { FileBundle(file, it) } ?: run { file.close(); null }
+            } catch (_: IOException) {
+                try { file.close() } catch (_: Throwable) {}
+                null
+            } catch (t: Throwable) {
+                try { file.close() } catch (_: Throwable) {}
+                throw t
+            }
         }
 
         private fun list(zip: RandomAccessFile): List<Entry>? {
