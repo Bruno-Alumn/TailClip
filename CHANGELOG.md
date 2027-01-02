@@ -3,6 +3,35 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.35.0] - 2027-01-02
+
+Long texts can be read in full on Android, notifications open TailClip, and many small faults are gone.
+
+### Added
+- Android: "Show all" opens a long text in full, and part of it can be selected. The latest image or file can be copied as well as saved.
+- Android: an invite or a hub's pairing link can be pasted in the settings, for phones where the scanner doesn't start.
+- Mac, Windows and Linux: a click on the notification about a large file opens TailClip, where it can be downloaded.
+
+### Changed
+- Windows and Linux: the up and down arrows go through the whole panel, "Clear" and the menu included.
+- Windows: the tray menu says "Pause syncing" or "Resume syncing", whichever it does, and the panel shows fewer clips on a small screen.
+- Mac, Windows and Linux: TailClip says so when 50 clips are pinned already and no other can be.
+- Mac: the menu shows "Copied" after a copy, the keyboard's place is visible, and settings say so when "Open at login" couldn't be changed.
+- Android: unpairing a hub asks first, and TalkBack can pin and remove a clip without holding it.
+- Web: an opened text can be selected, and the token is hidden again once the devices are closed.
+
+### Fixed
+- Android: a faulty list from a device or hub could end the app.
+- Android: a download that was removed just as it began could go on for up to 30 seconds.
+- Android: after a crash, what was copied next could count as older than the clip before it.
+- Mac: VoiceOver said "Pinned" when nothing was.
+- Mac: two saves at the same time could leave an extra copy of a damaged file, and pinned texts from an older version were lost if the new file was damaged.
+- Mac, Windows and Linux: leaving the group ends the downloads that are waiting.
+- Mac, Windows and Linux: files that grow while they are packed no longer make a package that is too large for the other devices.
+- Windows: very long file names can no longer end in a dot or a space.
+- Hub: a copied file or image is sent again if storing it failed the first time, and a second click on "Update" is turned down while the first is at work.
+- Web: Enter that ends the writing of a Japanese, Chinese or Korean word reaches the keyboard's input method.
+
 ## [0.34.0] - 2027-01-02
 
 Stricter about where your clips go, and easier to use with a keyboard, a screen reader or large letters.
