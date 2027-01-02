@@ -817,6 +817,27 @@ final class SyncTests: XCTestCase {
         }
     }
 
+    func testClearingTheListStopsAnInFlightReadAgain() async throws {
+        let b = await device(.generate(), "B"), dir = tempDir(), blobs = dirsLock.withLock({ dirs[0] }).appendingPathComponent("blobs")
+        let large = dir.appendingPathComponent("bundle-clear")
+        FileManager.default.createFile(atPath: large.path, contents: nil)
+        let h = try FileHandle(forWritingTo: large)
+        try h.truncate(atOffset: 140_000_000)
+        try h.close()
+        let packed = try XCTUnwrap(FileBundle.pack([large], into: blobs)).file
+        let clip = try XCTUnwrap(b.share(kind: "file", file: packed, name: "large.zip", mime: "application/zip", items: 1))
+        for i in 0..<Storage.keepBlobs { b.share(kind: "file", file: try file(1000 + i).url, name: "x", mime: "x/y") }
+        try? FileManager.default.removeItem(at: blobs.appendingPathComponent(clip.sha256))
+        async let reading = b.fetchListed(clip, known: [large])
+        await until { b.isFetching }
+        b.clearRecent()
+        let got = await reading
+        XCTAssertNil(got)
+        let status = try await get(b, "/v1/blob/\(clip.sha256)").0.statusCode
+        XCTAssertEqual(status, 404)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path), [], "nothing that was packed stays after clear")
+    }
+
     func testNoFileStaysAfterLeaving() async throws {
         let b = await device(.generate(), "B"), dir = dirs.last!, blobs = dir.appendingPathComponent("blobs")
         let mine = try file(10), theirs = try file(20), late = try file(30)

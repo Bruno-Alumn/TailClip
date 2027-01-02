@@ -2244,33 +2244,38 @@ impl Node {
 
     /// Fetches an announced image or file into `dir/<sha256>`: from its origin first, then any peer.
     pub fn fetch_blob(&self, clip: &Clip, dir: &Path) -> Option<PathBuf> {
-        self.fetch_unless(&Coming::new(self, &clip.sha256).off, clip, &[], dir)
+        self.fetch_unless(&Coming::new(self, &clip.sha256).off, clip, &[], dir).map(|(p, _)| p)
     }
 
     /// The same for a clip that someone chose in the list: nothing is fetched if it was taken off
     /// the list, also if that was just before this. `known` is where its file or files were copied
     /// from or saved to: once this app's own copy has made way for newer ones, they may still be there.
     pub fn fetch_listed(&self, clip: &Clip, known: &[PathBuf], dir: &Path) -> Option<PathBuf> {
+        self.fetch_listed_result(clip, known, dir).map(|(p, _)| p)
+    }
+
+    /// Like `fetch_listed`, also reporting whether `known` itself matched and was re-held.
+    pub fn fetch_listed_result(&self, clip: &Clip, known: &[PathBuf], dir: &Path) -> Option<(PathBuf, bool)> {
         let coming = Coming::new(self, &clip.sha256);
         self.recent_clip(&clip.sha256)?;
         self.fetch_unless(&coming.off, clip, known, dir)
     }
 
-    fn fetch_unless(&self, off: &AtomicBool, clip: &Clip, known: &[PathBuf], dir: &Path) -> Option<PathBuf> {
+    fn fetch_unless(&self, off: &AtomicBool, clip: &Clip, known: &[PathBuf], dir: &Path) -> Option<(PathBuf, bool)> {
         if self.has_left() || !is_sha256(&clip.sha256) {
             return None;
         }
         let dest = dir.join(&clip.sha256);
         if let Some(p) = self.local_unless(off, clip, dir) {
             self.used_again(&clip.sha256);
-            return if off.load(Ordering::SeqCst) { None } else { Some(p) };
+            return if off.load(Ordering::SeqCst) { None } else { Some((p, false)) };
         }
         if let Some(p) = self.hold_again(off, clip, known, dir) {
             self.save_soon();
             if p.parent() == Some(dir) {
                 self.prune(dir, &clip.sha256);
             }
-            return Some(p);
+            return Some((p, true));
         }
         if off.load(Ordering::SeqCst) {
             return None;
@@ -2315,7 +2320,7 @@ impl Node {
         if kept {
             self.save_soon();
             self.prune(dir, &clip.sha256);
-            return Some(dest);
+            return Some((dest, false));
         }
         if size(&part) <= size(&left) || fs::rename(&part, &left).is_err() {
             let _ = fs::remove_file(&part);
@@ -2533,7 +2538,7 @@ impl Node {
         self.fetching.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let got = tokio::task::spawn_blocking(move || node.fetch_unless(&off, &clip, &[], &dir)).await;
         self.fetching.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        got.ok().flatten()
+        got.ok().flatten().map(|(p, _)| p)
     }
 
     /// Whether an image or file is being fetched right now, not only waited for.

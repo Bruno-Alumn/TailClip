@@ -180,6 +180,11 @@ final class Node {
         let (kept, gone) = q.sync {
             recents.clear()
             let kept = Set([newestClip, behind].compactMap { $0?.sha256 }), gone = Set(blobs.map(\.sha)).subtracting(kept)
+            for c in coming where !kept.contains(c.sha) {
+                c.off = true
+                c.asking?.cancel()
+                stir()
+            }
             blobs.removeAll { gone.contains($0.sha) }
             unsent.subtract(gone)
             return (kept, gone)

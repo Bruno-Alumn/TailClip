@@ -709,7 +709,8 @@ async fn a_clip_that_is_removed_while_its_file_comes_stays_away() {
         s.write_all(&all[..100_000]).await.unwrap();
         assert!(a.node.remove_recent(&file.sha256, &blobs));
         // Whether the rest comes at once, or only some of it: nobody reads all of a large file for nothing.
-        s.write_all(&all[100_000..if whole { all.len() } else { 200_000 }]).await.unwrap();
+        // The client may already have aborted and closed the socket right after `remove_recent`.
+        let _ = s.write_all(&all[100_000..if whole { all.len() } else { 200_000 }]).await;
         assert_eq!(tokio::time::timeout(wait, got).await.expect("it waits for the rest").unwrap(), None);
         let _ = tokio::time::timeout(wait, s.read_to_end(&mut Vec::new())).await.expect("the connection stays open");
         assert!(a.node.local_blob(&file, &blobs).is_none() && std::fs::read_dir(&blobs).unwrap().count() == 0);

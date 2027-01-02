@@ -55,6 +55,7 @@ enum Snapshot {
                 try? rep.representation(using: .png, properties: [:])?.write(to: out.appendingPathComponent("\(name)-\(mode).png"))
             }
         }
+        UserDefaults.standard.removePersistentDomain(forName: AppModel.snapshotSuite)
         exit(0)
     }
 }

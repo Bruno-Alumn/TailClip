@@ -987,6 +987,10 @@ impl App {
     /// Finds out what a picture in the list looks like. Its row shows it then.
     fn make_picture(&self, sha: &str) {
         let Some(file) = self.files.borrow().get(sha).and_then(|f| f.first().cloned()) else { return };
+        let side = ((30.0 * self.flyout.window().scale_factor()).round() as u32).max(1);
+        if self.picture_side.replace(side) != side {
+            self.pictures.borrow_mut().clear();
+        }
         if self.pictures.borrow().contains_key(sha) {
             return;
         }
@@ -1000,8 +1004,6 @@ impl App {
             }
         }
         let (sha, one, node) = (sha.to_string(), Arc::clone(&self.one_picture), self.node.borrow().clone());
-        let side = ((30.0 * self.flyout.window().scale_factor()).round() as u32).max(1);
-        self.picture_side.set(side);
         self.rt.spawn(async move {
             let _one = one.lock().await;
             let Some(clip) = node.as_ref().and_then(|n| n.recent_clip(&sha)) else { return };
@@ -1725,14 +1727,14 @@ impl App {
         let opening = self.openings.get();
         let (last_then, changes) = (last_sha.lock().unwrap().clone(), CHANGES.load(Ordering::SeqCst));
         self.rt.spawn_blocking(move || {
-            let blob = to.node.fetch_listed(&c, &known, &settings::blob_dir());
+            let fetched = to.node.fetch_listed_result(&c, &known, &settings::blob_dir());
             // Taken off the list meanwhile: then it isn't wanted any more, here or on another device.
             let listed = || to.node.recent_clip(&c.sha256).is_some();
-            let found = blob.and_then(|blob| {
+            let found = fetched.and_then(|(blob, from_known)| {
                 // What was copied or saved is pasted as long as nothing in it has changed.
                 let same = match c.items {
-                    Some(_) => bundle::sha256(&known, &settings::blob_dir()).as_ref() == Some(&c.sha256),
-                    None => known.first().is_some_and(|f| *f == blob || core::sha256_file(f).is_ok_and(|(s, _)| s == c.sha256)),
+                    Some(_) => from_known || bundle::sha256(&known, &settings::blob_dir()).as_ref() == Some(&c.sha256),
+                    None => from_known || known.first().is_some_and(|f| *f == blob || core::sha256_file(f).is_ok_and(|(s, _)| s == c.sha256)),
                 };
                 let files = if same { known } else if listed() { pasteable(&c, blob.clone(), Some(&to.node))? } else { return None };
                 Some((blob, files))

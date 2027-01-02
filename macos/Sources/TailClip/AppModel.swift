@@ -8,12 +8,14 @@ import UserNotifications
 @MainActor
 @Observable
 final class AppModel {
+    /// Ephemeral preferences suite used by `--snapshot`, removed before exiting.
+    static let snapshotSuite = "tailclip-snapshot-\(ProcessInfo.processInfo.processIdentifier)"
+
     /// Drawing the screens needs no group, and mustn't ask the Keychain or read this Mac's settings.
     static let shared: AppModel = {
         if CommandLine.arguments.contains("--snapshot") {
-            let suite = "tailclip-snapshot-\(ProcessInfo.processInfo.processIdentifier)"
-            if let own = UserDefaults(suiteName: suite) {
-                own.removePersistentDomain(forName: suite)
+            if let own = UserDefaults(suiteName: snapshotSuite) {
+                own.removePersistentDomain(forName: snapshotSuite)
                 Storage.settings = own
             }
             return AppModel(phase: .running)
