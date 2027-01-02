@@ -1014,11 +1014,24 @@ class Check:
             f.write(os.urandom(500_000))
         self.call(DAEMON, "/local/send", {"path": path})
         clip = self.copied_here("the daemon's own clip", name=name)
+        def daemon_saved():
+            try:
+                with open(self.path("daemon", "state.json"), encoding="utf-8") as f:
+                    st = json.load(f)
+                with open(self.path("daemon", "newest.json"), encoding="utf-8") as f:
+                    nw = json.load(f)
+                return nw.get("sha256") == clip["sha256"] and clip["sha256"] in st.get("blobs", {})
+            except (OSError, ValueError):
+                return False
+        until("the daemon saved its clip", daemon_saved)
         file = self.path("app", "state.json")
         with open(file, encoding="utf-8") as f:
             state = json.load(f)
+        state.pop("newest", None)
         with open(file, "w", encoding="utf-8") as f:
-            json.dump(dict(state, newest=clip, clock=clip["stamp"]), f)
+            json.dump(dict(state, clock=clip["stamp"]), f)
+        with open(self.path("app", "newest.json"), "w", encoding="utf-8") as f:
+            json.dump(clip, f)
         return clip
 
     def large_file_waits(self):
