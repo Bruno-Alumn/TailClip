@@ -1656,13 +1656,13 @@ impl App {
             let blob = to.node.fetch_listed(&c, &known, &settings::blob_dir());
             // Taken off the list meanwhile: then it isn't wanted any more, here or on another device.
             let listed = || to.node.recent_clip(&c.sha256).is_some();
-            let found = blob.filter(|_| listed()).and_then(|blob| {
+            let found = blob.and_then(|blob| {
                 // What was copied or saved is pasted as long as nothing in it has changed.
                 let same = match c.items {
                     Some(_) => bundle::sha256(&known, &settings::blob_dir()).as_ref() == Some(&c.sha256),
                     None => known.first().is_some_and(|f| *f == blob || core::sha256_file(f).is_ok_and(|(s, _)| s == c.sha256)),
                 };
-                let files = if same { known } else { pasteable(&c, blob.clone(), Some(&to.node))? };
+                let files = if same { known } else if listed() { pasteable(&c, blob.clone(), Some(&to.node))? } else { return None };
                 Some((blob, files))
             });
             if !listed() {
@@ -1702,14 +1702,13 @@ impl App {
                 // Unless another one is being fetched by now.
                 a.recent_note.borrow_mut().take_if(|(s, _)| *s == sha);
                 a.keep_files(&sha, files);
-                if current {
-                    // Someone who closed it while the file was fetched is doing something else,
-                    // and may have opened it again for that.
-                    if a.flyout.window().is_visible() && a.openings.get() == opening {
-                        let _ = a.flyout.hide();
-                        if there {
-                            a.paste();
-                        }
+                // Someone who closed it while the file was fetched is doing something else, and may
+                // have opened it again for that. Someone who removed the clip just now still uses it.
+                let listed = a.node.borrow().as_ref().is_some_and(|n| n.recent_clip(&sha).is_some());
+                if current && listed && a.flyout.window().is_visible() && a.openings.get() == opening {
+                    let _ = a.flyout.hide();
+                    if there {
+                        a.paste();
                     }
                 }
                 a.refresh();

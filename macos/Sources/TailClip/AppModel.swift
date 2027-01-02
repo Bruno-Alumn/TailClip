@@ -947,14 +947,14 @@ final class AppModel {
                 if awaited == mine { awaited = nil; recentNote = "Couldn’t get “\(c.line)”. None of your devices that are on has it any more." }
                 return
             }
+            var files = [held]
+            let asTheyWere = c.items == nil || known.isEmpty ? false : await aside { FileBundle.sha(of: known, in: Storage.blobDir) == c.sha256 }
             // Taken off the list meanwhile, it doesn't go to Downloads either.
             let listed = { node.recent.contains { $0.sha256 == c.sha256 } }
             guard listed() else { return }
             // What was copied here is still where it was, or is a picture without a file.
             let ours = c.origin == node.me.id && c.isPNG
-            var files = [held]
-            if c.items != nil, !known.isEmpty, await aside({ FileBundle.sha(of: known, in: Storage.blobDir) == c.sha256 }) { files = known }
-            else if node.isOwnCopy(held), !ours { files = await download(held, as: c) }
+            if asTheyWere { files = known } else if node.isOwnCopy(held), !ours { files = await download(held, as: c) }
             guard await put(files, mine, asPicture: c.isPNG) == .done, self.node === node, listed() else { return }
             defer { then() }
             guard !paused else { lastSha = ""; return }
