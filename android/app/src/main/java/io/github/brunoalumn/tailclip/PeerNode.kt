@@ -1318,7 +1318,7 @@ class PeerNode(
         val sha = clip.optString("sha256")
         if (!SHA256.matches(sha)) return null
         // After a power cut, a file can be there without all that was written to it.
-        blob(sha)?.takeIf { it.length() == clip.optLong("size") }?.let { return it.takeUnless { coming.off } }
+        synchronized(this.coming) { blob(sha)?.takeIf { it.length() == clip.optLong("size") } }?.let { return it.takeUnless { coming.off } }
         val sources = peers.value.values.filter { it.info.addr.isNotEmpty() }
             .sortedWith(compareBy({ it.info.id != clip.optString("origin") }, { !it.online }))
         store.blobDir.mkdirs()
@@ -1491,8 +1491,10 @@ class PeerNode(
         store.blobDir.listFiles()?.forEach { f ->
             val sha = f.name.substringBefore('.')
             val settled = if (f.name in gone || f.name == "$sha.part") 0 else 60_000
-            // Copied or received once more meanwhile, it stays.
-            if (SHA256.matches(sha) && over(sha) && sha !in given && !isLatest(sha) && !recent.has(sha) && f.lastModified() + settled <= now) f.delete()
+            // Copied or received once more meanwhile, it stays. In one step: whoever wants it finds it, or that it is gone.
+            if (SHA256.matches(sha) && over(sha)) synchronized(coming) {
+                if (sha !in given && !isLatest(sha) && !recent.has(sha) && f.lastModified() + settled <= now) f.delete()
+            }
         }
     }
 

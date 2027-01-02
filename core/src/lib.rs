@@ -2217,9 +2217,14 @@ impl Node {
             if off.load(Ordering::SeqCst) {
                 return None;
             }
+            let mut blobs = self.blobs.lock().unwrap();
+            // Left from a clip that was removed just before this one came, it may have been deleted by now.
+            if state(p) != Some(now) {
+                continue;
+            }
             if known.as_ref() != Some(p) {
-                self.hold(&clip.sha256, p, Some(now), false);
-            } else if let Some(b) = self.blobs.lock().unwrap().iter_mut().find(|b| b.sha == clip.sha256 && b.path == *p) {
+                hold_in(&mut blobs, &clip.sha256, p, Some(now), false);
+            } else if let Some(b) = blobs.iter_mut().find(|b| b.sha == clip.sha256 && b.path == *p) {
                 b.read = Some((now, true));
             }
             return Some(p.clone());
