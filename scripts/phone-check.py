@@ -10,6 +10,7 @@ text, buttons too small for a finger or without a name.
 Only ever an emulator, emulator-5554 or $TAILCLIP_EMULATOR, with an image that allows `adb root`
 (not one with the Play Store). The app's data on it is deleted.
 """
+import base64
 import collections
 import contextlib
 import hashlib
@@ -93,6 +94,17 @@ def png(width, height, rgb_rows):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(b"".join(b"\0" + r for r in rgb_rows), 3)) + chunk(b"IEND", b"")
 
 
+# Red beside green, with a note to turn it so that red is up: this is how cameras save a photo that was taken upright.
+UPRIGHT = base64.b64decode(
+    "/9j/4AAQSkZJRgABAgAAAQABAAD/4QAiRXhpZgAATU0AKgAAAAgAAQESAAMAAAABAAYAAAAAAAD/wAARCAAQACADAREAAhEBAxEB/9sAQwADAgIDAgIDAwMDBAMDBAUIBQUEBAUKBwcGCAwKDAwLCg"
+    "sLDQ4SEA0OEQ4LCxAWEBETFBUVFQwPFxgWFBgSFBUU/9sAQwEDBAQFBAUJBQUJFA0LDRQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU/8QAHwAAAQUBAQEB"
+    "AQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1"
+    "hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAA"
+    "AAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2"
+    "hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD5/r8kP9CwoA97r86P8LAo"
+    "A8Er9FP90woA97r86P8ACwKAP//Z")
+
+
 class Picture:
     """What is on the screen."""
     def __init__(self):
@@ -112,6 +124,15 @@ class Picture:
         row = self.width * 4
         with open(path, "wb") as f:
             f.write(png(self.width, self.height, (self.pixels[y * row:y * row + row] for y in range(self.height))))
+
+    def rows_with(self, rgb):
+        """Where there is this colour, or nearly, from the top."""
+        rows = []
+        for y in range(self.height):
+            seen = set(self.pixels[y * self.width * 4:(y + 1) * self.width * 4].cast("I").tolist())
+            if any(sum(abs((c >> s & 255) - v) for s, v in zip((0, 8, 16), rgb)) < 30 for c in seen):
+                rows.append(y)
+        return rows
 
     def contrast(self, box):
         """Between the colour there is most of in this box and the one that differs most from it."""
@@ -358,12 +379,18 @@ class Check:
     def files_arrive(self):
         """A picture and a file with a long name, whole, in the folder that other apps can open."""
         rows = [bytes((60 + x // 2, 130, 90 + y // 2, 255)[c] for x in range(240) for c in range(4)) for y in range(240)]
-        files = {"holiday & sea.png": png(240, 240, rows), "The quarterly numbers, final version with comments from everyone (2).pdf": os.urandom(300_000)}
+        files = {"holiday & sea.png": png(240, 240, rows), "upright.jpg": UPRIGHT, "The quarterly numbers, final version with comments from everyone (2).pdf": os.urandom(300_000)}
         for name, content in files.items():
             self.put(name, content)
             self.desk("send-file", f"{THERE}/{name}")
             saved = f"/sdcard/Download/TailClip/{name}"
             until(f"{name} is whole in Downloads", lambda: shell(f"sha256sum {shlex.quote(saved)}", check=False).startswith(hashlib.sha256(content).hexdigest()))
+
+        def upright():
+            picture = Picture()
+            red, green = (picture.rows_with(rgb) for rgb in ((220, 20, 20), (20, 200, 20)))
+            return red and green and max(red) < min(green)
+        until("the photo that was taken upright is shown upright", upright)
 
     def comes_back(self):
         """The other device goes away, copies something meanwhile, and turns up again."""

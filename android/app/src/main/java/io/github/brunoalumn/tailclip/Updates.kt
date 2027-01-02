@@ -6,7 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
@@ -16,8 +16,10 @@ import android.util.Log
 import android.util.LruCache
 import androidx.core.content.IntentCompat
 import kotlinx.coroutines.flow.MutableStateFlow
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
 import java.security.MessageDigest
 import kotlin.concurrent.thread
 
@@ -249,23 +251,19 @@ object Thumbs {
     fun load(ctx: Context, clip: Clip, sizePx: Int): Bitmap? {
         cache.get(clip.id)?.let { return it }
         val hub = Prefs(ctx).hub()
-        if (hub == null) {
-            P2P.node?.blob(clip.sha256)?.path?.let { path -> return decode(clip, sizePx) { BitmapFactory.decodeFile(path, it) } }
+        val source = if (hub != null) ImageDecoder.createSource(ByteBuffer.wrap(try { hub.fileBytes(clip) } catch (_: Exception) { return null }))
+        else P2P.node?.blob(clip.sha256)?.path?.let { ImageDecoder.createSource(File(it)) }
             // Only the latest few are kept for other devices; what arrived is in Downloads too.
-            val uri = Incoming.saved(ctx, clip)?.first() ?: return null
-            return decode(clip, sizePx) { o -> runCatching { ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) } }.getOrNull() }
-        }
-        val bytes = try { hub.fileBytes(clip) } catch (_: Exception) { return null }
-        return decode(clip, sizePx) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) }
-    }
-
-    private fun decode(clip: Clip, sizePx: Int, read: (BitmapFactory.Options) -> Bitmap?): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        read(bounds)
-        var sample = 1
-        while (bounds.outWidth / (sample * 2) >= sizePx && bounds.outHeight / (sample * 2) >= sizePx) sample *= 2
-        val bmp = read(BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
-        cache.put(clip.id, bmp)
-        return bmp
+            ?: ImageDecoder.createSource(ctx.contentResolver, Incoming.saved(ctx, clip)?.first() ?: return null)
+        // Unlike BitmapFactory, it turns a photo that was taken upright: cameras save those lying down.
+        val small = runCatching {
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                var sample = 1
+                while (info.size.width / (sample * 2) >= sizePx && info.size.height / (sample * 2) >= sizePx) sample *= 2
+                decoder.setTargetSampleSize(sample)
+            }
+        }.getOrNull() ?: return null
+        cache.put(clip.id, small)
+        return small
     }
 }
