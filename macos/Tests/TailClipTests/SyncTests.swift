@@ -974,7 +974,9 @@ final class SyncTests: XCTestCase {
 
     func testTheHubIsRememberedAcrossARestart() {
         let key = GroupKey.generate(), dir = tempDir()
-        Node(key: key, name: "A", dir: dir).hubURL = "http://100.64.0.9:8787"
+        let a = Node(key: key, name: "A", dir: dir)
+        a.hubURL = "http://100.64.0.9:8787"
+        a.stop()
         XCTAssertEqual(Node(key: key, name: "A", dir: dir).hubURL, "http://100.64.0.9:8787")
     }
 
@@ -1002,17 +1004,20 @@ final class SyncTests: XCTestCase {
         online.learn(b, seen: true)
         online.remove("b")
         XCTAssertEqual(online.peers.count, 1, "it is online")
+        online.stop()
 
         // After a restart nobody has been heard from yet.
         let a = Node(key: key, name: "A", dir: dir)
         a.remove("b")
         a.learn(b, seen: false)
         XCTAssertTrue(a.peers.isEmpty, "another device still names it")
+        a.stop()
         let again = Node(key: key, name: "A", dir: dir)
         again.learn(b, seen: false)
         XCTAssertTrue(again.peers.isEmpty)
         again.learn(b, seen: true)
         XCTAssertEqual(again.peers.map(\.info), [b], "it said hello")
+        again.stop()
         let last = Node(key: key, name: "A", dir: dir)
         last.learn(b, seen: false)
         XCTAssertEqual(last.peers.map(\.info), [b])
@@ -1147,6 +1152,7 @@ final class SyncTests: XCTestCase {
         var renamed = b.me
         renamed.name = "New name"
         a.learn(renamed, seen: true)
+        await until { (try? written()) != before }
         XCTAssertNotEqual(try written(), before)
         XCTAssertEqual(Storage.loadState(from: dir).state?.peers.map(\.name), ["New name"])
     }
@@ -2509,5 +2515,103 @@ final class SyncTests: XCTestCase {
         var there = false
         for _ in 0..<3 where !there { there = await a.greet("127.0.0.1:\(o.port)") }
         XCTAssertTrue(there)
+    }
+
+    func testStreamingSha256VerifiesFreshAndResumedDownloads() async throws {
+        let b = await device(.generate(), "B"), blobs = dirs.last!.appendingPathComponent("blobs")
+        let data = Data(String(repeating: "streaming sha256 check\n", count: 4_000).utf8), half = data.count / 2
+        let clip = fileClip(data), packed = try XCTUnwrap(Packing.pack(data))
+        var corrupt = data
+        corrupt[half] ^= 0xFF
+        let o = try await other(of: b, .bytes(whole(corrupt)), .bytes(whole(data)), .bytes(packedAnswer(packed)), .bytes(whole(data, from: half)))
+        defer { o.stop() }
+
+        // Fresh 200 with corrupt bytes is rejected and cleaned up.
+        let rejected = await b.fetchBlob(clip)
+        XCTAssertNil(rejected)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path), [])
+
+        // Fresh 200 (plain and packed) verifies inline and saves the blob.
+        for label in ["plain 200", "packed 200"] {
+            let fetched = await b.fetchBlob(clip)
+            let got = try XCTUnwrap(fetched, label)
+            XCTAssertEqual(try Data(contentsOf: got), data, label)
+            try FileManager.default.removeItem(at: got)
+        }
+
+        // Resumed 206 falls back to full-file verification on disk.
+        let left = blobs.appendingPathComponent("\(clip.sha256).part")
+        try data.prefix(half).write(to: left)
+        let fetched = await b.fetchBlob(clip)
+        let resumed = try XCTUnwrap(fetched)
+        XCTAssertEqual(try Data(contentsOf: resumed), data)
+        XCTAssertEqual(o.requests.map { $0.head.contains("Range: bytes=\(half)-") }, [false, false, false, true])
+    }
+
+    func testSlowRequestDoesNotBlockConcurrentHello() async throws {
+        let server = HTTPServer()
+        let entered = Ending<Void>()
+        let release = DispatchSemaphore(value: 0)
+        server.handler = { r in
+            if r.path == "/slow" {
+                entered.come(())
+                _ = release.wait(timeout: .now() + 5)
+                return .json(["slow": true])
+            }
+            return .json(["path": r.path])
+        }
+        server.listen(on: "127.0.0.1", port: 0)
+        await until { (server.port ?? 0) != 0 }
+        defer { release.signal(); server.stop() }
+        let port = try XCTUnwrap(server.port)
+
+        let slow = Task {
+            try await URLSession(configuration: .ephemeral).data(from: URL(string: "http://127.0.0.1:\(port)/slow")!)
+        }
+        await entered.wait()
+
+        let before = Date()
+        let (data, resp) = try await URLSession(configuration: .ephemeral).data(from: URL(string: "http://127.0.0.1:\(port)/v1/hello")!)
+        let elapsed = Date().timeIntervalSince(before)
+        XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual((try? JSONSerialization.jsonObject(with: data) as? [String: String])?["path"], "/v1/hello")
+        XCTAssertLessThan(elapsed, 2)
+
+        release.signal()
+        let (_, slowResp) = try await slow.value
+        XCTAssertEqual((slowResp as? HTTPURLResponse)?.statusCode, 200)
+    }
+
+    func testInFlightPushDoesNotRevertConcurrentPeerRename() async throws {
+        let a = await device(.generate(), "A")
+        let newer = Clip(id: "after", origin: "other", originName: "Other", stamp: a.stampNow() + 1_000_000, kind: "text", text: "after push", size: 10, sha256: Data("after push".utf8).sha256Hex, createdAt: "")
+        let body = try jsonEncoder.encode(PushReply(accepted: false, newest: newer))
+        let reply = Data("HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8) + body
+        let o = try await other(of: a, .held(reply))
+        defer { o.stop() }
+        o.hello = .after(0)
+        XCTAssertEqual(a.peers.map(\.info.name), ["Other"])
+        XCTAssertTrue(a.taken(by: "other").deflate)
+
+        a.share(kind: "text", text: "in flight")
+        await until { o.requests.count == 1 }
+        // The peer renames itself while the push is waiting for its answer.
+        a.learn(PeerInfo(id: "other", name: "Renamed", platform: "linux", addr: "127.0.0.1:\(o.port)", version: "2"), seen: true)
+        XCTAssertEqual(a.peers.map(\.info.name), ["Renamed"])
+
+        o.release()
+        await until { a.newest?.text == "after push" }
+        XCTAssertEqual(a.newest?.text, "after push")
+        XCTAssertEqual(a.peers.map(\.info.name), ["Renamed"])
+        XCTAssertEqual(a.peers.map(\.info.version), ["2"])
+        XCTAssertEqual(a.peers.map(\.online), [true])
+
+        // Removing an offline peer also clears its remembered capabilities.
+        o.stop()
+        await a.catchUp()
+        XCTAssertEqual(a.peers.map(\.online), [false])
+        a.remove("other")
+        XCTAssertTrue(a.peers.isEmpty)
+        XCTAssertEqual(a.taken(by: "other"), Accepts())
     }
 }

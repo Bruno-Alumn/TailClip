@@ -1053,6 +1053,9 @@ final class AppModel {
     /// Takes one clip off the list, on this Mac only.
     func removeRecent(_ clip: Recent) {
         guard node?.removeRecent(clip.sha) == true else { return }
+        pictures.removeValue(forKey: clip.sha)
+        places.removeValue(forKey: clip.sha)
+        triedPictures.remove(clip.sha)
         recentNote = nil
         // If its image or file was on its way: it isn't wanted any more, here or on another device.
         if awaited?.sha == clip.sha { awaited = nil }
@@ -1062,6 +1065,10 @@ final class AppModel {
         recentNote = nil
         let coming = fetching.flatMap { id in node?.recent.first { $0.id == id }?.sha256 }
         node?.clearRecent()
+        let keep = newest?.sha256
+        pictures = pictures.filter { $0.key == keep }
+        places = places.filter { $0.key == keep }
+        triedPictures = triedPictures.filter { $0 == keep }
         if let coming, awaited?.sha == coming, node?.recent.contains(where: { $0.sha256 == coming }) == false { awaited = nil }
     }
 

@@ -995,11 +995,11 @@ pub struct Node {
     this: Weak<Node>,
     /// The devices that something is on its way to or from.
     awaited: Mutex<Vec<Weak<Mutex<Silence>>>>,
-    /// What the devices can take, by address, as they said last.
+    /// What the devices can take, by ID, as they said last.
     others: Mutex<HashMap<String, packed::Accepts>>,
     /// See `take_files`.
     takes: Mutex<(u64, PathBuf)>,
-    /// Devices, by address, that a file didn't reach in time along with its clip, and when.
+    /// Devices, by ID, that a file didn't reach in time along with its clip, and when.
     slow: Mutex<HashMap<String, Instant>>,
     /// Says how many files may still be packed for others, see `PACKING`.
     packing: Arc<tokio::sync::Semaphore>,
@@ -1168,12 +1168,19 @@ impl Awaited {
     }
 
     fn ask(silence: &Mutex<Silence>) {
-        let (node, addr, at, patience) = {
+        let (node, id, addr, at, patience) = {
             let now = silence.lock().unwrap();
-            (Arc::clone(&now.node), now.device.addr.clone(), now.ask_at, now.patience)
+            (Arc::clone(&now.node), now.device.id.clone(), now.device.addr.clone(), now.ask_at, now.patience)
         };
         let asked = Instant::now();
-        let answers = matches!(node.get(&addr, "/v1/hello", patience), Ok(_) | Err(CallError::Refused(_)));
+        // Liveness probes only check reachability, so ask the peer to omit clip bodies.
+        let my_id = node.me().id;
+        let have = if my_id.len() <= 200 && my_id.bytes().all(|b| b.is_ascii_graphic()) {
+            format!("{}-{my_id}", i64::MAX)
+        } else {
+            format!("{}-probe", i64::MAX)
+        };
+        let answers = matches!(node.get(&addr, Some(&id), "/v1/hello", Some(have), patience), Ok(_) | Err(CallError::Refused(_)));
         let mut now = silence.lock().unwrap();
         now.asking = false;
         if answers {
@@ -1773,6 +1780,8 @@ impl Node {
         st.peers.remove(id);
         st.removed.insert(id.to_string());
         drop(st);
+        self.others.lock().unwrap().remove(id);
+        self.slow.lock().unwrap().remove(id);
         self.save_soon();
         let _ = self.events.send(Event::PeersChanged);
     }
@@ -1887,12 +1896,15 @@ impl Node {
         B64.encode(serde_json::to_vec(&self.me()).unwrap_or_default())
     }
 
-    /// Notes what the device at `addr` can take, from the last it said.
-    fn heard(&self, addr: &str, accept: Option<&str>) {
+    /// Notes what the device with `id` can take, from the last it said.
+    fn heard(&self, id: &str, accept: Option<&str>) {
+        if id.is_empty() {
+            return;
+        }
         let can = packed::Accepts::read(accept);
         let mut others = self.others.lock().unwrap();
-        if others.get(addr) != Some(&can) {
-            others.insert(addr.into(), can);
+        if others.get(id) != Some(&can) {
+            others.insert(id.into(), can);
         }
     }
 
@@ -1900,8 +1912,8 @@ impl Node {
     /// Without one, the device has the time `limit` to take the first call. `awaited` begins once it has.
     fn post(&self, p: &PeerInfo, path: &str, clip: &packed::Outgoing, mut early: Option<std::net::TcpStream>, mut limit: Duration, awaited: &mut Option<Awaited>) -> Result<ureq::http::Response<ureq::Body>, CallError> {
         let addr = &p.addr;
-        let mut can = self.others.lock().unwrap().get(addr).copied().unwrap_or_default();
-        if self.slow.lock().unwrap().get(addr).is_some_and(|since| since.elapsed() < SLOW_FOR) {
+        let mut can = self.others.lock().unwrap().get(&p.id).copied().unwrap_or_default();
+        if self.slow.lock().unwrap().get(&p.id).is_some_and(|since| since.elapsed() < SLOW_FOR) {
             can.file = 0;
         }
         let mut form = clip.best(can);
@@ -1920,7 +1932,7 @@ impl Node {
             if awaited.is_none() {
                 *awaited = self.this.upgrade().map(|node| Awaited::new(node, p.clone()));
             }
-            let done = self.post_once(addr, path, form, made, clip.time());
+            let done = self.post_once(p, path, form, made, clip.time());
             limit = CONNECT;
             match &done {
                 // An older version is there now, or it can't read this after all.
@@ -1928,7 +1940,7 @@ impl Node {
                 Err(CallError::Cut(_) | CallError::Broken(_)) if form.file > 0 => form = clip.plain(),
                 // The clip itself may well get there. What is left of this try is still in front of it.
                 Err(CallError::Late(_)) if form.file > 0 => {
-                    self.slow.lock().unwrap().insert(addr.into(), Instant::now());
+                    self.slow.lock().unwrap().insert(p.id.clone(), Instant::now());
                     before = LEFT_OVER;
                     form = clip.plain();
                 }
@@ -1942,12 +1954,12 @@ impl Node {
     }
 
     /// Hands one form of a clip over on `made`. It may take so much `longer` than usual to get there.
-    fn post_once(&self, addr: &str, path: &str, form: packed::Form, made: std::net::TcpStream, longer: Duration) -> Result<ureq::http::Response<ureq::Body>, CallError> {
+    fn post_once(&self, p: &PeerInfo, path: &str, form: packed::Form, made: std::net::TcpStream, longer: Duration) -> Result<ureq::http::Response<ureq::Body>, CallError> {
         let packed::Form { body, packed, file } = form;
         // A file that takes long is better fetched: the clip waits for all of it here.
         let by = (file > 0).then(|| Instant::now() + WITH_FILE);
         let mut req = early::on(made, &self.agent, by)
-            .post(format!("http://{addr}{path}"))
+            .post(format!("http://{}{path}", p.addr))
             .header("X-TailClip-Key", &self.token)
             .header("X-TailClip-Peer", &self.peer_header())
             .header(packed::ACCEPT, self.accepts())
@@ -1965,11 +1977,11 @@ impl Node {
             .timeout_recv_response(Some(ANSWER + longer))
             .build()
             .send(body);
-        self.answered(addr, res)
+        self.answered(Some(&p.id), res)
     }
 
     /// Asks another device for something, and says which clip we have. It has the time `limit` to take the call.
-    fn get(&self, addr: &str, path: &str, limit: Duration) -> Result<ureq::http::Response<ureq::Body>, CallError> {
+    fn get(&self, addr: &str, peer_id: Option<&str>, path: &str, have: Option<String>, limit: Duration) -> Result<ureq::http::Response<ureq::Body>, CallError> {
         if self.has_left() {
             return Err(CallError::Gone(HAS_LEFT.into()));
         }
@@ -1982,15 +1994,15 @@ impl Node {
             .header("X-TailClip-Key", &self.token)
             .header("X-TailClip-Peer", &self.peer_header())
             .header(packed::ACCEPT, self.accepts());
-        if let Some(have) = self.have() {
+        if let Some(have) = have {
             req = req.header("X-TailClip-Have", have);
         }
         let res = req.config().timeout_connect(Some(limit)).timeout_recv_response(Some(limit.max(Duration::from_secs(5)))).build().call();
-        self.answered(addr, res)
+        self.answered(peer_id, res)
     }
 
     /// What came of a call.
-    fn answered(&self, addr: &str, res: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<ureq::http::Response<ureq::Body>, CallError> {
+    fn answered(&self, peer_id: Option<&str>, res: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<ureq::http::Response<ureq::Body>, CallError> {
         use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
         let res = res.map_err(|e| match &e {
             // Hung up on us partway, as a device does with a clip it finds too long.
@@ -1999,9 +2011,11 @@ impl Node {
             ureq::Error::Timeout(what) if !matches!(what, ureq::Timeout::Resolve | ureq::Timeout::Connect) => CallError::Late(e.to_string()),
             _ => CallError::Gone(e.to_string()),
         })?;
-        self.heard(addr, header(&res, packed::ACCEPT));
         if res.status() == 401 {
             return Err(CallError::Stranger);
+        }
+        if let Some(id) = peer_id {
+            self.heard(id, header(&res, packed::ACCEPT));
         }
         if !res.status().is_success() {
             return Err(CallError::Refused(res.status()));
@@ -2019,7 +2033,8 @@ impl Node {
     /// Says hello to an address. On success, learns the peer and the peers it knows, and
     /// whichever of the two has the older clip gets the newer one.
     pub fn greet(&self, addr: &str) -> Result<PeerInfo, String> {
-        let mut res = self.get(addr, "/v1/hello", CONNECT).map_err(CallError::text)?;
+        let mut res = self.get(addr, None, "/v1/hello", self.have(), CONNECT).map_err(CallError::text)?;
+        let accept = header(&res, packed::ACCEPT).map(str::to_string);
         let h: Hello = read_reply(&mut res)?;
         let mut info = h.me.clone();
         if info.addr.is_empty() {
@@ -2028,6 +2043,7 @@ impl Node {
         if self.parts_from(&info) {
             return self.greet(addr);
         }
+        self.heard(&info.id, accept.as_deref());
         self.learn(info.clone(), true);
         for p in h.peers {
             if p.id != self.me().id {
@@ -2085,7 +2101,9 @@ impl Node {
     fn push(&self, p: &PeerInfo, clip: &packed::Outgoing, early: Option<std::net::TcpStream>, connect: Duration) -> Result<bool, CallError> {
         let mut res = self.send(p, "/v1/clip", clip, early, connect)?;
         let reply = read_reply::<PushReply>(&mut res).map_err(CallError::Broken)?;
-        self.learn(PeerInfo { version: String::new(), ..p.clone() }, true);
+        if self.is_back(&p.id, true) {
+            self.stir();
+        }
         if let Some(newer) = reply.newest {
             self.accept(newer, &format!("{} had newer", p.name));
         }
@@ -2397,8 +2415,8 @@ impl Node {
         };
         if res.status() != 401 {
             awaited.heard();
+            self.heard(id, header(&res, packed::ACCEPT));
         }
-        self.heard(addr, header(&res, packed::ACCEPT));
         let rest = header(&res, "content-range").is_some_and(|v| v.starts_with(&format!("bytes {here}-")));
         let out = match res.status().as_u16() {
             206 if here > 0 && rest => fs::OpenOptions::new().append(true).open(part),
@@ -3018,6 +3036,9 @@ pub mod server {
     /// (on Windows nearly always): the caller sees a broken connection instead of "wrong key".
     /// A body up to this long is read to its end, and thrown away, before turning it down.
     const POLITE: u64 = 64 * 1024;
+    /// Payloads at least this large are packed and unpacked off the async runtime so large clips
+    /// don't hold up other requests (such as `/v1/hello` liveness probes).
+    const OFFLOAD_PACK: usize = 64 * 1024;
 
     /// Turns away anything without the group's key, or longer than a device accepts, without
     /// keeping any of its body.
@@ -3038,7 +3059,7 @@ pub mod server {
             let accept = req.headers().get(packed::ACCEPT).and_then(|v| v.to_str().ok()).map(str::to_string);
             let from = req.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0);
             if let Some(info) = named(req.headers(), from) {
-                node.heard(&info.addr, accept.as_deref());
+                node.heard(&info.id, accept.as_deref());
             }
             match unpacked(req).await {
                 Ok(req) => next.run(req).await,
@@ -3077,20 +3098,39 @@ pub mod server {
         if encoding.is_none_or(|e| e != packed::DEFLATE) {
             return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
-        let plain = packed::unpack(&body[..], MAX_BODY).map_err(|_| StatusCode::BAD_REQUEST)?.ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
+        let decoded = if body.len() >= OFFLOAD_PACK {
+            tokio::task::spawn_blocking(move || packed::unpack(&body[..], MAX_BODY))
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        } else {
+            packed::unpack(&body[..], MAX_BODY)
+        };
+        let plain = decoded.map_err(|_| StatusCode::BAD_REQUEST)?.ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
         parts.headers.remove(packed::ENCODING);
         Ok(Request::from_parts(parts, Body::from(plain)))
     }
 
     /// JSON, packed if whoever asks can unpack it.
-    fn json(h: &HeaderMap, answer: &impl Serialize) -> Response {
+    async fn json(h: &HeaderMap, answer: &impl Serialize) -> Response {
         let Ok(plain) = serde_json::to_vec(answer) else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
-        let packed = if unpacks(h) { packed::pack(&plain) } else { None };
-        let mut res = ([(header::CONTENT_TYPE, "application/json")], Body::empty()).into_response();
-        if packed.is_some() {
+        let pack = |plain: Vec<u8>| match packed::pack(&plain) {
+            Some(p) => (p, true),
+            None => (plain, false),
+        };
+        let (body, is_packed) = if !unpacks(h) {
+            (plain, false)
+        } else if plain.len() >= OFFLOAD_PACK {
+            let Ok(done) = tokio::task::spawn_blocking(move || pack(plain)).await else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            done
+        } else {
+            pack(plain)
+        };
+        let mut res = ([(header::CONTENT_TYPE, "application/json")], Body::from(body)).into_response();
+        if is_packed {
             res.headers_mut().insert(packed::ENCODING, header::HeaderValue::from_static(packed::DEFLATE));
         }
-        *res.body_mut() = Body::from(packed.unwrap_or(plain));
         res
     }
 
@@ -3122,11 +3162,16 @@ pub mod server {
         caller(&node, &h, Some(remote));
         // "<stamp>-<origin>": the caller's own newest clip.
         let has = h.get("x-tailclip-have").and_then(|v| v.to_str().ok()?.split_once('-')).and_then(|(stamp, origin)| Some((stamp.parse().ok()?, origin)));
-        json(&h, &node.hello_to(has))
+        json(&h, &node.hello_to(has)).await
     }
 
-    async fn newest(AxState(node): AxState<Arc<Node>>, h: HeaderMap) -> Response {
-        json(&h, &node.hello().newest)
+    async fn newest(
+        AxState(node): AxState<Arc<Node>>,
+        axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<SocketAddr>,
+        h: HeaderMap,
+    ) -> Response {
+        caller(&node, &h, Some(remote));
+        json(&h, &node.hello().newest).await
     }
 
     async fn clip(
@@ -3143,7 +3188,7 @@ pub mod server {
             Some(file) => with_file(&node, file.0, c, |node, c, file| node.accept_with(c, "received", file)).await,
         };
         let newest = if accepted { None } else { node.hello_to(Some((stamp, &origin))).newest };
-        json(&h, &PushReply { accepted, newest })
+        json(&h, &PushReply { accepted, newest }).await
     }
 
     /// Has `take` take a clip and the file that came along, away from what answers others: that
@@ -3181,7 +3226,13 @@ pub mod server {
         Json(PushReply { accepted: true, newest: None }).into_response()
     }
 
-    async fn blob(AxState(node): AxState<Arc<Node>>, axum::extract::Path(sha): axum::extract::Path<String>, h: HeaderMap) -> Response {
+    async fn blob(
+        AxState(node): AxState<Arc<Node>>,
+        axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<SocketAddr>,
+        axum::extract::Path(sha): axum::extract::Path<String>,
+        h: HeaderMap,
+    ) -> Response {
+        caller(&node, &h, Some(remote));
         let Some(path) = node.offered(&sha) else { return StatusCode::NOT_FOUND.into_response() };
         let Ok(mut file) = tokio::fs::File::open(&path).await else { return StatusCode::NOT_FOUND.into_response() };
         let Ok(meta) = file.metadata().await else { return StatusCode::NOT_FOUND.into_response() };
@@ -4836,5 +4887,26 @@ mod tests {
         assert!(coming.off.load(Ordering::SeqCst), "clearing the list cancels in-flight fetches for cleared clips");
         drop(coming);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_a_peer_prunes_its_capabilities_and_slow_state() {
+        let (node, dir) = alone();
+        let b = PeerInfo { id: "b".into(), name: "B".into(), platform: "linux".into(), addr: "100.64.0.2:8788".into(), version: "1".into() };
+        node.learn(b, true);
+        node.heard("b", Some("deflate, file=1000000"));
+        node.slow.lock().unwrap().insert("b".into(), Instant::now());
+        assert!(node.others.lock().unwrap().contains_key("b"));
+        assert!(node.slow.lock().unwrap().contains_key("b"));
+        // Online peers are not removed.
+        node.remove("b");
+        assert!(node.others.lock().unwrap().contains_key("b"));
+        assert!(node.slow.lock().unwrap().contains_key("b"));
+        // Offline peers are removed along with their capability and slow entries.
+        node.mark_offline("b", Instant::now());
+        node.remove("b");
+        assert!(!node.others.lock().unwrap().contains_key("b"));
+        assert!(!node.slow.lock().unwrap().contains_key("b"));
+        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -195,13 +195,10 @@ class Prefs(context: Context) {
     var p2pNewest: String?
         // 0.4.1 and earlier kept it in the preferences: moved over the first time it's read.
         get() = runCatching { newestFile.readBytes().toString(Charsets.UTF_8) }.getOrNull()
-            ?: sp.getString("p2p_newest", null)?.also { p2pNewest = it }
+            ?: sp.getString("p2p_newest", null)?.also { runCatching { p2pNewest = it } }
         set(v) {
-            try {
-                if (v == null) newestFile.delete() else File(newestFile.path + ".tmp").let { it.writeText(v); it.renameTo(newestFile) }
-            } catch (_: IOException) {
-                // Storage is full. After a restart the phone gets this clip from its peers again.
-            }
+            if (v != null) replace(newestFile, v)
+            else if (!newestFile.delete() && newestFile.exists()) throw IOException("couldn't delete ${newestFile.name}")
             if (sp.contains("p2p_newest")) sp.edit().remove("p2p_newest").apply()
         }
 
@@ -234,7 +231,7 @@ class Prefs(context: Context) {
 
     fun leaveP2P() {
         sp.edit().remove("p2p_key").remove("p2p_seed").remove("p2p_clock").remove("p2p_newest").remove("p2p_peers").remove("p2p_removed").apply()
-        p2pNewest = null
+        runCatching { p2pNewest = null }
         p2pLastApplied = null
         runCatching { savePinned(emptyList()) }
     }

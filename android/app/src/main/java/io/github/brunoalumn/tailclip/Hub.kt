@@ -3,6 +3,7 @@ package io.github.brunoalumn.tailclip
 import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -88,6 +89,9 @@ fun parsePeers(a: JSONArray?): List<Peer> =
 /** Where the bytes of an image or file come from: the hub, or another device. */
 fun interface ClipSource {
     fun read(clip: Clip): InputStream
+
+    /** The file on disk already, if this source keeps one, so a bundle needn't be copied to unpack it. */
+    fun file(clip: Clip): File? = null
 }
 
 class HubError(val status: Int, message: String) : IOException(message)

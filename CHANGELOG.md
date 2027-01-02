@@ -3,6 +3,21 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.32.0] - 2027-01-02
+
+Faster file transfers, lighter health checks, and less disk work on every platform.
+
+### Changed
+- Mac: downloaded files are checked while they arrive instead of being read back from disk afterwards, saving up to 2 GB of disk reads per large file.
+- Mac: incoming requests from different devices now run side by side instead of waiting behind one slow transfer, and saving state no longer blocks the interface or incoming connections.
+- Android: bundles of several files unpack straight from TailClip's copy instead of writing a second copy to cache first, and saving the latest clip no longer delays the answer to the sending device.
+- Windows, Linux and Android: liveness checks during slow transfers ask peers to skip clip bodies, avoiding repeated multi-megabyte work on long texts.
+- Windows and Linux: large compressed clips are packed and unpacked on worker threads so other devices' checks stay fast, and downloading a file now keeps its device marked online.
+
+### Fixed
+- A device renamed or moved while a clip is being sent to it no longer reverts to its old name or address when that send finishes.
+- Mac: removing or clearing a picture drops its preview from memory right away.
+
 ## [0.31.0] - 2027-01-02
 
 See what your recent pictures look like, right in the list.

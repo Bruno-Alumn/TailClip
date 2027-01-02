@@ -13,6 +13,7 @@ import org.junit.Before
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -23,6 +24,9 @@ import java.security.SecureRandom
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.Deflater
 import java.util.zip.Inflater
@@ -32,7 +36,7 @@ import kotlin.concurrent.thread
 class TestDevice(override val key: String, override val name: String, private val timeoutMs: Int = 500) : PeerStore {
     override val id = name.lowercase()
     override var clock = 0L
-    override var newest: String? = null
+    @Volatile override var newest: String? = null
     override var peers: String? = null
     override var lastApplied: String? = null
     override var removed = emptySet<String>()
@@ -190,6 +194,7 @@ class PeerNodeTest {
         assertTrue(a.node.greet(b.addr))
         assertTrue(a.node.sendText("first"))
         assertEquals("first", b.text)
+        until("first saved") { a.newest != null && b.newest != null }
         return a to b
     }
 
@@ -934,6 +939,7 @@ class PeerNodeTest {
         assertTrue(b.node.accept(before, "received"))
         assertEquals("a.bin", b.node.newest!!.getString("name"))
         assertEquals(listOf("a.bin", "before"), b.node.recent.clips.take(2).map { it.optStringOrNull("text") ?: it.getString("name") })
+        until("before saved") { b.newest?.let { JSONObject(it).optString("text") } == "before" }
         assertEquals("before", JSONObject(b.newest!!).getString("text"))
 
         // The next copy anywhere takes over.
@@ -1298,6 +1304,7 @@ class PeerNodeTest {
             assertEquals("<b>$long</b>", b.node.newest!!.getString("html"))
             assertTrue(wire.last.first.packed)
             assertTrue("${wire.last.first.size} bytes", wire.last.first.size < long.length / 2)
+            until("A saved") { a.newest?.let { JSONObject(it).optString("text") } == "$long again" }
             assertEquals(JSONObject(a.newest!!).toString(), wire.last.first.json.toString())
             // It is packed in pieces, and one ends in the middle of a sign, whichever way they fall.
             for (start in listOf("", "x")) {
@@ -1527,6 +1534,7 @@ class PeerNodeTest {
     @Test fun `a hello leaves out what the caller has`() {
         val (a, b) = pair()
         a.node.sendText(long, "<b>$long</b>")
+        until("A saved") { a.newest?.let { JSONObject(it).optString("text") } == long }
         val clip = JSONObject(a.newest!!)
         fun newest(have: String?) = (if (have == null) ask(a, "GET /v1/hello") else ask(a, "GET /v1/hello", "X-TailClip-Have: $have")).json.getJSONObject("newest")
         val (stamp, origin) = clip.getLong("stamp") to clip.getString("origin")
@@ -1544,6 +1552,7 @@ class PeerNodeTest {
             assertEquals("$stamp-$origin", wire.last.first.header("X-TailClip-Have"))
             assertTrue("${wire.last.second.size} bytes", wire.last.second.size < 1_000)
             assertEquals(long, b.text)
+            until("B saved") { b.newest?.let { JSONObject(it).optString("text") } == long }
             assertEquals(clip.toString(), JSONObject(b.newest!!).toString())
 
             // One that has nothing says so by leaving the header out.
@@ -1571,6 +1580,7 @@ class PeerNodeTest {
         a.node.sendText("for B", to = b.node.me())
         assertEquals("for B", b.text)
         assertTrue(b.node.greet(a.addr))
+        until("B saved missed") { b.newest?.let { JSONObject(it).optString("text") } == "missed" }
         assertEquals("missed", JSONObject(b.newest!!).getString("text"))
         assertEquals("for B", b.text)
     }
@@ -1661,11 +1671,14 @@ class PeerNodeTest {
         try {
             assertTrue(b.node.greet(node.me().addr))
             b.node.sendText("first")
+            until("first on disk") { saved.newest?.let { JSONObject(it).optString("text") } == "first" }
             order.clear()
             // The device is back, which is news for the screen as well.
             node.peers.value = node.peers.value.mapValues { it.value.copy(online = false) }
             b.node.sendText("second")
-            assertEquals(listOf("clipboard", "disk", "screen"), order.distinct())
+            until("second on disk") { "disk" in order }
+            assertEquals("clipboard", order.first())
+            assertEquals(setOf("clipboard", "disk", "screen"), order.toSet())
             assertEquals("second", JSONObject(saved.newest!!).getString("text"))
             // Left the group at that very moment: nothing comes back.
             leave = true
@@ -1680,6 +1693,7 @@ class PeerNodeTest {
         val (a, b) = pair()
         val clip = JSONObject(b.newest!!).put("id", "x").put("stamp", b.node.newest!!.getLong("stamp") + 1).put("text", "for all").put("to", "someone")
         assertEquals(200, ask(a, "POST /v1/clip", body = clip.toString().toByteArray()).status)
+        until("for all saved") { a.newest?.let { JSONObject(it).optString("text") } == "for all" }
         assertEquals("for all", JSONObject(a.newest!!).getString("text"))
         assertFalse(JSONObject(a.newest!!).has("to"))
     }
@@ -1991,7 +2005,7 @@ class PeerNodeTest {
 
             // No computer answers within a second, or one is gone, or has just woken as well and is behind, or has just joined.
             phone.node.sendText("old")
-            val old = JSONObject(phone.newest!!)
+            val old = JSONObject(phone.node.newest!!.toString())
             phone.node.sendText("newer")
             for (away in listOf(slow, computer("behind", 0, old).first, computer("empty", 0).first, PeerNode.PeerInfo("gone", "Gone", "linux", "127.0.0.1:1"))) {
                 val before = wire.calls.size
@@ -2039,7 +2053,7 @@ class PeerNodeTest {
             waits.join(10_000)
             assertFalse(waits.isAlive)
             before = hellos()
-            knows(computer("in step", 0, JSONObject(phone.newest!!)).first, tablet)
+            knows(computer("in step", 0, JSONObject(phone.node.newest!!.toString())).first, tablet)
             screenOn()
             Thread.sleep(1_300)
             assertEquals(before, hellos())
@@ -2180,6 +2194,7 @@ class PeerNodeTest {
         alive = true
         node = start()
         assertEquals("second", node.newest!!.getString("text"))
+        until("second saved") { saved.newest?.let { JSONObject(it).optString("text") } == "second" }
         assertEquals("second", JSONObject(saved.newest!!).getString("text"))
         assertEquals(listOf("second"), applied)
         // The same copied again is news.
@@ -2542,5 +2557,227 @@ class PeerNodeTest {
         a.blobDir.writeText("blocked")
         val src = FileBundle.Source("note.txt") { data.inputStream() }
         assertFalse(a.node.holdAgain(clip, listOf(src)))
+    }
+
+    @Test fun `liveness probes omit clip bodies`() {
+        val a = device("A")
+        val have = CopyOnWriteArrayList<String>()
+        val probe = CountDownLatch(1)
+        val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        val t = thread(isDaemon = true) {
+            server.use {
+                while (true) {
+                    val s = try { server.accept() } catch (_: IOException) { break }
+                    thread(isDaemon = true) {
+                        runCatching {
+                            s.use {
+                                val input = it.getInputStream()
+                                val head = StringBuilder()
+                                while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
+                                val text = head.toString()
+                                val length = text.lines().find { l -> l.startsWith("Content-Length:", ignoreCase = true) }?.substringAfter(':')?.trim()?.toInt() ?: 0
+                                input.readNBytes(length)
+                                if (text.startsWith("GET /v1/hello ")) {
+                                    text.lines().find { l -> l.startsWith("X-TailClip-Have:", ignoreCase = true) }?.substringAfter(':')?.trim()?.let(have::add)
+                                    it.getOutputStream().write(answer("200 OK", "{}".toByteArray()))
+                                    probe.countDown()
+                                } else {
+                                    probe.await(10, TimeUnit.SECONDS)
+                                    it.getOutputStream().write(answer("200 OK", took))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        try {
+            via(a, "b", "127.0.0.1:${server.localPort}")
+            assertTrue(a.node.sendText("first"))
+            assertTrue("liveness probe arrived", probe.await(10, TimeUnit.SECONDS))
+            assertEquals("${Long.MAX_VALUE}-${a.id}", have.firstOrNull())
+            val b = device("B")
+            b.node.sendText(long, "<b>$long</b>")
+            val newest = ask(b, "GET /v1/hello", "X-TailClip-Have: ${have.first()}").json.getJSONObject("newest")
+            assertTrue(newest.isNull("text"))
+            assertTrue(newest.isNull("html"))
+        } finally {
+            server.close()
+            t.join(5_000)
+        }
+    }
+
+    @Test fun `an in-flight post does not revert a concurrent peer rename`() {
+        val a = device("A")
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        val t = thread(isDaemon = true) {
+            server.use {
+                it.accept().use { s ->
+                    val input = s.getInputStream()
+                    val head = StringBuilder()
+                    while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
+                    val length = head.toString().lines().find { l -> l.startsWith("Content-Length:", ignoreCase = true) }?.substringAfter(':')?.trim()?.toInt() ?: 0
+                    input.readNBytes(length)
+                    arrived.countDown()
+                    release.await(10, TimeUnit.SECONDS)
+                    s.getOutputStream().write(answer("200 OK", took))
+                }
+            }
+        }
+        try {
+            val oldInfo = PeerNode.PeerInfo("b", "Old B", "linux", "127.0.0.1:${server.localPort}", "0.31.0")
+            a.node.peers.value = mapOf("b" to PeerNode.Peer(oldInfo, true))
+            val sent = AtomicBoolean()
+            val sending = thread { sent.set(a.node.sendText("hello")) }
+            assertTrue(arrived.await(10, TimeUnit.SECONDS))
+            val updated = PeerNode.PeerInfo("b", "Renamed B", "linux", "127.0.0.1:9", "0.32.0")
+            a.node.peers.value = mapOf("b" to PeerNode.Peer(updated, false))
+            release.countDown()
+            sending.join(10_000)
+            assertTrue(sent.get())
+            val peer = a.node.peers.value["b"]!!
+            assertEquals(updated, peer.info)
+            assertTrue(peer.online)
+        } finally {
+            release.countDown()
+            server.close()
+            t.join(5_000)
+        }
+    }
+
+    @Test fun `removing a peer clears its capabilities and an in-flight post does not resurrect it`() {
+        val a = device("A")
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        val t = thread(isDaemon = true) {
+            server.use {
+                it.accept().use { s ->
+                    val input = s.getInputStream()
+                    val head = StringBuilder()
+                    while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
+                    val length = head.toString().lines().find { l -> l.startsWith("Content-Length:", ignoreCase = true) }?.substringAfter(':')?.trim()?.toInt() ?: 0
+                    input.readNBytes(length)
+                    arrived.countDown()
+                    release.await(10, TimeUnit.SECONDS)
+                    s.getOutputStream().write(answer("200 OK", took, unpacks))
+                }
+            }
+        }
+        try {
+            via(a, "b", "127.0.0.1:${server.localPort}")
+            val sending = thread { a.node.sendText("hello") }
+            assertTrue(arrived.await(10, TimeUnit.SECONDS))
+            a.node.peers.value = mapOf("b" to a.node.peers.value["b"]!!.copy(online = false))
+            a.node.remove("b")
+            assertNull(a.node.peers.value["b"])
+            release.countDown()
+            sending.join(10_000)
+            assertNull("in-flight post must not resurrect a removed peer", a.node.peers.value["b"])
+        } finally {
+            release.countDown()
+            server.close()
+            t.join(5_000)
+        }
+
+        val (c, d) = pair()
+        d.sleep()
+        c.node.catchUp("test")
+        until("C notices D is offline") { !c.sees(d) }
+        c.node.remove(d.id)
+        d.wake()
+        Relay(d.addr).use { wire ->
+            via(c, d.id, wire.addr)
+            assertTrue(c.node.sendText(long))
+            assertFalse("capabilities were cleared on remove", wire.last.first.packed)
+        }
+    }
+
+    @Test fun `a bundle from a local file source is read without a temporary copy`() {
+        val dir = Files.createTempDirectory("tailclip-zip").toFile()
+        try {
+            val cache = File(dir, "cache").apply { mkdirs() }
+            val local = File(dir, "blob")
+            val packed = FileBundle.pack(
+                listOf(FileBundle.Source("a.txt") { "alpha".byteInputStream() }, FileBundle.Source("b.txt") { "beta".byteInputStream() }),
+                local,
+            )!!
+            val clip = Clip("1", "file", null, packed.name, "application/zip", local.length(), PeerNode.sha256Hex(local.readBytes()), "PC", "linux", "", items = packed.items)
+
+            val localSource = object : ClipSource {
+                override fun read(clip: Clip) = throw AssertionError("must not read stream when local file exists")
+                override fun file(clip: Clip) = local
+            }
+            val names = Incoming.withZip(clip, localSource, cache) { zip ->
+                assertEquals(local, zip)
+                assertEquals(emptyList<String>(), cache.list()!!.toList())
+                FileBundle.of(zip)!!.files.map { it.path }
+            }
+            assertEquals(listOf("a.txt", "b.txt"), names)
+            assertTrue("local blob is preserved", local.isFile)
+
+            val streamSource = ClipSource { local.inputStream() }
+            val fallbackNames = Incoming.withZip(clip, streamSource, cache) { zip ->
+                assertEquals(cache, zip.parentFile)
+                assertTrue(zip != local)
+                FileBundle.of(zip)!!.files.map { it.path }
+            }
+            assertEquals(listOf("a.txt", "b.txt"), fallbackNames)
+            assertEquals("temp zip deleted", emptyList<String>(), cache.list()!!.toList())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun `newest clip persistence runs off the request thread, coalesces bursts, and tolerates disk failures`() {
+        val saved = device("Saved")
+        val firstWriteStarted = CountDownLatch(1)
+        val allowWrite = CountDownLatch(1)
+        val written = CopyOnWriteArrayList<String>()
+        val fail = AtomicBoolean()
+        val store = object : PeerStore by saved {
+            override var newest: String?
+                get() = saved.newest
+                set(v) {
+                    if (fail.get()) throw IOException("no space left")
+                    if (v != null && written.isEmpty()) {
+                        firstWriteStarted.countDown()
+                        allowWrite.await(10, TimeUnit.SECONDS)
+                    }
+                    if (v != null) written += JSONObject(v).getString("text")
+                    saved.newest = v
+                }
+        }
+        val node = PeerNode(store, 0)
+        node.listen()
+        val b = device("B")
+        try {
+            assertTrue(b.node.greet(node.me().addr))
+            val started = System.nanoTime()
+            assertTrue(b.node.sendText("m1"))
+            assertTrue("request did not block on disk", (System.nanoTime() - started) / 1_000_000 < 2_000)
+            assertTrue(firstWriteStarted.await(5, TimeUnit.SECONDS))
+            for (i in 2..6) assertTrue(b.node.sendText("m$i"))
+            allowWrite.countDown()
+            until("latest clip persisted") { saved.newest?.let { JSONObject(it).optString("text") } == "m6" }
+            assertTrue("coalesced writes: $written", written.size < 6)
+            assertEquals("m6", written.last())
+
+            fail.set(true)
+            assertTrue(b.node.sendText("during-full"))
+            assertEquals("during-full", node.newest!!.getString("text"))
+            Thread.sleep(100)
+            fail.set(false)
+            assertTrue(b.node.sendText("after-full"))
+            until("recovered after disk full") { saved.newest?.let { JSONObject(it).optString("text") } == "after-full" }
+
+            fail.set(true)
+            assertTrue(b.node.sendText("on-stop"))
+        } finally {
+            allowWrite.countDown()
+            node.stop()
+        }
     }
 }

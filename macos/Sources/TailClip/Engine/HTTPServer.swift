@@ -37,6 +37,16 @@ final class HTTPServer {
     /// A connection that makes no progress for this long is closed.
     private let patience: TimeInterval
     private let queue = DispatchQueue(label: "tailclip.http")
+    private let workQueue = DispatchQueue(label: "tailclip.http.work", qos: .userInitiated, attributes: .concurrent)
+    /// Where requests are unpacked, handled and packed, without holding up other connections.
+    private lazy var work: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "tailclip.http.work"
+        q.qualityOfService = .userInitiated
+        q.underlyingQueue = workQueue
+        q.maxConcurrentOperationCount = max(4, min(16, ProcessInfo.processInfo.activeProcessorCount))
+        return q
+    }()
     /// Where files are packed that are on their way.
     private let packing = DispatchQueue(label: "tailclip.packing", qos: .userInitiated, attributes: .concurrent)
     /// Guards `listener` and `ip`: the app asks from the main thread, the node moves the
@@ -158,20 +168,11 @@ final class HTTPServer {
                 if var h = head, buf.count - h.bodyStart >= h.length {
                     h.request.body = buf.subdata(in: h.bodyStart..<(h.bodyStart + h.length))
                     buf = Data()
-                    if let stated = h.request.headers[Packing.file.lowercased()] {
-                        let body = h.request.body
-                        // Digits only: `Int` takes a sign as well.
-                        guard stated.utf8.allSatisfy({ (0x30...0x39).contains($0) }), let count = Int(stated), count <= body.count,
-                              h.request.headers[Packing.encoding.lowercased()] == nil else { return self.send(.refusal(400), on: c, watchdog) }
-                        (h.request.body, h.request.file) = (body.dropLast(count), body.suffix(count))
+                    let req = h.request
+                    self.work.addOperation { [weak self] in
+                        guard let self, c.state != .cancelled else { c.cancel(); return }
+                        self.process(req, on: c, watchdog)
                     }
-                    if let packed = h.request.headers[Packing.encoding.lowercased()] {
-                        do {
-                            guard packed.lowercased() == Packing.name else { throw Packing.Damaged() }
-                            h.request.body = try Packing.unpack(h.request.body, atMost: Self.maxBody)
-                        } catch { return self.send(.refusal(error is Packing.TooMuch ? 413 : 400), on: c, watchdog) }
-                    }
-                    self.send(self.handler(h.request), packed: Accepts(h.request.headers[Packing.accept.lowercased()]).deflate, on: c, watchdog)
                 } else if done || err != nil {
                     c.cancel()
                 } else {
@@ -180,6 +181,26 @@ final class HTTPServer {
             }
         }
         readMore()
+    }
+
+    /// Unpacks the request body if needed, runs the handler, and starts sending the response.
+    /// Runs on `work` so CPU and disk work on one connection never stalls other connections.
+    private func process(_ request: Request, on c: NWConnection, _ watchdog: Watchdog) {
+        var req = request
+        if let stated = req.headers[Packing.file.lowercased()] {
+            let body = req.body
+            // Digits only: `Int` takes a sign as well.
+            guard stated.utf8.allSatisfy({ (0x30...0x39).contains($0) }), let count = Int(stated), count <= body.count,
+                  req.headers[Packing.encoding.lowercased()] == nil else { return send(.refusal(400), on: c, watchdog) }
+            (req.body, req.file) = (body.dropLast(count), body.suffix(count))
+        }
+        if let packed = req.headers[Packing.encoding.lowercased()] {
+            do {
+                guard packed.lowercased() == Packing.name else { throw Packing.Damaged() }
+                req.body = try Packing.unpack(req.body, atMost: Self.maxBody)
+            } catch { return send(.refusal(error is Packing.TooMuch ? 413 : 400), on: c, watchdog) }
+        }
+        send(handler(req), packed: Accepts(req.headers[Packing.accept.lowercased()]).deflate, on: c, watchdog)
     }
 
     /// Closes a connection whose other end went silent. A large file on a slow link takes
@@ -253,21 +274,32 @@ final class HTTPServer {
         if packed, let file = r.file, Packing.pays(file.handle, file.count) {
             return sendPacked(file, after: head("Transfer-Encoding: chunked", packed: true), on: c, watchdog)
         }
-        let small = packed && r.file == nil ? Packing.pack(r.body) : nil, body = small ?? r.body
-        // Piece by piece: a file can be 2 GB, and each piece that is through shows the watchdog
-        // that the other end is there. If a file has become shorter meanwhile, or its disk is
-        // gone, the other device notices that some of it is missing.
-        func send(_ head: Data, left: Int) {
+        if let file = r.file {
+            // Piece by piece off `queue`: a file can be 2 GB, and each piece that is through shows
+            // the watchdog that the other end is there. If a file has become shorter meanwhile, or
+            // its disk is gone, the other device notices that some of it is missing.
+            let io = packing
+            func sendFile(_ head: Data, left: Int) {
+                let most = min(left, Self.piece)
+                let piece = (try? file.handle.read(upToCount: most)) ?? Data()
+                guard !piece.isEmpty || left == 0 else { return c.cancel() }
+                c.send(content: head + piece, completion: .contentProcessed { err in
+                    watchdog.progress()
+                    if err != nil || piece.count == left { c.cancel() } else { io.async { sendFile(Data(), left: left - piece.count) } }
+                })
+            }
+            return sendFile(head("Content-Length: \(file.count)", packed: false), left: file.count)
+        }
+        let small = packed ? Packing.pack(r.body) : nil, body = small ?? r.body
+        func sendBody(_ head: Data, left: Int) {
             let most = min(left, Self.piece)
-            let piece = r.file.map { (try? $0.handle.read(upToCount: most)) ?? Data() } ?? Data(body.suffix(left).prefix(most))
-            guard !piece.isEmpty || left == 0 else { return c.cancel() }
+            let piece = Data(body.suffix(left).prefix(most))
             c.send(content: head + piece, completion: .contentProcessed { err in
                 watchdog.progress()
-                if err != nil || piece.count == left { c.cancel() } else { send(Data(), left: left - piece.count) }
+                if err != nil || piece.count == left { c.cancel() } else { sendBody(Data(), left: left - piece.count) }
             })
         }
-        let length = r.file?.count ?? body.count
-        send(head("Content-Length: \(length)", packed: small != nil), left: length)
+        sendBody(head("Content-Length: \(body.count)", packed: small != nil), left: body.count)
     }
 
     private static let piece = 256 * 1024

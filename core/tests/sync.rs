@@ -2748,3 +2748,178 @@ async fn a_device_whose_file_keeps_coming_is_online_whatever_else_fails() {
     s.write_all(&all[1_500..]).await.unwrap();
     assert!(fetched.await.unwrap().is_some());
 }
+
+/// Liveness probes ask the peer to omit clip bodies via `X-TailClip-Have: 9223372036854775807-<id>`.
+#[tokio::test(flavor = "multi_thread")]
+async fn liveness_probe_omits_clip_bodies() {
+    use tokio::io::AsyncWriteExt;
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let listener = known(&a).await;
+    let expected_have = format!("{}-{}", i64::MAX, a.node.me().id);
+    let (done, probe_have) = tokio::join!(a.copy("waiting"), async {
+        let (mut clip_stream, head, _) = next_request(&listener).await;
+        assert!(head.starts_with("post /v1/clip "), "{head}");
+        let (mut probe, probe_head, _) = tokio::time::timeout(Duration::from_secs(10), next_request(&listener))
+            .await
+            .expect("liveness probe");
+        assert!(probe_head.starts_with("get /v1/hello "), "{probe_head}");
+        let have = header_of(&probe_head, "x-tailclip-have");
+        probe.write_all(&answer("200 OK", &[], b"{}")).await.unwrap();
+        clip_stream.write_all(&answer("200 OK", &[], TAKEN)).await.unwrap();
+        have
+    });
+    assert_eq!(done, [Ok(true)]);
+    assert_eq!(probe_have.as_deref(), Some(expected_have.as_str()));
+
+    // On `/v1/hello`, that header omits `text` and `html` while keeping metadata and peer info.
+    a.node.new_clip_again(Clip::rich("body text".into(), Some("<b>body text</b>".into())));
+    let (head, body) = ask(&a, "GET /v1/hello", &[&format!("X-TailClip-Have: {expected_have}")], b"").await;
+    assert!(head.starts_with("http/1.1 200 "), "{head}");
+    let hello: Hello = serde_json::from_slice(&body).unwrap();
+    assert_eq!(hello.me.id, a.node.me().id);
+    let newest = hello.newest.unwrap();
+    assert_eq!((newest.text, newest.html), (None, None));
+    assert_eq!((newest.kind.as_str(), newest.size), ("text", "body text".len() as u64));
+}
+
+/// Authenticated `/v1/blob/{sha}` and `/v1/newest` requests refresh caller online status.
+#[tokio::test(flavor = "multi_thread")]
+async fn blob_and_newest_requests_mark_caller_online() {
+    use base64::Engine;
+    let key = GroupKey::generate();
+    let (a, b) = pair(&key).await;
+    let clip = a.file("doc.pdf", b"hello blob");
+
+    a.node.state.lock().unwrap().peers.get_mut(&b.node.me().id).unwrap().online = false;
+    assert!(!a.sees_online(&b));
+    assert!(b.fetch(&clip).await.is_some());
+    assert!(a.sees_online(&b), "blob fetch marks caller online");
+
+    a.node.state.lock().unwrap().peers.get_mut(&b.node.me().id).unwrap().online = false;
+    let peer_header = format!(
+        "X-TailClip-Peer: {}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&b.node.me()).unwrap())
+    );
+    let (head, _) = ask(&a, "GET /v1/newest", &[&peer_header], b"").await;
+    assert!(head.starts_with("http/1.1 200 "), "{head}");
+    assert!(a.sees_online(&b), "newest fetch marks caller online");
+
+    // Wrong key must not mark the caller online.
+    a.node.state.lock().unwrap().peers.get_mut(&b.node.me().id).unwrap().online = false;
+    let raw = format!(
+        "GET /v1/blob/{} HTTP/1.1\r\nHost: a\r\nX-TailClip-Key: wrong\r\n{peer_header}\r\nConnection: close\r\n\r\n",
+        clip.sha256
+    );
+    assert_eq!(answer_to(a.addr, raw.as_bytes()).await, Some(401));
+    assert!(!a.sees_online(&b));
+}
+
+/// Peer capabilities are keyed by peer ID so they survive IP changes and are pruned on `remove()`.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_capabilities_survive_ip_change_and_prune_on_remove() {
+    use tokio::io::AsyncWriteExt;
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = listener1.local_addr().unwrap().to_string();
+    let addr2 = listener2.local_addr().unwrap().to_string();
+    assert_ne!(addr1, addr2);
+    let info1 = PeerInfo { id: "moving".into(), name: "Moving".into(), platform: "linux".into(), addr: addr1, version: String::new() };
+    a.node.learn(info1.clone(), true);
+
+    // Learn deflate capability at addr1.
+    let (sent, ()) = tokio::join!(a.copy("learn"), async {
+        let (mut s, _, _) = next_request(&listener1).await;
+        s.write_all(&answer("200 OK", &[ACCEPT], TAKEN)).await.unwrap();
+    });
+    assert_eq!(sent, [Ok(true)]);
+
+    // Move the peer to addr2: the very next push should already pack with deflate.
+    let info2 = PeerInfo { addr: addr2, ..info1 };
+    a.node.learn(info2.clone(), true);
+    let text = long_text();
+    let (sent, head) = tokio::join!(a.copy(&text), async {
+        let (mut s, head, _) = next_request(&listener2).await;
+        s.write_all(&answer("200 OK", &[ACCEPT], TAKEN)).await.unwrap();
+        head
+    });
+    assert_eq!(sent, [Ok(true)]);
+    assert_eq!(header_of(&head, "x-tailclip-encoding").as_deref(), Some("deflate"));
+
+    // Removing the offline peer prunes its capabilities; if it returns, it starts fresh.
+    a.node.state.lock().unwrap().peers.get_mut("moving").unwrap().online = false;
+    a.node.remove("moving");
+    a.node.learn(info2, true);
+    let (sent, head) = tokio::join!(a.copy(&text), async {
+        let (mut s, head, _) = next_request(&listener2).await;
+        s.write_all(&answer("200 OK", &[], TAKEN)).await.unwrap();
+        head
+    });
+    assert_eq!(sent, [Ok(true)]);
+    assert_eq!(header_of(&head, "x-tailclip-encoding"), None);
+}
+
+/// An in-flight `push()` must not overwrite a concurrent peer rename/move or resurrect a removed peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_flight_push_does_not_revert_peer_metadata() {
+    use tokio::io::AsyncWriteExt;
+    for removed in [false, true] {
+        let a = Device::start(&GroupKey::generate(), "A").await;
+        let listener = known(&a).await;
+        let (done, ()) = tokio::join!(a.copy("in flight"), async {
+            let (mut s, head, _) = next_request(&listener).await;
+            assert!(head.starts_with("post /v1/clip "), "{head}");
+            if removed {
+                while a.node.state.lock().unwrap().peers.get_mut("fake").map(|p| p.online = false).is_some() {
+                    a.node.remove("fake");
+                }
+            } else {
+                a.node.learn(
+                    PeerInfo { id: "fake".into(), name: "Renamed".into(), platform: "linux".into(), addr: "127.0.0.1:9".into(), version: "2.0".into() },
+                    true,
+                );
+            }
+            s.write_all(&answer("200 OK", &[], TAKEN)).await.unwrap();
+        });
+        assert_eq!(done, [Ok(true)]);
+        let now = a
+            .node
+            .state
+            .lock()
+            .unwrap()
+            .peers
+            .get("fake")
+            .map(|p| (p.info.name.clone(), p.info.addr.clone(), p.info.version.clone()));
+        assert_eq!(now, (!removed).then(|| ("Renamed".into(), "127.0.0.1:9".into(), "2.0".into())));
+    }
+}
+
+/// Large (>= 64 KiB) packed requests and responses round-trip cleanly via offloaded DEFLATE.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_packed_clip_round_trips_via_offloaded_deflate() {
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    // Pseudo-random lowercase ASCII so compressed size exceeds 64 KiB while still shrinking.
+    let mut x = 0x1234_5678_9abc_def0u64;
+    let text: String = (0..140_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (b'a' + (x % 26) as u8) as char
+        })
+        .collect();
+    let clip = Clip { id: "big".into(), origin: "b".into(), origin_name: "B".into(), stamp: 10, ..Clip::text(text.clone()) };
+    let compressed = deflate(&serde_json::to_vec(&clip).unwrap());
+    assert!(compressed.len() >= 64 * 1024, "compressed len {} should exceed 64 KiB", compressed.len());
+
+    let (head, body) = ask(&a, "POST /v1/clip", &[ACCEPT, PACKED], &compressed).await;
+    assert!(head.starts_with("http/1.1 200 "), "{head}");
+    assert_eq!(&body[..], TAKEN);
+    assert_eq!(a.text().as_ref(), Some(&text));
+
+    let (head, body) = ask(&a, "GET /v1/hello", &[ACCEPT], b"").await;
+    assert!(head.starts_with("http/1.1 200 "), "{head}");
+    assert_eq!(header_of(&head, "x-tailclip-encoding").as_deref(), Some("deflate"));
+    let hello: Hello = serde_json::from_slice(&inflate(&body)).unwrap();
+    assert_eq!(hello.newest.and_then(|c| c.text).as_ref(), Some(&text));
+}

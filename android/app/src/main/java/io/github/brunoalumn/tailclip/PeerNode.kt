@@ -278,6 +278,11 @@ class PeerNode(
     private val shared get() = if (newestClip?.has("to") == true) behind else newestClip
     /** The clip that the store has. To use with `saving` held. */
     private var onDisk = newestClip
+    /** The clip and serialized JSON waiting to be written. To use with `lock` held. */
+    private var pendingClip: JSONObject? = null
+    private var pendingJson: String? = null
+    private val newestSaver = Saver(saving) { flushNewest() }
+    private val saveScheduled = AtomicBoolean()
     /** Held while the last text that was applied is noted. */
     private val noting = Any()
 
@@ -350,8 +355,23 @@ class PeerNode(
         // An answer that is still on its way must not bring a clip back after leaving the group.
         // One that is here already, and not on the disk yet, would be news again after a restart.
         synchronized(saving) {
-            val last = synchronized(lock) { shared.takeIf { running }.also { running = false } }
-            if (last != null && last !== onDisk) { store.newest = last.toString(); onDisk = last }
+            newestSaver.forget()
+            val (last, json) = synchronized(lock) {
+                val clip = shared.takeIf { running && !hasLeft }
+                running = false
+                val cached = pendingJson?.takeIf { pendingClip === clip }
+                pendingClip = null
+                pendingJson = null
+                clip to cached
+            }
+            if (last != null && last !== onDisk) {
+                try {
+                    store.newest = json ?: last.toString()
+                    onDisk = last
+                } catch (e: IOException) {
+                    Log.w(TAG, "couldn't save newest clip on stop: ${e.message}")
+                }
+            }
         }
         stir()
         hangUp()
@@ -630,12 +650,12 @@ class PeerNode(
             given = newestClip?.takeIf { it.has("to") && !isNewer(clip, it) }
             if (given != null) { behind = clip; recent.add(given) } else { newestClip = clip; behind = null }
         }
-        if (given != null) { save(clip, json ?: clip.toString()); onChange(); return true }
+        if (given != null) { save(clip, json); onChange(); return true }
         stir()
         // The clipboard first: someone may be waiting to paste. The disk and the screen can follow.
         // Just joined: what we caught up on is the starting point, not news to paste.
         if (!(firstEver && how.startsWith("caught up")) && clip.optString("origin") != store.id) apply(clip)
-        save(clip, json ?: clip.toString())
+        save(clip, json)
         Log.i(TAG, "$how: ${clip.optString("kind")} from ${clip.optString("origin_name")} (t=${clip.optLong("stamp")})")
         onChange()
         return true
@@ -647,9 +667,41 @@ class PeerNode(
     /** Notes a stamp from another device. To call with the lock held. */
     private fun seen(stamp: Long) { if (running && stamp > clock) { clock = stamp; store.clock = stamp } }
 
-    /** Keeps a clip for the next start, unless there is a newer one by now, or the phone has left the group. */
-    private fun save(clip: JSONObject, json: String) = synchronized(saving) {
-        if (synchronized(lock) { running && shared === clip }) { store.newest = json; onDisk = clip }
+    /** Keeps a clip for the next start, off the request thread and coalescing rapid updates. */
+    private fun save(clip: JSONObject, json: String?) {
+        synchronized(lock) {
+            if (!running || shared !== clip) return
+            pendingClip = clip
+            pendingJson = json
+        }
+        if (saveScheduled.compareAndSet(false, true)) {
+            pool.execute {
+                try {
+                    while (true) {
+                        saveScheduled.set(false)
+                        newestSaver.save()
+                        val more = synchronized(saving) {
+                            !newestSaver.failed && synchronized(lock) { running && !hasLeft && shared != null && shared !== onDisk }
+                        }
+                        if (!more || !saveScheduled.compareAndSet(false, true)) break
+                    }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "couldn't save newest clip: ${e.javaClass.simpleName}")
+                }
+            }
+        }
+    }
+
+    /** Writes the current group clip to the store. To call with `saving` held. */
+    private fun flushNewest() {
+        val (clip, json) = synchronized(lock) {
+            val last = shared.takeIf { running && !hasLeft } ?: return
+            if (last === onDisk) return
+            last to (pendingJson?.takeIf { pendingClip === last } ?: last.toString())
+        }
+        store.newest = json
+        onDisk = clip
+        synchronized(lock) { if (pendingClip === clip) { pendingClip = null; pendingJson = null } }
     }
 
     /**
@@ -693,6 +745,8 @@ class PeerNode(
         synchronized(lock) {
             if (peers.value[id]?.online != false) return
             peers.value -= id
+            abilities.remove(id)
+            tooSlow.remove(id)
             store.removed += id
             savePeers()
         }
@@ -891,7 +945,8 @@ class PeerNode(
         val c = open(addr, "/v1/hello")
         c.connectTimeout = withinMs.toInt()
         c.readTimeout = withinMs.toInt()
-        synchronized(lock) { shared }?.let(::have)?.let { c.setRequestProperty("X-TailClip-Have", it) }
+        // Never needs the clip body; a max stamp tells the peer to omit text and html.
+        c.setRequestProperty("X-TailClip-Have", "${Long.MAX_VALUE}-${store.id}")
         (within(2 * withinMs, c) { c.responseCode } != 401).also { c.disconnect() }
     } catch (_: Exception) { false }
 
@@ -1029,9 +1084,8 @@ class PeerNode(
             if (code == 200) {
                 val reply = json(c)
                 Log.i(TAG, "sent to ${p.name} in ${System.currentTimeMillis() - started} ms")
-                val news = learn(p.copy(version = ""), seen = true)
+                if (isBack(p.id, heard = true)) stir()
                 reply.optJSONObject("newest")?.let { accept(it, "${p.name} had newer") }
-                if (news) onChange()
             } else {
                 Log.i(TAG, "${p.name} turned the clip down ($code)")
                 c.disconnect()

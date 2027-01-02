@@ -266,10 +266,14 @@ object P2P {
     private fun find(clip: Clip) = recent.clips.find { it.optString("id") == clip.id }
 
     /** Where the bytes of a peer's image or file come from. */
-    private fun source(clip: JSONObject, retriesMs: List<Long>, asked: Boolean = false, allowed: () -> Boolean = { true }) = ClipSource {
-        val file = node?.fetchBlob(clip, retriesMs, asked, allowed) ?: throw IOException("no device has the file")
-        fetched.update { it + 1 }
-        file.inputStream()
+    private fun source(raw: JSONObject, retriesMs: List<Long>, asked: Boolean = false, allowed: () -> Boolean = { true }) = object : ClipSource {
+        private fun fetch(): File {
+            val file = node?.fetchBlob(raw, retriesMs, asked, allowed) ?: throw IOException("no device has the file")
+            fetched.update { it + 1 }
+            return file
+        }
+        override fun read(clip: Clip) = fetch().inputStream()
+        override fun file(clip: Clip) = fetch()
     }
 
     /** The same for a clip on screen. A large file goes on after the connection was gone for a moment. */

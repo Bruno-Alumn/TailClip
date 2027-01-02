@@ -21,6 +21,9 @@ final class Node {
     private let disk = DispatchQueue(label: "tailclip.disk", qos: .utility, autoreleaseFrequency: .workItem)
     /// Held while writing state.json, so an older state never lands on top of a newer one.
     private let saving = NSLock()
+    /// Coalesces rapid async saves so at most one write is queued on `disk` at a time.
+    private let pendingLock = NSLock()
+    private var saveQueued = false
     /// The disk doesn't have what it should, and how often that began. To use with `saving` held.
     private var unsaved = false, failures = 0
     /// Nothing is written any more: this Mac has left the group. The same.
@@ -83,7 +86,7 @@ final class Node {
     /// The 0.x hub this Mac passes clips to and from, if it's paired with one.
     var hubURL: String? {
         get { q.sync { hub } }
-        set { q.sync { hub = newValue }; save() }
+        set { q.sync { hub = newValue }; saveSoon() }
     }
     private var hub: String?
 
@@ -160,7 +163,7 @@ final class Node {
 
     func rename(_ name: String) {
         q.sync { myself.name = name }
-        save()
+        saveSoon()
     }
 
     /// The SHA-256 of the pinned texts.
@@ -170,7 +173,7 @@ final class Node {
     func pin(_ sha: String, _ on: Bool) {
         q.sync { recents.pin(sha, on) }
         changed()
-        disk.async { self.save() }
+        saveSoon()
     }
 
     /// Forgets the recent clips but the newest and what is pinned. The other devices no longer get
@@ -344,12 +347,26 @@ final class Node {
         let others = peerMap.filter { addr.isEmpty || $0.value.info.addr != addr }
         if others.count < peerMap.count {
             peerMap = others
-            disk.async { self.save() }
+            saveSoon()
             changed()
         }
     }
 
     private func save() { saving.withLock { write() } }
+
+    private func saveSoon() {
+        let schedule = pendingLock.withLock {
+            if saveQueued { return false }
+            saveQueued = true
+            return true
+        }
+        guard schedule else { return }
+        disk.async {
+            // Clear before `write()` snapshots state, so any mutation arriving meanwhile queues one more save.
+            self.pendingLock.withLock { self.saveQueued = false }
+            self.save()
+        }
+    }
 
     /// To call with `saving` held.
     private func write() {
@@ -516,7 +533,7 @@ final class Node {
         let apply = !late && !(firstEver && how.hasPrefix("caught up"))
         DispatchQueue.main.async { [clip] in if apply { self.onReceived(clip) }; self.onChange() }
         Log.info("\(how): \(clip.kind) from \(clip.originName)")
-        disk.async { self.save() }
+        saveSoon()
         return true
     }
 
@@ -537,7 +554,7 @@ final class Node {
         guard let given else { return }
         DispatchQueue.main.async { self.onReceived(given); self.onChange() }
         Log.info("given: \(given.kind) from \(given.originName)")
-        disk.async { self.save() }
+        saveSoon()
     }
 
     /// Takes a device that is away off the list. The others in the group may still name it; it
@@ -547,9 +564,11 @@ final class Node {
             guard let p = peerMap[id], !p.online else { return false }
             peerMap[id] = nil
             removed.insert(id)
+            takes.removeValue(forKey: id)
+            withoutFiles.removeValue(forKey: id)
             return true
         }
-        if gone { save(); changed() }
+        if gone { saveSoon(); changed() }
     }
 
     func learn(_ info: PeerInfo, seen: Bool) {
@@ -580,7 +599,7 @@ final class Node {
             if seen, old?.online != true { stir() }
             return true
         }
-        if unsaved { save() }
+        if unsaved { saveSoon() }
         if changedAny { changed() }
     }
 
@@ -604,6 +623,7 @@ final class Node {
     /// A device is there, as something shows that is about nothing else: what is known of it may have
     /// changed since that began, and it may have been taken off the list. `heard`: a call to it that
     /// was made before this and fails is old news, see `markOffline`. Returns whether it was offline.
+    @discardableResult
     private func isBack(_ id: String, heard: Bool) -> Bool {
         let news: Bool = q.sync {
             guard let p = peerMap[id] else { return false }
@@ -623,7 +643,7 @@ final class Node {
         files.getAllTasks { $0.forEach { $0.cancel() } }
         // The group's images and files, and copies of this Mac's own.
         for file in (try? FileManager.default.contentsOfDirectory(at: blobDir, includingPropertiesForKeys: nil)) ?? [] { try? FileManager.default.removeItem(at: file) }
-        save()
+        disk.sync { save() }
         changed()
     }
 
@@ -813,7 +833,7 @@ final class Node {
         }
         guard parted else { return false }
         Log.info("\(other.name) has the ID of this Mac, which takes a new one")
-        disk.async { self.save() }
+        saveSoon()
         Task { await self.catchUp() }
         return true
     }
@@ -966,7 +986,7 @@ final class Node {
         changed()
         guard let clip = made ?? unseen else { return nil }
         Task.detached { await self.push(clip) }
-        disk.async { self.save() }
+        saveSoon()
         return made
     }
 
@@ -1101,7 +1121,7 @@ final class Node {
         awaited?.end()
         switch resp.statusCode {
         case 200:
-            learn(PeerInfo(id: p.id, name: p.name, platform: p.platform, addr: p.addr), seen: true)
+            isBack(p.id, heard: true)
             Log.info("sent to \(p.name) in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
             if let reply = try? JSONDecoder().decode(PushReply.self, from: data), let newer = reply.newest {
                 accept(newer, how: "\(p.name) had newer")
@@ -1234,7 +1254,7 @@ final class Node {
             return true
         }
         if kept {
-            save()
+            saveSoon()
             return (dest, false)
         }
         if found || q.sync(execute: { self.left || it.off }) || Self.size(part) <= Self.size(left) || Darwin.rename(part.path, left.path) != 0 { try? fm.removeItem(at: part) }
@@ -1257,7 +1277,7 @@ final class Node {
             return true
         }
         guard held else { return nil }
-        save()
+        saveSoon()
         return file
     }
 
@@ -1294,7 +1314,9 @@ final class Node {
         } else if arrival.answer?.statusCode != 401 { awaited.heard() }
         if let answer = arrival.answer { heard(from: p.id, answer.value(forHTTPHeaderField: Packing.accept)) }
         var all = false
-        if case .complete = end { all = Contents(part)?.sha == clip.sha256 }
+        if case .complete(let sha) = end {
+            all = (sha ?? Contents(part)?.sha) == clip.sha256 && Self.size(part) == clip.size
+        }
         awaited.fetched(all)
         awaited.end()
         switch end {
@@ -1321,7 +1343,8 @@ final class Node {
     /// Writes a file to disk as it comes in, after what is there from an earlier try.
     private final class Arrival: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         enum End {
-            case complete
+            /// All bytes are written; carries the streaming SHA-256 hex digest for fresh `200` downloads.
+            case complete(String?)
             /// What came until then can stay.
             case broken(URLError?)
             /// The device doesn't have it.
@@ -1336,6 +1359,8 @@ final class Node {
         // Only on the session's queue, one call after another.
         private var here: UInt64
         private var out: FileHandle?
+        /// Incremental digest for fresh `200` transfers; nil for resumed `206` transfers.
+        private var hasher: SHA256?
         /// If it comes packed.
         private var unpacker: Unpacker?
         /// How much may come of that. What packs worse than this isn't sent packed, and packed
@@ -1365,11 +1390,13 @@ final class Node {
             case 206 where here > 0 && r?.value(forHTTPHeaderField: "Content-Range")?.hasPrefix("bytes \(here)-") == true:
                 out = try? FileHandle(forWritingTo: part)
                 _ = try? out?.seekToEnd()
+                hasher = nil
             // The whole file: nothing was here, or that device is older than 0.16.
             case 200:
                 here = 0
                 FileManager.default.createFile(atPath: part.path, contents: nil)
                 out = try? FileHandle(forWritingTo: part)
+                hasher = SHA256()
             case 416: end = .useless
             default: end = .refused
             }
@@ -1405,6 +1432,7 @@ final class Node {
         private func write(_ d: Data) throws {
             guard here + UInt64(d.count) <= min(size, maxFile), let out else { throw Packing.TooMuch() }
             try out.write(contentsOf: d)
+            hasher?.update(data: d)
             here += UInt64(d.count)
         }
 
@@ -1412,7 +1440,10 @@ final class Node {
             try? out?.close()
             // Packed bytes that stop too early are a broken connection, whatever the system says.
             let cut = unpacker?.ended == false
-            ending.come(end ?? (error == nil && here == size && !cut ? .complete : .broken(error as? URLError ?? (cut ? URLError(.networkConnectionLost) : nil))))
+            let done = end ?? (error == nil && here == size && !cut
+                ? .complete(hasher.map { Data($0.finalize()).hex })
+                : .broken(error as? URLError ?? (cut ? URLError(.networkConnectionLost) : nil)))
+            ending.come(done)
         }
     }
 
@@ -1456,7 +1487,7 @@ final class Node {
             return true
         }
         guard isHeld else { return }
-        save()
+        saveSoon()
     }
 
     /// Makes an image or file available to other devices, in place of the oldest one.

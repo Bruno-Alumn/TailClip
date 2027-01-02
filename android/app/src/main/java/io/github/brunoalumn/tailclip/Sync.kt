@@ -306,19 +306,36 @@ object Incoming {
         saved(ctx, clip)?.let { return it }
         fun whole(from: InputStream) = listOf(from.use { save(ctx, clip.filename ?: "clip-${clip.id}", clip.mime ?: "application/octet-stream", "", it) })
         // Waiting for the file can take a day. An update may start by itself then, but not later.
-        val from = source.read(clip)
-        val uris = Busy.during { if (clip.items == 0 && clip.mime != "application/zip") whole(from) else {
-            val zip = File.createTempFile(TEMPORARY, ".zip", ctx.cacheDir)
-            try {
-                from.use { zip.outputStream().use(from::copyTo) }
+        val uris = if (clip.items == 0 && clip.mime != "application/zip") {
+            val from = source.read(clip)
+            Busy.during { whole(from) }
+        } else {
+            withZip(clip, source, ctx.cacheDir) { zip ->
                 // A hub doesn't say so when a file is several, packed by another of the apps.
                 (if (clip.items > 0 || FileBundle.isOurs(zip)) unpack(ctx, zip) else null) ?: whole(zip.inputStream())
+            }
+        }
+        saved[savedAs(clip)] = uris
+        return uris
+    }
+
+    /**
+     * Runs `use` on the bundle file: straight on the source's own verified file when it has one,
+     * or on a temporary copy of its stream otherwise.
+     */
+    internal fun <T> withZip(clip: Clip, source: ClipSource, cacheDir: File, use: (File) -> T): T {
+        val local = source.file(clip)?.takeIf { it.isFile }
+        if (local != null) return Busy.during { use(local) }
+        val from = source.read(clip)
+        return Busy.during {
+            val zip = File.createTempFile(TEMPORARY, ".zip", cacheDir)
+            try {
+                from.use { zip.outputStream().use(it::copyTo) }
+                use(zip)
             } finally {
                 zip.delete()
             }
-        } }
-        saved[savedAs(clip)] = uris
-        return uris
+        }
     }
 
     private const val TEMPORARY = "bundle"
