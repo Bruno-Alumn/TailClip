@@ -2822,4 +2822,61 @@ final class SyncTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: backup.path))
         XCTAssertNil(Storage.loadState(from: dir).state)
     }
+
+    func testForgetAllCancelsParkedFetchBlobAskedForImmediately() async throws {
+        let a = await device(.generate(), "A")
+        a.learn(PeerInfo(id: "off", name: "Off", platform: "linux", addr: "127.0.0.1:1"), seen: false)
+        let data = Data("never arrives".utf8)
+        let clip = Clip(id: "wait", origin: "off", originName: "Off", stamp: 10, kind: "file", text: nil, name: "wait.bin", mime: "application/octet-stream", size: UInt64(data.count), sha256: data.sha256Hex, createdAt: "")
+        let fetched = Task { await a.fetchBlob(clip, retryingAfter: [60], askedFor: true) }
+        try await Task.sleep(for: .milliseconds(250))
+        let start = Date()
+        a.forgetAll()
+        let got = await fetched.value
+        XCTAssertNil(got)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.0)
+    }
+
+    func testSplitStateMigrationFallbacksAndOrphanedSidecars() throws {
+        let legacyPinned = Clip(id: "p1", origin: "m", originName: "Mac", stamp: 3, kind: "text", text: "legacy pin", name: nil, mime: nil, size: 10, sha256: Data("legacy pin".utf8).sha256Hex, createdAt: "")
+        let legacyNewest = Clip(id: "n1", origin: "m", originName: "Mac", stamp: 5, kind: "text", text: "legacy newest", name: nil, mime: nil, size: 13, sha256: Data("legacy newest".utf8).sha256Hex, createdAt: "")
+        let newerNewest = Clip(id: "n2", origin: "m", originName: "Mac", stamp: 9, kind: "text", text: "newer sidecar", name: nil, mime: nil, size: 13, sha256: Data("newer sidecar".utf8).sha256Hex, createdAt: "")
+        let legacy = Storage.Saved(id: "dev-1", clock: 5, newest: legacyNewest, peers: [], hubURL: nil, blobs: nil, removed: nil, pinned: [legacyPinned])
+
+        // 1. Mid-migration crash: legacy state.json + newer newest.json + corrupt array pinned.json.
+        let dir1 = tempDir()
+        try jsonEncoder.encode(legacy).write(to: dir1.appendingPathComponent("state.json"))
+        try Storage.encodeClip(newerNewest).write(to: dir1.appendingPathComponent("newest.json"))
+        try Data(#"[{"bad":1}]"#.utf8).write(to: dir1.appendingPathComponent("pinned.json"))
+        let loaded1 = Storage.load(from: dir1)
+        XCTAssertEqual(loaded1.state?.newest?.text, "newer sidecar")
+        XCTAssertEqual(loaded1.state?.pinned?.map(\.text), ["legacy pin"], "all-corrupt pinned array must fall back to legacy state.json pins")
+        XCTAssertNotNil(loaded1.unreadable)
+
+        // 2. Orphaned sidecars with missing state.json synthesize a fresh ID and advance clock >= newest.stamp.
+        let dir2 = tempDir()
+        try Storage.encodeClip(newerNewest).write(to: dir2.appendingPathComponent("newest.json"))
+        try Storage.encodeClip([legacyPinned]).write(to: dir2.appendingPathComponent("pinned.json"))
+        let node2 = Node(key: .generate(), name: "Mac", dir: dir2)
+        XCTAssertFalse(node2.me.id.isEmpty)
+        XCTAssertEqual(node2.newest?.text, "newer sidecar")
+        XCTAssertEqual(node2.pinned, [legacyPinned.sha256])
+        XCTAssertGreaterThanOrEqual(node2.stampNow(), newerNewest.stamp)
+        // Unpinning the last clip removes pinned.json cleanly.
+        XCTAssertTrue(node2.pin(legacyPinned.sha256, false))
+        node2.stop()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir2.appendingPathComponent("pinned.json").path))
+    }
+
+    func testPinReturnsFalseAt50PinLimit() throws {
+        let node = Node(key: .generate(), name: "Mac", dir: tempDir())
+        defer { node.stop() }
+        for i in 0..<RecentClips.mostPinned {
+            let c = try XCTUnwrap(node.share(kind: "text", text: "pin-\(i)"))
+            XCTAssertTrue(node.pin(c.sha256, true))
+        }
+        let extra = try XCTUnwrap(node.share(kind: "text", text: "pin-overflow"))
+        XCTAssertFalse(node.pin(extra.sha256, true), "51st pin must be refused")
+        XCTAssertFalse(node.pinned.contains(extra.sha256))
+    }
 }

@@ -170,7 +170,8 @@ fn inside(folder: &Path) -> Vec<(String, PathBuf, fs::Metadata)> {
 /// it was last changed. None if one of them is gone.
 pub fn state_of(paths: &[PathBuf]) -> Option<Vec<(PathBuf, u64, std::time::SystemTime)>> {
     let mut found = Vec::new();
-    let mut waiting: Vec<_> = paths.iter().map(|p| Some((p.clone(), fs::symlink_metadata(p).ok()?))).collect::<Option<_>>()?;
+    // Follow top-level symlinks (matching `collect`), while `inside()` stays non-following.
+    let mut waiting: Vec<_> = paths.iter().map(|p| Some((p.clone(), fs::metadata(p).ok()?))).collect::<Option<_>>()?;
     while let Some((path, meta)) = waiting.pop() {
         if meta.is_dir() {
             // Not when the folder itself was changed: looking into it can be enough for that.
@@ -227,6 +228,10 @@ fn write_zip(to: &Path, entries: &[Source]) -> io::Result<(String, u64)> {
         let mut from = if e.folder { None } else { Some(File::open(path)?) };
         let mut n = from.as_mut().map_or(Ok(0), |f| fill(f, &mut buf))?;
         let (mut crc, mut size) = (Crc::new(), n as u64);
+        let around = at + list.len() as u64 + 76 + 2 * name.len() as u64 + 22;
+        if around.saturating_add(size) > MAX_BYTES {
+            return Err(io::Error::other("a file grew while it was packed"));
+        }
         crc.update(&buf[..n]);
         // The checksum comes before the bytes: that of a longer file is filled in afterwards.
         let whole = n < buf.len();
@@ -242,7 +247,7 @@ fn write_zip(to: &Path, entries: &[Source]) -> io::Result<(String, u64)> {
                     break;
                 }
                 size += n as u64;
-                if size > MAX_BYTES {
+                if around.saturating_add(size) > MAX_BYTES {
                     return Err(io::Error::other("a file grew while it was packed"));
                 }
                 crc.update(&buf[..n]);
@@ -1039,5 +1044,121 @@ mod tests {
         assert!(to.names().iter().all(|n| !n.ends_with(".part")), "{:?}", to.names());
         // What another program packed, for one: compressed.
         assert!(read_zip(&mut io::Cursor::new(b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0")).is_none());
+    }
+
+    /// What is odd about a ZIP file made by `craft_zip`.
+    #[derive(Default)]
+    struct Odd {
+        method: u16,
+        uncomp: Option<u32>,
+        extra_len: u16,
+        comment_len: u16,
+        count: Option<u16>,
+        trailing: &'static [u8],
+    }
+
+    /// A ZIP file with one entry, and whatever is `odd` about it.
+    fn craft_zip(name: &[u8], payload: &[u8], odd: Odd) -> Vec<u8> {
+        let Odd { method, extra_len, comment_len, trailing, .. } = odd;
+        let comp = payload.len() as u32;
+        let uncomp = odd.uncomp.unwrap_or(comp);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PK\x03\x04");
+        for v in [20u16, 0x0800, method, 0, 0x0021] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut crc = Crc::new();
+        crc.update(payload);
+        for v in [crc.sum(), comp, uncomp] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(payload);
+
+        let cd_start = out.len() as u32;
+        let mut cd = Vec::new();
+        cd.extend_from_slice(b"PK\x01\x02");
+        cd.extend_from_slice(&0x0314u16.to_le_bytes());
+        for v in [20u16, 0x0800, method, 0, 0x0021] {
+            cd.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [crc.sum(), comp, uncomp] {
+            cd.extend_from_slice(&v.to_le_bytes());
+        }
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&extra_len.to_le_bytes());
+        cd.extend_from_slice(&comment_len.to_le_bytes());
+        cd.extend_from_slice(&[0u8; 8]); // disk, internal/external attrs
+        cd.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        cd.extend_from_slice(name);
+        cd.extend(std::iter::repeat_n(0u8, extra_len as usize + comment_len as usize));
+
+        let cd_len = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+        let count = odd.count.unwrap_or(1);
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_len.to_le_bytes());
+        out.extend_from_slice(&cd_start.to_le_bytes());
+        out.extend_from_slice(&(trailing.len() as u16).to_le_bytes());
+        out.extend_from_slice(trailing);
+        out
+    }
+
+    #[test]
+    fn adversarial_zip_entries_are_rejected_explicitly() {
+        let valid = craft_zip(b"ok.txt", b"hi", Odd::default());
+        assert!(read_zip(&mut io::Cursor::new(&valid)).is_some());
+
+        let cases: [(&str, &[u8], Odd); 9] = [
+            ("deflate method", b"a.txt", Odd { method: 8, ..Odd::default() }),
+            ("uncomp != comp", b"a.txt", Odd { uncomp: Some(999), ..Odd::default() }),
+            ("extra_len != 0", b"a.txt", Odd { extra_len: 4, ..Odd::default() }),
+            ("comment_len != 0", b"a.txt", Odd { comment_len: 4, ..Odd::default() }),
+            ("count == 0", b"a.txt", Odd { count: Some(0), ..Odd::default() }),
+            ("count > MAX_ENTRIES", b"a.txt", Odd { count: Some(MAX_ENTRIES as u16 + 1), ..Odd::default() }),
+            ("folder with nonzero size", b"dir/", Odd::default()),
+            ("invalid utf8 name", b"\xff\xfe.txt", Odd::default()),
+            ("eocd trailing bytes", b"a.txt", Odd { trailing: b"tail", ..Odd::default() }),
+        ];
+        for (label, name, odd) in cases {
+            assert!(read_zip(&mut io::Cursor::new(craft_zip(name, b"hi", odd))).is_none(), "expected rejection for {label}");
+        }
+
+        // Duplicate-after-sanitization: "clip" and ".." both sanitize to "clip".
+        let from = Dir::new();
+        let dup = made_up(&from, &["clip", ".."]);
+        assert!(read_zip(&mut File::open(&dup).unwrap()).is_none());
+    }
+
+    #[test]
+    fn write_zip_enforces_cumulative_max_bytes_and_state_of_follows_top_symlinks() {
+        let dir = Dir::new();
+        let a = dir.0.join("a.bin");
+        let b = dir.0.join("b.bin");
+        File::create(&a).unwrap().set_len(80_000_000).unwrap();
+        File::create(&b).unwrap().set_len(80_000_000).unwrap();
+        let entries = vec![
+            (Entry { name: "a.bin".into(), folder: false, size: 70_000_000 }, a),
+            (Entry { name: "b.bin".into(), folder: false, size: 70_000_000 }, b),
+        ];
+        let out = dir.0.join("too-big.zip");
+        assert!(write_zip(&out, &entries).is_err(), "cumulative size > MAX_BYTES must fail");
+
+        #[cfg(unix)]
+        {
+            let target = dir.put("target.txt", b"v1");
+            let link = dir.0.join("link.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let before = state_of(std::slice::from_ref(&link)).unwrap();
+            assert_eq!(before[0].1, 2);
+            fs::write(&target, b"version-two").unwrap();
+            let after = state_of(&[link]).unwrap();
+            assert_eq!(after[0].1, 11);
+            assert_ne!(before, after, "top-level symlink must reflect target file changes");
+        }
     }
 }

@@ -290,7 +290,7 @@ pub fn invite_link(key: &GroupKey, addr: &str) -> String {
 pub fn parse_invite(link: &str) -> Option<(GroupKey, Option<String>)> {
     // A mail or a chat may have broken it into lines.
     let link: String = link.split_whitespace().collect();
-    let q = link.split_once('?')?.1;
+    let q = link.strip_prefix("tailclip://join?")?;
     let mut key = None;
     let mut peer = None;
     for part in q.split('&') {
@@ -663,6 +663,9 @@ fn safe_name(name: &str, windows: bool) -> String {
         }
         s.truncate(end);
         s.push_str(&ext);
+        if windows {
+            s.truncate(s.trim_end_matches([' ', '.']).len());
+        }
     }
     if matches!(s.as_str(), "" | "." | "..") {
         s = "clip".into();
@@ -1752,6 +1755,10 @@ impl Node {
     /// `.unreadable*` siblings in this node's folder.
     pub fn forget_all(&self) {
         self.left.store(true, Ordering::SeqCst);
+        for (_, off) in self.coming.lock().unwrap().iter() {
+            off.store(true, Ordering::SeqCst);
+        }
+        self.stir();
         // Waits for what is being written.
         self.saver.stop();
         forget_state(&self.dir);
@@ -2766,6 +2773,9 @@ impl Node {
     async fn fetch_until(self: &Arc<Self>, clip: &Clip, dir: &Path, waits: &[Duration], over: impl Fn() -> bool) -> Option<PathBuf> {
         let mut stirs = self.stirs.subscribe();
         let coming = Coming::new(self, &clip.sha256);
+        if self.has_left() || coming.off.load(Ordering::SeqCst) {
+            return None;
+        }
         if let Some(path) = self.try_fetch(&coming, clip, dir).await {
             return Some(path);
         }
@@ -2773,7 +2783,7 @@ impl Node {
             let end = tokio::time::Instant::now() + *wait;
             loop {
                 let stirred = tokio::time::timeout_at(end, stirs.changed()).await.is_ok();
-                if over() || coming.off.load(Ordering::SeqCst) {
+                if over() || self.has_left() || coming.off.load(Ordering::SeqCst) {
                     return None;
                 }
                 if let Some(path) = self.try_fetch(&coming, clip, dir).await {
@@ -3700,7 +3710,7 @@ pub mod server {
     pub(super) async fn run_asking(node: Arc<Node>, every: Duration, local: bool, ask: fn() -> Result<Option<Tailnet>, NoAnswer>) {
         if local {
             let n = Arc::clone(&node);
-            tokio::spawn(async move { listen(n, "127.0.0.1".into()).await });
+            tokio::spawn(async move { listen(n, "127.0.0.1".into(), false).await });
         }
         let mut bound: Option<String> = None;
         let mut task: Option<tokio::task::JoinHandle<()>> = None;
@@ -3725,7 +3735,7 @@ pub mod server {
                 if let Some(ip) = &ip {
                     let n = Arc::clone(&node);
                     let ip = ip.clone();
-                    task = Some(tokio::spawn(async move { listen(n, ip).await }));
+                    task = Some(tokio::spawn(async move { listen(n, ip, true).await }));
                 } else {
                     log("Tailscale is off; waiting for it");
                 }
@@ -3787,26 +3797,33 @@ pub mod server {
         }
     }
 
-    async fn listen(node: Arc<Node>, host: String) {
+    async fn listen(node: Arc<Node>, host: String, track_port: bool) {
         let Ok(addr) = format!("{host}:{PORT}").parse::<SocketAddr>() else { return };
-        listen_at(node, addr).await
+        listen_on(node, addr, track_port).await
     }
 
     /// Listens on an address once it is there, however long that takes: a moment after
     /// Tailscale connects, or hours when Tailscale is switched off and still names its address.
     /// Giving up would leave a device that sends and never receives. `run` drops this task
     /// when the address changes.
-    pub(super) async fn listen_at(node: Arc<Node>, addr: SocketAddr) {
+    /// `track_port` is for the address the other devices call: only there does it matter that
+    /// another program has the port.
+    pub(super) async fn listen_on(node: Arc<Node>, addr: SocketAddr, track_port: bool) {
         let mut said = false;
+        let note_port = |taken: bool| {
+            if track_port && node.port_taken.swap(taken, std::sync::atomic::Ordering::Relaxed) != taken {
+                let _ = node.events.send(Event::PeersChanged);
+            }
+        };
         loop {
             match tokio::net::TcpListener::bind(addr).await {
                 Ok(l) => {
-                    node.port_taken.store(false, std::sync::atomic::Ordering::Relaxed);
+                    note_port(false);
                     log(format!("listening on {addr}"));
                     return answer(node, l).await;
                 }
                 Err(e) => {
-                    node.port_taken.store(e.kind() == std::io::ErrorKind::AddrInUse, std::sync::atomic::Ordering::Relaxed);
+                    note_port(e.kind() == std::io::ErrorKind::AddrInUse);
                     // Said once, however long it goes on.
                     if !std::mem::replace(&mut said, true) {
                         log(format!("can't listen on {addr} yet: {e}"));
@@ -4972,7 +4989,7 @@ mod tests {
         let addr = taken.local_addr().unwrap();
         let dir = std::env::temp_dir().join(format!("tailclip-test-{}", uuid::Uuid::new_v4()));
         let node = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
-        let listening = tokio::spawn(server::listen_at(Arc::clone(&node), addr));
+        let listening = tokio::spawn(server::listen_on(Arc::clone(&node), addr, true));
         tokio::time::sleep(Duration::from_secs(3600)).await;
         assert!(node.port_taken());
         assert!(!listening.is_finished(), "gave up");
@@ -5463,6 +5480,95 @@ mod tests {
         node.flush();
         assert!(!state_file.exists() && !newest_file.exists() && !pinned_file.exists());
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parse_invite_rejects_wrong_schemes_and_bad_keys() {
+        let key = GroupKey::generate();
+        let k = key.to_b64();
+        assert!(parse_invite(&format!("tailclip://join?k={k}&p=100.64.0.1:8788")).is_some());
+        assert!(parse_invite(&format!("https://example.com/?k={k}&p=100.64.0.1:8788")).is_none());
+        assert!(parse_invite(&format!("http://100.64.0.1:8787/?k={k}")).is_none());
+        assert!(parse_invite(&format!("tailclip://other?k={k}")).is_none());
+        let short = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 31]);
+        let long = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 33]);
+        assert!(parse_invite(&format!("tailclip://join?k={short}")).is_none());
+        assert!(parse_invite(&format!("tailclip://join?k={long}")).is_none());
+        let (parsed, peer) = parse_invite(&format!("tailclip://join?k={k}&p=")).unwrap();
+        assert_eq!(parsed.to_b64(), k);
+        assert_eq!(peer, None);
+    }
+
+    #[test]
+    fn ct_eq_checks_all_boundaries() {
+        assert!(ct_eq("", ""));
+        assert!(ct_eq("abcdef", "abcdef"));
+        assert!(!ct_eq("", "a"));
+        assert!(!ct_eq("a", "ab"));
+        assert!(!ct_eq("abcdef", "bbcdef"));
+        assert!(!ct_eq("abcdef", "abcdee"));
+        assert!(!ct_eq("abcdef", "ABCDEF"));
+        assert!(!ct_eq("café", "cafe"));
+    }
+
+    #[test]
+    fn safe_name_windows_trims_trailing_dots_after_truncation() {
+        let tricky = format!("{}. {}", "a".repeat(199), "b".repeat(50));
+        let cleaned = safe_name(&tricky, true);
+        assert!(cleaned.len() <= 200);
+        assert!(!cleaned.ends_with('.') && !cleaned.ends_with(' '), "{cleaned:?}");
+        let spaces = format!("{}   {}", "a".repeat(198), "b".repeat(50));
+        let cleaned_spaces = safe_name(&spaces, true);
+        assert!(!cleaned_spaces.ends_with(' '), "{cleaned_spaces:?}");
+    }
+
+    #[test]
+    fn split_store_partial_migration_preserves_legacy_state_until_complete() {
+        let dir = std::env::temp_dir().join(format!("tailclip-partial-mig-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_newest = Clip { id: "n1".into(), origin: "a".into(), origin_name: "A".into(), stamp: 5, ..Clip::text("newest body".into()) };
+        let legacy_pinned = Clip { id: "p1".into(), origin: "a".into(), origin_name: "A".into(), stamp: 3, ..Clip::text("pinned body".into()) };
+        let legacy_json = serde_json::json!({
+            "id": "dev-1",
+            "clock": 5,
+            "newest": legacy_newest,
+            "pinned": [legacy_pinned],
+            "peers": [],
+            "blobs": [],
+            "read": {},
+            "removed": []
+        });
+        let state_file = dir.join("state.json");
+        let newest_file = dir.join("newest.json");
+        let pinned_file = dir.join("pinned.json");
+        let pinned_tmp = tmp_path(&pinned_file);
+        fs::write(&state_file, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+
+        // Block pinned.tmp so migration succeeds for newest.json but fails for pinned.json.
+        fs::create_dir_all(&pinned_tmp).unwrap();
+        let node = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
+        node.flush();
+        assert!(newest_file.exists(), "newest.json written first");
+        assert!(!pinned_file.exists(), "pinned.json blocked");
+        assert!(fs::read_to_string(&state_file).unwrap().contains("pinned body"), "legacy state.json preserved");
+
+        #[cfg(unix)]
+        let newest_ino = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&newest_file).unwrap().ino()
+        };
+
+        // Unblock pinned.tmp and retry flush: pinned.json and slim state.json finish without rewriting newest.json.
+        fs::remove_dir(&pinned_tmp).unwrap();
+        node.flush();
+        assert!(pinned_file.exists());
+        assert!(!fs::read_to_string(&state_file).unwrap().contains("pinned body"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(&newest_file).unwrap().ino(), newest_ino, "newest.json not rewritten on retry");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 }

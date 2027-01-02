@@ -226,18 +226,12 @@ impl Updater {
     /// Downloads, verifies and swaps in the new binary, then returns the path to exec.
     /// Blocking; call from `spawn_blocking`.
     pub fn install(&self, notify: &dyn Fn(&Status)) -> Result<PathBuf, String> {
-        let st = self.status();
-        if !st.available {
-            return Err("No update to install.".into());
-        }
-        let (Some(asset_url), Some(sums_url), Some(latest)) =
-            (st.asset_url.clone(), st.sums_url.clone(), st.latest.clone())
-        else {
-            return Err(format!("This release has no {} build.", asset_name()));
-        };
         // A scheduled check may be running; wait for it rather than dropping the request.
         let mut waited = Duration::ZERO;
         while self.busy.swap(true, Ordering::SeqCst) {
+            if self.status().state == "installing" {
+                return Err("Another update is already running.".into());
+            }
             if waited >= Duration::from_secs(30) {
                 let msg = "Update failed: another update is still running.".to_string();
                 notify(&self.set(|s| {
@@ -249,14 +243,23 @@ impl Updater {
             std::thread::sleep(Duration::from_millis(200));
             waited += Duration::from_millis(200);
         }
-        // Two requests can come in together (a double click, or the scheduled check with
-        // auto-update on). If the one this waited for succeeded, the new binary is in
-        // place and the hub is about to restart into it. Installing again would copy
-        // that new binary over `.prev`, and `--rollback` would have nothing to go back to.
-        if self.status().state == "restarting" {
+        // Re-read status after acquiring `busy` so a concurrent check's newer release isn't lost,
+        // and so two simultaneous install requests don't double-install over `.prev`.
+        let st = self.status();
+        if st.state == "restarting" {
             self.busy.store(false, Ordering::SeqCst);
             return Err("The update is already installed.".into());
         }
+        if !st.available {
+            self.busy.store(false, Ordering::SeqCst);
+            return Err("No update to install.".into());
+        }
+        let (Some(asset_url), Some(sums_url), Some(latest)) =
+            (st.asset_url.clone(), st.sums_url.clone(), st.latest.clone())
+        else {
+            self.busy.store(false, Ordering::SeqCst);
+            return Err(format!("This release has no {} build.", asset_name()));
+        };
         notify(&self.set(|s| {
             s.state = "installing".into();
             s.error = None;
@@ -444,6 +447,21 @@ mod tests {
         assert_eq!(err, "The update is already installed.");
         assert_eq!(u.status().state, "restarting");
         assert!(!u.busy.load(Ordering::SeqCst), "the next check must not be blocked");
+    }
+
+    #[test]
+    fn a_second_install_ends_at_once_while_the_first_is_running() {
+        let u = Updater::new();
+        u.set(|s| {
+            s.available = true;
+            s.state = "installing".into();
+        });
+        u.busy.store(true, Ordering::SeqCst);
+        let begin = std::time::Instant::now();
+        let err = u.install(&|s| panic!("status changed to {}", s.state)).unwrap_err();
+        assert_eq!(err, "Another update is already running.");
+        assert!(begin.elapsed() < Duration::from_secs(5));
+        assert!(u.busy.load(Ordering::SeqCst), "the first one is still at it");
     }
 
     /// Reading /proc/self/mem fails after the copy has begun, as writing to a full disk does.

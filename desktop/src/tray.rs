@@ -25,7 +25,7 @@ impl App {
         use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
         let menu = Menu::new();
         let open = MenuItem::with_id("open", "Open TailClip", true, None);
-        let pause = MenuItem::with_id("pause", "Pause or resume syncing", true, None);
+        let pause = MenuItem::with_id("pause", "Pause syncing", true, None);
         let settings = MenuItem::with_id("settings", "Settings…", true, None);
         let quit = MenuItem::with_id("quit", "Quit TailClip", true, None);
         let _ = menu.append_items(&[&open, &pause, &PredefinedMenuItem::separator(), &settings, &quit]);
@@ -38,6 +38,7 @@ impl App {
             .build()
             .expect("tray icon");
         hear_clicks(&tray);
+        *self.pause_item.borrow_mut() = Some(pause);
         *self.tray.borrow_mut() = Some(tray);
 
         tray_icon::TrayIconEvent::set_event_handler(Some(|e: tray_icon::TrayIconEvent| {
@@ -62,6 +63,9 @@ impl App {
         if let Some(t) = self.tray.borrow().as_ref() {
             let _ = t.set_tooltip(Some(format!("TailClip · {}", now.status)));
         }
+        if let Some(item) = self.pause_item.borrow().as_ref() {
+            item.set_text(if now.paused { "Resume syncing" } else { "Pause syncing" });
+        }
     }
 
     /// Puts the icon back if Windows doesn't know it. At a slow login Explorer can be too busy to
@@ -79,9 +83,9 @@ impl App {
     }
 }
 
-/// What a click on the notification shows. Windows has one at a time for an icon.
+/// What a click on the notification does. Windows has one at a time for an icon.
 #[cfg(windows)]
-static CLICK_SHOWS: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+static CLICK_ACTION: std::sync::Mutex<Option<crate::NotifyClick>> = std::sync::Mutex::new(None);
 
 /// tray-icon doesn't pass on clicks on a notification, so its window is listened to here.
 #[cfg(windows)]
@@ -90,8 +94,10 @@ fn hear_clicks(tray: &Handle) {
     unsafe extern "system" fn heard(window: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
         // What happens to the icon comes as a message of tray-icon's own.
         if message >= WM_USER && l as u32 == NIN_BALLOONUSERCLICK {
-            if let Some(file) = CLICK_SHOWS.lock().unwrap().take() {
-                crate::reveal(&file);
+            match CLICK_ACTION.lock().unwrap().take() {
+                Some(crate::NotifyClick::Reveal(file)) => crate::reveal(&file),
+                Some(crate::NotifyClick::OpenPanel) => on_ui(|a| a.open_flyout_from_notify()),
+                None => {}
             }
         }
         // SAFETY: handed on as it came.
@@ -101,14 +107,14 @@ fn hear_clicks(tray: &Handle) {
     unsafe { SetWindowSubclass(tray.window_handle(), Some(heard), 1, 0) };
 }
 
-/// Shows a notification on the tray icon. A click on it shows `file` in its folder.
+/// Shows a notification on the tray icon. A click on it runs `action`.
 #[cfg(windows)]
-pub fn notify(tray: &Handle, title: &str, body: &str, file: Option<std::path::PathBuf>) {
+pub fn notify(tray: &Handle, title: &str, body: &str, action: Option<crate::NotifyClick>) {
     use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIM_MODIFY, NOTIFYICONDATAW};
     let mut data = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: tray.window_handle(), uFlags: NIF_INFO, ..Default::default() };
     data.szInfoTitle = fit(title);
     data.szInfo = fit(body);
-    *CLICK_SHOWS.lock().unwrap() = file;
+    *CLICK_ACTION.lock().unwrap() = action;
     // tray-icon keeps to itself which number it gave the icon: a low one. Windows turns down
     // the ones it doesn't know.
     let shown = (1..=16).any(|id| {
@@ -370,7 +376,18 @@ impl App {
 
 #[cfg(all(test, not(windows)))]
 mod tests {
-    use super::beside;
+    use super::{beside, menu_label};
+
+    #[test]
+    fn menu_label_escapes_underscores_and_truncates_utf8() {
+        assert_eq!(menu_label("a_b_c"), "a__b__c");
+        let exact = "é".repeat(42);
+        assert_eq!(menu_label(&exact), exact);
+        let longer = "é".repeat(43);
+        assert_eq!(menu_label(&longer), format!("{}…", "é".repeat(42)));
+        let with_under = format!("a_b_{}", "x".repeat(50));
+        assert_eq!(menu_label(&with_under), format!("a__b__{}…", "x".repeat(38)));
+    }
 
     #[test]
     fn the_panel_opens_next_to_the_icon_and_inside_the_screen() {

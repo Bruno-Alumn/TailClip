@@ -124,8 +124,11 @@ final class HubBridge {
     }
 
     func download(_ item: Item) async -> URL? {
-        guard let r = try? await request("/api/files/\(item.id)"), let (tmp, resp) = try? await session.download(for: r),
-              (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        guard let r = try? await request("/api/files/\(item.id)"), let (tmp, resp) = try? await session.download(for: r) else { return nil }
+        guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+            try? FileManager.default.removeItem(at: tmp)
+            return nil
+        }
         return tmp
     }
 }

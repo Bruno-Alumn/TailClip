@@ -75,6 +75,8 @@ export global AppState {
     // The row there that has the keyboard, or -1. The app moves it along when a clip arrives above
     // it, and sets -2 when the row's clip is gone from the list.
     in-out property <int> at: -1;
+    // Maximum number of recent rows to show at once (reduced on compact/scaled screens).
+    in-out property <int> recent-rows-cap: 4;
     // a notice that needs the user (Tailscale off, update available)
     in-out property <string> notice-title;
     in-out property <string> notice-text;
@@ -232,8 +234,10 @@ component PanelRow inherits Rectangle {
     callback pin();
     // Delete.
     callback remove();
-    // One of a list. Any other leaves those four to the panel.
+    // One of a list. Any other leaves Ctrl+P and Delete to the panel.
     in property <bool> in-list;
+    // Handles Up/Down arrows through `step`.
+    in property <bool> arrows: root.in-list;
     // The mouse is over the row, or it has the keyboard.
     out property <bool> pointed: area.has-hover || keys.has-focus;
     public function take-focus() { keys.focus(); }
@@ -252,10 +256,10 @@ component PanelRow inherits Rectangle {
         key-pressed(event) => {
             if (event.text == Key.Return && event.modifiers.shift) { root.plain(); return accept; }
             if (event.text == Key.Return || event.text == " ") { root.clicked(); return accept; }
+            if (root.arrows && event.text == Key.DownArrow) { root.step(1); return accept; }
+            if (root.arrows && event.text == Key.UpArrow) { root.step(-1); return accept; }
             if (!root.in-list) { return reject; }
-            if (event.text == Key.DownArrow) { root.step(1); return accept; }
-            if (event.text == Key.UpArrow) { root.step(-1); return accept; }
-            if (event.text == "p" && event.modifiers.control && !event.modifiers.alt) { root.pin(); return accept; }
+            if ((event.text == "p" || event.text == "P") && event.modifiers.control && !event.modifiers.alt) { root.pin(); return accept; }
             if (event.text == Key.Delete) { root.remove(); return accept; }
             return reject;
         }
@@ -299,6 +303,7 @@ component FromAndMeta inherits HorizontalLayout {
 // so a clip of several MB costs nothing here.
 component RecentClips inherits VerticalLayout {
     in property <int> rows-in-view;
+    callback leave-up();
     property <int> at <=> AppState.at;
     property <int> openings: AppState.openings;
     changed openings => { root.at = -1; view.content-y = 0; }
@@ -325,9 +330,14 @@ component RecentClips inherits VerticalLayout {
         Rectangle { horizontal-stretch: 1; height: 24px; }
         if root.search == "": PanelRow {
             label: "Clear recent clips";
+            arrows: true;
             width: clear.preferred-width + 24px;
             height: 24px;
             clicked => { AppState.clear-recent(); }
+            step(by) => {
+                if (by > 0 && AppState.recent.length > 0) { root.at = 0; }
+                else if (by < 0) { root.leave-up(); }
+            }
             clear := Text { text: "Clear"; font-size: 11px; vertical-alignment: center; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.8); }
         }
     }
@@ -455,10 +465,24 @@ export component Flyout inherits Window {
                 }
                 if (event.text == Key.Return && (AppState.clip-is-text || AppState.clip-has-file)) { AppState.copy-clip(event.modifiers.shift); return accept; }
                 if (event.text == Key.Return && AppState.clip-can-download) { AppState.download(); return accept; }
-                if (event.text == Key.DownArrow) { AppState.to-recent += 1; return accept; }
-                if (event.text == "p" && event.modifiers.control && !event.modifiers.alt) { AppState.pin(AppState.search != "" && AppState.recent.length > 0 ? AppState.recent[0].sha : ""); return accept; }
+                if (event.text == Key.DownArrow) {
+                    if (AppState.recent.length > 0) { AppState.to-recent += 1; } else { menu-pause.take-focus(); }
+                    return accept;
+                }
+                if (event.text == Key.UpArrow) {
+                    if (AppState.recent.length > 0) { AppState.at = AppState.recent.length - 1; } else { menu-quit.take-focus(); }
+                    return accept;
+                }
+                if ((event.text == "p" || event.text == "P") && event.modifiers.control && !event.modifiers.alt) {
+                    if (AppState.search != "") {
+                        if (AppState.recent.length > 0) { AppState.pin(AppState.recent[0].sha); }
+                    } else if (AppState.has-clip) {
+                        AppState.pin("");
+                    }
+                    return accept;
+                }
                 // Anything else is typed to find a clip. AltGr, which some letters take, counts as Ctrl and Alt.
-                if (event.modifiers.meta || event.modifiers.control != event.modifiers.alt || event.text == Key.Tab || event.text == Key.Backtab) { return reject; }
+                if (!AppState.has-clip || event.modifiers.meta || event.modifiers.control != event.modifiers.alt || event.text == Key.Tab || event.text == Key.Backtab) { return reject; }
                 if (!AppState.type-key(event.text)) { return reject; }
                 // From a row, which may be gone in a moment.
                 self.focus();
@@ -563,7 +587,10 @@ export component Flyout inherits Window {
                         Text { text: AppState.not-sent; wrap: word-wrap; font-size: 12px; color: Palette.foreground.with-alpha(0.7); accessible-live-region: polite; }
                     }
 
-                    if AppState.recent.length > 0 || AppState.search != "": RecentClips { rows-in-view: AppState.notice-title == "" ? 4 : 2; }
+                    if AppState.recent.length > 0 || AppState.search != "": RecentClips {
+                        rows-in-view: AppState.notice-title == "" ? AppState.recent-rows-cap : min(2, AppState.recent-rows-cap);
+                        leave-up => { panel-keys.focus(); }
+                    }
 
                     if AppState.recent-note != "": HorizontalLayout {
                         padding-left: 12px;
@@ -583,10 +610,38 @@ export component Flyout inherits Window {
 
                 VerticalLayout {
                     padding: 4px;
-                    MenuRow { text: AppState.paused ? "Resume syncing" : "Pause syncing"; symbol: AppState.paused ? @image-url("../assets/ui/resume.svg") : @image-url("../assets/ui/pause.svg"); clicked => { AppState.toggle-pause(); } }
-                    MenuRow { text: "Add a device…"; symbol: @image-url("../assets/ui/add.svg"); clicked => { AppState.open-settings(1); } }
-                    MenuRow { text: "Settings…"; symbol: @image-url("../assets/ui/settings.svg"); clicked => { AppState.open-settings(0); } }
-                    MenuRow { text: "Quit TailClip"; symbol: @image-url("../assets/ui/quit.svg"); clicked => { AppState.quit(); } }
+                    menu-pause := MenuRow {
+                        arrows: true;
+                        text: AppState.paused ? "Resume syncing" : "Pause syncing";
+                        symbol: AppState.paused ? @image-url("../assets/ui/resume.svg") : @image-url("../assets/ui/pause.svg");
+                        clicked => { AppState.toggle-pause(); }
+                        step(by) => {
+                            if (by > 0) { menu-add.take-focus(); }
+                            else if (AppState.recent.length > 0) { AppState.at = AppState.recent.length - 1; }
+                            else { panel-keys.focus(); }
+                        }
+                    }
+                    menu-add := MenuRow {
+                        arrows: true;
+                        text: "Add a device…";
+                        symbol: @image-url("../assets/ui/add.svg");
+                        clicked => { AppState.open-settings(1); }
+                        step(by) => { if (by > 0) { menu-settings.take-focus(); } else { menu-pause.take-focus(); } }
+                    }
+                    menu-settings := MenuRow {
+                        arrows: true;
+                        text: "Settings…";
+                        symbol: @image-url("../assets/ui/settings.svg");
+                        clicked => { AppState.open-settings(0); }
+                        step(by) => { if (by > 0) { menu-quit.take-focus(); } else { menu-add.take-focus(); } }
+                    }
+                    menu-quit := MenuRow {
+                        arrows: true;
+                        text: "Quit TailClip";
+                        symbol: @image-url("../assets/ui/quit.svg");
+                        clicked => { AppState.quit(); }
+                        step(by) => { if (by < 0) { menu-settings.take-focus(); } }
+                    }
                 }
             }
         }
@@ -632,11 +687,12 @@ export component SettingsWindow inherits Window {
     min-height: 480px;
     /// "Leave group…" was clicked and waits for a second click.
     property <bool> leaving: false;
+    property <bool> return-to-leave: false;
     // Not any more once the settings are opened again, or something else in them.
     property <int> opened: AppState.settings-opened;
-    changed opened => { root.leaving = false; }
+    changed opened => { root.leaving = false; root.return-to-leave = false; }
     property <int> tab: AppState.settings-tab;
-    changed tab => { root.leaving = false; }
+    changed tab => { root.leaving = false; root.return-to-leave = false; }
     background: Palette.background;
     default-font-size: 13px;
 
@@ -798,14 +854,18 @@ export component SettingsWindow inherits Window {
                         }
                         if AppState.hub-status == "": HorizontalLayout {
                             spacing: 8px;
-                            hub := LineEdit { accessible-label: "Hub pairing link"; placeholder-text: "http://100.x.y.z:8787/?token=…"; horizontal-stretch: 1; edited(t) => { AppState.hub-error = ""; } accepted(t) => { AppState.pair-hub(t); } }
+                            hub := LineEdit { accessible-label: "Hub pairing link"; placeholder-text: "http://100.x.y.z:8787/?token=…"; horizontal-stretch: 1; edited(t) => { AppState.hub-error = ""; } accepted(t) => { if t != "" { AppState.pair-hub(t); } } }
                             Button { text: "Pair"; enabled: hub.text != ""; clicked => { AppState.pair-hub(hub.text); } }
                         }
                         if AppState.hub-error != "": Problem { text: AppState.hub-error; }
                     }
                     if !root.leaving: HorizontalLayout {
                         alignment: start;
-                        Button { text: "Leave group…"; clicked => { root.leaving = true; } }
+                        Button {
+                            text: "Leave group…";
+                            init => { if root.return-to-leave { root.return-to-leave = false; self.focus(); } }
+                            clicked => { root.leaving = true; }
+                        }
                     }
                     if root.leaving: Section {
                         title: "Leave your TailClip group?";
@@ -814,7 +874,7 @@ export component SettingsWindow inherits Window {
                             alignment: start;
                             spacing: 8px;
                             // Has the keyboard, so that Enter pressed twice doesn't leave.
-                            Button { text: "Cancel"; init => { self.focus(); } clicked => { root.leaving = false; } }
+                            Button { text: "Cancel"; init => { self.focus(); } clicked => { root.return-to-leave = true; root.leaving = false; } }
                             Button { text: "Leave group"; clicked => { AppState.leave-group(); } }
                         }
                     }
@@ -883,7 +943,7 @@ export component WelcomeWindow inherits Window {
                     horizontal-alignment: center;
                     text: AppState.welcome-error != "" ? AppState.welcome-error : "TailClip can’t read the key of its group, so nothing is synced. It keeps trying. Join again if this doesn’t go away.";
                 }
-                Button { text: "Join my other devices"; primary: true; clicked => { AppState.welcome-error = ""; root.step = 1; } }
+                Button { text: "Join my other devices"; primary: true; init => { self.focus(); } clicked => { AppState.welcome-error = ""; root.step = 1; } }
                 Button { text: "This is my first device"; clicked => { AppState.create-group(); if AppState.welcome-error == "" { root.step = 2; } } }
             }
 
@@ -894,7 +954,7 @@ export component WelcomeWindow inherits Window {
                     text: "On a device that already has TailClip, open Add a Device and copy the invite. Then paste it here.";
                     wrap: word-wrap; horizontal-alignment: center; color: Palette.foreground.with-alpha(0.7);
                 }
-                invite := LineEdit { accessible-label: "Invite"; placeholder-text: "tailclip://join?…"; init => { self.focus(); } accepted(t) => { AppState.join-group(t); } }
+                invite := LineEdit { accessible-label: "Invite"; placeholder-text: "tailclip://join?…"; init => { self.focus(); } edited(_) => { AppState.welcome-error = ""; } accepted(t) => { if t != "" { AppState.join-group(t); } } }
                 if AppState.welcome-error != "": Problem { text: AppState.welcome-error; }
                 HorizontalLayout {
                     spacing: 8px;

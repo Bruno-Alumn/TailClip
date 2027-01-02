@@ -69,9 +69,10 @@ impl<R: Read, F: Fn() -> bool> Read for Until<R, F> {
 pub fn parse_link(link: &str) -> Option<(String, String)> {
     let link = link.trim();
     let (base, query) = link.split_once('?')?;
-    if !base.starts_with("http") {
+    if !base.starts_with("http://") && !base.starts_with("https://") {
         return None;
     }
+    let query = query.split('#').next().unwrap_or(query);
     let token = query.split('&').find_map(|kv| kv.strip_prefix("token="))?;
     (token.len() >= 16).then(|| (base.trim_end_matches('/').to_string(), token.to_string()))
 }
@@ -356,6 +357,75 @@ mod tests {
             assert!(got.contains(text), "{got:?}");
         }
         assert!(whole.recv_timeout(Duration::from_millis(500)).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parse_link_enforces_http_schemes_and_strips_fragments() {
+        let tok = "0123456789abcdef";
+        assert_eq!(parse_link(&format!("http://100.64.0.1:8787/?token={tok}")), Some(("http://100.64.0.1:8787".into(), tok.into())));
+        assert_eq!(parse_link(&format!("  https://hub.ts.net/?foo=1&token={tok}#frag  ")), Some(("https://hub.ts.net".into(), tok.into())));
+        assert!(parse_link(&format!("httpx://100.64.0.1:8787/?token={tok}")).is_none());
+        assert!(parse_link(&format!("ftp://100.64.0.1:8787/?token={tok}")).is_none());
+        assert!(parse_link("http://100.64.0.1:8787/?token=short").is_none());
+        assert!(parse_link("http://100.64.0.1:8787/").is_none());
+    }
+
+    #[test]
+    fn download_refuses_redirects_and_verifies_sha256() {
+        let dir = std::env::temp_dir().join(format!("tailclip-hub-dl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let node = Node::open_in(dir.clone(), tailclip_core::GroupKey::generate(), "A".into());
+
+        // Trap listener must receive zero connections when hub returns 302.
+        let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let trap_addr = trap.local_addr().unwrap();
+        trap.set_nonblocking(true).unwrap();
+
+        let hub_srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hub_base = format!("http://{}", hub_srv.local_addr().unwrap());
+        let good_bytes = b"verified payload";
+        let good_sha = tailclip_core::sha256_hex(good_bytes);
+        std::thread::spawn(move || {
+            for (idx, s) in hub_srv.incoming().flatten().take(3).enumerate() {
+                let mut r = BufReader::new(s);
+                let mut line = String::new();
+                while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let resp = match idx {
+                    0 => format!("HTTP/1.1 302 Found\r\nLocation: http://{trap_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes(),
+                    1 => [format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", good_bytes.len()).as_bytes(), good_bytes].concat(),
+                    _ => b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ncorrupt".to_vec(),
+                };
+                let _ = r.get_mut().write_all(&resp);
+            }
+        });
+
+        let hub = Hub::new(hub_base, "0123456789abcdef".into(), "PC".into(), node);
+        let item = |id: &str| Item {
+            id: id.into(),
+            kind: "file".into(),
+            text: None,
+            filename: Some("a.bin".into()),
+            mime: None,
+            sha256: good_sha.clone(),
+            size: None,
+            device: "Mac".into(),
+        };
+        let p1 = dir.join("redir.part");
+        assert!(!hub.download(&item("f1"), &p1).unwrap());
+        assert!(!p1.exists());
+        assert!(trap.accept().is_err(), "redirect target must never be contacted");
+
+        let p2 = dir.join("ok.part");
+        assert!(hub.download(&item("f2"), &p2).unwrap());
+        assert_eq!(std::fs::read(&p2).unwrap(), good_bytes);
+
+        let p3 = dir.join("bad.part");
+        assert!(!hub.download(&item("f3"), &p3).unwrap());
+        assert!(!p3.exists(), "corrupt download must be deleted");
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

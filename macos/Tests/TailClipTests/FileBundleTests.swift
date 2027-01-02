@@ -220,4 +220,67 @@ final class FileBundleTests: XCTestCase {
             XCTAssertEqual(names(to), [], other)
         }
     }
+
+    private func craftZip(
+        name: Data,
+        payload: Data,
+        method: UInt16 = 0,
+        comp: UInt32? = nil,
+        uncomp: UInt32? = nil,
+        extraLen: UInt16 = 0,
+        commentLen: UInt16 = 0,
+        countOverride: UInt16? = nil,
+        eocdTrailing: Data = Data()
+    ) -> Data {
+        func u16(_ v: UInt16) -> Data { withUnsafeBytes(of: v.littleEndian) { Data($0) } }
+        func u32(_ v: UInt32) -> Data { withUnsafeBytes(of: v.littleEndian) { Data($0) } }
+        let c = comp ?? UInt32(payload.count)
+        let u = uncomp ?? UInt32(payload.count)
+        let crc = payload.withUnsafeBytes { ptr -> UInt32 in
+            var s: UInt32 = 0xFFFFFFFF
+            for b in ptr {
+                s ^= UInt32(b)
+                for _ in 0..<8 { s = (s & 1) != 0 ? (s >> 1) ^ 0xEDB88320 : s >> 1 }
+            }
+            return s ^ 0xFFFFFFFF
+        }
+        var out = Data("PK\u{3}\u{4}".utf8)
+        for v in [20, 0x0800, method, 0, 0x0021] as [UInt16] { out += u16(v) }
+        for v in [crc, c, u] { out += u32(v) }
+        out += u16(UInt16(name.count)) + u16(0) + name + payload
+        let cdStart = UInt32(out.count)
+        var cd = Data("PK\u{1}\u{2}".utf8) + u16(0x0314)
+        for v in [20, 0x0800, method, 0, 0x0021] as [UInt16] { cd += u16(v) }
+        for v in [crc, c, u] { cd += u32(v) }
+        cd += u16(UInt16(name.count)) + u16(extraLen) + u16(commentLen) + Data(count: 8) + u32(0) + name + Data(count: Int(extraLen) + Int(commentLen))
+        let count = countOverride ?? 1
+        out += cd + Data("PK\u{5}\u{6}\0\0\0\0".utf8) + u16(count) + u16(count) + u32(UInt32(cd.count)) + u32(cdStart) + u16(UInt16(eocdTrailing.count)) + eocdTrailing
+        return out
+    }
+
+    func testAdversarialZipEntriesAreRejectedExplicitly() throws {
+        let ok = craftZip(name: Data("ok.txt".utf8), payload: Data("hi".utf8))
+        let okFile = root.appendingPathComponent("ok.zip")
+        try ok.write(to: okFile)
+        XCTAssertEqual(FileBundle.unpack(okFile, into: to)?.map(\.lastPathComponent), ["ok.txt"])
+        try FileManager.default.removeItem(at: to.appendingPathComponent("ok.txt"))
+
+        let badCases: [(String, Data)] = [
+            ("deflate method", craftZip(name: Data("a.txt".utf8), payload: Data("hi".utf8), method: 8)),
+            ("uncomp != comp", craftZip(name: Data("a.txt".utf8), payload: Data("hi".utf8), comp: 2, uncomp: 999)),
+            ("extraLen != 0", craftZip(name: Data("a.txt".utf8), payload: Data("hi".utf8), extraLen: 4)),
+            ("commentLen != 0", craftZip(name: Data("a.txt".utf8), payload: Data("hi".utf8), commentLen: 4)),
+            ("count == 0", craftZip(name: Data("a.txt".utf8), payload: Data("hi".utf8), countOverride: 0)),
+            ("count > max", craftZip(name: Data("a.txt".utf8), payload: Data("hi".utf8), countOverride: UInt16(FileBundle.maxEntries + 1))),
+            ("folder nonzero size", craftZip(name: Data("dir/".utf8), payload: Data("hi".utf8))),
+            ("invalid utf8", craftZip(name: Data([0xFF, 0xFE, 0x2E, 0x74]), payload: Data("hi".utf8))),
+            ("eocd trailing", craftZip(name: Data("a.txt".utf8), payload: Data("hi".utf8), eocdTrailing: Data("tail".utf8))),
+        ]
+        for (label, raw) in badCases {
+            let f = root.appendingPathComponent("adv.zip")
+            try raw.write(to: f)
+            XCTAssertNil(FileBundle.unpack(f, into: to), label)
+            XCTAssertEqual(names(to), [], label)
+        }
+    }
 }

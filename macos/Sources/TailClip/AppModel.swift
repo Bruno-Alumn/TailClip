@@ -264,7 +264,7 @@ final class AppModel {
         NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.opened() }
         }
-        if keyIsLocked { notify("TailClip can’t read its key", "Nothing is synced. Open TailClip to try again.") }
+        if keyIsLocked { notify("TailClip can’t read its key", "Nothing is synced. Open TailClip to try again.", action: "unlockKey") }
         else if phase == .welcome { WelcomeWindow.show() }
         checkForUpdate(force: false)
         // TailClip runs for weeks; look again when the last look was 6 hours ago.
@@ -633,7 +633,10 @@ final class AppModel {
                 guard let png = isPNG ? data : NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:]) else { return nil }
                 let contents = Node.Contents(png)
                 let url = Storage.blobDir.appendingPathComponent(contents.sha)
-                return (try? png.write(to: url)).map { (url, contents) }
+                let part = Storage.blobDir.appendingPathComponent("\(contents.sha).\(UUID().uuidString).part")
+                guard (try? png.write(to: part)) != nil else { try? FileManager.default.removeItem(at: part); return nil }
+                guard Darwin.rename(part.path, url.path) == 0 else { try? FileManager.default.removeItem(at: part); return nil }
+                return (url, contents)
             }
             guard let node, let (url, contents) = made, isNews(contents.sha, copied) else { return }
             send(url, contents, name: Self.screenshotName(), mime: "image/png", kind: "image", node, copied: copied)
@@ -765,7 +768,7 @@ final class AppModel {
         guard syncFiles else { return giveUp(mine) }
         if c.isLarge, newestFile == nil || newestFileSha != c.sha256 {
             giveUp(mine)
-            return notify("\(c.title ?? "A file") from \(c.originName), \(fileSize(c.size))", "Open TailClip to download it.")
+            return notify("\(c.title ?? "A file") from \(c.originName), \(fileSize(c.size))", "Open TailClip to download it.", action: "openPanel")
         }
         Task { [self] in
             // The device that has it may have gone to sleep right after the copy. Syncing may
@@ -946,7 +949,12 @@ final class AppModel {
                 // A hub doesn't say so when a file is several, packed by another of the apps.
                 if FileBundle.isOurs(tmp), let sha = Node.Contents(tmp)?.sha, let files = FileBundle.unpack(tmp, into: Storage.downloadsDir) {
                     let blob = Storage.blobDir.appendingPathComponent(sha)
-                    try? FileManager.default.moveItem(at: tmp, to: blob)
+                    if Darwin.rename(tmp.path, blob.path) != 0 {
+                        if !FileManager.default.fileExists(atPath: blob.path) {
+                            try? FileManager.default.copyItem(at: tmp, to: blob)
+                        }
+                        try? FileManager.default.removeItem(at: tmp)
+                    }
                     return (blob, files, UInt32(files.count))
                 }
                 do {
@@ -1042,9 +1050,18 @@ final class AppModel {
     }
 
     /// Pins a text, so that it stays in the list and is there after a restart, or takes it off again.
-    func togglePin(_ id: Recent.ID) {
-        guard let node, let c = node.recent.first(where: { $0.id == id }) else { return }
-        node.pin(c.sha256, !node.pinned.contains(c.sha256))
+    /// Returns whether the pinned state changed.
+    @discardableResult
+    func togglePin(_ id: Recent.ID) -> Bool {
+        guard let node, let c = node.recent.first(where: { $0.id == id }) else { return false }
+        let target = !node.pinned.contains(c.sha256)
+        let changed = node.pin(c.sha256, target)
+        if !changed && target {
+            recentNote = "You can pin up to 50 clips. Unpin one first."
+        } else if changed, recentNote == "You can pin up to 50 clips. Unpin one first." {
+            recentNote = nil
+        }
+        return changed
     }
 
     /// Whether a clip in the list can be taken off it: not the latest, nor a pinned one.
@@ -1101,14 +1118,25 @@ final class AppModel {
         set { try? newValue ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister() }
     }
 
-    /// A click on it shows `files` in Finder.
-    private func notify(_ title: String, _ body: String, files: [URL] = []) {
+    func setLaunchAtLogin(_ on: Bool) -> String? {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            return nil
+        } catch {
+            return on ? "macOS didn’t turn on Open at login." : "macOS didn’t turn off Open at login."
+        }
+    }
+
+    /// A click on it shows `files` in Finder, or runs `action` (`"openPanel"` / `"unlockKey"`).
+    private func notify(_ title: String, _ body: String, files: [URL] = [], action: String? = nil) {
         // Only an app has notifications; asking for them in a test ends the process.
         guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         let c = UNMutableNotificationContent()
         c.title = title
         c.body = body
-        c.userInfo = ["files": files.map(\.path)]
+        var info: [String: Any] = ["files": files.map(\.path)]
+        if let action { info["action"] = action }
+        c.userInfo = info
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
     }
 

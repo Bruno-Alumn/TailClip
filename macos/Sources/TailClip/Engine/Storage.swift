@@ -256,11 +256,14 @@ enum Storage {
             let items = raw.flatMap { try? decoder.decode([Readable<Clip>].self, from: $0) }
             if let items {
                 let good = items.compactMap(\.it)
-                pinned = good
                 if gaps.found {
                     note(pinnedURL)
-                } else if !good.isEmpty {
-                    pinnedBytes = raw.map(SavedBytes.data)
+                    pinned = good.isEmpty ? state?.pinned : good
+                } else {
+                    pinned = good
+                    if !good.isEmpty {
+                        pinnedBytes = raw.map(SavedBytes.data)
+                    }
                 }
             } else {
                 note(pinnedURL)
@@ -340,16 +343,18 @@ enum Storage {
 
     /// Removes `file` if it exists, keeping any unreadable file first.
     static func removeFile(_ file: URL) -> Error? {
-        guard keeping.withLock({ !notKept.contains(file) || keep(file) != nil }) else { return CocoaError(.fileWriteNoPermission) }
-        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
-        do {
-            try FileManager.default.removeItem(at: file)
-        } catch let e as CocoaError where e.code == .fileNoSuchFile {
+        keeping.withLock {
+            guard !notKept.contains(file) || keep(file) != nil else { return CocoaError(.fileWriteNoPermission) }
+            guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+            do {
+                try FileManager.default.removeItem(at: file)
+            } catch let e as CocoaError where e.code == .fileNoSuchFile {
+                return nil
+            } catch {
+                return error
+            }
             return nil
-        } catch {
-            return error
         }
-        return nil
     }
 
     /// Returns what went wrong, if it isn't on the disk now.

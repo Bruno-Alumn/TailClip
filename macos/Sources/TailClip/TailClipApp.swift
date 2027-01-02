@@ -59,13 +59,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 extension AppDelegate: UNUserNotificationCenterDelegate {
-    /// A click on a notification shows what arrived in Finder.
+    /// A click on a notification shows what arrived in Finder, or opens TailClip when asked.
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {
-        let paths = response.notification.request.content.userInfo["files"] as? [String] ?? []
+        let info = response.notification.request.content.userInfo
+        let paths = info["files"] as? [String] ?? []
+        let action = info["action"] as? String
         DispatchQueue.main.async {
-            QuickPanel.close() // The click can count as opening the app again.
-            let files = paths.filter(FileManager.default.fileExists(atPath:)).map(URL.init(fileURLWithPath:))
-            if !files.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(files) }
+            if action == "unlockKey" {
+                AppModel.shared.unlockKey()
+            } else if action == "openPanel" {
+                if QuickPanel.panel == nil { QuickPanel.toggle() }
+            } else {
+                QuickPanel.close() // The click can count as opening the app again.
+                let files = paths.filter(FileManager.default.fileExists(atPath:)).map(URL.init(fileURLWithPath:))
+                if !files.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(files) }
+            }
             done()
         }
     }

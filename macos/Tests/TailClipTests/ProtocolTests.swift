@@ -172,6 +172,60 @@ final class ProtocolTests: XCTestCase {
         }
         for bad in ["", "-", "5", "5-", "-a", "x-a", "-1-a", "5-ü", "18446744073709551616-a"] { XCTAssertNil(Clip.Place(header: bad), bad) }
     }
+
+    func testInviteParsingAndConstantTimeEqualAndUIHelpers() throws {
+        let key = GroupKey.generate()
+        let link = Invite(key: key, peer: "100.64.0.1:8788").link
+        XCTAssertEqual(Invite(link), Invite(key: key, peer: "100.64.0.1:8788"))
+        XCTAssertNil(Invite("https://example.com/?k=\(key.bytes.base64urlNoPad)&p=100.64.0.1:8788"))
+        XCTAssertNil(Invite("tailclip://other?k=\(key.bytes.base64urlNoPad)"))
+        XCTAssertNil(Invite("tailclip://join?k=\(Data(repeating: 7, count: 31).base64urlNoPad)"))
+        XCTAssertNil(Invite("tailclip://join?k=\(Data(repeating: 7, count: 33).base64urlNoPad)"))
+
+        XCTAssertTrue(constantTimeEqual("", ""))
+        XCTAssertTrue(constantTimeEqual("abcdef", "abcdef"))
+        XCTAssertFalse(constantTimeEqual("", "a"))
+        XCTAssertFalse(constantTimeEqual("a", "ab"))
+        XCTAssertFalse(constantTimeEqual("abcdef", "bbcdef"))
+        XCTAssertFalse(constantTimeEqual("abcdef", "abcdee"))
+        XCTAssertFalse(constantTimeEqual("abcdef", "ABCDEF"))
+
+        // Pure UI helpers & pixel-bomb thumbnail guard (20,000 x 20,000 PNG IHDR > 128M pixels).
+        XCTAssertEqual(platformLabel("macos"), "Mac")
+        XCTAssertEqual(platformLabel("windows"), "Windows")
+        XCTAssertEqual(platformLabel("linux"), "Linux")
+        XCTAssertEqual(platformLabel("android"), "Android")
+        XCTAssertEqual(platformSymbol("macos"), "laptopcomputer")
+        XCTAssertEqual(relativeTime(Date()), "just now")
+
+        // Construct a minimal PNG with 20_000 x 20_000 IHDR header.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tailclip-png-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func crc32(_ data: Data) -> UInt32 {
+            var s: UInt32 = 0xFFFFFFFF
+            for b in data {
+                s ^= UInt32(b)
+                for _ in 0..<8 { s = (s & 1) != 0 ? (s >> 1) ^ 0xEDB88320 : s >> 1 }
+            }
+            return s ^ 0xFFFFFFFF
+        }
+        func chunk(_ type: String, _ payload: Data) -> Data {
+            var out = withUnsafeBytes(of: UInt32(payload.count).bigEndian) { Data($0) }
+            let body = Data(type.utf8) + payload
+            out += body
+            out += withUnsafeBytes(of: crc32(body).bigEndian) { Data($0) }
+            return out
+        }
+        var ihdr = Data()
+        ihdr += withUnsafeBytes(of: UInt32(20_000).bigEndian) { Data($0) }
+        ihdr += withUnsafeBytes(of: UInt32(20_000).bigEndian) { Data($0) }
+        ihdr += Data([8, 2, 0, 0, 0])
+        let bombPNG = Data([137, 80, 78, 71, 13, 10, 26, 10]) + chunk("IHDR", ihdr) + chunk("IEND", Data())
+        let url = dir.appendingPathComponent("bomb.png")
+        try bombPNG.write(to: url)
+        XCTAssertNil(Thumbnail.make(url), "pixel-bomb PNG (>128M pixels) must be refused")
+    }
 }
 
 private extension SystemRandomNumberGenerator {

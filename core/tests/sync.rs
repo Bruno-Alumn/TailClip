@@ -2939,3 +2939,34 @@ async fn large_packed_clip_round_trips_via_offloaded_deflate() {
     let hello: Hello = serde_json::from_slice(&inflate(&body)).unwrap();
     assert_eq!(hello.newest.and_then(|c| c.text).as_ref(), Some(&text));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leave_cancels_parked_fetch_blob_asked_for_immediately() {
+    let a = Device::start(&GroupKey::generate(), "A").await;
+    let fake = PeerInfo { id: "off".into(), name: "Off".into(), platform: "linux".into(), addr: "127.0.0.1:1".into(), version: "1".into() };
+    a.node.learn(fake, false);
+    let data = b"never arrives";
+    let clip = clip_with(|c| {
+        c.kind = "file".into();
+        c.text = None;
+        c.name = Some("wait.bin".into());
+        c.size = data.len() as u64;
+        c.sha256 = sha256_hex(data);
+        c.origin = "off".into();
+    });
+    let blobs = a.dir.join("blobs");
+    let n = Arc::clone(&a.node);
+    let b = blobs.clone();
+    let task = tokio::spawn(async move { n.fetch_blob_asked_for(&clip, &b).await });
+    // Wait until the initial attempt finishes and the waiter is parked.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while a.node.is_fetching() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let before_leave = std::time::Instant::now();
+    a.node.leave();
+    let res = tokio::time::timeout(Duration::from_secs(2), task).await.expect("leave() must wake parked fetch_blob_asked_for").unwrap();
+    assert!(res.is_none());
+    assert!(before_leave.elapsed() < Duration::from_secs(2));
+}

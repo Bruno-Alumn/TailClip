@@ -239,7 +239,13 @@ fun compareVersions(a: String, b: String): Int {
         val d = (pa.getOrElse(i) { 0 }) - (pb.getOrElse(i) { 0 })
         if (d != 0) return d
     }
-    return 0
+    val preA = '-' in a
+    val preB = '-' in b
+    return when {
+        preA == preB -> 0
+        preA -> -1
+        else -> 1
+    }
 }
 
 /** Small thumbnails of image clips, from the hub or a file a peer sent, kept in memory. */

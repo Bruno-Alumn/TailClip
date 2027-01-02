@@ -43,7 +43,6 @@
     <string name="pair_not_a_link">That isn’t a TailClip pairing code. Scan the QR code another of your devices shows.</string>
     <string name="pair_bad_token">The hub didn’t accept that token. Show the QR code again and scan the new one.</string>
     <string name="pair_unreachable">Couldn’t reach the hub at %s. Check that Tailscale is on.</string>
-    <string name="scan_failed">The scanner didn’t start. It needs Google Play services.</string>
     <string name="pair_scan_failed">The scanner didn’t start. Try pasting the invite instead.</string>
     <string name="pair_again">Pair again</string>
 
@@ -64,6 +63,10 @@
     <string name="recent">Recent</string>
     <string name="clear">Clear</string>
     <string name="clear_recent">Clear recent clips</string>
+    <string name="cleared_recent">Recent clips cleared</string>
+    <string name="show_all">Show all</string>
+    <string name="close">Close</string>
+    <string name="pinned_state">Pinned</string>
     <string name="search_clips">Search recent clips</string>
     <string name="clear_search">Clear search</string>
     <string name="nothing_found">Nothing found</string>
@@ -111,6 +114,7 @@
     <string name="ts_missing_title">Tailscale isn’t installed</string>
     <string name="ts_off_body">TailClip reaches your other devices through Tailscale.</string>
     <string name="ts_turn_on">Turn on</string>
+    <string name="ts_turning_on">Turning on…</string>
     <string name="ts_notif_turn_on">Turn on Tailscale</string>
     <string name="ts_get">Get Tailscale</string>
     <string name="hint_startup_title">Start with your phone</string>
@@ -208,10 +212,14 @@
     <string name="set_hub">Hub</string>
     <string name="set_hub_help">Connects this phone to devices still on TailClip 0.3 or earlier.</string>
     <string name="set_unpair">Unpair</string>
+    <string name="hub_unpair_title">Stop using this hub?</string>
+    <string name="hub_unpair_body">This phone will stop syncing with devices on the hub.</string>
     <string name="set_no_hub">No hub</string>
     <string name="set_no_hub_help">Only needed for devices still on TailClip 0.3 or earlier.</string>
     <string name="set_hub_paired">Paired with your hub.</string>
     <string name="pair_scan_short">Scan</string>
+    <string name="pair_paste_link">Paste link</string>
+    <string name="hub_link_label">Hub pairing link</string>
     <string name="set_about">About</string>
     <string name="version">TailClip %s</string>
     <string name="set_about_help">Checks GitHub for new versions every few hours.</string>

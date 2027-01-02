@@ -77,6 +77,8 @@ struct App {
     settings_win: SettingsWindow,
     welcome: WelcomeWindow,
     tray: RefCell<Option<tray::Handle>>,
+    #[cfg(windows)]
+    pause_item: RefCell<Option<tray_icon::menu::MenuItem>>,
     firewall_blocked: Cell<bool>,
     node: RefCell<Option<Arc<Node>>>,
     /// There is a key of a group, and it couldn't be read.
@@ -379,6 +381,8 @@ fn main() {
         settings_win: SettingsWindow::new().expect("settings"),
         welcome: WelcomeWindow::new().expect("welcome"),
         tray: RefCell::new(None),
+        #[cfg(windows)]
+        pause_item: RefCell::new(None),
         firewall_blocked: Cell::new(false),
         node: RefCell::new(None),
         key_unread: Cell::new(false),
@@ -647,6 +651,11 @@ impl App {
             return;
         }
         self.flyout.invoke_start_over();
+        let (_, top, _, bottom) = work_area();
+        let scale = f64::from(self.flyout.window().scale_factor()).max(1.0);
+        let avail = (bottom - top) / scale;
+        let cap = if avail < 520.0 { 1 } else if avail < 640.0 { 2 } else { 4 };
+        self.flyout.global::<AppState>().set_recent_rows_cap(cap);
         self.before_showing();
         self.pastes_into.set(0);
         self.openings.set(self.openings.get() + 1);
@@ -693,6 +702,19 @@ impl App {
             }
             EventResult::Propagate
         });
+    }
+
+    /// Opens the panel after clicking a notification such as "Open TailClip to download it."
+    pub(crate) fn open_flyout_from_notify(&self) {
+        if self.node.borrow().is_none() {
+            return self.show_up();
+        }
+        if !self.flyout.window().is_visible() {
+            #[cfg(windows)]
+            self.toggle_flyout(f64::NAN, 0.0, 0.0);
+            #[cfg(not(windows))]
+            self.toggle_flyout_here();
+        }
     }
 
     fn open_settings(&self, tab: i32) {
@@ -1797,7 +1819,13 @@ impl App {
     fn pin(&self, sha: &str) {
         if let Some(n) = self.node.borrow().as_ref() {
             if let Some(c) = n.recent().into_iter().find(|c| sha.is_empty() || c.sha256 == sha) {
-                n.pin(&c.sha256, !c.pinned);
+                let target = !c.pinned;
+                let ok = n.pin(&c.sha256, target);
+                if !ok && target {
+                    *self.recent_note.borrow_mut() = Some((c.sha256, "You can pin up to 50 clips. Unpin one first."));
+                } else {
+                    self.recent_note.borrow_mut().take_if(|(s, _)| *s == c.sha256);
+                }
             }
         }
         self.refresh();
@@ -2930,22 +2958,28 @@ fn notify_unsaved(name: &str, from: &str) {
     notify(format!("Couldn’t save {name} from {from}"), format!("Check the free space, and that TailClip may write to {}.", settings::downloads_name()), None);
 }
 
+#[derive(Clone)]
+pub(crate) enum NotifyClick {
+    Reveal(PathBuf),
+    OpenPanel,
+}
+
 /// Says that a file is there to be asked for.
 fn notify_waiting(c: &Clip) {
     let name = core::safe_file_name(c.title());
-    notify(format!("{name} from {}, {}", c.origin_name, file_size(c.size)), "Open TailClip to download it.", None);
+    notify(format!("{name} from {}, {}", c.origin_name, file_size(c.size)), "Open TailClip to download it.", Some(NotifyClick::OpenPanel));
 }
 
 /// Says that a file has arrived, but not on the clipboard: something else is there by now.
 fn notify_saved(c: &Clip, file: &Path) {
     let name = core::safe_file_name(c.title());
-    notify(format!("{name} from {}", c.origin_name), format!("Saved to {}.", settings::downloads_name()), Some(file.to_path_buf()));
+    notify(format!("{name} from {}", c.origin_name), format!("Saved to {}.", settings::downloads_name()), Some(NotifyClick::Reveal(file.to_path_buf())));
 }
 
 /// Says that something is gone, and where the file is that it was in.
 fn notify_unreadable(what: &str, old: PathBuf) {
     // One that couldn't be kept yet is moved out of the way by what is saved next.
-    let there = old.to_string_lossy().contains("unreadable").then_some(old);
+    let there = old.to_string_lossy().contains("unreadable").then_some(NotifyClick::Reveal(old));
     notify("TailClip couldn’t read all it had saved".into(), format!("{what} may be missing. The old file was kept."), there);
 }
 
@@ -2976,14 +3010,14 @@ fn notify_received(c: &Clip, file: &Path) {
     } else {
         (format!("{name} from {}", c.origin_name), format!("Saved to {} and ready to paste.", settings::downloads_name()))
     };
-    notify(title, body, Some(file.to_path_buf()));
+    notify(title, body, Some(NotifyClick::Reveal(file.to_path_buf())));
 }
 
 #[cfg(not(windows))]
-fn notify(title: String, body: impl Into<String>, file: Option<PathBuf>) {
+fn notify(title: String, body: impl Into<String>, action: Option<NotifyClick>) {
     let body = body.into();
     std::thread::spawn(move || {
-        if let Err(e) = notifications::show(&title, &body, file) {
+        if let Err(e) = notifications::show(&title, &body, action) {
             tailclip_core::log(format!("no notification: {e}"));
         }
     });
@@ -2992,7 +3026,7 @@ fn notify(title: String, body: impl Into<String>, file: Option<PathBuf>) {
 /// The desktop's notifications, over D-Bus.
 #[cfg(not(windows))]
 mod notifications {
-    use super::{reveal, HashMap, Mutex, PathBuf};
+    use super::{on_ui, reveal, HashMap, Mutex, NotifyClick};
     use zbus::blocking::{Connection, MessageIterator};
 
     const NAME: &str = "org.freedesktop.Notifications";
@@ -3004,23 +3038,27 @@ mod notifications {
 
     struct Session {
         bus: Connection,
-        /// What a click on each notification that is still there shows, by the notification's number.
-        files: HashMap<u32, PathBuf>,
+        /// What a click on each notification that is still there does, by the notification's number.
+        clicks: HashMap<u32, NotifyClick>,
     }
 
-    pub fn show(title: &str, body: &str, file: Option<PathBuf>) -> zbus::Result<()> {
+    pub fn show(title: &str, body: &str, action: Option<NotifyClick>) -> zbus::Result<()> {
         // Held until the notification has its number, so that no click comes before that.
         let mut session = SESSION.lock().unwrap();
         if session.is_none() {
             *session = Some(connect()?);
         }
-        let Some(Session { bus, files }) = session.as_mut() else { return Ok(()) };
+        let Some(Session { bus, clicks }) = session.as_mut() else { return Ok(()) };
         // Clicking the notification itself is the action called "default".
-        let actions = if file.is_some() { vec!["default", "Show"] } else { vec![] };
+        let actions = match &action {
+            Some(NotifyClick::Reveal(_)) => vec!["default", "Show"],
+            Some(NotifyClick::OpenPanel) => vec!["default", "Open"],
+            None => vec![],
+        };
         let hints = HashMap::<&str, zbus::zvariant::Value>::new();
         let answer = bus.call_method(Some(NAME), PATH, Some(NAME), "Notify", &("TailClip", 0u32, "tailclip", title, body, actions, hints, -1i32))?;
-        if let Some(file) = file {
-            files.insert(answer.body().deserialize()?, file);
+        if let Some(action) = action {
+            clicks.insert(answer.body().deserialize()?, action);
         }
         Ok(())
     }
@@ -3033,11 +3071,14 @@ mod notifications {
         std::thread::spawn(move || {
             for signal in signals.flatten() {
                 let (header, body) = (signal.header(), signal.body());
-                let gone = |id: u32| SESSION.lock().unwrap().as_mut().and_then(|s| s.files.remove(&id));
+                let gone = |id: u32| SESSION.lock().unwrap().as_mut().and_then(|s| s.clicks.remove(&id));
                 match header.member().map(|m| m.as_str()) {
                     Some("ActionInvoked") => {
-                        if let Some(file) = body.deserialize::<(u32, String)>().ok().and_then(|(id, _)| gone(id)) {
-                            reveal(&file);
+                        if let Some(action) = body.deserialize::<(u32, String)>().ok().and_then(|(id, _)| gone(id)) {
+                            match action {
+                                NotifyClick::Reveal(file) => reveal(&file),
+                                NotifyClick::OpenPanel => on_ui(|a| a.open_flyout_from_notify()),
+                            }
                         }
                     }
                     Some("NotificationClosed") => {
@@ -3049,18 +3090,18 @@ mod notifications {
             // The session bus is gone. The next notification connects again.
             *SESSION.lock().unwrap() = None;
         });
-        Ok(Session { bus, files: HashMap::new() })
+        Ok(Session { bus, clicks: HashMap::new() })
     }
 }
 
 /// On the tray icon, which Windows shows like any notification, and keeps back while someone
 /// presents or plays a game.
 #[cfg(windows)]
-fn notify(title: String, body: impl Into<String>, file: Option<PathBuf>) {
+fn notify(title: String, body: impl Into<String>, action: Option<NotifyClick>) {
     let body = body.into();
     on_ui(move |a| {
         if let Some(tray) = a.tray.borrow().as_ref() {
-            tray::notify(tray, &title, &body, file);
+            tray::notify(tray, &title, &body, action);
         }
     });
 }
@@ -3359,5 +3400,21 @@ mod tests {
         let get = |k: &str| cached(&slot, &k.to_string(), |k| { made.set(made.get() + 1); k.len() });
         assert_eq!((get("a"), get("a"), get("bb"), get("bb")), (1, 1, 2, 2));
         assert_eq!(made.get(), 2);
+    }
+
+    #[test]
+    fn platform_label_relative_time_and_why_not_edge_cases() {
+        assert_eq!(platform_label("macos"), "Mac");
+        assert_eq!(platform_label("windows"), "Windows");
+        assert_eq!(platform_label("linux"), "Linux");
+        assert_eq!(platform_label("android"), "Android");
+        assert_eq!(platform_label("unknown"), "Device");
+        assert_eq!(relative_time("not-a-timestamp"), "");
+
+        let big = std::env::temp_dir().join(format!("tailclip-whynot-{}.bin", std::process::id()));
+        std::fs::File::create(&big).unwrap().set_len(core::MAX_FILE + 1).unwrap();
+        let msg = why_not(&big);
+        let _ = std::fs::remove_file(&big);
+        assert!(msg.contains("2 GB"), "{msg}");
     }
 }

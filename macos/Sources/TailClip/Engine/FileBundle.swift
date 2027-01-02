@@ -170,12 +170,14 @@ enum FileBundle {
                 h.append(0 as UInt16)
                 return h
             }
+            let around = at + UInt64(list.count) + 76 + 2 * UInt64(name.count) + 22
+            guard around <= maxBytes else { throw TooMuch() }
             try out.write(contentsOf: Data("PK\u{3}\u{4}".utf8) + head(0, 0) + name)
             var crc: UInt32 = 0, size: UInt64 = 0
             if !e.folder {
                 try pieces(of: url) { piece in
                     size += UInt64(piece.count)
-                    guard size <= maxBytes else { throw TooMuch() } // It grew while it was packed.
+                    guard size <= maxBytes - around else { throw TooMuch() } // It grew while it was packed.
                     crc = checksum(piece, from: crc)
                     try out.write(contentsOf: piece)
                 }

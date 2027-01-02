@@ -1286,6 +1286,13 @@ async fn handle_update_install(
         return unauthorized();
     }
     let status = state.updater.status();
+    if status.state == "installing" || status.state == "restarting" {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "An update is already in progress.", "update": status })),
+        )
+            .into_response();
+    }
     if !status.available || !status.can_install {
         return (
             StatusCode::CONFLICT,
@@ -1618,16 +1625,22 @@ async fn handle_post_clip(
 /// What the agent knows about this computer's clipboard. Locked while a received clip is
 /// put on it, and while something copied here becomes a clip, so neither can overtake the
 /// other. When both locks are needed, this one is taken before `AppState::inner`.
+#[derive(Default)]
 struct AgentSyncState {
     /// SHA-256 of what is on the clipboard: put there by the agent, or copied here and sent.
     last_sha: String,
     /// Goes up with every clip put on the clipboard. What was read before is then outdated.
     writes: u64,
+    /// Discovered Wayland display socket name; passed via child `.env(...)` instead of mutating `environ`.
+    wayland_display: Option<String>,
 }
 
-fn wl_list_types(wl_paste: &str) -> Vec<String> {
-    Command::new(wl_paste)
-        .arg("--list-types")
+fn wl_list_types(wl_paste: &str, display: Option<&str>) -> Vec<String> {
+    let mut cmd = Command::new(wl_paste);
+    if let Some(d) = display {
+        cmd.env("WAYLAND_DISPLAY", d);
+    }
+    cmd.arg("--list-types")
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -1641,8 +1654,12 @@ fn wl_list_types(wl_paste: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn wl_get(wl_paste: &str, mime: &str) -> Option<Vec<u8>> {
-    let out = Command::new(wl_paste)
+fn wl_get(wl_paste: &str, display: Option<&str>, mime: &str) -> Option<Vec<u8>> {
+    let mut cmd = Command::new(wl_paste);
+    if let Some(d) = display {
+        cmd.env("WAYLAND_DISPLAY", d);
+    }
+    let out = cmd
         .args(["--no-newline", "--type", mime])
         .output()
         .ok()?;
@@ -1655,8 +1672,12 @@ fn wl_get(wl_paste: &str, mime: &str) -> Option<Vec<u8>> {
 
 /// Runs `wl-copy` and waits until the clipboard has the data: it goes to the background
 /// once the compositor has confirmed that.
-fn wl_set(wl_copy: &str, mime: &str, data: &[u8]) {
-    let Ok(mut child) = Command::new(wl_copy)
+fn wl_set(wl_copy: &str, display: Option<&str>, mime: &str, data: &[u8]) {
+    let mut cmd = Command::new(wl_copy);
+    if let Some(d) = display {
+        cmd.env("WAYLAND_DISPLAY", d);
+    }
+    let Ok(mut child) = cmd
         .args(["--type", mime])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -1703,7 +1724,8 @@ fn put_received(
     }
     g.last_sha = sha.to_string();
     g.writes += 1;
-    wl_set(wl_copy, mime, data);
+    let display = g.wayland_display.clone();
+    wl_set(wl_copy, display.as_deref(), mime, data);
     true
 }
 
@@ -1873,6 +1895,7 @@ fn start_embedded_agent(state: Arc<AppState>) {
     let sync_state = Arc::new(Mutex::new(AgentSyncState {
         last_sha: String::new(),
         writes: 0,
+        wayland_display: env::var("WAYLAND_DISPLAY").ok().filter(|s| !s.is_empty()),
     }));
 
     // Register local host in peers map
@@ -1925,18 +1948,22 @@ fn start_embedded_agent(state: Arc<AppState>) {
         loop {
             let rt = env::var("XDG_RUNTIME_DIR")
                 .unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::getuid() }));
-            let given = env::var("WAYLAND_DISPLAY").unwrap_or_default();
+            let given = sync_state
+                .lock()
+                .unwrap()
+                .wayland_display
+                .clone()
+                .unwrap_or_default();
             // Without a desktop there is no clipboard to watch: look again, start nothing.
             let Some(display) = wayland_display(Path::new(&rt), &given) else {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             };
-            if display != given {
-                env::set_var("WAYLAND_DISPLAY", display);
-            }
+            sync_state.lock().unwrap().wayland_display = Some(display.clone());
 
             let mut cmd = tokio::process::Command::new(&wl_paste);
-            cmd.args(["--watch", "echo", "CHANGED"])
+            cmd.env("WAYLAND_DISPLAY", &display)
+                .args(["--watch", "echo", "CHANGED"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .kill_on_drop(true);
@@ -1981,16 +2008,16 @@ fn start_embedded_agent(state: Arc<AppState>) {
 const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
 
 /// The copied text, if there is any.
-fn wl_get_text(wl_paste: &str, types: &[String]) -> Option<String> {
+fn wl_get_text(wl_paste: &str, display: Option<&str>, types: &[String]) -> Option<String> {
     let mime = TEXT_TYPES.into_iter().find(|m| types.iter().any(|t| t == m))?;
-    let raw = wl_get(wl_paste, mime)?;
+    let raw = wl_get(wl_paste, display, mime)?;
     Some(String::from_utf8_lossy(&raw).into_owned()).filter(|t| !t.is_empty())
 }
 
 /// Password managers (KeePassXC, KDE apps) mark secrets so clipboard tools skip them.
-fn is_secret(wl_paste: &str, types: &[String]) -> bool {
+fn is_secret(wl_paste: &str, display: Option<&str>, types: &[String]) -> bool {
     types.iter().any(|t| t == "x-kde-passwordManagerHint")
-        && wl_get(wl_paste, "x-kde-passwordManagerHint").is_none_or(|v| v.starts_with(b"secret"))
+        && wl_get(wl_paste, display, "x-kde-passwordManagerHint").is_none_or(|v| v.starts_with(b"secret"))
 }
 
 fn ingest_local_clipboard(
@@ -2002,18 +2029,22 @@ fn ingest_local_clipboard(
 ) {
     // Reading can take a while. A clip received meanwhile replaced what was read, and
     // announces itself as the next change: then nothing here is worth sending any more.
-    let seen = sync.lock().unwrap().writes;
-    let types = wl_list_types(wl_paste);
+    let (seen, display) = {
+        let g = sync.lock().unwrap();
+        (g.writes, g.wayland_display.clone())
+    };
+    let disp = display.as_deref();
+    let types = wl_list_types(wl_paste, disp);
     if types.is_empty() {
         return;
     }
-    if is_secret(wl_paste, &types) {
+    if is_secret(wl_paste, disp, &types) {
         return;
     }
 
     // 1. Copied file(s) (text/uri-list)
     if types.iter().any(|t| t == "text/uri-list") {
-        if let Some(raw) = wl_get(wl_paste, "text/uri-list") {
+        if let Some(raw) = wl_get(wl_paste, disp, "text/uri-list") {
             let text = String::from_utf8_lossy(&raw);
             for line in text
                 .lines()
@@ -2038,14 +2069,15 @@ fn ingest_local_clipboard(
                                     hasher.update(&buf[..n]);
                                 }
                                 let sha = hex::encode(hasher.finalize());
-                                let mut g = sync.lock().unwrap();
-                                if g.writes != seen {
-                                    return;
+                                {
+                                    let g = sync.lock().unwrap();
+                                    if g.writes != seen {
+                                        return;
+                                    }
+                                    if g.last_sha == sha {
+                                        continue;
+                                    }
                                 }
-                                if g.last_sha == sha {
-                                    continue;
-                                }
-                                g.last_sha = sha.clone();
                                 let fname = safe_filename(
                                     p.file_name().and_then(|n| n.to_str()).unwrap_or("file.bin"),
                                 );
@@ -2055,6 +2087,16 @@ fn ingest_local_clipboard(
                                 // Not pruned by a clip that arrives during the copy.
                                 let _pending = PendingFile::new(state, &file_id);
                                 if fs::copy(p, &dest).is_ok() {
+                                    // Held until the clip is in the history: nothing received overtakes it.
+                                    let mut g = sync.lock().unwrap();
+                                    if g.writes != seen || g.last_sha == sha {
+                                        let _ = fs::remove_file(&dest);
+                                        if g.writes != seen {
+                                            return;
+                                        }
+                                        continue;
+                                    }
+                                    g.last_sha = sha.clone();
                                     let mime = mime_guess::from_path(&fname)
                                         .first_or_octet_stream()
                                         .essence_str()
@@ -2078,6 +2120,8 @@ fn ingest_local_clipboard(
                                         platform: "linux".into(),
                                         created_at: Utc::now().to_rfc3339(),
                                     });
+                                } else {
+                                    let _ = fs::remove_file(&dest);
                                 }
                             }
                         }
@@ -2089,23 +2133,30 @@ fn ingest_local_clipboard(
     }
 
     // 2. Copied PNG screenshot/image, unless it is only a picture of the copied text
-    let text = wl_get_text(wl_paste, &types);
+    let text = wl_get_text(wl_paste, disp, &types);
     if types.iter().any(|t| t == "image/png") && !text.as_deref().is_some_and(text_or_picture::text_wins) {
-        if let Some(raw) = wl_get(wl_paste, "image/png") {
+        if let Some(raw) = wl_get(wl_paste, disp, "image/png") {
             // Asked again once it is read: it may have been copied since the first look.
-            if (raw.len() as u64) <= max_auto && !is_secret(wl_paste, &wl_list_types(wl_paste)) {
+            if (raw.len() as u64) <= max_auto && !is_secret(wl_paste, disp, &wl_list_types(wl_paste, disp)) {
                 let sha = hex::encode(Sha256::digest(&raw));
-                let mut g = sync.lock().unwrap();
-                if g.writes != seen || g.last_sha == sha {
-                    return;
+                {
+                    let g = sync.lock().unwrap();
+                    if g.writes != seen || g.last_sha == sha {
+                        return;
+                    }
                 }
-                g.last_sha = sha.clone();
                 let item_id = Uuid::new_v4().simple().to_string()[..12].to_string();
                 let shot = screenshot_name();
                 let file_id = format!("{}-{}", item_id, safe_filename(&shot));
                 let dest = state.files_dir.join(&file_id);
                 let _pending = PendingFile::new(state, &file_id);
                 if fs::write(&dest, &raw).is_ok() {
+                    let mut g = sync.lock().unwrap();
+                    if g.writes != seen || g.last_sha == sha {
+                        let _ = fs::remove_file(&dest);
+                        return;
+                    }
+                    g.last_sha = sha.clone();
                     state.add_item(ClipItem {
                         id: item_id,
                         kind: "image".into(),
@@ -2120,6 +2171,8 @@ fn ingest_local_clipboard(
                         platform: "linux".into(),
                         created_at: Utc::now().to_rfc3339(),
                     });
+                } else {
+                    let _ = fs::remove_file(&dest);
                 }
             }
             return;
@@ -2130,7 +2183,7 @@ fn ingest_local_clipboard(
     let Some(text) = text else {
         return;
     };
-    if is_secret(wl_paste, &wl_list_types(wl_paste)) {
+    if is_secret(wl_paste, disp, &wl_list_types(wl_paste, disp)) {
         return;
     }
     let sha = hex::encode(Sha256::digest(text.as_bytes()));
@@ -3013,7 +3066,7 @@ assert agent.change_count is agent.osascript_counter
                     file_id: Some(id.into()),
                     ..clip(id)
                 };
-                let sync = Mutex::new(AgentSyncState { last_sha: String::new(), writes: 0 });
+                let sync = Mutex::new(AgentSyncState::default());
                 apply_remote_item(&hub.state, &sync, &wl_copy, &notify, dl, &item);
                 fs::read_to_string(&copied).unwrap_or_default()
             };
@@ -3140,7 +3193,7 @@ assert agent.change_count is agent.osascript_counter
         std::fs::set_permissions(&hangs, std::fs::Permissions::from_mode(0o755)).unwrap();
         // More than a pipe holds, so the writing gets stuck as well.
         let started = Instant::now();
-        wl_set(hangs.to_str().unwrap(), "text/plain", &vec![b'a'; 1_000_000]);
+        wl_set(hangs.to_str().unwrap(), None, "text/plain", &vec![b'a'; 1_000_000]);
         let took = started.elapsed();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(took < Duration::from_secs(10), "{took:?}");
@@ -3322,7 +3375,7 @@ esac
             assert!(!texts.iter().any(|t| t == "hunter2"), "a password went out: {texts:?}");
 
             // A received clip whose turn comes after something newer was copied here stays off.
-            let sync = Mutex::new(AgentSyncState { last_sha: String::new(), writes: 0 });
+            let sync = Mutex::new(AgentSyncState::default());
             let wl_copy = dir.join("wl-copy").to_string_lossy().into_owned();
             hub.state.add_item(received("newest", "copied since"));
             for (id, there) in [("meanwhile", false), ("newest", true)] {
@@ -3400,5 +3453,74 @@ esac
         assert!(ct_eq("secret-token-1234", "secret-token-1234"));
         assert!(!ct_eq("secret-token-1234", "secret-token-1235"));
         assert!(!ct_eq("short", "longer"));
+    }
+
+    #[tokio::test]
+    async fn test_login_cookie_bearer_and_inline_xss_sandbox() {
+        let hub = test_hub().await;
+
+        // 1. POST /api/login: wrong token -> 401 without Set-Cookie; valid token -> 200 with HttpOnly; SameSite=Strict.
+        let bad = request_as(&hub, ("X-Unused", "1"), "POST", "/api/login", &[("Content-Type", "application/json")], br#"{"token":"wrong"}"#).await;
+        assert_eq!(bad.status, 401);
+        assert!(bad.header("set-cookie").is_none());
+
+        let ok = request_as(
+            &hub,
+            ("X-Unused", "1"),
+            "POST",
+            "/api/login",
+            &[("Content-Type", "application/json")],
+            format!(r#"{{"token":"{TOKEN}"}}"#).as_bytes(),
+        )
+        .await;
+        assert_eq!(ok.status, 200);
+        let cookie = ok.header("set-cookie").expect("Set-Cookie on login");
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"), "{cookie}");
+
+        // 2. GET /?token=...: valid -> 302 Location: / + no-store + Set-Cookie; wrong -> 200 without Set-Cookie.
+        let redir = request_as(&hub, ("X-Unused", "1"), "GET", &format!("/?token={TOKEN}"), &[], b"").await;
+        assert_eq!(redir.status, 302);
+        assert_eq!(redir.header("location").as_deref(), Some("/"));
+        assert_eq!(redir.header("cache-control").as_deref(), Some("no-store"));
+        assert!(redir.header("set-cookie").is_some_and(|c| c.contains("HttpOnly") && c.contains("SameSite=Strict")));
+
+        let wrong_q = request_as(&hub, ("X-Unused", "1"), "GET", "/?token=wrong", &[], b"").await;
+        assert_eq!(wrong_q.status, 200);
+        assert!(wrong_q.header("set-cookie").is_none());
+
+        // 3. Auth via lowercase `bearer` and Cookie header.
+        let bearer = request_as(&hub, ("Authorization", &format!("bearer {TOKEN}")), "GET", "/api/info", &[], b"").await;
+        assert_eq!(bearer.status, 200);
+        let by_cookie = request_as(&hub, ("Cookie", &format!("other=1; tailclip_token={TOKEN}")), "GET", "/api/info", &[], b"").await;
+        assert_eq!(by_cookie.status, 200);
+
+        // 4. Active content uploaded and requested with ?inline=1 must stay sandboxed as attachment.
+        for (name, mime, bytes) in [
+            ("x.html", "text/html", b"<script>alert(1)</script>".as_slice()),
+            ("x.svg", "image/svg+xml", b"<svg onload='alert(1)'/>".as_slice()),
+        ] {
+            let up = request(
+                &hub,
+                "POST",
+                "/api/clip",
+                &[("Content-Type", mime), ("X-TailClip-Filename", name)],
+                bytes,
+            )
+            .await;
+            assert_eq!(up.status, 200);
+            let fid = up.json()["item"]["id"].as_str().unwrap().to_string();
+            let got = request(&hub, "GET", &format!("/api/files/{fid}?inline=1"), &[], b"").await;
+            assert_eq!(got.status, 200);
+            assert!(got.header("content-disposition").is_some_and(|v| v.starts_with("attachment")), "{name}: {:?}", got.header("content-disposition"));
+            assert_eq!(got.header("x-content-type-options").as_deref(), Some("nosniff"));
+            assert_eq!(got.header("content-security-policy").as_deref(), Some("sandbox; default-src 'none'"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_update_install_without_an_update_is_a_conflict() {
+        let hub = test_hub().await;
+        let r = request(&hub, "POST", "/api/update/install", &[], b"").await;
+        assert_eq!(r.status, 409);
     }
 }

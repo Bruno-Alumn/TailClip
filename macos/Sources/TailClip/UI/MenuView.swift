@@ -5,6 +5,7 @@ import SwiftUI
 struct MenuView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openSettings) private var openSettings
+    @State private var copiedNewest = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -29,6 +30,8 @@ struct MenuView: View {
         .frame(width: 320)
         .onAppear { model.node?.lookNow() }
         .onChange(of: model.recentNote) { announce($1) }
+        .onChange(of: model.notSent) { announce($1) }
+        .onChange(of: model.newest?.id) { copiedNewest = false }
     }
 
     // MARK: header
@@ -154,8 +157,17 @@ struct MenuView: View {
                         Button("Download") { model.download() }.controlSize(.small).keyboardShortcut(.defaultAction)
                     } else {
                         // An image or file can only be copied once it has arrived here.
-                        Button(c.isText ? "Copy" : (c.items ?? 1) > 1 ? "Copy Files" : "Copy File") { model.copyNewest() }.controlSize(.small).keyboardShortcut(.defaultAction)
+                        Button(copiedNewest ? "Copied" : c.isText ? "Copy" : (c.items ?? 1) > 1 ? "Copy Files" : "Copy File") {
+                            model.copyNewest {
+                                copiedNewest = true
+                                announce("Copied")
+                            }
+                        }.controlSize(.small).keyboardShortcut(.defaultAction)
                             .disabled(!c.isText && model.newestFile == nil)
+                            .task(id: copiedNewest) {
+                                guard copiedNewest, (try? await Task.sleep(for: .seconds(1.5))) != nil else { return }
+                                copiedNewest = false
+                            }
                     }
                 }
             }
@@ -281,7 +293,8 @@ struct RecentRow: View {
     var remove: (() -> Void)?
     var perform: () -> Void
     @State private var pointed = false
-    private var hover: Bool { selected ?? pointed }
+    @FocusState private var focused: Bool
+    private var hover: Bool { selected ?? (pointed || focused) }
     /// What a picture looks like, once that is known.
     private var picture: CGImage? { clip.kind == "image" ? model.pictures[clip.sha] : nil }
 
@@ -317,6 +330,7 @@ struct RecentRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focused($focused)
         .accessibilityLabel("\(clip.pinned ? "Pinned: " : "")\(clip.line), from \(clip.from), \(relativeTime(clip.created))")
         .accessibilityValue(arriving.map { "\($0)% received" } ?? (fetching ? "Fetching" : ""))
         .accessibilityHint("Copies it again, here and on your other devices")
@@ -371,7 +385,9 @@ struct MenuRow: View {
     /// Together with ⌘.
     var shortcut: KeyEquivalent? = nil
     var perform: () -> Void
-    @State private var hover = false
+    @State private var pointed = false
+    @FocusState private var focused: Bool
+    private var hover: Bool { pointed || focused }
 
     var body: some View {
         Button(action: perform) {
@@ -390,7 +406,8 @@ struct MenuRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focused($focused)
         .keyboardShortcut(shortcut.map { KeyboardShortcut($0) })
-        .onHover { hover = $0 }
+        .onHover { pointed = $0 }
     }
 }

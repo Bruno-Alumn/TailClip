@@ -24,9 +24,11 @@ struct SettingsView: View {
 
 private struct GeneralTab: View {
     private static let taken = "Another app uses these keys. Choose others."
+    private static let needAccessibility = "macOS has to allow it: turn on TailClip under Accessibility."
     @Environment(AppModel.self) private var model
     @State private var name = ""
     @State private var login = false
+    @State private var loginError: String?
 
     var body: some View {
         @Bindable var model = model
@@ -39,7 +41,15 @@ private struct GeneralTab: View {
                 }
                 .onSubmit { saveName() }
                 .onDisappear { saveName() }
-                Toggle("Open at login", isOn: $login).onChange(of: login) { _, v in model.launchAtLogin = v }
+                Toggle("Open at login", isOn: Binding(
+                    get: { login },
+                    set: { v in
+                        loginError = model.setLaunchAtLogin(v)
+                        login = model.launchAtLogin
+                        announce(loginError)
+                    }
+                ))
+                if let loginError { Warning(loginError) }
                 Picker(selection: $model.shortcut) {
                     ForEach(Shortcut.allCases) { Text($0.label) }
                 } label: {
@@ -53,9 +63,10 @@ private struct GeneralTab: View {
                         Text("Paste the clip you choose")
                         Text("At once, into the app where you pressed these keys.")
                     }
+                    .onChange(of: model.pasteChosen && !model.mayPaste) { if $1 { announce(Self.needAccessibility) } }
                     if model.pasteChosen, !model.mayPaste {
                         HStack {
-                            Warning("macOS has to allow it: turn on TailClip under Accessibility.")
+                            Warning(Self.needAccessibility)
                             Spacer()
                             Button("Open Accessibility Settings") { model.openPasteSettings() }
                         }
@@ -92,7 +103,7 @@ private struct GeneralTab: View {
             }
         }
         .formStyle(.grouped)
-        .onAppear { name = model.deviceName; login = model.launchAtLogin }
+        .onAppear { name = model.deviceName; login = model.launchAtLogin; loginError = nil }
     }
 
     private var accessText: String {
@@ -107,6 +118,7 @@ private struct GeneralTab: View {
     private func saveName() {
         let v = name.trimmingCharacters(in: .whitespaces)
         if !v.isEmpty, v != model.deviceName { model.deviceName = String(v.prefix(60)) }
+        name = model.deviceName
     }
 }
 
@@ -194,6 +206,7 @@ struct DevicesTab: View {
                     Button("Stop Using the Hub") { model.unpairHub() }
                 } else {
                     TextField("Hub pairing link", text: $hubLink, prompt: Text("http://100.x.y.z:8787/?token=…"))
+                        .onChange(of: hubLink) { hubError = nil }
                         .onSubmit(pairHub)
                     if let hubError { Warning(hubError, tint: .red) }
                     if !hubLink.isEmpty { Button("Pair", action: pairHub) }

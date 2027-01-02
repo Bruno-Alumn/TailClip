@@ -63,6 +63,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.ZeroCornerSize
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -133,12 +134,15 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -427,12 +431,14 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
                 part { LatestCard(items.first(), canPin = !prefs.hubPaired, ::say) }
                 if (items.size > 1) {
                     part {
+                        val hasUnpinned = items.drop(1).any { !it.pinned }
                         Row(verticalAlignment = Alignment.Bottom) {
                             Box(Modifier.weight(1f)) { SectionTitle(stringResource(R.string.recent)) }
                             // A hub keeps its own history. Large enough for a finger; the text stays level with the title.
                             val clear = stringResource(R.string.clear_recent)
-                            if (!prefs.hubPaired) Box(
-                                Modifier.clip(CircleShape).clickable(role = Role.Button) { search = ""; P2P.clearRecent(prefs) }
+                            val cleared = stringResource(R.string.cleared_recent)
+                            if (!prefs.hubPaired && hasUnpinned) Box(
+                                Modifier.clip(CircleShape).clickable(role = Role.Button) { search = ""; P2P.clearRecent(prefs); say(cleared) }
                                     .defaultMinSize(48.dp, 48.dp).padding(horizontal = 12.dp),
                                 contentAlignment = Alignment.BottomCenter,
                             ) { Text(stringResource(R.string.clear), Modifier.semantics { contentDescription = clear }, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary) }
@@ -448,7 +454,7 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
                     }
                     val found = items.drop(1).filter { !searchable || it.has(search.trim()) }
                     // A row stays what it is when others come and go, for TalkBack too. Two that are the same would end the app.
-                    val keys = HashSet<String>().let { had -> found.mapIndexed { i, c -> if (had.add(c.sha256)) "clip ${c.sha256}" else "clip $i" } }
+                    val keys = HashSet<String>().let { had -> found.mapIndexed { i, c -> if (had.add(c.sha256)) "clip ${c.sha256}" else "dup $i" } }
                     if (found.isEmpty()) part {
                         Text(
                             stringResource(R.string.nothing_found), Modifier.fillMaxWidth().padding(vertical = 24.dp).semantics { liveRegion = LiveRegionMode.Polite },
@@ -492,7 +498,7 @@ private fun StatusChip(s: SyncStatus, me: String) {
         Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(8.dp).clip(CircleShape).background(color))
             Spacer(Modifier.width(8.dp))
-            Text(label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -576,17 +582,25 @@ private fun TailscaleOffNotice() {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val installed = Tailscale.installed(ctx)
+    var turningOn by remember { mutableStateOf(false) }
     Notice(
         stringResource(if (installed) R.string.ts_off_title else R.string.ts_missing_title),
-        stringResource(R.string.ts_off_body), stringResource(if (installed) R.string.ts_turn_on else R.string.ts_get),
+        stringResource(R.string.ts_off_body),
+        stringResource(if (!installed) R.string.ts_get else if (turningOn) R.string.ts_turning_on else R.string.ts_turn_on),
+        enabled = !turningOn,
     ) {
         if (!installed) open(ctx, Tailscale.screen(ctx))
         else scope.launch {
-            Tailscale.connect(ctx)
-            // Signed out, or never allowed to connect: only its own screen can help. This ends
-            // with the notice, which goes away once Tailscale is on.
-            delay(5_000)
-            open(ctx, Tailscale.screen(ctx))
+            turningOn = true
+            try {
+                Tailscale.connect(ctx)
+                // Signed out, or never allowed to connect: only its own screen can help. This ends
+                // with the notice, which goes away once Tailscale is on.
+                delay(5_000)
+                open(ctx, Tailscale.screen(ctx))
+            } finally {
+                turningOn = false
+            }
         }
     }
 }
@@ -675,7 +689,11 @@ private fun Composer(typed: MutableState<String>, onSent: (String) -> Unit) {
                     Text(stringResource(R.string.add_files))
                 }
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                    if (sending) CircularProgressIndicator(Modifier.size(20.dp).padding(end = 4.dp), strokeWidth = 2.dp)
+                    val sendingDesc = stringResource(R.string.sending)
+                    if (sending) CircularProgressIndicator(
+                        Modifier.padding(end = 4.dp).size(20.dp).semantics { contentDescription = sendingDesc },
+                        strokeWidth = 2.dp,
+                    )
                     else Button(onClick = ::sendText, enabled = text.isNotBlank()) { Text(stringResource(R.string.send), maxLines = 1, softWrap = false) }
                 }
             }
@@ -861,11 +879,27 @@ private fun MetaLine(clip: Clip, alone: Boolean = true) {
 private fun LatestCard(clip: Clip, canPin: Boolean, say: (String) -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    var truncated by remember(clip.id) { mutableStateOf(false) }
+    var readingAll by remember(clip.id) { mutableStateOf(false) }
+    val fullText = clip.text.orEmpty()
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest)) {
         Column(Modifier.padding(16.dp)) {
             if (clip.isText) {
                 // Laying out megabytes of text to show ten lines would freeze the screen.
-                Text(clip.text.orEmpty().take(2_000), style = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp, lineHeight = 25.sp), maxLines = 10, overflow = TextOverflow.Ellipsis)
+                SelectionContainer {
+                    Text(
+                        fullText.take(2_000),
+                        style = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp, lineHeight = 25.sp),
+                        maxLines = 10,
+                        overflow = TextOverflow.Ellipsis,
+                        onTextLayout = { truncated = it.hasVisualOverflow || fullText.length > 2_000 },
+                    )
+                }
+                if (truncated) {
+                    TextButton(onClick = { readingAll = true }, modifier = Modifier.padding(top = 2.dp)) {
+                        Text(stringResource(R.string.show_all))
+                    }
+                }
             } else Row(verticalAlignment = Alignment.CenterVertically) {
                 Thumb(clip, if (clip.isImage) 72 else 52)
                 Spacer(Modifier.width(14.dp))
@@ -892,12 +926,41 @@ private fun LatestCard(clip: Clip, canPin: Boolean, say: (String) -> Unit) {
                         Icon(Icons.Outlined.ContentCopy, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(stringResource(R.string.copy))
                     }
                 } else {
+                    if (canPin) {
+                        FilledTonalIconButton(onClick = { scope.launch { copyAgain(ctx, clip, say) } }) {
+                            Icon(Icons.Outlined.ContentCopy, stringResource(R.string.copy), Modifier.size(20.dp))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                    }
                     Button(onClick = { scope.launch { saveAndOpen(ctx, clip, say) } }) {
                         Icon(Icons.Outlined.FileDownload, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(stringResource(R.string.save))
                     }
                 }
             }
         }
+    }
+    if (readingAll) {
+        // In pieces, so that a clip of several MB can still be scrolled.
+        val chunks = remember(clip.id) { inPieces(fullText) }
+        AlertDialog(
+            onDismissRequest = { readingAll = false },
+            title = { Text(stringResource(R.string.latest)) },
+            text = {
+                SelectionContainer {
+                    LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                        items(chunks.size) { i ->
+                            Text(chunks[i], style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { readingAll = false }) { Text(stringResource(R.string.close)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { copyText(ctx, clip, say) }) { Text(stringResource(R.string.copy)) }
+            },
+        )
     }
 }
 
@@ -915,8 +978,19 @@ private fun ClipRow(clip: Clip, again: Boolean, scope: CoroutineScope, say: (Str
     }
     // Closed again when the row shows another clip: nobody should remove one they didn't hold.
     var menu by remember(clip.id) { mutableStateOf(false) }
+    val pinLabel = stringResource(if (clip.pinned) R.string.unpin else R.string.pin)
+    val removeLabel = stringResource(R.string.remove_clip)
+    val pinnedState = stringResource(R.string.pinned_state)
     Row(
-        Modifier.fillMaxWidth().combinedClickable(
+        Modifier.fillMaxWidth().semantics {
+            if (clip.pinned) stateDescription = pinnedState
+            if (again) {
+                customActions = buildList {
+                    if (clip.isText) add(CustomAccessibilityAction(pinLabel) { scope.launch { pin(ctx, clip, say) }; true })
+                    if (!clip.pinned) add(CustomAccessibilityAction(removeLabel) { scope.launch { remove(ctx, clip, say) }; true })
+                }
+            }
+        }.combinedClickable(
             onClick = act, onClickLabel = stringResource(if (clip.isText) R.string.copy else R.string.save),
             onLongClickLabel = if (again) stringResource(R.string.more) else null,
             onLongClick = if (again) { { menu = true } } else null,
@@ -1071,16 +1145,29 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
             if (prefs.needsTailscale) Group(stringResource(R.string.set_startup)) { StartupSettings(prefs) }
             Group(stringResource(R.string.set_p2p)) { P2PSettings(onUnpaired) }
             Group(stringResource(R.string.set_hub)) {
+                var unpairingHub by remember { mutableStateOf(false) }
                 if (prefs.hubPaired) {
                     ActionRow(prefs.hubUrl.orEmpty().removePrefix("http://"), stringResource(R.string.set_hub_help), stringResource(R.string.set_unpair)) {
-                        SyncService.stop(ctx)
-                        prefs.unpairHub()
-                        Thumbs.clear()
-                        if (prefs.paired) { SyncService.start(ctx); tick++ } else onUnpaired()
+                        unpairingHub = true
                     }
                 } else {
-                    HubPairRow()
+                    HubPairRow(onPaired = { tick++ })
                 }
+                if (unpairingHub) AlertDialog(
+                    onDismissRequest = { unpairingHub = false },
+                    title = { Text(stringResource(R.string.hub_unpair_title)) },
+                    text = { Text(stringResource(R.string.hub_unpair_body)) },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            unpairingHub = false
+                            SyncService.stop(ctx)
+                            prefs.unpairHub()
+                            Thumbs.clear()
+                            if (prefs.paired) { SyncService.start(ctx); tick++ } else onUnpaired()
+                        }) { Text(stringResource(R.string.set_unpair)) }
+                    },
+                    dismissButton = { TextButton(onClick = { unpairingHub = false }) { Text(stringResource(android.R.string.cancel)) } },
+                )
             }
             Group(stringResource(R.string.set_about)) {
                 ActionRow(
@@ -1111,31 +1198,86 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
     }
 }
 
+/** A long text in pieces that end where a line does, or else between two words, and never inside a character. */
+internal fun inPieces(text: String, most: Int = 4_000): List<String> = buildList {
+    var at = 0
+    while (at < text.length) {
+        val end = minOf(at + most, text.length)
+        if (end == text.length) { add(text.substring(at)); break }
+        val line = text.lastIndexOf('\n', end - 1)
+        if (line >= at) { add(text.substring(at, line)); at = line + 1; continue }
+        val space = text.lastIndexOf(' ', end - 1)
+        val cut = if (space > at) space + 1 else if (text[end - 1].isHighSurrogate() && end - 1 > at) end - 1 else end
+        add(text.substring(at, cut))
+        at = cut
+    }
+}
+
 /** Pairs with a hub while already in a peer group, so both run side by side until 1.0. */
 @Composable
-private fun HubPairRow() {
+private fun HubPairRow(onPaired: () -> Unit) {
     val ctx = LocalContext.current
     val res = LocalResources.current
     val scope = rememberCoroutineScope()
     var note by remember { mutableStateOf<String?>(null) }
-    ActionRow(stringResource(R.string.set_no_hub), note ?: stringResource(R.string.set_no_hub_help), stringResource(R.string.pair_scan_short), live = note != null) {
-        val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
-        GmsBarcodeScanning.getClient(ctx, options).startScan().addOnSuccessListener { code ->
-            val parsed = code.rawValue?.let { Hub.parsePairing(it) }
-            if (parsed == null) { note = res.getString(R.string.pair_not_a_link); return@addOnSuccessListener }
-            val (url, token) = parsed
-            note = res.getString(R.string.pair_checking)
-            scope.launch {
-                val prefs = Prefs(ctx)
-                val r = withContext(Dispatchers.IO) { runCatching { Hub(url, token, prefs.deviceName).let { it.info(); it.history().firstOrNull()?.sha256 } } }
-                r.onSuccess { head ->
-                    prefs.hubUrl = url; prefs.token = token; prefs.lastSha = head ?: ""
-                    SyncService.stop(ctx); SyncService.start(ctx)
-                    note = res.getString(R.string.set_hub_paired)
-                }.onFailure { note = res.getString(R.string.pair_unreachable, url.removePrefix("http://")) }
+    var busy by remember { mutableStateOf(false) }
+    var pasting by remember { mutableStateOf(false) }
+    var link by remember { mutableStateOf("") }
+
+    fun pair(raw: String?) {
+        val parsed = raw?.let { Hub.parsePairing(it) }
+        if (parsed == null) { note = res.getString(R.string.pair_not_a_link); return }
+        val (url, token) = parsed
+        busy = true
+        note = res.getString(R.string.pair_checking)
+        scope.launch {
+            val prefs = Prefs(ctx)
+            val r = withContext(Dispatchers.IO) { runCatching { Hub(url, token, prefs.deviceName).let { it.info(); it.history().firstOrNull()?.sha256 } } }
+            busy = false
+            r.onSuccess { head ->
+                prefs.hubUrl = url; prefs.token = token; prefs.lastSha = head ?: ""
+                SyncService.stop(ctx); SyncService.start(ctx)
+                note = res.getString(R.string.set_hub_paired)
+                onPaired()
+            }.onFailure { e ->
+                note = if (e is HubError && e.status == 401) res.getString(R.string.pair_bad_token)
+                else res.getString(R.string.pair_unreachable, url.removePrefix("http://"))
             }
-        }.addOnFailureListener { note = res.getString(R.string.scan_failed) }
+        }
     }
+
+    ActionRow(
+        stringResource(R.string.set_no_hub),
+        note ?: stringResource(R.string.set_no_hub_help),
+        stringResource(R.string.pair_scan_short),
+        live = note != null,
+        enabled = !busy,
+    ) {
+        val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+        GmsBarcodeScanning.getClient(ctx, options).startScan()
+            .addOnSuccessListener { pair(it.rawValue) }
+            .addOnFailureListener { note = res.getString(R.string.pair_scan_failed) }
+    }
+    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp), horizontalArrangement = Arrangement.End) {
+        TextButton(onClick = { link = ""; pasting = true }, enabled = !busy) { Text(stringResource(R.string.pair_paste_link)) }
+    }
+    if (pasting) AlertDialog(
+        onDismissRequest = { pasting = false },
+        title = { Text(stringResource(R.string.hub_link_label)) },
+        text = {
+            OutlinedTextField(
+                value = link, onValueChange = { link = it },
+                placeholder = { Text("http://100.x.y.z:8787/?token=…") },
+                singleLine = true, modifier = Modifier.fillMaxWidth(),
+                keyboardOptions = KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Uri, imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(onGo = { if (link.isNotBlank()) { pasting = false; pair(link) } }),
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { pasting = false; pair(link) }, enabled = link.isNotBlank()) { Text(stringResource(R.string.pair_connect)) }
+        },
+        dismissButton = { TextButton(onClick = { pasting = false }) { Text(stringResource(android.R.string.cancel)) } },
+    )
 }
 
 /** The phone's group: join it with the code from Add a Device on a computer, see who's reachable. */
@@ -1146,21 +1288,49 @@ private fun P2PSettings(onUnpaired: () -> Unit) {
     val prefs = remember { Prefs(ctx) }
     var joined by remember { mutableStateOf(prefs.p2pKey != null) }
     var leaving by remember { mutableStateOf(false) }
+    var pasting by remember { mutableStateOf(false) }
+    var inviteText by remember { mutableStateOf("") }
     var note by remember { mutableStateOf<String?>(null) }
     val node = P2P.node
     val peers by (node?.peers ?: kotlinx.coroutines.flow.MutableStateFlow(emptyMap())).collectAsStateWithLifecycle()
+
+    fun joinWith(raw: String?) {
+        val invite = raw?.let { PeerNode.parseInvite(it) }
+        if (invite == null) { note = res.getString(R.string.p2p_bad_invite); return }
+        prefs.p2pKey = invite.first
+        prefs.p2pSeed = invite.second
+        joined = true
+        note = null
+        Thread { P2P.start(ctx) }.start()
+    }
+
     if (!joined) {
         ActionRow(stringResource(R.string.p2p_title), note ?: stringResource(R.string.p2p_help), stringResource(R.string.p2p_join), live = note != null) {
             val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
-            GmsBarcodeScanning.getClient(ctx, options).startScan().addOnSuccessListener { code ->
-                val invite = code.rawValue?.let { PeerNode.parseInvite(it) }
-                if (invite == null) { note = res.getString(R.string.p2p_bad_invite); return@addOnSuccessListener }
-                prefs.p2pKey = invite.first
-                prefs.p2pSeed = invite.second
-                joined = true
-                Thread { P2P.start(ctx) }.start()
-            }.addOnFailureListener { note = res.getString(R.string.scan_failed) }
+            GmsBarcodeScanning.getClient(ctx, options).startScan()
+                .addOnSuccessListener { joinWith(it.rawValue) }
+                .addOnFailureListener { note = res.getString(R.string.pair_scan_failed) }
         }
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp), horizontalArrangement = Arrangement.End) {
+            TextButton(onClick = { inviteText = ""; pasting = true }) { Text(stringResource(R.string.pair_paste_link)) }
+        }
+        if (pasting) AlertDialog(
+            onDismissRequest = { pasting = false },
+            title = { Text(stringResource(R.string.pair_link_label)) },
+            text = {
+                OutlinedTextField(
+                    value = inviteText, onValueChange = { inviteText = it },
+                    placeholder = { Text("tailclip://join?…") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Uri, imeAction = ImeAction.Go),
+                    keyboardActions = KeyboardActions(onGo = { if (inviteText.isNotBlank()) { pasting = false; joinWith(inviteText) } }),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { pasting = false; joinWith(inviteText) }, enabled = inviteText.isNotBlank()) { Text(stringResource(R.string.p2p_join)) }
+            },
+            dismissButton = { TextButton(onClick = { pasting = false }) { Text(stringResource(android.R.string.cancel)) } },
+        )
     } else {
         val online = peers.values.count { it.online }
         ActionRow(

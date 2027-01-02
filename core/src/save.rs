@@ -240,4 +240,30 @@ mod tests {
         assert!(!file.exists());
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn soon_during_active_flush_triggers_follow_up_write() {
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let proceed = Arc::new(std::sync::Barrier::new(2));
+        let value = Arc::new(Mutex::new(1u32));
+        let seen = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let (e, p, v, s) = (entered.clone(), proceed.clone(), value.clone(), seen.clone());
+        let saver = Saver::with_writer("coalesce".into(), move || {
+            let cur = *v.lock().unwrap();
+            let first = s.lock().unwrap().is_empty();
+            if first {
+                e.wait();
+                p.wait();
+            }
+            s.lock().unwrap().push(cur);
+            Some(Ok(()))
+        });
+        saver.soon(());
+        entered.wait();
+        *value.lock().unwrap() = 2;
+        saver.soon(());
+        proceed.wait();
+        until("second write observed", || seen.lock().unwrap().contains(&2));
+        assert_eq!(*seen.lock().unwrap(), vec![1, 2]);
+    }
 }

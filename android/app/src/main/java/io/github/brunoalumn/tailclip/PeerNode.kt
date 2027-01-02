@@ -269,9 +269,9 @@ class PeerNode(
     private val awaited = CopyOnWriteArrayList<String>()
 
     val peers = MutableStateFlow<Map<String, Peer>>(emptyMap())
-    private var clock: Long = store.clock
     /** What was copied, received or given to this phone last. */
     private var newestClip: JSONObject? = store.newest?.let { runCatching { JSONObject(it) }.getOrNull() }
+    private var clock: Long = maxOf(store.clock, newestClip?.optLong("stamp") ?: 0L)
     /** The group's newest clip, while `newestClip` is one that was given to this phone only. */
     private var behind: JSONObject? = null
     /** The newest clip that every device has: the one to compare and hand over. */
@@ -1361,8 +1361,8 @@ class PeerNode(
      */
     private class Coming(val sha: String) {
         @Volatile var off = false
-        /** The answer that is being read. */
-        @Volatile var from: HttpURLConnection? = null
+        /** The answer that is being read. Synchronized on `this` with `off` checks. */
+        var from: HttpURLConnection? = null
     }
     private val coming = mutableListOf<Coming>()
 
@@ -1435,13 +1435,18 @@ class PeerNode(
         var digest: MessageDigest? = null
         val asked = System.nanoTime()
         var answered = false
+        var active: HttpURLConnection? = null
         try {
             val c = open(p.addr, "/v1/blob/$sha")
             c.readTimeout = 30_000
-            coming.from = c
-            if (coming.off) return false
+            synchronized(coming) {
+                if (coming.off) return false
+                coming.from = c
+                active = c
+            }
             if (here > 0) c.setRequestProperty("Range", "bytes=$here-")
             val code = c.responseCode
+            if (coming.off) { c.disconnect(); return false }
             answered = true
             if (code != 401) awaited.heard()
             heard(p.id, c)
@@ -1486,6 +1491,8 @@ class PeerNode(
             markOffline(p.id, if (answered) System.nanoTime() else asked)
             Log.i(TAG, "couldn't get the file from ${p.name}: ${e.javaClass.simpleName}")
             return false
+        } finally {
+            active?.let { c -> synchronized(coming) { if (coming.from === c) coming.from = null } }
         }
         val right = (digest?.let { hex(it.digest()) } ?: hash(part)) == sha
         if (!right) part.delete()
@@ -1541,7 +1548,7 @@ class PeerNode(
     fun clearRecent() {
         val (gone, ended, now) = synchronized(coming) {
             val gone = recent.clear()
-            val ended = coming.filter { !isLatest(it.sha) && !recent.has(it.sha) }.onEach { it.off = true }
+            val ended = coming.filter { !isLatest(it.sha) && !recent.has(it.sha) }.onEach { synchronized(it) { it.off = true } }
             Triple(gone, ended, System.currentTimeMillis())
         }
         end(ended)
@@ -1556,7 +1563,7 @@ class PeerNode(
         // In one step: what was fetched is in its place by now, or never gets there.
         val (ended, now) = synchronized(coming) {
             if (!recent.remove(sha)) return false
-            coming.filter { it.sha == sha }.onEach { it.off = true } to System.currentTimeMillis()
+            coming.filter { it.sha == sha }.onEach { synchronized(it) { it.off = true } } to System.currentTimeMillis()
         }
         end(ended)
         sweep(setOf(sha), now) { it == sha }
@@ -1568,7 +1575,19 @@ class PeerNode(
         if (called.isEmpty()) return
         // For who waits for a device that has it.
         stir()
-        called.mapNotNull { it.from }.forEach { c -> pool.execute { runCatching { c.disconnect() } } }
+        called.forEach { item ->
+            val c = synchronized(item) { item.from } ?: return@forEach
+            pool.execute { runCatching { c.disconnect() } }
+            // If removal landed just before `responseCode` opened its socket, an early `disconnect()`
+            // can be ignored; retry briefly until `fetch` clears `from`.
+            for (delayMs in longArrayOf(50, 250, 1000)) {
+                runCatching {
+                    alarm.schedule({
+                        if (synchronized(item) { item.from === c }) pool.execute { runCatching { c.disconnect() } }
+                    }, delayMs, TimeUnit.MILLISECONDS)
+                }
+            }
+        }
     }
 
     /** Deletes the copies that are `over`, by their SHA-256, unless they are needed: those that are `gone` from the list since `now`, and older ones. */

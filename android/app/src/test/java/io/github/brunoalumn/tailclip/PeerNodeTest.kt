@@ -2841,4 +2841,161 @@ class PeerNodeTest {
         assertArrayEquals(data, a.node.blob(agedSha)!!.readBytes())
         assertTrue("older untouched blobs were cleared out", others.any { a.node.blob(it) == null })
     }
+
+    @Test fun `clock initializes to at least the saved newest clip stamp after crash`() {
+        val saved = device("Saved")
+        val futureStamp = System.currentTimeMillis() + 600_000L
+        val clip = JSONObject()
+            .put("id", "ahead")
+            .put("origin", "other")
+            .put("origin_name", "Other")
+            .put("stamp", futureStamp)
+            .put("kind", "text")
+            .put("text", "from future")
+            .put("size", 11)
+            .put("sha256", PeerNode.sha256Hex("from future".toByteArray()))
+            .put("created_at", "")
+        saved.newest = clip.toString()
+        saved.clock = 1L // Simulate SharedPreferences.apply() lost on process kill.
+
+        val restarted = PeerNode(saved, 0)
+        restarted.listen()
+        try {
+            restarted.sendText("local after restart")
+            assertTrue("clock must not regress behind saved newest clip", restarted.newest!!.getLong("stamp") > futureStamp)
+        } finally {
+            restarted.stop()
+        }
+    }
+
+    @Test fun `fetchBlob respects metered allowed gate and wakes immediately on leave`() {
+        val a = device("A")
+        val data = "gated payload".toByteArray()
+        val sha = PeerNode.sha256Hex(data)
+        val clip = JSONObject()
+            .put("id", "g1")
+            .put("origin", "b")
+            .put("origin_name", "B")
+            .put("stamp", System.currentTimeMillis() + 10)
+            .put("kind", "file")
+            .put("name", "g.bin")
+            .put("size", data.size)
+            .put("sha256", sha)
+            .put("created_at", "")
+
+        val calls = AtomicInteger()
+        val serve = AtomicBoolean(false)
+        val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        val t = thread(isDaemon = true) {
+            server.use {
+                while (true) {
+                    val s = try { it.accept() } catch (_: IOException) { break }
+                    runCatching {
+                        s.use {
+                            val input = it.getInputStream()
+                            val head = StringBuilder()
+                            while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
+                            calls.incrementAndGet()
+                            if (serve.get()) it.getOutputStream().write(answer("200 OK", data))
+                            else it.getOutputStream().write(answer("404 Not Found", ByteArray(0)))
+                        }
+                    }
+                }
+            }
+        }
+        try {
+            via(a, "b", "127.0.0.1:${server.localPort}")
+            assertTrue(a.node.accept(clip, "test"))
+            val unmetered = AtomicBoolean(false)
+            var got: File? = null
+            val fetching = thread { got = a.node.fetchBlob(clip, listOf(60_000L), allowed = { unmetered.get() }) }
+            until("initial attempt ran") { calls.get() >= 1 }
+            Thread.sleep(150)
+            val beforeStir = calls.get()
+            serve.set(true)
+            a.node.stir()
+            Thread.sleep(200)
+            assertEquals("must not fetch while allowed() is false", beforeStir, calls.get())
+
+            unmetered.set(true)
+            a.node.stir()
+            fetching.join(5_000)
+            assertFalse("fetch should finish promptly once allowed", fetching.isAlive)
+            assertArrayEquals(data, got?.readBytes())
+        } finally {
+            server.close()
+            t.join(5_000)
+        }
+
+        // Parked asked=true fetch must exit promptly when leave() is called.
+        val b = device("B")
+        via(b, "off", "127.0.0.1:1")
+        b.node.recent.add(clip)
+        var afterLeave: File? = File("sentinel")
+        val started = System.nanoTime()
+        val waiting = thread { afterLeave = b.node.fetchBlob(clip, listOf(60_000L), asked = true) }
+        Thread.sleep(200)
+        b.node.leave()
+        waiting.join(3_000)
+        assertFalse("leave() must wake parked fetchBlob", waiting.isAlive)
+        assertNull(afterLeave)
+        assertTrue((System.nanoTime() - started) / 1_000_000 < 4_000)
+    }
+
+    @Test fun `compareVersions treats pre-releases as older than final release`() {
+        assertTrue(compareVersions("1.0.0", "1.0.0-rc1") > 0)
+        assertTrue(compareVersions("1.0.0-rc1", "1.0.0") < 0)
+        assertEquals(0, compareVersions("1.0.0-rc1", "1.0.0-rc2"))
+        assertEquals(0, compareVersions("0.35.0", "0.35.0"))
+        assertTrue(compareVersions("0.35.0", "0.34.0") > 0)
+    }
+
+    @Test fun `removing a clip right as a slow peer accepts aborts download promptly`() {
+        val a = device("A")
+        val data = "never answered".toByteArray()
+        val sha = PeerNode.sha256Hex(data)
+        val clip = JSONObject()
+            .put("id", "slow-cancel")
+            .put("origin", "b")
+            .put("origin_name", "B")
+            .put("stamp", System.currentTimeMillis() + 5)
+            .put("kind", "file")
+            .put("name", "slow.bin")
+            .put("size", data.size)
+            .put("sha256", sha)
+            .put("created_at", "")
+        a.node.accept(clip, "test")
+        // Make clip a recent (removable) clip by sending a newer text clip.
+        a.node.sendText("newer")
+
+        val accepted = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        val t = thread(isDaemon = true) {
+            server.use {
+                runCatching {
+                    it.accept().use { s ->
+                        accepted.countDown()
+                        release.await(15, TimeUnit.SECONDS)
+                    }
+                }
+            }
+        }
+        try {
+            via(a, "b", "127.0.0.1:${server.localPort}")
+            var got: File? = File("sentinel")
+            val fetching = thread { got = a.node.fetchBlob(clip, emptyList(), asked = true) }
+            assertTrue(accepted.await(5, TimeUnit.SECONDS))
+            val before = System.nanoTime()
+            assertTrue(a.node.removeRecent(sha))
+            fetching.join(4_000)
+            assertFalse("removed download must not wait 30s timeout", fetching.isAlive)
+            assertNull(got)
+            assertTrue((System.nanoTime() - before) / 1_000_000 < 4_000)
+        } finally {
+            release.countDown()
+            server.close()
+            t.join(5_000)
+        }
+    }
 }

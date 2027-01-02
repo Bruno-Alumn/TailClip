@@ -33,14 +33,18 @@ struct RecentClips {
     static func canPin(_ c: Clip) -> Bool { c.isText && (c.text?.utf8.count ?? 0) + (c.html?.utf8.count ?? 0) <= mostPinnedText }
 
     /// Keeps a text above the others and after a restart, on this Mac only. Or lets it go: then it
-    /// is a recent clip like any other.
-    mutating func pin(_ sha: String, _ on: Bool) {
-        guard isPinned(sha) != on, let c = clips.first(where: { $0.sha256 == sha }) else { return }
+    /// is a recent clip like any other. Returns whether the pinned state changed.
+    @discardableResult
+    mutating func pin(_ sha: String, _ on: Bool) -> Bool {
+        guard isPinned(sha) != on, let c = clips.first(where: { $0.sha256 == sha }) else { return false }
         if on {
-            if Self.canPin(c), pinned.count < Self.mostPinned { pinned.append(c) }
+            guard Self.canPin(c), pinned.count < Self.mostPinned else { return false }
+            pinned.append(c)
+            return true
         } else {
             pinned.removeAll { $0.sha256 == sha }
             if !latest.contains(where: { $0.sha256 == sha }) { latest.insert(c, at: min(1, latest.count)) }
+            return true
         }
     }
 

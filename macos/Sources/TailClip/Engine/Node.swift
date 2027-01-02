@@ -169,6 +169,11 @@ final class Node {
         save()
     }
 
+    deinit {
+        session.invalidateAndCancel()
+        files.invalidateAndCancel()
+    }
+
     var newest: Clip? { q.sync { newestClip } }
     /// The newest clip, the pinned ones, and the others sent or received lately.
     var recent: [Clip] { q.sync { recents.clips } }
@@ -184,10 +189,12 @@ final class Node {
     var pinned: Set<String> { q.sync { Set(recents.pinned.map(\.sha256)) } }
 
     /// See `RecentClips.pin`.
-    func pin(_ sha: String, _ on: Bool) {
-        q.sync { recents.pin(sha, on) }
+    @discardableResult
+    func pin(_ sha: String, _ on: Bool) -> Bool {
+        guard q.sync(execute: { recents.pin(sha, on) }) else { return false }
         changed()
         saveSoon()
+        return true
     }
 
     /// Forgets the recent clips but the newest and what is pinned. The other devices no longer get
@@ -717,7 +724,14 @@ final class Node {
     }
 
     func forgetAll() {
-        q.sync { left = true; peerMap = [:]; removed = []; newestClip = nil; behind = nil; recents = RecentClips(); clock = 0; blobs = []; stir() }
+        q.sync {
+            left = true; peerMap = [:]; removed = []; newestClip = nil; behind = nil; recents = RecentClips(); clock = 0; blobs = []
+            for c in coming {
+                c.off = true
+                c.asking?.cancel()
+            }
+            stir()
+        }
         early.closeAll()
         // URLSession itself asks once more for what broke off.
         files.getAllTasks { $0.forEach { $0.cancel() } }
@@ -1549,14 +1563,14 @@ final class Node {
     private func fetchBlob(_ clip: Clip, _ it: Coming, retryingAfter waits: [TimeInterval], askedFor: Bool) async -> URL? {
         // Called off before this, nothing would wake it later.
         var seen = q.sync { stirs }
-        if q.sync(execute: { it.off }) { return nil }
+        if hasLeft || q.sync(execute: { it.off }) { return nil }
         if let got = await fetchBlob(clip, it) { return got.file }
         for wait in waits {
             let end = Date().addingTimeInterval(wait)
             while true {
                 let stirred = await nap(until: end, since: seen)
                 seen = q.sync { stirs }
-                guard askedFor || isLatest(clip.sha256), !q.sync(execute: { it.off }) else { return nil }
+                guard askedFor || isLatest(clip.sha256), !hasLeft, !q.sync(execute: { it.off }) else { return nil }
                 if let got = await fetchBlob(clip, it) { return got.file }
                 if !stirred { break }
             }

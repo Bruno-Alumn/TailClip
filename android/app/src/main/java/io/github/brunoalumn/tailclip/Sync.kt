@@ -355,7 +355,13 @@ object Incoming {
             if (bundle.files.isEmpty()) return@use null
             // A folder keeps its name, or gets a new one if there is one of that name: its files
             // must not end up between others.
-            val folders = bundle.files.mapNotNull { it.folder.substringBefore('/').ifEmpty { null } }.distinct().associateWith { freeFolder(ctx, it) }
+            val taken = mutableSetOf<String>()
+            val folders = mutableMapOf<String, String>()
+            for (top in bundle.files.mapNotNull { it.folder.substringBefore('/').ifEmpty { null } }.distinct()) {
+                val free = freeFolder(ctx, top, taken) ?: return@use null
+                taken += free.lowercase()
+                folders[top] = free
+            }
             val done = mutableListOf<Uri>()
             try {
                 for (f in bundle.files) {
@@ -373,13 +379,13 @@ object Incoming {
     }
 
     /** "Photos", or "Photos (2)" if this app saved a folder of that name before. */
-    private fun freeFolder(ctx: Context, name: String): String = (1..999).map { if (it == 1) name else "$name ($it)" }.first { n ->
-        ctx.contentResolver.query(
+    private fun freeFolder(ctx: Context, name: String, taken: Set<String>): String? = (1..999).map { if (it == 1) name else "$name ($it)" }.firstOrNull { n ->
+        n.lowercase() !in taken && (ctx.contentResolver.query(
             MediaStore.Downloads.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.Downloads._ID),
             // Compared as a range: a name can hold the signs that LIKE takes for something else.
             "${MediaStore.Downloads.RELATIVE_PATH} >= ? AND ${MediaStore.Downloads.RELATIVE_PATH} < ?",
             arrayOf("${Environment.DIRECTORY_DOWNLOADS}/TailClip/$n/", "${Environment.DIRECTORY_DOWNLOADS}/TailClip/${n}0"), null,
-        )?.use { it.count == 0 } ?: true
+        )?.use { it.count == 0 } ?: true)
     }
 
     /** "a.pdf" as "a 20261225-081500123.pdf". */

@@ -224,8 +224,8 @@ textarea, .text, .line, .link, .name, .who { unicode-bidi: plaintext; text-align
 .line.name { font-weight: 550; }
 .row .from { margin-top: 2px; }
 .row .actions { display: flex; gap: 2px; flex: none; }
-.item.open .row-main .line { display: block; max-height: 45vh; overflow: auto; white-space: pre-wrap; }
 .row-more { padding: 2px 16px 14px 72px; }
+.row-more .row-text { margin: 0 0 12px; max-height: 45vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.5; }
 .row-more img { display: block; max-width: 100%; max-height: 320px; margin: 0 0 12px; border-radius: 10px; }
 .row-more .btns { display: flex; flex-wrap: wrap; gap: 6px; }
 @media (max-width: 480px) { .row-more { padding-left: 16px; } }
@@ -693,7 +693,7 @@ function renderLatest(it) {
     const url = singleUrl(it.text);
     body = url
       ? `<a class="link" href="${esc(url.href)}" target="_blank" rel="noopener noreferrer">${esc(it.text.trim())}</a>`
-      : `<p class="text" id="latestText">${esc(it.text.slice(0, LATEST_CHARS))}</p><button class="more" type="button" data-act="expand" hidden>Show all</button>`;
+      : `<p class="text" id="latestText">${esc(it.text.slice(0, LATEST_CHARS))}</p><button class="more" type="button" data-act="expand" aria-expanded="false" aria-controls="latestText" hidden>Show all</button>`;
   } else if (isImage(it)) {
     body = `<a class="media" href="${fileUrl(it, true)}" target="_blank" rel="noopener" aria-label="Open ${esc(it.filename || "image")} full size"><img src="${fileUrl(it, true)}" alt="${esc(it.filename || "Image")}" decoding="async"></a>`;
   } else {
@@ -742,7 +742,8 @@ function rowHtml(it) {
   let lead, line, more = "";
   if (it.kind === "text") {
     lead = `<span class="tile" aria-hidden="true">${icon("text")}</span>`;
-    line = `<span class="line">${esc(open ? it.text : it.preview || it.text)}</span>`;
+    line = `<span class="line">${esc(it.preview || it.text)}</span>`;
+    if (open) more = `<div class="row-text">${esc(it.text)}</div>`;
   } else if (isImage(it)) {
     lead = `<img class="tile" src="${thumbUrl(it)}" width="44" height="44" alt="" loading="lazy" decoding="async">`;
     line = `<span class="line name">${esc(it.filename || "Image")}</span>`;
@@ -780,7 +781,8 @@ function keepFocus(draw) {
   if (!had || had.isConnected) return;
   const { act, id } = had.dataset, own = id ? `[data-id="${CSS.escape(id)}"]` : "";
   const next = $(act ? `[data-act="${act}"]${own}` : `a[href="${CSS.escape(had.getAttribute("href"))}"]`)
-    || (own && $(`button${own}`)) || rows()[Math.min(Math.max(at, 0), rows().length - 1)] || $(finePointer ? "#draft" : "#attachBtn");
+    || (own && ($(`button.primary${own}`) || $(`button${own}:not([data-act="delete"])`) || $(`button${own}`)))
+    || rows()[Math.min(Math.max(at, 0), rows().length - 1)] || $(finePointer ? "#draft" : "#attachBtn");
   next.focus({ preventScroll: true });
 }
 function renderItems() { keepFocus(drawItems); }
@@ -794,6 +796,7 @@ function drawItems() {
   $("#latest").hidden = !latest;
   $("#earlierSection").hidden = rest.length === 0;
   $("#empty").hidden = !!latest || above.length > 0 || !state.loaded;
+  $("#clearBtn").disabled = state.items.length === 0;
   // Re-render the latest card only when it changes, so an open "Show all" or a loaded image stays put.
   if (latest && $("#latest").dataset.id !== latest.id) renderLatest(latest);
   let html = "", day = null;
@@ -1165,8 +1168,8 @@ $("#draft").addEventListener("input", updateSend);
 $("#draft").addEventListener("keydown", (e) => {
   // With a keyboard, Enter sends and Shift+Enter adds a line. On touch screens Enter adds a line.
   if (e.key === "Enter" && !e.shiftKey && finePointer) {
-    e.preventDefault();
     if (e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
     $("#composer").requestSubmit();
   }
 });
@@ -1208,7 +1211,7 @@ document.addEventListener("click", async (e) => {
     renderItems();
     document.querySelector(`[data-act="toggle"][data-id="${CSS.escape(id)}"]`)?.focus();
   }
-  else if (act === "expand") { const t = $("#latestText"); const open = t.classList.toggle("open"); const { text } = state.items.find((x) => x.id === $("#latest").dataset.id); t.textContent = open ? text : text.slice(0, LATEST_CHARS); b.textContent = open ? "Show less" : "Show all"; }
+  else if (act === "expand") { const t = $("#latestText"); const open = t.classList.toggle("open"); const { text } = state.items.find((x) => x.id === $("#latest").dataset.id); t.textContent = open ? text : text.slice(0, LATEST_CHARS); b.textContent = open ? "Show less" : "Show all"; b.setAttribute("aria-expanded", String(open)); }
   else if (act === "delete" && it) {
     expanded.delete(id);
     deleting.set(id, setTimeout(() => commitDelete(id), UNDO_MS));
@@ -1227,17 +1230,25 @@ document.addEventListener("click", async (e) => {
 
 // Safari has no way to scroll an open row's long text with the keyboard.
 document.addEventListener("keydown", (e) => {
-  const line = e.target.closest?.(".item.open .row-main") && $(".line", e.target.closest(".row-main"));
-  const by = line && { ArrowDown: 40, ArrowUp: -40, PageDown: line.clientHeight - 40, PageUp: 40 - line.clientHeight }[e.key];
+  const row = e.target.closest?.(".item.open .row-main"), text = row && $(".row-text", row.closest(".item"));
+  const by = text && { ArrowDown: 40, ArrowUp: -40, PageDown: text.clientHeight - 40, PageUp: 40 - text.clientHeight }[e.key];
   if (!by || e.metaKey || e.ctrlKey || e.altKey) return; // Cmd+Down goes to the end of the page
-  const before = line.scrollTop;
-  line.scrollTop += by;
-  if (line.scrollTop !== before) e.preventDefault(); // at its end, the page scrolls
+  const before = text.scrollTop;
+  text.scrollTop += by;
+  if (text.scrollTop !== before) e.preventDefault(); // at its end, the page scrolls
 });
 
 // Devices sheet
 const devices = $("#devices");
-$("#devicesBtn").addEventListener("click", () => { renderPeers(); renderSetup(); renderUpdate(); $("#myName").value = myName; $("#clearError").hidden = true; devices.showModal(); });
+$("#devicesBtn").addEventListener("click", () => { renderPeers(); renderSetup(); renderUpdate(); $("#myName").value = myName; $("#clearError").hidden = true; $("#clearBtn").disabled = state.items.length === 0; devices.showModal(); });
+devices.addEventListener("close", () => {
+  const rev = $("#revealCmd");
+  if (rev.getAttribute("aria-pressed") === "true") {
+    rev.setAttribute("aria-pressed", "false");
+    rev.textContent = "Show token";
+    renderSetup();
+  }
+});
 $("#checkUpdate").addEventListener("click", checkForUpdate);
 $("#updateCard").addEventListener("click", (e) => { if (e.target.closest('[data-act="install-update"]')) installUpdate(); });
 $("#myName").addEventListener("change", (e) => {
@@ -1286,6 +1297,7 @@ $("#clearBtn").addEventListener("click", () => {
   $("#clearText").textContent = n
     ? `This deletes ${n === 1 ? "the 1 clip" : `all ${n} clips`} and their files from the hub. Whatever is on your devices’ clipboards stays there.`
     : "The history is already empty.";
+  $('#confirmClear button[value="clear"]').hidden = n === 0;
   $("#confirmClear").showModal();
 });
 $("#confirmClear").addEventListener("close", async (e) => {
@@ -1328,18 +1340,23 @@ async function signedIn() {
   if (finePointer) $("#draft").focus();
   connect();
 }
+$("#token").addEventListener("input", () => { $("#loginError").hidden = true; });
 $("#loginForm").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const er = $("#loginError");
+  const er = $("#loginError"), btn = $('#loginForm button[type="submit"]');
+  btn.disabled = true;
+  er.hidden = true;
   try {
     const r = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: $("#token").value.trim() }) });
     if (r.ok) { await signedIn(); return; }
     er.textContent = "That token didn’t work. Check it on the hub with tailclip pair.";
   } catch { er.textContent = "Couldn’t reach the hub. Check that Tailscale is connected."; }
+  finally { btn.disabled = false; }
   er.hidden = false;
 });
 
 // ---------- start ----------
+if (!finePointer) $("#draft").setAttribute("enterkeyhint", "enter");
 async function boot() {
   // Both at once: one after the other is another trip to the hub before the list shows.
   const info = fetch("/api/info"), history = fetch("/api/history");
@@ -1351,7 +1368,6 @@ async function boot() {
   state.update = state.info.update || null;
   $("#app").hidden = false;
   renderUpdate();
-  if (!finePointer) $("#draft").setAttribute("enterkeyhint", "enter");
   renderPeers();
   await loadHistory(history).catch(() => {});
   connect();

@@ -63,10 +63,11 @@ enum QuickPanel {
         }
 
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
-            if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, event.charactersIgnoringModifiers == "p" { return list?.pin() ?? false }
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "p" { return list?.pin() ?? false }
             // While something is typed, it empties the field, as everywhere.
-            if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, Int(event.keyCode) == kVK_Delete, list?.search.isEmpty == true { return list?.remove() ?? false }
-            if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, let n = event.charactersIgnoringModifiers.flatMap({ Int($0) }) {
+            if mods == .command, Int(event.keyCode) == kVK_Delete, list?.search.isEmpty == true { return list?.remove() ?? false }
+            if mods == .command, let n = event.charactersIgnoringModifiers.flatMap({ Int($0) }) {
                 return list?.choose(n - 1) ?? false
             }
             return super.performKeyEquivalent(with: event)
@@ -161,9 +162,11 @@ final class QuickList {
     func pin() -> Bool {
         let clips = clips, i = selected
         guard clips.indices.contains(i), clips[i].canPin else { return false }
+        let wasPinned = clips[i].pinned
         select(i)
-        model.togglePin(clips[i].id)
-        announce(clips[i].pinned ? "Unpinned" : "Pinned")
+        if model.togglePin(clips[i].id) {
+            announce(wasPinned ? "Unpinned" : "Pinned")
+        }
         return true
     }
 
