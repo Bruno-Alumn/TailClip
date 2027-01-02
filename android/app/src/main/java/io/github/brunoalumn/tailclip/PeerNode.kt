@@ -1215,16 +1215,17 @@ class PeerNode(
     fun holdAgain(clip: JSONObject, saved: List<FileBundle.Source>): Boolean {
         val sha = clip.optString("sha256")
         if (blob(sha) != null) return true
-        store.blobDir.mkdirs()
-        val part = File.createTempFile("blob", ".part", store.blobDir)
+        var part: File? = null
         try {
-            val found = if (clip.has("items")) FileBundle.pack(saved, part)?.let { hash(part) }
+            store.blobDir.mkdirs()
+            part = File.createTempFile("blob", ".part", store.blobDir)
+            val found = if (!clip.isNull("items")) FileBundle.pack(saved, part)?.let { hash(part) }
             else saved.singleOrNull()?.open()?.use { copy(it, part, clip.optLong("size")) }
             return found == sha && keep(part, sha, again = sha).wanted
         } catch (_: IOException) {
             return false
         } finally {
-            part.delete()
+            part?.delete()
         }
     }
 
@@ -1466,8 +1467,13 @@ class PeerNode(
      * isn't in the list yet but was written a moment ago is about to be. Blocking.
      */
     fun clearRecent() {
-        val now = System.currentTimeMillis()
-        sweep(recent.clear(), now) { true }
+        val (gone, ended, now) = synchronized(coming) {
+            val gone = recent.clear()
+            val ended = coming.filter { !isLatest(it.sha) && !recent.has(it.sha) }.onEach { it.off = true }
+            Triple(gone, ended, System.currentTimeMillis())
+        }
+        if (ended.isNotEmpty()) stir()
+        sweep(gone, now) { true }
     }
 
     /**

@@ -248,21 +248,39 @@ object Thumbs {
 
     fun cached(id: String): Bitmap? = cache.get(id)
 
+    fun evict(id: String) { cache.remove(id) }
+
+    fun clear() { cache.evictAll() }
+
+    private fun decode(source: ImageDecoder.Source, sizePx: Int): Bitmap? = runCatching {
+        // Unlike BitmapFactory, it turns a photo that was taken upright: cameras save those lying down.
+        ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val w = info.size.width
+            val h = info.size.height
+            if (w > 0 && h > 0) {
+                val minAxis = minOf(w, h)
+                val maxAxis = maxOf(w, h)
+                val maxDim = maxOf(sizePx * 4, 1024)
+                val scale = minOf(1f, sizePx.toFloat() / minAxis, maxDim.toFloat() / maxAxis)
+                val tw = (w * scale).toInt().coerceAtLeast(1)
+                val th = (h * scale).toInt().coerceAtLeast(1)
+                if (tw < w || th < h) decoder.setTargetSize(tw, th)
+            }
+        }
+    }.getOrNull()
+
     fun load(ctx: Context, clip: Clip, sizePx: Int): Bitmap? {
         cache.get(clip.id)?.let { return it }
         val hub = Prefs(ctx).hub()
-        val source = if (hub != null) ImageDecoder.createSource(ByteBuffer.wrap(try { hub.fileBytes(clip) } catch (_: Exception) { return null }))
-        else P2P.node?.blob(clip.sha256)?.path?.let { ImageDecoder.createSource(File(it)) }
+        val small = if (hub != null) {
+            val bytes = try { hub.fileBytes(clip) } catch (_: Exception) { return null }
+            decode(ImageDecoder.createSource(ByteBuffer.wrap(bytes)), sizePx)
+        } else {
             // Only the latest few are kept for other devices; what arrived is in Downloads too.
-            ?: ImageDecoder.createSource(ctx.contentResolver, Incoming.saved(ctx, clip)?.first() ?: return null)
-        // Unlike BitmapFactory, it turns a photo that was taken upright: cameras save those lying down.
-        val small = runCatching {
-            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                var sample = 1
-                while (info.size.width / (sample * 2) >= sizePx && info.size.height / (sample * 2) >= sizePx) sample *= 2
-                decoder.setTargetSampleSize(sample)
-            }
-        }.getOrNull() ?: return null
+            P2P.node?.blob(clip.sha256)?.let { decode(ImageDecoder.createSource(it), sizePx) }
+                ?: Incoming.saved(ctx, clip)?.first()?.let { decode(ImageDecoder.createSource(ctx.contentResolver, it), sizePx) }
+        } ?: return null
         cache.put(clip.id, small)
         return small
     }

@@ -94,9 +94,10 @@ struct App {
     files: RefCell<HashMap<String, Vec<PathBuf>>>,
     /// The clips before the newest one, as the panel shows them.
     recent: Rc<VecModel<RecentRow>>,
-    /// What the pictures among them look like, by the clips' SHA-256. None until it is made, or if
-    /// it can't be.
-    pictures: RefCell<HashMap<String, Option<slint::Image>>>,
+    /// What the pictures among them look like, by the clips' SHA-256.
+    pictures: RefCell<HashMap<String, Preview>>,
+    /// The pixel size those previews were made at, so moving to another scale makes them anew.
+    picture_side: Cell<u32>,
     /// They are made one after another: a large one takes 100 MB while it is read.
     one_picture: Arc<tokio::sync::Mutex<()>>,
     /// Apps that something was copied in since TailClip started, the latest first.
@@ -191,6 +192,14 @@ impl Notice {
 }
 
 /// What the tray icon's tooltip and menu say.
+/// State of a row's small preview picture.
+#[derive(Clone)]
+enum Preview {
+    Pending,
+    Failed,
+    Ready(slint::Image),
+}
+
 #[derive(Clone, PartialEq)]
 struct InTray {
     status: String,
@@ -379,6 +388,7 @@ fn main() {
         heard: Cell::new((0, 0, false)),
         files: RefCell::default(),
         pictures: RefCell::default(),
+        picture_side: Cell::new(0),
         one_picture: Arc::default(),
         recent: Rc::default(),
         used_apps: RefCell::default(),
@@ -607,8 +617,8 @@ impl App {
         if self.flyout_hidden_at.get().is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
             return;
         }
-        self.before_showing();
         self.flyout.invoke_start_over();
+        self.before_showing();
         self.openings.set(self.openings.get() + 1);
         self.flyout_focused.set(false);
         // On Wayland every opening is a new window, and Slint tells a window its size limits
@@ -637,8 +647,8 @@ impl App {
         if self.flyout_hidden_at.get().is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
             return;
         }
-        self.before_showing();
         self.flyout.invoke_start_over();
+        self.before_showing();
         self.pastes_into.set(0);
         self.openings.set(self.openings.get() + 1);
         let _ = self.flyout.show();
@@ -842,11 +852,18 @@ impl App {
             recent = n.find(&search);
         }
         let note = self.recent_note.borrow().clone();
+        let side = ((30.0 * self.flyout.window().scale_factor()).round() as u32).max(1);
+        if self.picture_side.replace(side) != side {
+            self.pictures.borrow_mut().clear();
+        }
         // By place: what is reached in this list is looked up again below.
-        show_rows(&self.recent, |_, _| true, recent.into_iter().map(|c| { let picture = self.pictures.borrow().get(&c.sha256).cloned(); RecentRow {
-            has_picture: matches!(picture, Some(Some(_))),
-            wants_picture: picture.is_none() && c.kind == "image" && self.files.borrow().contains_key(&c.sha256),
-            picture: picture.flatten().unwrap_or_default(),
+        show_rows(&self.recent, |_, _| true, recent.into_iter().map(|c| {
+            let preview = self.pictures.borrow().get(&c.sha256).cloned();
+            let img = match &preview { Some(Preview::Ready(img)) => Some(img.clone()), _ => None };
+            RecentRow {
+            has_picture: img.is_some(),
+            wants_picture: preview.is_none() && c.kind == "image" && self.files.borrow().contains_key(&c.sha256),
+            picture: img.unwrap_or_default(),
             meta: match &note {
                 Some((sha, note)) if *sha == c.sha256 => (*note).into(),
                 _ if node.as_ref().is_some_and(|n| n.arriving(&c.sha256).is_some()) => {
@@ -952,9 +969,10 @@ impl App {
             return made.clone();
         }
         *self.thumb.borrow_mut() = Some((sha.to_string(), None));
-        let (sha, path) = (sha.to_string(), path.to_path_buf());
-        self.rt.spawn_blocking(move || {
-            let Some(pixels) = thumbnail(&path) else { return };
+        let (sha, path, one) = (sha.to_string(), path.to_path_buf(), Arc::clone(&self.one_picture));
+        self.rt.spawn(async move {
+            let _one = one.lock().await;
+            let Ok(Some(pixels)) = tokio::task::spawn_blocking(move || thumbnail(&path)).await else { return };
             on_ui(move |a| {
                 // Unless another picture was copied by now.
                 if let Some((_, made)) = a.thumb.borrow_mut().as_mut().filter(|(of, _)| *of == sha) {
@@ -972,21 +990,39 @@ impl App {
         if self.pictures.borrow().contains_key(sha) {
             return;
         }
-        self.pictures.borrow_mut().insert(sha.to_string(), None);
-        let (sha, one) = (sha.to_string(), Arc::clone(&self.one_picture));
-        let side = (30.0 * self.flyout.window().scale_factor()).round() as u32;
+        self.pictures.borrow_mut().insert(sha.to_string(), Preview::Pending);
+        for i in 0..slint::Model::row_count(&*self.recent) {
+            if let Some(mut row) = slint::Model::row_data(&*self.recent, i) {
+                if row.sha == sha && row.wants_picture {
+                    row.wants_picture = false;
+                    slint::Model::set_row_data(&*self.recent, i, row);
+                }
+            }
+        }
+        let (sha, one, node) = (sha.to_string(), Arc::clone(&self.one_picture), self.node.borrow().clone());
+        let side = ((30.0 * self.flyout.window().scale_factor()).round() as u32).max(1);
+        self.picture_side.set(side);
         self.rt.spawn(async move {
             let _one = one.lock().await;
+            let Some(clip) = node.as_ref().and_then(|n| n.recent_clip(&sha)) else { return };
             let of = sha.clone();
             // Another one may have been saved under its name since.
-            let make = move || core::sha256_file(&file).is_ok_and(|(s, _)| s == of).then(|| small_picture(&file, side)).flatten();
-            let Ok(Some(pixels)) = tokio::task::spawn_blocking(make).await else { return };
+            let make = move || {
+                let ok = std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() == clip.size && m.len() <= 200 << 20);
+                (ok && core::sha256_file(&file).is_ok_and(|(s, _)| s == of)).then(|| small_picture(&file, side)).flatten()
+            };
+            let pixels = tokio::task::spawn_blocking(make).await.ok().flatten();
             on_ui(move |a| {
-                // Unless it was taken off the list by now.
-                if let Some(made) = a.pictures.borrow_mut().get_mut(&sha) {
-                    *made = Some(slint::Image::from_rgba8(pixels));
+                // Unless it was taken off the list or the scale changed by now.
+                if a.picture_side.get() == side {
+                    if let Some(made) = a.pictures.borrow_mut().get_mut(&sha) {
+                        *made = match pixels {
+                            Some(p) => Preview::Ready(slint::Image::from_rgba8(p)),
+                            None => Preview::Failed,
+                        };
+                    }
+                    a.refresh();
                 }
-                a.refresh();
             });
         });
     }
@@ -1799,7 +1835,7 @@ impl App {
         self.asked_for.borrow_mut().take_if(|(s, _)| s == sha);
         self.files.borrow_mut().insert(sha.to_string(), paths);
         // A picture that couldn't be read where it was may be now.
-        if self.pictures.borrow().get(sha).is_some_and(Option::is_none) {
+        if matches!(self.pictures.borrow().get(sha), Some(Preview::Failed)) {
             self.pictures.borrow_mut().remove(sha);
         }
         self.forget_gone();
@@ -2247,7 +2283,7 @@ fn share_if_wanted(to: CopiedHere, last_sha: &Mutex<String>) -> Option<bool> {
                 not_sent(Some(why_not(&f)));
                 return not_ours_to_send();
             };
-            let mime = mime_for(&name);
+            let mime = core::mime_for(&name).to_string();
             let kind = if mime.starts_with("image/") { "image" } else { "file" };
             let part = too_much.then(|| (sha.clone(), format!("Only “{name}” was sent: {TOGETHER}")));
             let clip = share(Clip::file(kind, name, mime, sha, size), Some(&f));
@@ -2543,21 +2579,6 @@ fn detail(size: String, arriving: Option<u8>, not_here: Option<&str>) -> String 
         (None, Some(why)) => format!("{size} · {why}"),
         _ => size,
     }
-}
-
-fn mime_for(name: &str) -> String {
-    let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
-    match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "pdf" => "application/pdf",
-        "txt" => "text/plain",
-        "zip" => "application/zip",
-        _ => "application/octet-stream",
-    }
-    .into()
 }
 
 fn hostname() -> String {

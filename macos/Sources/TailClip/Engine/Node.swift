@@ -889,16 +889,16 @@ final class Node {
         init(_ d: Data) { (sha, size, from) = (d.sha256Hex, UInt64(d.count), nil) }
         init(_ text: String) { self.init(Data(text.utf8)) }
         init?(_ file: URL) {
-            var found = Storage.Blob(sha: "", path: file.path)
             // Piece by piece: a file can be 2 GB, on a disk that is pulled out meanwhile.
             guard let from = try? FileHandle(forReadingFrom: file) else { return nil }
             defer { try? from.close() }
             // Of this very file: the same one fetched twice takes its place under this name.
             var before = stat(), after = stat()
-            fstat(from.fileDescriptor, &before)
+            guard fstat(from.fileDescriptor, &before) == 0, (before.st_mode & S_IFMT) == S_IFREG else { return nil }
             var hash = SHA256(), size = 0
             do {
                 while try autoreleasepool(invoking: {
+                    guard !Task.isCancelled else { throw CancellationError() }
                     let piece = try from.read(upToCount: 1 << 20) ?? Data()
                     hash.update(data: piece)
                     size += piece.count
@@ -906,10 +906,12 @@ final class Node {
                 }) {}
             } catch { return nil }
             // Changed meanwhile: these would be the contents of something that never was.
-            fstat(from.fileDescriptor, &after)
-            guard after.st_size == before.st_size, after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec, after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec else { return nil }
-            found.sha = Data(hash.finalize()).hex
-            (sha, self.size, self.from) = (found.sha, UInt64(size), found)
+            guard fstat(from.fileDescriptor, &after) == 0,
+                  after.st_ino == before.st_ino, after.st_size == before.st_size,
+                  after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec,
+                  after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec else { return nil }
+            let digest = Data(hash.finalize()).hex
+            (sha, self.size, self.from) = (digest, UInt64(size), Storage.Blob(sha: digest, path: file.path, stat: before))
         }
     }
 
@@ -1109,11 +1111,14 @@ final class Node {
     /// changed since, or what another device sent.
     func heldFile(_ sha: String) -> URL? { held(sha).map { URL(fileURLWithPath: $0.path) } }
 
+    /// The path currently remembered for this SHA-256, without reading the file.
+    func heldPath(_ sha: String) -> String? { q.sync { blobs.last { $0.sha == sha }?.path } }
+
     private func held(_ sha: String) -> Storage.Blob? {
         guard isSha256(sha) else { return nil }
         let known = q.sync { blobs.last { $0.sha == sha } }
         // Nothing was written to it since it was last read, so it needn't be read again.
-        if let known, known.size != nil, known == Storage.Blob(sha: sha, path: known.path) { return known }
+        if let known, known.ino != nil, known == Storage.Blob(sha: sha, path: known.path) { return known }
         return [known.map { URL(fileURLWithPath: $0.path) }, blobDir.appendingPathComponent(sha)].compactMap { $0 }.lazy.compactMap { Contents($0) }.first { $0.sha == sha }?.from
     }
 
@@ -1124,7 +1129,7 @@ final class Node {
     private func offered(_ sha: String) -> String? {
         guard let blob = q.sync(execute: { blobs.last { $0.sha == sha } }) else { return nil }
         let now = Storage.Blob(sha: sha, path: blob.path)
-        if blob.size == nil || now == blob { return blob.path }
+        if blob.size == nil || (blob.ino != nil && now == blob) { return blob.path }
         let known = q.sync {
             if edited[sha] == now { return true }
             edited = edited.filter { e in blobs.contains { $0.sha == e.key } }
@@ -1133,9 +1138,9 @@ final class Node {
         }
         if !known {
             DispatchQueue.global(qos: .utility).async { [self] in
-                guard Contents(URL(fileURLWithPath: blob.path))?.sha == sha else { return }
+                guard let read = Contents(URL(fileURLWithPath: blob.path)), read.sha == sha, let verified = read.from else { return }
                 // Saved once more meanwhile: it is being read again then, and that counts.
-                q.sync { if edited[sha] == now, let i = blobs.lastIndex(where: { $0.sha == sha && $0.path == blob.path }) { blobs[i] = now } }
+                q.sync { if edited[sha] == now, let i = blobs.lastIndex(where: { $0.sha == sha && $0.path == blob.path }) { blobs[i] = verified } }
             }
         }
         return nil
@@ -1146,27 +1151,32 @@ final class Node {
 
     /// Fetches an image or file announced by a clip, from its origin first, then anyone.
     func fetchBlob(_ clip: Clip) async -> URL? {
-        await fetching(clip) { await self.fetchBlob(clip, $0) }
+        await fetching(clip) { await self.fetchBlob(clip, $0)?.file }
     }
 
     /// The same for a clip that someone chose in the list: nothing is fetched if it was taken off
     /// the list, also if that was just before this. `known` is where its file or files were copied
     /// from or saved to: once this Mac's own copy has made way for newer ones, they may still be there.
     func fetchListed(_ clip: Clip, known: [URL] = []) async -> URL? {
+        await fetchListedResult(clip, known: known)?.file
+    }
+
+    /// Like `fetchListed`, also saying whether `known` itself matched and was re-held.
+    func fetchListedResult(_ clip: Clip, known: [URL] = []) async -> (file: URL, fromKnown: Bool)? {
         await fetching(clip) { it in
             guard self.recent.contains(where: { $0.sha256 == clip.sha256 }) else { return nil }
             return await self.fetchBlob(clip, it, known: known)
         }
     }
 
-    private func fetching(_ clip: Clip, _ fetch: (Coming) async -> URL?) async -> URL? {
+    private func fetching<T>(_ clip: Clip, _ fetch: (Coming) async -> T) async -> T {
         let it = Coming(clip.sha256)
         q.sync { coming.append(it) }
         defer { q.sync { coming.removeAll { $0 === it } } }
         return await fetch(it)
     }
 
-    private func fetchBlob(_ clip: Clip, _ it: Coming, known: [URL] = []) async -> URL? {
+    private func fetchBlob(_ clip: Clip, _ it: Coming, known: [URL] = []) async -> (file: URL, fromKnown: Bool)? {
         q.sync { fetches += 1 }
         defer { q.sync { fetches -= 1 } }
         guard isSha256(clip.sha256) else { return nil }
@@ -1180,9 +1190,12 @@ final class Node {
             }
             guard wanted else { return nil }
             // The list may have been cleared since, too.
-            if FileManager.default.fileExists(atPath: file.path) { return file }
+            if FileManager.default.fileExists(atPath: file.path) { return (file, false) }
         }
-        if let again = holdAgain(clip, it, known) { return again }
+        // Someone may have deleted the folder.
+        let fm = FileManager.default
+        try? fm.createDirectory(at: blobDir, withIntermediateDirectories: true)
+        if let again = holdAgain(clip, it, known) { return (again, true) }
         let dest = blobDir.appendingPathComponent(clip.sha256)
         let sources = q.sync { () -> [PeerInfo] in
             let all = peerMap.values.filter { !$0.info.addr.isEmpty }
@@ -1191,9 +1204,6 @@ final class Node {
         }
         // What an earlier try left behind, under a name of its own meanwhile: the same file may
         // be on its way for two reasons at once.
-        let fm = FileManager.default
-        // Someone may have deleted the folder.
-        try? fm.createDirectory(at: blobDir, withIntermediateDirectories: true)
         let left = blobDir.appendingPathComponent("\(clip.sha256).part"), part = blobDir.appendingPathComponent("\(clip.sha256).\(UUID().uuidString).part")
         if let l = leftover(clip.sha256) {
             // Not left over any more, though nothing is written to it before a device answers.
@@ -1220,7 +1230,7 @@ final class Node {
         }
         if kept {
             save()
-            return dest
+            return (dest, false)
         }
         if found || q.sync(execute: { self.left || it.off }) || Self.size(part) <= Self.size(left) || Darwin.rename(part.path, left.path) != 0 { try? fm.removeItem(at: part) }
         return nil
@@ -1412,14 +1422,14 @@ final class Node {
         // Called off before this, nothing would wake it later.
         var seen = q.sync { stirs }
         if q.sync(execute: { it.off }) { return nil }
-        if let url = await fetchBlob(clip, it) { return url }
+        if let got = await fetchBlob(clip, it) { return got.file }
         for wait in waits {
             let end = Date().addingTimeInterval(wait)
             while true {
                 let stirred = await nap(until: end, since: seen)
                 seen = q.sync { stirs }
                 guard askedFor || newest?.id == clip.id, !q.sync(execute: { it.off }) else { return nil }
-                if let url = await fetchBlob(clip, it) { return url }
+                if let got = await fetchBlob(clip, it) { return got.file }
                 if !stirred { break }
             }
         }
@@ -1454,8 +1464,10 @@ final class Node {
     private func hold(_ sha: String, _ file: URL, _ read: Storage.Blob? = nil, copied: Bool = false) {
         guard !left else { return }
         if copied, !blobs.contains(where: { $0.sha == sha }) { unsent.insert(sha) }
+        let existing = blobs.last { $0.sha == sha && $0.path == file.path }
         blobs.removeAll { $0.sha == sha }
-        blobs.append(read.flatMap { $0.sha == sha && $0.path == file.path ? $0 : nil } ?? Storage.Blob(sha: sha, path: file.path))
+        let verified = read.flatMap { $0.sha == sha && $0.path == file.path ? $0 : nil } ?? existing ?? Storage.Blob(sha: sha, path: file.path)
+        blobs.append(verified)
         blobs = blobs.suffix(Storage.keepBlobs)
         unsent.formIntersection(blobs.map(\.sha))
         disk.async { [self] in

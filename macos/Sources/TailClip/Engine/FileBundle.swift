@@ -48,8 +48,7 @@ enum FileBundle {
         let part = made.file
         defer { try? FileManager.default.removeItem(at: part) }
         made.file = dir.appendingPathComponent(made.contents.sha)
-        try? FileManager.default.removeItem(at: made.file)
-        return (try? FileManager.default.moveItem(at: part, to: made.file)) == nil ? nil : made
+        return Darwin.rename(part.path, made.file.path) == 0 ? made : nil
     }
 
     /// The same, but the result stays under a name that nobody looks for. Whoever calls this moves it

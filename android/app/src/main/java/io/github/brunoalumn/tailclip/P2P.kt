@@ -213,6 +213,7 @@ object P2P {
         // Also if nothing was running.
         blobs(ctx).deleteRecursively()
         prefs.leaveP2P()
+        Thumbs.clear()
         recent.forget()
         pins?.forget()
         targets?.show(emptyList())
@@ -231,6 +232,7 @@ object P2P {
     /** Takes a clip off this phone's list. Blocking. False if it can't be removed. */
     fun remove(prefs: Prefs, clip: Clip): Boolean {
         val done = node?.removeRecent(clip.sha256) ?: recent.remove(clip.sha256)
+        if (done) Thumbs.evict(clip.id)
         publish(prefs)
         return done
     }
@@ -239,6 +241,7 @@ object P2P {
     fun clearRecent(prefs: Prefs) {
         kotlin.concurrent.thread(name = "tailclip-clear") {
             node?.clearRecent() ?: recent.clear()
+            Thumbs.clear()
             publish(prefs)
         }
     }

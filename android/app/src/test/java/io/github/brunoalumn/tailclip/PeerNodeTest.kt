@@ -2531,4 +2531,16 @@ class PeerNodeTest {
         }
         assertEquals(long, a.text)
     }
+
+    @Test fun `holdAgain returns false instead of throwing when blob storage is unwritable`() {
+        val a = device("A")
+        val data = "hello".toByteArray()
+        a.node.sendFile(data.inputStream(), "note.txt", "text/plain")
+        val clip = a.node.newest!!
+        // Replace blobDir with a regular file so File.createTempFile throws IOException.
+        a.blobDir.deleteRecursively()
+        a.blobDir.writeText("blocked")
+        val src = FileBundle.Source("note.txt") { data.inputStream() }
+        assertFalse(a.node.holdAgain(clip, listOf(src)))
+    }
 }

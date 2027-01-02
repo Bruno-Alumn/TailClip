@@ -1392,12 +1392,20 @@ impl Node {
     /// longer get the images and files that go, and this app's own copies in `dir`, the folder it
     /// gives `fetch_blob`, are deleted a moment later. The user's files stay where they are.
     pub fn clear_recent(&self, dir: &Path) {
-        let kept: Vec<String> = {
+        // In one step: copied or received again a moment later, it is a new one.
+        let (kept, gone, ended): (Vec<String>, HashSet<String>, usize) = {
             let mut st = self.state.lock().unwrap();
             st.older = Vec::new();
-            st.newest.iter().chain(&st.behind).map(|c| c.sha256.clone()).collect()
+            let kept: Vec<String> = st.newest.iter().chain(&st.behind).map(|c| c.sha256.clone()).collect();
+            let coming = self.coming.lock().unwrap();
+            let ended = coming.iter().filter(|(s, _)| !kept.contains(s)).map(|(_, off)| off.store(true, Ordering::SeqCst)).count();
+            drop(coming);
+            let gone = self.blobs.lock().unwrap().extract_if(.., |b| !kept.contains(&b.sha)).map(|b| b.sha).collect();
+            (kept, gone, ended)
         };
-        let gone = self.blobs.lock().unwrap().extract_if(.., |b| !kept.contains(&b.sha)).map(|b| b.sha).collect();
+        if ended > 0 {
+            self.stir();
+        }
         self.save_soon();
         let (Some(node), dir, now) = (self.this.upgrade(), dir.to_path_buf(), std::time::SystemTime::now()) else { return };
         let _ = std::thread::Builder::new().spawn(move || node.sweep(&dir, |sha| !kept.iter().any(|k| k == sha), &gone, now));
@@ -2222,10 +2230,10 @@ impl Node {
             if state(p) != Some(now) {
                 continue;
             }
-            if known.as_ref() != Some(p) {
-                hold_in(&mut blobs, &clip.sha256, p, Some(now), false);
-            } else if let Some(b) = blobs.iter_mut().find(|b| b.sha == clip.sha256 && b.path == *p) {
+            if let Some(b) = blobs.iter_mut().find(|b| b.sha == clip.sha256 && b.path == *p) {
                 b.read = Some((now, true));
+            } else {
+                hold_in(&mut blobs, &clip.sha256, p, Some(now), false);
             }
             return Some(p.clone());
         }
@@ -2259,6 +2267,9 @@ impl Node {
         }
         if let Some(p) = self.hold_again(off, clip, known, dir) {
             self.save_soon();
+            if p.parent() == Some(dir) {
+                self.prune(dir, &clip.sha256);
+            }
             return Some(p);
         }
         if off.load(Ordering::SeqCst) {
@@ -2317,16 +2328,23 @@ impl Node {
     fn hold_again(&self, off: &AtomicBool, clip: &Clip, known: &[PathBuf], dir: &Path) -> Option<PathBuf> {
         let wanted = || !off.load(Ordering::SeqCst) && !self.has_left();
         let made = if clip.items.is_some() { Some(bundle::pack_aside(known, dir).ok()??) } else { None };
-        let (sha, file) = match &made {
-            Some(m) => (m.sha256.clone(), dir.join(&m.sha256)),
-            None => (sha256_file_while(known.first()?, wanted).ok()?.0, known.first()?.clone()),
+        let (sha, file, read) = match &made {
+            Some(m) => (m.sha256.clone(), dir.join(&m.sha256), None),
+            None => {
+                let path = known.first()?;
+                if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == clip.size) {
+                    return None;
+                }
+                let (sha, _, before) = sha256_file_state_while(path, wanted).ok()?;
+                (sha, path.clone(), before)
+            }
         };
         // In one step: removed meanwhile, it isn't held again.
         let coming = self.coming.lock().unwrap();
-        let held = sha == clip.sha256 && wanted() && made.as_ref().is_none_or(|m| fs::rename(&m.path, &file).is_ok());
+        let unchanged = made.is_some() || (read.is_some() && file_state(&file) == read);
+        let held = sha == clip.sha256 && unchanged && wanted() && made.as_ref().is_none_or(|m| fs::rename(&m.path, &file).is_ok());
         if held {
-            let read = if made.is_some() { None } else { state_when_read(&file, &sha) };
-            self.hold(&sha, &file, read.or_else(|| file_state(&file)), false);
+            self.hold(&sha, &file, if made.is_some() { file_state(&file) } else { read }, false);
         } else if let Some(m) = made {
             let _ = fs::remove_file(m.path);
         }
@@ -2817,6 +2835,24 @@ fn described(c: &Clip) -> String {
     format!("{}, {} bytes", c.kind, c.size)
 }
 
+/// What kind of file a name suggests, by its extension.
+pub fn mime_for(name: &str) -> &'static str {
+    match Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "heic" | "heif" => "image/heic",
+        "avif" => "image/avif",
+        "tif" | "tiff" => "image/tiff",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
 /// The SHA-256 and size of a file, read piece by piece.
 pub fn sha256_file(path: &Path) -> std::io::Result<(String, u64)> {
     sha256_file_while(path, || true)
@@ -2833,6 +2869,11 @@ fn state_when_read(path: &Path, sha: &str) -> Option<FileState> {
 /// The same, but gives up with an error once `wanted` says no: a large file takes a while. Also
 /// if the file was changed meanwhile: the result would be of something that never was.
 pub fn sha256_file_while(path: &Path, wanted: impl Fn() -> bool) -> std::io::Result<(String, u64)> {
+    let (sha, size, _) = sha256_file_state_while(path, wanted)?;
+    Ok((sha, size))
+}
+
+fn sha256_file_state_while(path: &Path, wanted: impl Fn() -> bool) -> std::io::Result<(String, u64, Option<FileState>)> {
     let mut f = fs::File::open(path)?;
     // Of this very file: the same one fetched twice takes its place under this name.
     let before = state_in(f.metadata());
@@ -2853,7 +2894,7 @@ pub fn sha256_file_while(path: &Path, wanted: impl Fn() -> bool) -> std::io::Res
             if read.len() > 32 {
                 read.pop_front();
             }
-            return Ok((sha, size));
+            return Ok((sha, size, before));
         }
         size += n as u64;
         hasher.update(&buf[..n]);
@@ -3241,7 +3282,9 @@ pub mod server {
                 (None, Some(path)) => sha256_file(&path).ok().map(|(sha, size)| {
                     node.keep_copied(&sha, &path);
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
-                    Clip::file("file", name, "application/octet-stream".into(), sha, size)
+                    let mime = mime_for(&name);
+                    let kind = if mime.starts_with("image/") { "image" } else { "file" };
+                    Clip::file(kind, name, mime.into(), sha, size)
                 }),
                 (None, None) => None,
             };
@@ -3265,7 +3308,8 @@ pub mod server {
             },
             (None, Some(path)) => {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
-                let (kind, mime) = if name.ends_with(".png") { ("image", "image/png") } else { ("file", "application/octet-stream") };
+                let mime = mime_for(&name);
+                let kind = if mime.starts_with("image/") { "image" } else { "file" };
                 match node.new_file_clip(kind, &path, name, mime.into()) {
                     Ok(c) => c,
                     Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -4752,5 +4796,40 @@ mod tests {
         let broken: String = link.char_indices().map(|(i, c)| if i % 30 == 29 { format!("{c}\r\n ") } else { c.to_string() }).collect();
         let (k2, peer) = parse_invite(&broken).unwrap();
         assert_eq!((k2.to_b64(), peer.as_deref()), (k.to_b64(), Some("100.1.2.3:8788")));
+    }
+
+    #[test]
+    fn mime_for_detects_image_extensions_only() {
+        assert_eq!(mime_for("upright.jpg"), "image/jpeg");
+        assert_eq!(mime_for("PHOTO.JPEG"), "image/jpeg");
+        assert_eq!(mime_for("holiday & sea.png"), "image/png");
+        assert_eq!(mime_for("anim.gif"), "image/gif");
+        assert_eq!(mime_for("pic.webp"), "image/webp");
+        assert_eq!(mime_for("old.bmp"), "image/bmp");
+        assert_eq!(mime_for("report.pdf"), "application/pdf");
+        // Extensionless files literally named like an extension are plain files.
+        assert_eq!(mime_for("png"), "application/octet-stream");
+        assert_eq!(mime_for("jpg"), "application/octet-stream");
+    }
+
+    #[test]
+    fn clearing_the_list_stops_an_in_flight_fetch() {
+        let dir = std::env::temp_dir().join(format!("tailclip-clear-{}", uuid::Uuid::new_v4()));
+        let blobs = dir.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        let node = Node::open_in(dir.clone(), GroupKey::generate(), "here".into());
+        let data = vec![b'x'; 1024];
+        let src = dir.join("old.bin");
+        fs::write(&src, &data).unwrap();
+        let clip = node.new_file_clip("file", &src, "old.bin".into(), "application/octet-stream".into()).unwrap();
+        let _ = node.copied_here(Clip::text("newer".into()));
+        // Drop the blob from memory so a fetch would need to re-hold it.
+        node.blobs.lock().unwrap().clear();
+        let coming = Coming::new(&node, &clip.sha256);
+        assert!(!coming.off.load(Ordering::SeqCst));
+        node.clear_recent(&blobs);
+        assert!(coming.off.load(Ordering::SeqCst), "clearing the list cancels in-flight fetches for cleared clips");
+        drop(coming);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

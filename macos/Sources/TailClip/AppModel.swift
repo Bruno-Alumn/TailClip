@@ -8,8 +8,18 @@ import UserNotifications
 @MainActor
 @Observable
 final class AppModel {
-    /// Drawing the screens needs no group, and mustn't ask the Keychain for this Mac's.
-    static let shared = AppModel(phase: CommandLine.arguments.contains("--snapshot") ? .running : nil)
+    /// Drawing the screens needs no group, and mustn't ask the Keychain or read this Mac's settings.
+    static let shared: AppModel = {
+        if CommandLine.arguments.contains("--snapshot") {
+            let suite = "tailclip-snapshot-\(ProcessInfo.processInfo.processIdentifier)"
+            if let own = UserDefaults(suiteName: suite) {
+                own.removePersistentDomain(forName: suite)
+                Storage.settings = own
+            }
+            return AppModel(phase: .running)
+        }
+        return AppModel(phase: nil)
+    }()
 
     enum Phase { case welcome, running }
 
@@ -173,6 +183,8 @@ final class AppModel {
     /// What the pictures in the list look like, by their SHA-256. One is made when its row is first
     /// shown, and goes with its clip.
     private(set) var pictures: [String: CGImage] = [:]
+    /// Pictures whose preview couldn't be made from their file: not tried again until the file is remembered anew.
+    private var triedPictures: Set<String> = []
     @ObservationIgnored private let small = SmallPictures()
     /// SHA-256 of `newestFiles`, to tell whose files they are.
     private var newestFileSha = ""
@@ -383,6 +395,7 @@ final class AppModel {
         peers = []
         (newest, recent, rows, fetching, recentNote) = (nil, [], [:], nil, nil)
         (newestFiles, newestFileSha, places, pictures, askedFor) = ([], "", [:], [:], nil)
+        triedPictures = []
         (lastSha, awaited) = ("", nil)
         (phase, keyIsLocked) = (.welcome, false)
         // One that was left open stays on its last step.
@@ -484,6 +497,8 @@ final class AppModel {
             rows = rows.filter { listed.contains($0.key) }
             let shas = Set(recent.map(\.sha) + [clip?.sha256].compactMap { $0 })
             if !pictures.keys.allSatisfy(shas.contains) { pictures = pictures.filter { shas.contains($0.key) } }
+            if !places.keys.allSatisfy(shas.contains) { places = places.filter { shas.contains($0.key) } }
+            if !triedPictures.isSubset(of: shas) { triedPictures.formIntersection(shas) }
         }
         set(\.listening, node.listening)
         set(\.portTaken, !listening && Tailnet.localIP() != nil)
@@ -668,15 +683,24 @@ final class AppModel {
         let listed = Set(node?.recent.map(\.sha256) ?? [])
         places = places.filter { listed.contains($0.key) }
         places[sha] = files
+        triedPictures.remove(sha)
     }
 
     /// Whether a clip is a picture whose file is here, and what it looks like isn't known yet.
-    func canShow(_ clip: Recent) -> Bool { clip.kind == "image" && pictures[clip.sha] == nil && places[clip.sha] != nil }
+    func canShow(_ clip: Recent) -> Bool {
+        clip.kind == "image" && pictures[clip.sha] == nil && !triedPictures.contains(clip.sha) && places[clip.sha] != nil
+    }
 
     func makePicture(of clip: Recent) async {
-        guard canShow(clip), let node, let file = places[clip.sha]?.first, let made = await small.make(of: clip.sha, file, node) else { return }
+        guard canShow(clip), let node, let file = places[clip.sha]?.first else { return }
+        let made = await small.make(of: clip.sha, file, node)
+        guard !Task.isCancelled, node === self.node else { return }
         // Unless it was taken off the list meanwhile.
-        if node === self.node, node.recent.contains(where: { $0.sha256 == clip.sha }) { pictures[clip.sha] = made }
+        if let made {
+            if node.recent.contains(where: { $0.sha256 == clip.sha }) { pictures[clip.sha] = made }
+        } else if places[clip.sha]?.first == file {
+            triedPictures.insert(clip.sha)
+        }
     }
 
     /// What the panel adds to a clip that isn't everything that was copied.
@@ -936,6 +960,7 @@ final class AppModel {
                 notifyUnsaved(name, from: item.device)
                 return giveUp(mine)
             }
+            if mine == nil { remember(files, of: item.sha256) }
             let outcome = mine == nil ? .clipboardInUse : await put(files, mine!, asPicture: item.kind == "image" && item.mime == "image/png")
             if outcome == .done {
                 notify("\(item.kind == "image" ? "Image" : items != nil && name.hasSuffix(".zip") ? String(name.dropLast(4)) : name) from \(item.device)", item.kind == "image" ? "It’s on your clipboard." : "Saved to Downloads/TailClip.", files: files)
@@ -979,12 +1004,20 @@ final class AppModel {
                 if awaited == mine { awaited = nil; recentNote = "There isn’t enough free space on this Mac for “\(c.line)”." }
                 return
             }
-            guard let held = await node.fetchListed(c, known: known) else {
+            guard let fetched = await node.fetchListedResult(c, known: known) else {
                 if awaited == mine { awaited = nil; recentNote = "Couldn’t get “\(c.line)”. None of your devices that are on has it any more." }
                 return
             }
+            let held = fetched.file
             var files = [held]
-            let asTheyWere = c.items == nil || known.isEmpty ? false : await aside { FileBundle.sha(of: known, in: Storage.blobDir) == c.sha256 }
+            let asTheyWere: Bool
+            if c.items == nil || known.isEmpty {
+                asTheyWere = false
+            } else if fetched.fromKnown {
+                asTheyWere = true
+            } else {
+                asTheyWere = await aside { FileBundle.sha(of: known, in: Storage.blobDir) == c.sha256 }
+            }
             // Taken off the list meanwhile, it doesn't go to Downloads either.
             let listed = { node.recent.contains { $0.sha256 == c.sha256 } }
             guard listed() else { return }

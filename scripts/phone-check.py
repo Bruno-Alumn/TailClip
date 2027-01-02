@@ -125,11 +125,14 @@ class Picture:
         with open(path, "wb") as f:
             f.write(png(self.width, self.height, (self.pixels[y * row:y * row + row] for y in range(self.height))))
 
-    def rows_with(self, rgb):
-        """Where there is this colour, or nearly, from the top."""
+    def rows_with(self, rgb, box=None):
+        """Where there is this colour, or nearly, from the top (optionally within a bounding box)."""
+        left, top, right, bottom = box if box else (0, 0, self.width, self.height)
+        left, top = max(0, left), max(0, top)
+        right, bottom = min(self.width, right), min(self.height, bottom)
         rows = []
-        for y in range(self.height):
-            seen = set(self.pixels[y * self.width * 4:(y + 1) * self.width * 4].cast("I").tolist())
+        for y in range(top, bottom):
+            seen = set(self.pixels[(y * self.width + left) * 4:(y * self.width + right) * 4].cast("I").tolist())
             if any(sum(abs((c >> s & 255) - v) for s, v in zip((0, 8, 16), rgb)) < 30 for c in seen):
                 rows.append(y)
         return rows
@@ -386,11 +389,18 @@ class Check:
             saved = f"/sdcard/Download/TailClip/{name}"
             until(f"{name} is whole in Downloads", lambda: shell(f"sha256sum {shlex.quote(saved)}", check=False).startswith(hashlib.sha256(content).hexdigest()))
 
+        shell("input keyevent 111")  # Close the keyboard if it stayed open from typing.
+        self.scroll_to("upright.jpg")
+
         def upright():
+            row = self.find("upright.jpg", clickable=True)
+            if not row:
+                return False
             picture = Picture()
-            red, green = (picture.rows_with(rgb) for rgb in ((220, 20, 20), (20, 200, 20)))
+            red, green = (picture.rows_with(rgb, row.box) for rgb in ((220, 20, 20), (20, 200, 20)))
             return red and green and max(red) < min(green)
         until("the photo that was taken upright is shown upright", upright)
+        self.scroll_to("Type or paste to send…", up=False)
 
     def comes_back(self):
         """The other device goes away, copies something meanwhile, and turns up again."""

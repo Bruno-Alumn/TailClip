@@ -186,11 +186,23 @@ struct Thumbnail: View {
 
     /// 44 points on a Retina display, with room for wide images that are cropped to fill it.
     nonisolated static func make(_ file: URL, _ pixels: Int = 264) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: pixels,
-        ]
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        autoreleasepool {
+            guard let source = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+            if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+               let w = props[kCGImagePropertyPixelWidth] as? Int,
+               let h = props[kCGImagePropertyPixelHeight] as? Int,
+               w <= 0 || h <= 0 || Int64(w) * Int64(h) > 128_000_000 {
+                return nil
+            }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: pixels,
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }
     }
 }
 
@@ -199,7 +211,17 @@ struct Thumbnail: View {
 actor SmallPictures {
     /// Nil if its file is no longer what was copied, or is no picture that macOS can read.
     func make(of sha: String, _ file: URL, _ node: Node) -> CGImage? {
-        guard !Task.isCancelled, let same = node.heldFile(sha) ?? (Node.Contents(file)?.sha == sha ? file : nil) else { return nil }
+        guard !Task.isCancelled else { return nil }
+        let same: URL?
+        if let held = node.heldFile(sha) {
+            same = held
+        } else if node.heldPath(sha) == file.path {
+            // `heldFile` just read `file` and found it didn't match.
+            return nil
+        } else {
+            same = Node.Contents(file)?.sha == sha ? file : nil
+        }
+        guard !Task.isCancelled, let same else { return nil }
         return Thumbnail.make(same, 112)
     }
 }

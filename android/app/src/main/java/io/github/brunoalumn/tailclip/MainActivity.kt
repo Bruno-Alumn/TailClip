@@ -207,6 +207,7 @@ private fun App() {
         else -> HomeScreen(typed, onSettings = { screen = Screen.Settings }, onPairAgain = {
             SyncService.stop(ctx)
             Prefs(ctx).unpairHub()
+            Thumbs.clear()
             // Still in a peer group: Settings has the hub's Scan button.
             if (Prefs(ctx).paired) { SyncService.start(ctx); screen = Screen.Settings } else paired = false
         })
@@ -1063,6 +1064,7 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
                     ActionRow(prefs.hubUrl.orEmpty().removePrefix("http://"), stringResource(R.string.set_hub_help), stringResource(R.string.set_unpair)) {
                         SyncService.stop(ctx)
                         prefs.unpairHub()
+                        Thumbs.clear()
                         if (prefs.paired) { SyncService.start(ctx); tick++ } else onUnpaired()
                     }
                 } else {

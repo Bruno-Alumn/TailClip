@@ -232,6 +232,7 @@ private func note(_ text: String) -> some View {
 
 struct AppsTab: View {
     @Environment(AppModel.self) private var model
+    @State private var icons: [String: CGImage] = [:]
 
     var body: some View {
         Form {
@@ -239,7 +240,15 @@ struct AppsTab: View {
                 ForEach(model.apps) { app in
                     Toggle(isOn: Binding { !model.isSilent(app) } set: { model.setSends($0, from: app) }) {
                         HStack(spacing: 8) {
-                            Image(nsImage: icon(app)).resizable().frame(width: 20, height: 20).accessibilityHidden(true)
+                            Group {
+                                if let cg = icons[app.id] {
+                                    Image(decorative: cg, scale: 2).resizable()
+                                } else {
+                                    Image(systemName: "app").resizable().foregroundStyle(.secondary)
+                                }
+                            }
+                            .frame(width: 20, height: 20)
+                            .accessibilityHidden(true)
                             Text(app.name)
                         }
                     }
@@ -250,11 +259,29 @@ struct AppsTab: View {
             }
         }
         .formStyle(.grouped)
+        .task(id: model.apps.map(\.id)) {
+            let missing = model.apps.map(\.id).filter { icons[$0] == nil }
+            guard !missing.isEmpty else { return }
+            let loaded = await Task.detached(priority: .utility) {
+                Dictionary(uniqueKeysWithValues: missing.compactMap { id in Self.bundleIcon(for: id).map { (id, $0) } })
+            }.value
+            guard !Task.isCancelled else { return }
+            icons.merge(loaded) { _, new in new }
+        }
     }
 
-    private func icon(_ app: PasteboardWatcher.Source) -> NSImage {
-        let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.id)
-        return url.map { NSWorkspace.shared.icon(forFile: $0.path) } ?? NSWorkspace.shared.icon(for: .applicationBundle)
+    /// Reads an app's icon directly from its bundle, never asking macOS's icon service, which can
+    /// hang when it doesn't answer.
+    private nonisolated static func bundleIcon(for bundleID: String) -> CGImage? {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
+              let bundle = Bundle(url: url) else { return nil }
+        let info = bundle.infoDictionary
+        var rect = NSRect(x: 0, y: 0, width: 40, height: 40)
+        for name in [info?["CFBundleIconName"] as? String, info?["CFBundleIconFile"] as? String].compactMap({ $0 }) where !name.isEmpty {
+            let img = bundle.image(forResource: name) ?? bundle.url(forResource: name, withExtension: "icns").flatMap(NSImage.init(contentsOf:))
+            if let cg = img?.cgImage(forProposedRect: &rect, context: nil, hints: nil) { return cg }
+        }
+        return nil
     }
 }
 

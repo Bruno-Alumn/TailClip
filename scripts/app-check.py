@@ -50,8 +50,8 @@ def png_size(data):
     return struct.unpack(">II", data[16:24]) if data[:8] == b"\x89PNG\r\n\x1a\n" else None
 
 
-def near(path, rgb):
-    """How many pixels of a PNG have this color, or nearly."""
+def near_all(path, colors):
+    """How many pixels of a PNG have each color, or nearly, in a single pass."""
     with open(path, "rb") as f:
         data = f.read()
     width, height, _, kind = struct.unpack(">IIBB", data[16:26])
@@ -61,23 +61,33 @@ def near(path, rgb):
         if data[at + 4:at + 8] == b"IDAT":
             packed += data[at + 8:at + 8 + size]
         at += 12 + size
-    raw, long, above, count = zlib.decompress(packed), width * n, bytes(width * n), 0
+    raw, long, above = zlib.decompress(packed), width * n, bytes(width * n)
+    counts = {name: 0 for name in colors}
+    items = list(colors.items())
     for y in range(height):
         start = y * (long + 1)
         how, row = raw[start], bytearray(raw[start + 1:start + 1 + long])
         if how == 2:
             row = bytearray((a + b) & 255 for a, b in zip(row, above))
-        elif how:
+        elif how == 1:
+            for i in range(n, long):
+                row[i] = (row[i] + row[i - n]) & 255
+        elif how == 3:
+            for i in range(long):
+                left = row[i - n] if i >= n else 0
+                row[i] = (row[i] + ((left + above[i]) >> 1)) & 255
+        elif how == 4:
             for i in range(long):
                 left, up, corner = (row[i - n], above[i], above[i - n]) if i >= n else (0, above[i], 0)
-                if how == 4:  # The one of the three that is nearest to left + up - corner.
-                    guess = min((left, up, corner), key=lambda c: abs(left + up - corner - c))
-                else:
-                    guess = left if how == 1 else (left + up) // 2
+                p = left + up - corner
+                pa, pb, pc = abs(p - left), abs(p - up), abs(p - corner)
+                guess = left if pa <= pb and pa <= pc else (up if pb <= pc else corner)
                 row[i] = (row[i] + guess) & 255
-        count += sum(1 for r, g, b in zip(row[0::n], row[1::n], row[2::n]) if abs(r - rgb[0]) + abs(g - rgb[1]) + abs(b - rgb[2]) < 24)
+        rs, gs, bs = row[0::n], row[1::n], row[2::n]
+        for name, (tr, tg, tb) in items:
+            counts[name] += sum(1 for r, g, b in zip(rs, gs, bs) if abs(r - tr) + abs(g - tg) + abs(b - tb) < 24)
         above = row
-    return count
+    return counts
 
 
 class Failed(Exception):
@@ -1076,16 +1086,23 @@ class Check:
         until("the text is on the clipboard", lambda: self.clip.text() == "what came after the pictures")
         if WINDOWS and not self.taskbar:
             return
+        had_shots = self.shots
         self.shots = self.shots or self.dir
-        self.panel_takes("panel with pictures", "Down", "Escape")
         shot = os.path.join(self.shots, "panel with pictures.png")
-        if not os.path.exists(shot):
-            print("::warning::app-check: no screenshot, so nobody looked at the pictures")
-            return
-        # 30 by 30 pixels, without the corners and the edge.
-        there = {name: near(shot, rgb) for name, rgb in colors.items()}
-        if not all(700 <= n <= 900 for n in there.values()):
-            raise Failed(f"so many pixels have the pictures' colors: {there}")
+        try:
+            if os.path.exists(shot):
+                os.remove(shot)
+            self.panel_takes("panel with pictures", "Down", "Escape")
+            if not os.path.exists(shot):
+                print("::warning::app-check: no screenshot, so nobody looked at the pictures")
+                return
+            # 30 by 30 logical pixels (scaled at HiDPI), without the corners and the edge.
+            there = near_all(shot, colors)
+            counts = list(there.values())
+            if not all(700 <= n <= 5000 for n in counts) or max(counts) > min(counts) * 1.4:
+                raise Failed(f"so many pixels have the pictures' colors: {there}")
+        finally:
+            self.shots = had_shots
 
     def older_clip_is_chosen_with_the_keyboard(self):
         """The panel opens without a click, and the arrow keys and Enter copy the clip before the latest."""

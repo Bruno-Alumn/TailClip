@@ -4,17 +4,18 @@ import XCTest
 
 /// Real nodes talking HTTP to each other on 127.0.0.1. The same cases as core/tests/sync.rs.
 final class SyncTests: XCTestCase {
+    private let dirsLock = NSLock()
     private var dirs: [URL] = []
     private var wasTold = false
 
     override func tearDown() {
-        for d in dirs { try? FileManager.default.removeItem(at: d) }
+        for d in dirsLock.withLock({ dirs }) { try? FileManager.default.removeItem(at: d) }
     }
 
     private func tempDir() -> URL {
         let d = FileManager.default.temporaryDirectory.appendingPathComponent("tailclip-test-\(UUID().uuidString)")
         try! FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-        dirs.append(d)
+        dirsLock.withLock { dirs.append(d) }
         return d
     }
 
@@ -775,6 +776,21 @@ final class SyncTests: XCTestCase {
         let changed = [await b.fetchListed(alone, known: [notes]), await b.fetchListed(together, known: [photos])]
         XCTAssertEqual(changed, [nil, nil])
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path), [], "nothing that was packed stays")
+    }
+
+    /// A symlink's own attributes don't change when its target is edited; `heldFile` must notice.
+    func testEditingASymlinksTargetIsNotServedUnderTheOldSha() async throws {
+        let b = await device(.generate(), "B"), dir = tempDir()
+        let real = dir.appendingPathComponent("real.txt"), link = dir.appendingPathComponent("link.txt")
+        try Data("before".utf8).write(to: real)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        let clip = try XCTUnwrap(b.share(kind: "file", file: link, name: "link.txt", mime: "text/plain"))
+        XCTAssertEqual(b.heldFile(clip.sha256), link)
+        // Edit the target: the symlink itself is untouched, only its target changed.
+        try Data("afterwards, changed".utf8).write(to: real)
+        XCTAssertNil(b.heldFile(clip.sha256), "modified target must not be served under the old SHA-256")
+        let status = try await get(b, "/v1/blob/\(clip.sha256)").0.statusCode
+        XCTAssertEqual(status, 404)
     }
 
     func testAnOlderFileThatIsRemovedWhileItIsReadAgainIsNotOffered() async throws {

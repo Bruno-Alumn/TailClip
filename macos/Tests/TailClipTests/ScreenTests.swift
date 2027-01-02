@@ -72,4 +72,12 @@ final class ScreenTests: XCTestCase {
         let said = try words(WelcomeView(), m)
         XCTAssertTrue(said.contains("This Mac can’t receive clips") && said.contains("One last thing"), "\(said)")
     }
+
+    /// Apps tab renders without calling macOS's icon service synchronously.
+    func testAppsTabListsAppsWithoutHanging() throws {
+        let m = model(.running)
+        m.loadSampleForSnapshot()
+        let said = try words(AppsTab(), m)
+        XCTAssertTrue(said.contains("Safari") && said.contains("Mail") && said.contains("TextEdit"), "\(said)")
+    }
 }

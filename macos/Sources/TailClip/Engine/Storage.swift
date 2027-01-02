@@ -109,15 +109,32 @@ enum Storage {
     struct Blob: Codable, Equatable {
         var sha: String
         var path: String
-        /// How the file was when it had these contents. Older versions didn't write it down.
+        /// How the file was when it had these contents. Older versions didn't write all of it down.
         var size: UInt64?
         var date: Double?
+        var sec: Int64?
+        var nsec: Int64?
+        var ino: UInt64?
 
         init(sha: String, path: String) {
             (self.sha, self.path) = (sha, path)
-            let now = try? FileManager.default.attributesOfItem(atPath: path)
-            size = now?[.size] as? UInt64
-            date = (now?[.modificationDate] as? Date)?.timeIntervalSince1970
+            var st = stat()
+            if stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG {
+                size = UInt64(max(0, st.st_size))
+                sec = Int64(st.st_mtimespec.tv_sec)
+                nsec = Int64(st.st_mtimespec.tv_nsec)
+                ino = UInt64(st.st_ino)
+                date = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9
+            }
+        }
+
+        init(sha: String, path: String, stat st: stat) {
+            (self.sha, self.path) = (sha, path)
+            size = UInt64(max(0, st.st_size))
+            sec = Int64(st.st_mtimespec.tv_sec)
+            nsec = Int64(st.st_mtimespec.tv_nsec)
+            ino = UInt64(st.st_ino)
+            date = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9
         }
     }
 
