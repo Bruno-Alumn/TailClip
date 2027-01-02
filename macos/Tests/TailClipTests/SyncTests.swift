@@ -1666,12 +1666,15 @@ final class SyncTests: XCTestCase {
         var connections: Int { queue.sync { made } }
         /// Those of them that ended without a request.
         var unused: Int { queue.sync { left } }
-        func stop() { queue.sync { l.cancel(); open.forEach { $0.cancel() } } }
+        /// The listener takes a moment to close. Who still gets through to it meanwhile is hung up on.
+        private var stopped = false
+        func stop() { queue.sync { stopped = true; l.cancel(); open.forEach { $0.cancel() } } }
         func hangUp() { queue.sync { open.forEach { $0.cancel() } } }
         private var held: [() -> Void] = []
         func release() { queue.sync { held.forEach { $0() }; held = [] } }
 
         private func accept(_ c: NWConnection) {
+            if stopped { return c.cancel() }
             made += 1
             open.append(c)
             c.start(queue: queue)
