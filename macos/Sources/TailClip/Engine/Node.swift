@@ -1111,8 +1111,10 @@ final class Node {
 
     private func held(_ sha: String) -> Storage.Blob? {
         guard isSha256(sha) else { return nil }
-        let copied = q.sync { blobs.last { $0.sha == sha } }.map { URL(fileURLWithPath: $0.path) }
-        return [copied, blobDir.appendingPathComponent(sha)].compactMap { $0 }.lazy.compactMap { Contents($0) }.first { $0.sha == sha }?.from
+        let known = q.sync { blobs.last { $0.sha == sha } }
+        // Nothing was written to it since it was last read, so it needn't be read again.
+        if let known, known.size != nil, known == Storage.Blob(sha: sha, path: known.path) { return known }
+        return [known.map { URL(fileURLWithPath: $0.path) }, blobDir.appendingPathComponent(sha)].compactMap { $0 }.lazy.compactMap { Contents($0) }.first { $0.sha == sha }?.from
     }
 
     /// Where the bytes with this SHA-256 are, unless the file was edited since: the other device

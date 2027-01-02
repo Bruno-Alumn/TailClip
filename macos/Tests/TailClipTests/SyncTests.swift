@@ -710,6 +710,8 @@ final class SyncTests: XCTestCase {
         for file in [copy, large] {
             let clip = try XCTUnwrap(b.share(kind: "file", file: file, name: "large", mime: "x/y"))
             b.share(kind: "text", text: "newer")
+            // Saved again as it was: it has to be read to know that.
+            try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
             async let reading = b.fetchBlob(clip)
             await until { b.isFetching }
             XCTAssertTrue(b.removeRecent(sha))
@@ -1232,6 +1234,16 @@ final class SyncTests: XCTestCase {
         XCTAssertNil(a.heldFile(clip.sha256))
         let none = await a.fetchBlob(clip)
         XCTAssertNil(none)
+    }
+
+    func testAFileNobodyWroteToIsNotReadAgain() async throws {
+        let a = await device(.generate(), "A"), (url, data) = try file(1000)
+        a.share(kind: "file", file: url, name: "f", mime: "x/y")
+        // Reading it would fail.
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+        XCTAssertEqual(a.heldFile(data.sha256Hex)?.path, url.path)
+        try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        XCTAssertNil(a.heldFile(data.sha256Hex))
     }
 
     // MARK: packed bodies, and hellos without what the other device has
