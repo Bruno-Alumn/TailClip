@@ -807,6 +807,94 @@ final class AppModelTests: XCTestCase {
         }
     }
 
+    private func picture(_ color: NSColor, at file: URL) throws {
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 300, pixelsHigh: 200, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                   isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        color.setFill()
+        NSRect(x: 0, y: 0, width: 300, height: 200).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        try rep.representation(using: .png, properties: [:])!.write(to: file)
+    }
+
+    /// How much of an image is red, green or blue, by its number.
+    private func share(of color: Int, in image: CGImage) -> Double {
+        let (w, h) = (image.width, image.height)
+        var all = [UInt8](repeating: 0, count: w * h * 4)
+        CGContext(data: &all, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let n = stride(from: 0, to: all.count, by: 4).count { i in (0..<3).allSatisfy { $0 == color ? all[i + $0] > 180 : all[i + $0] < 90 } }
+        return Double(n) / Double(w * h)
+    }
+
+    func testAPictureInTheListShowsWhatItLooksLike() async throws {
+        let (mine, theirs, edited) = (dir.appendingPathComponent("mine.png"), dir.appendingPathComponent("theirs.png"), dir.appendingPathComponent("edited.png"))
+        for (file, color) in [(mine, NSColor(red: 1, green: 0, blue: 0, alpha: 1)), (edited, .yellow)] {
+            try picture(color, at: file)
+            pb.clearContents()
+            pb.writeObjects([file as NSURL])
+            await until { self.phone.newest?.name == file.lastPathComponent }
+        }
+        try picture(NSColor(red: 0, green: 1, blue: 0, alpha: 1), at: theirs)
+        phone.share(kind: "image", file: theirs, name: "theirs.png", mime: "image/png")
+        await until { self.app.newestFile != nil && self.app.newest?.name == "theirs.png" }
+        copy("later")
+        await until { self.app.newest?.text == "later" && self.app.recent.count == 4 }
+        func row(_ name: String) throws -> AppModel.Recent { try XCTUnwrap(app.recent.first { $0.line == name }) }
+        // Saved under the same name: that isn't what was copied.
+        try picture(.blue, at: edited)
+        XCTAssertTrue(app.pictures.isEmpty, "none is made before someone looks")
+
+        // The list makes them itself.
+        let host = NSHostingView(rootView: MenuView().environment(app).frame(width: 320))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 500), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        await until { self.app.pictures.count == 2 }
+        for (name, color) in [("mine.png", 0), ("theirs.png", 1)] {
+            let small = try XCTUnwrap(app.pictures[try row(name).sha], name)
+            XCTAssertEqual([small.width, small.height], [112, 75])
+            XCTAssertGreaterThan(share(of: color, in: small), 0.99, name)
+            XCTAssertFalse(app.canShow(try row(name)), "it is made once")
+        }
+        await app.makePicture(of: try row("edited.png"))
+        XCTAssertNil(app.pictures[try row("edited.png").sha])
+        // And each is in its row.
+        let one = 28.0 * 28 / (host.bounds.width * host.bounds.height)
+        var drawn = [0.0, 0]
+        await until(2) {
+            guard let all = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return true }
+            host.cacheDisplay(in: host.bounds, to: all)
+            drawn = (0...1).map { self.share(of: $0, in: all.cgImage!) / one }
+            return drawn.allSatisfy { $0 > 0.75 }
+        }
+        XCTAssertTrue(drawn.allSatisfy { (0.75...1.25).contains($0) }, "\(drawn)")
+
+        // A clip that is taken off the list leaves nothing to see.
+        let gone = try row("mine.png")
+        app.removeRecent(gone)
+        await until { self.app.pictures[gone.sha] == nil }
+        XCTAssertEqual(app.pictures.count, 1)
+        // Nor one that is taken off while its picture is made.
+        window.contentView = nil
+        let late = dir.appendingPathComponent("late.png")
+        try picture(.orange, at: late)
+        pb.clearContents()
+        pb.writeObjects([late as NSURL])
+        await until { self.phone.newest?.name == "late.png" }
+        copy("later still")
+        await until { self.app.newest?.text == "later still" }
+        let taken = try row("late.png")
+        XCTAssertTrue(app.canShow(taken))
+        let making = Task { await app.makePicture(of: taken) }
+        await Task.yield()
+        app.removeRecent(taken)
+        await making.value
+        XCTAssertNil(app.pictures[taken.sha])
+    }
+
     func testAFilesNameHasItsAccentsTheWayOthersLookForThem() async throws {
         let file = dir.appendingPathComponent("U\u{308}bersicht.txt")
         try Data("notes".utf8).write(to: file)

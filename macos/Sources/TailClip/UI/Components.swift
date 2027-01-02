@@ -184,12 +184,22 @@ struct Thumbnail: View {
             }
     }
 
-    nonisolated static func make(_ file: URL) -> CGImage? {
+    /// 44 points on a Retina display, with room for wide images that are cropped to fill it.
+    nonisolated static func make(_ file: URL, _ pixels: Int = 264) -> CGImage? {
         guard let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
-        // 44 points on a Retina display, with room for wide images that are cropped to fill it.
         let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 264,
+            kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: pixels,
         ]
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+}
+
+/// Makes the small pictures of the list one after another: each screenshot takes tens of megabytes
+/// while it is read, and a list can have 50.
+actor SmallPictures {
+    /// Nil if its file is no longer what was copied, or is no picture that macOS can read.
+    func make(of sha: String, _ file: URL, _ node: Node) -> CGImage? {
+        guard !Task.isCancelled, let same = node.heldFile(sha) ?? (Node.Contents(file)?.sha == sha ? file : nil) else { return nil }
+        return Thumbnail.make(same, 112)
     }
 }

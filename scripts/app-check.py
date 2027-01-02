@@ -50,6 +50,36 @@ def png_size(data):
     return struct.unpack(">II", data[16:24]) if data[:8] == b"\x89PNG\r\n\x1a\n" else None
 
 
+def near(path, rgb):
+    """How many pixels of a PNG have this color, or nearly."""
+    with open(path, "rb") as f:
+        data = f.read()
+    width, height, _, kind = struct.unpack(">IIBB", data[16:26])
+    n, packed, at = {2: 3, 6: 4}[kind], b"", 8
+    while at < len(data):
+        size, = struct.unpack(">I", data[at:at + 4])
+        if data[at + 4:at + 8] == b"IDAT":
+            packed += data[at + 8:at + 8 + size]
+        at += 12 + size
+    raw, long, above, count = zlib.decompress(packed), width * n, bytes(width * n), 0
+    for y in range(height):
+        start = y * (long + 1)
+        how, row = raw[start], bytearray(raw[start + 1:start + 1 + long])
+        if how == 2:
+            row = bytearray((a + b) & 255 for a, b in zip(row, above))
+        elif how:
+            for i in range(long):
+                left, up, corner = (row[i - n], above[i], above[i - n]) if i >= n else (0, above[i], 0)
+                if how == 4:  # The one of the three that is nearest to left + up - corner.
+                    guess = min((left, up, corner), key=lambda c: abs(left + up - corner - c))
+                else:
+                    guess = left if how == 1 else (left + up) // 2
+                row[i] = (row[i] + guess) & 255
+        count += sum(1 for r, g, b in zip(row[0::n], row[1::n], row[2::n]) if abs(r - rgb[0]) + abs(g - rgb[1]) + abs(b - rgb[2]) < 24)
+        above = row
+    return count
+
+
 class Failed(Exception):
     pass
 
@@ -340,7 +370,7 @@ class X11Clipboard:
 
     def screenshot(self, path):
         if shutil.which("import"):
-            subprocess.run(["import", "-window", "root", path], timeout=20)
+            subprocess.run(["import", "-window", "root", "PNG24:" + path], timeout=20)
 
 
 class Hub:
@@ -1030,6 +1060,33 @@ class Check:
             raise Failed(f"{e}; it is {self.menu}") from None
         subprocess.run([*menu, "com.canonical.dbusmenu.Event", "--", number, "clicked", "<0>", "0"], check=True, capture_output=True)
 
+    def pictures_show_in_the_list(self):
+        """Each in its row: one that arrived, one that was copied here, and one that was a file here."""
+        colors = {"arrived": (240, 120, 10), "copied": (60, 200, 80), "a file": (150, 30, 200)}
+        for name, rgb in colors.items():
+            with open(self.path(name + ".png"), "wb") as f:
+                f.write(png(300, 200, rgb))
+        self.send(path=self.path("arrived.png"))
+        until("the picture is on the clipboard", lambda: self.clip.picture_size() == (300, 200))
+        self.clip.set_picture(self.path("copied.png"))
+        self.copied_here("the daemon has the copied picture", kind="image", origin_name=self.name())
+        self.clip.set_file(self.path("a file.png"))
+        self.copied_here("the daemon has the picture that is a file", kind="image", name="a file.png")
+        self.send(text="what came after the pictures")
+        until("the text is on the clipboard", lambda: self.clip.text() == "what came after the pictures")
+        if WINDOWS and not self.taskbar:
+            return
+        self.shots = self.shots or self.dir
+        self.panel_takes("panel with pictures", "Down", "Escape")
+        shot = os.path.join(self.shots, "panel with pictures.png")
+        if not os.path.exists(shot):
+            print("::warning::app-check: no screenshot, so nobody looked at the pictures")
+            return
+        # 30 by 30 pixels, without the corners and the edge.
+        there = {name: near(shot, rgb) for name, rgb in colors.items()}
+        if not all(700 <= n <= 900 for n in there.values()):
+            raise Failed(f"so many pixels have the pictures' colors: {there}")
+
     def older_clip_is_chosen_with_the_keyboard(self):
         """The panel opens without a click, and the arrow keys and Enter copy the clip before the latest."""
         for text in ("the budget", "an older clip", "the latest clip"):
@@ -1323,7 +1380,7 @@ class Check:
                   self.late_file_arrives_with_its_device, self.large_file_waits, self.long_text]
         if WINDOWS or shutil.which("xdotool"):
             # A pinned text comes first in the list, so that one is last.
-            checks += [self.older_clip_is_chosen_with_the_keyboard, self.older_clip_is_removed, *([self.chosen_clip_is_pasted] if WINDOWS else []), self.pinned_text_stays_at_the_top]
+            checks += [self.pictures_show_in_the_list, self.older_clip_is_chosen_with_the_keyboard, self.older_clip_is_removed, *([self.chosen_clip_is_pasted] if WINDOWS else []), self.pinned_text_stays_at_the_top]
         if self.clip.set_secret:
             checks += [self.password_stays, self.app_that_was_turned_off_keeps_its_copies, self.cells_are_text, self.formatted_text_leaves]
         if not WINDOWS and shutil.which("dunstctl"):  # A notification service that takes orders.

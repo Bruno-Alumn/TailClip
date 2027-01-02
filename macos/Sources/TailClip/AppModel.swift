@@ -169,7 +169,11 @@ final class AppModel {
     @ObservationIgnored private var lastChanges = 0
     /// Where the files of the clips in the list are, by their SHA-256: where they were copied from, or saved
     /// to. TailClip's own copy of an older one makes way for newer ones.
-    @ObservationIgnored private var places: [String: [URL]] = [:]
+    private var places: [String: [URL]] = [:]
+    /// What the pictures in the list look like, by their SHA-256. One is made when its row is first
+    /// shown, and goes with its clip.
+    private(set) var pictures: [String: CGImage] = [:]
+    @ObservationIgnored private let small = SmallPictures()
     /// SHA-256 of `newestFiles`, to tell whose files they are.
     private var newestFileSha = ""
     private(set) var copiesUnderWay = 0
@@ -280,6 +284,7 @@ final class AppModel {
         let older: [(kind: String, contents: String, from: String, minutes: Double)] = [
             ("text", "https://example.com/tickets/48213", "Desktop PC", 4),
             ("image", "Screenshot 2026-12-23 at 14.02.11.png", "MacBook Pro", 12),
+            ("image", "IMG_20261223_1146.jpg", "Galaxy S24 Ultra", 31),
             ("text", "Dear Sam,\n\nThanks for the quick answer. The second option works for us.", "MacBook Pro", 48),
             ("file", "Quarterly report, final version with comments from everyone (2).pdf", "Desktop PC", 130),
             ("text", "+44 20 7946 0958", "Galaxy S24 Ultra", 300),
@@ -290,6 +295,26 @@ final class AppModel {
             return Recent(Clip(id: "r\(i)", origin: "", originName: c.from, stamp: 0, kind: c.kind, text: c.kind == "text" ? c.contents : nil,
                                name: c.kind == "text" ? nil : c.contents, size: 0, sha256: "r\(i)", createdAt: when), pinned: i == 0)
         }
+        pictures = Dictionary(uniqueKeysWithValues: recent.filter { $0.kind == "image" }.compactMap { r in Self.sample(r.line).map { (r.sha, $0) } })
+    }
+
+    /// A window with lines of text for a screenshot, hills in the evening for a photo.
+    private static func sample(_ name: String) -> CGImage? {
+        NSImage(size: NSSize(width: 112, height: 70), flipped: false) { all in
+            if name.hasPrefix("Screenshot") {
+                NSColor.white.setFill(); all.fill()
+                NSColor(white: 0.9, alpha: 1).setFill(); NSRect(x: 0, y: 58, width: 112, height: 12).fill()
+                for (i, color) in [NSColor.systemBlue, .gray, .gray, .systemGreen].enumerated() {
+                    color.setFill(); NSRect(x: 30, y: 46 - 12 * i, width: [34, 50, 42, 24][i], height: 5).fill()
+                }
+            } else {
+                NSGradient(colors: [.systemOrange, .systemPurple])?.draw(in: all, angle: 90)
+                NSColor(red: 0.1, green: 0.2, blue: 0.25, alpha: 1).setFill()
+                NSBezierPath(ovalIn: NSRect(x: -20, y: -46, width: 100, height: 80)).fill()
+                NSBezierPath(ovalIn: NSRect(x: 40, y: -60, width: 110, height: 80)).fill()
+            }
+            return true
+        }.cgImage(forProposedRect: nil, context: nil, hints: nil)
     }
 
     /// The same with a link as the latest clip.
@@ -357,7 +382,7 @@ final class AppModel {
         Storage.forgetGroup()
         peers = []
         (newest, recent, rows, fetching, recentNote) = (nil, [], [:], nil, nil)
-        (newestFiles, newestFileSha, places, askedFor) = ([], "", [:], nil)
+        (newestFiles, newestFileSha, places, pictures, askedFor) = ([], "", [:], [:], nil)
         (lastSha, awaited) = ("", nil)
         (phase, keyIsLocked) = (.welcome, false)
         // One that was left open stays on its last step.
@@ -457,6 +482,8 @@ final class AppModel {
             recent = older.map { row($0, pinned: pinned.contains($0.sha256)) }
             let listed = Set(recent.map(\.id) + [clip?.id].compactMap { $0 })
             rows = rows.filter { listed.contains($0.key) }
+            let shas = Set(recent.map(\.sha) + [clip?.sha256].compactMap { $0 })
+            if !pictures.keys.allSatisfy(shas.contains) { pictures = pictures.filter { shas.contains($0.key) } }
         }
         set(\.listening, node.listening)
         set(\.portTaken, !listening && Tailnet.localIP() != nil)
@@ -641,6 +668,15 @@ final class AppModel {
         let listed = Set(node?.recent.map(\.sha256) ?? [])
         places = places.filter { listed.contains($0.key) }
         places[sha] = files
+    }
+
+    /// Whether a clip is a picture whose file is here, and what it looks like isn't known yet.
+    func canShow(_ clip: Recent) -> Bool { clip.kind == "image" && pictures[clip.sha] == nil && places[clip.sha] != nil }
+
+    func makePicture(of clip: Recent) async {
+        guard canShow(clip), let node, let file = places[clip.sha]?.first, let made = await small.make(of: clip.sha, file, node) else { return }
+        // Unless it was taken off the list meanwhile.
+        if node === self.node, node.recent.contains(where: { $0.sha256 == clip.sha }) { pictures[clip.sha] = made }
     }
 
     /// What the panel adds to a clip that isn't everything that was copied.

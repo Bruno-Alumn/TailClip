@@ -94,6 +94,11 @@ struct App {
     files: RefCell<HashMap<String, Vec<PathBuf>>>,
     /// The clips before the newest one, as the panel shows them.
     recent: Rc<VecModel<RecentRow>>,
+    /// What the pictures among them look like, by the clips' SHA-256. None until it is made, or if
+    /// it can't be.
+    pictures: RefCell<HashMap<String, Option<slint::Image>>>,
+    /// They are made one after another: a large one takes 100 MB while it is read.
+    one_picture: Arc<tokio::sync::Mutex<()>>,
     /// Apps that something was copied in since TailClip started, the latest first.
     used_apps: RefCell<Vec<Source>>,
     /// Those to choose from in the settings.
@@ -373,6 +378,8 @@ fn main() {
         copied,
         heard: Cell::new((0, 0, false)),
         files: RefCell::default(),
+        pictures: RefCell::default(),
+        one_picture: Arc::default(),
         recent: Rc::default(),
         used_apps: RefCell::default(),
         apps: Rc::default(),
@@ -551,6 +558,7 @@ impl App {
         });
         g.on_pin(|sha| with_app(|a| a.pin(&sha)));
         g.on_remove_recent(|sha| with_app(|a| a.remove_recent(&sha)));
+        g.on_make_picture(|sha| with_app(|a| a.make_picture(&sha)));
         g.on_clear_recent(|| with_app(|a| a.clear_recent()));
         g.on_close_panel(|| with_app(|a| {
             let _ = a.flyout.hide();
@@ -835,7 +843,10 @@ impl App {
         }
         let note = self.recent_note.borrow().clone();
         // By place: what is reached in this list is looked up again below.
-        show_rows(&self.recent, |_, _| true, recent.into_iter().map(|c| RecentRow {
+        show_rows(&self.recent, |_, _| true, recent.into_iter().map(|c| { let picture = self.pictures.borrow().get(&c.sha256).cloned(); RecentRow {
+            has_picture: matches!(picture, Some(Some(_))),
+            wants_picture: picture.is_none() && c.kind == "image" && self.files.borrow().contains_key(&c.sha256),
+            picture: picture.flatten().unwrap_or_default(),
             meta: match &note {
                 Some((sha, note)) if *sha == c.sha256 => (*note).into(),
                 _ if node.as_ref().is_some_and(|n| n.arriving(&c.sha256).is_some()) => {
@@ -848,7 +859,7 @@ impl App {
             sha: c.sha256.into(),
             pinned: c.pinned,
             can_pin: c.can_pin,
-        }).collect());
+        } }).collect());
         if let Some(sha) = at {
             let now = slint::Model::iter(&*self.recent).position(|r| r.sha == sha);
             panel.set_at(now.map_or(-2, |i| i as i32));
@@ -953,6 +964,31 @@ impl App {
             });
         });
         None
+    }
+
+    /// Finds out what a picture in the list looks like. Its row shows it then.
+    fn make_picture(&self, sha: &str) {
+        let Some(file) = self.files.borrow().get(sha).and_then(|f| f.first().cloned()) else { return };
+        if self.pictures.borrow().contains_key(sha) {
+            return;
+        }
+        self.pictures.borrow_mut().insert(sha.to_string(), None);
+        let (sha, one) = (sha.to_string(), Arc::clone(&self.one_picture));
+        let side = (30.0 * self.flyout.window().scale_factor()).round() as u32;
+        self.rt.spawn(async move {
+            let _one = one.lock().await;
+            let of = sha.clone();
+            // Another one may have been saved under its name since.
+            let make = move || core::sha256_file(&file).is_ok_and(|(s, _)| s == of).then(|| small_picture(&file, side)).flatten();
+            let Ok(Some(pixels)) = tokio::task::spawn_blocking(make).await else { return };
+            on_ui(move |a| {
+                // Unless it was taken off the list by now.
+                if let Some(made) = a.pictures.borrow_mut().get_mut(&sha) {
+                    *made = Some(slint::Image::from_rgba8(pixels));
+                }
+                a.refresh();
+            });
+        });
     }
 
     // ------------------------------------------------------------------ group
@@ -1738,6 +1774,7 @@ impl App {
         if rows > 1 && usize::try_from(at).ok().and_then(|i| slint::Model::row_data(&*self.recent, i)).is_some_and(|r| r.sha == sha) {
             panel.set_at(if at + 1 < rows { at + 1 } else { at - 1 });
         }
+        self.forget_gone();
         self.refresh();
     }
 
@@ -1747,6 +1784,7 @@ impl App {
             n.clear_recent(&settings::blob_dir());
         }
         self.recent_note.take();
+        self.forget_gone();
         self.refresh();
     }
 
@@ -1759,10 +1797,20 @@ impl App {
     /// Remembers where a clip's files are, for as long as the clip is one of the recent ones.
     fn keep_files(&self, sha: &str, paths: Vec<PathBuf>) {
         self.asked_for.borrow_mut().take_if(|(s, _)| s == sha);
+        self.files.borrow_mut().insert(sha.to_string(), paths);
+        // A picture that couldn't be read where it was may be now.
+        if self.pictures.borrow().get(sha).is_some_and(Option::is_none) {
+            self.pictures.borrow_mut().remove(sha);
+        }
+        self.forget_gone();
+    }
+
+    /// Forgets the files and pictures of clips that aren't in the list any more.
+    fn forget_gone(&self) {
         let recent = self.node.borrow().as_ref().map(|n| n.recent()).unwrap_or_default();
-        let mut files = self.files.borrow_mut();
-        files.insert(sha.to_string(), paths);
-        files.retain(|s, _| recent.iter().any(|c| c.sha256 == *s));
+        let listed = |sha: &String| recent.iter().any(|c| c.sha256 == *sha);
+        self.files.borrow_mut().retain(|s, _| listed(s));
+        self.pictures.borrow_mut().retain(|s, _| listed(s));
     }
 
     fn toggle_pause(&self) {
@@ -2540,11 +2588,43 @@ fn most_along(settings: &Settings) -> u64 {
     if settings.sync_files && !settings.paused { 1_000_000 } else { 0 }
 }
 
+/// A picture that fills the newest clip's square.
 fn thumbnail(path: &Path) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+    made_small(path, |p| p.thumbnail(88, 88).to_rgba8())
+}
+
+/// The middle of a picture for its row in the list, `side` pixels wide and high. Its corners are
+/// round already: drawn without a graphics card, a picture isn't cut to the shape it is in.
+fn small_picture(path: &Path, side: u32) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+    use image::{imageops, GenericImageView};
+    made_small(path, |p| {
+        let (w, h) = p.dimensions();
+        let most = w.min(h);
+        let mut small = imageops::thumbnail(&*imageops::crop_imm(p, (w - most) / 2, (h - most) / 2, most, most), side, side);
+        let (side, round) = (side as f32, side as f32 * 4.0 / 30.0);
+        for (x, y, pixel) in small.enumerate_pixels_mut() {
+            // How far it is into a corner, seen from the middle of that corner's circle.
+            let into = |at: u32| (round - (at as f32 + 0.5).min(side - at as f32 - 0.5)).max(0.0);
+            pixel.0[3] = (pixel.0[3] as f32 * (round + 0.5 - into(x).hypot(into(y))).clamp(0.0, 1.0)) as u8;
+        }
+        small
+    })
+}
+
+fn made_small(path: &Path, shrink: impl FnOnce(&image::DynamicImage) -> image::RgbaImage) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+    use image::{metadata::Orientation, DynamicImage, ImageDecoder};
     // Screenshots copied here are stored under their hash, so the name says nothing.
-    let img = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?.thumbnail(88, 88).to_rgba8();
-    let (w, h) = img.dimensions();
-    Some(slint::SharedPixelBuffer::clone_from_slice(img.as_raw(), w, h))
+    let mut file = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+    // Cameras save a photo that was taken upright lying down, with a note to turn it.
+    let turned = file.orientation().unwrap_or(Orientation::NoTransforms);
+    if file.total_bytes() > 512 << 20 {
+        return None;
+    }
+    let mut small = DynamicImage::from(shrink(&DynamicImage::from_decoder(file).ok()?));
+    small.apply_orientation(turned);
+    let small = small.to_rgba8();
+    let (w, h) = small.dimensions();
+    Some(slint::SharedPixelBuffer::clone_from_slice(small.as_raw(), w, h))
 }
 
 fn qr_image(text: &str) -> Option<slint::Image> {
@@ -3187,12 +3267,43 @@ mod tests {
     }
 
     #[test]
-    fn a_screenshot_stored_under_its_hash_has_a_thumbnail() {
+    fn a_picture_stored_under_its_hash_has_a_preview() {
+        use image::ImageFormat::{Bmp, Gif, Jpeg, Png, WebP};
         let path = std::env::temp_dir().join(format!("tailclip-thumb-{}", std::process::id()));
-        std::fs::write(&path, include_bytes!("../assets/tray-32.png")).unwrap();
-        let thumb = thumbnail(&path);
+        for kind in [Png, Jpeg, Gif, WebP, Bmp] {
+            image::RgbImage::from_pixel(60, 40, image::Rgb([220, 20, 20])).save_with_format(&path, kind).unwrap();
+            let (small, card) = (small_picture(&path, 30), thumbnail(&path));
+            let _ = std::fs::remove_file(&path);
+            for (made, size) in [(small, (30, 30)), (card, (88, 59))] {
+                let made = made.unwrap_or_else(|| panic!("no preview of {kind:?}"));
+                let middle = made.as_slice()[made.as_slice().len() / 2 + made.width() as usize / 2];
+                assert!((made.width(), made.height()) == size && middle.r > 180 && middle.g < 60 && middle.a == 255, "{kind:?}: {}x{}, {middle:?}", made.width(), made.height());
+            }
+        }
+    }
+
+    #[test]
+    fn a_photo_that_was_taken_upright_is_shown_upright() {
+        use image::{codecs::jpeg::JpegEncoder, ImageEncoder, Rgb, RgbImage};
+        let path = std::env::temp_dir().join(format!("tailclip-upright-{}", std::process::id()));
+        // The camera saves it lying down: what was up is on the left, and a note says so.
+        let lying = RgbImage::from_fn(400, 200, |x, _| if x < 200 { Rgb([220, 20, 20]) } else { Rgb([20, 200, 20]) });
+        let mut to = JpegEncoder::new(std::fs::File::create(&path).unwrap());
+        to.set_exif_metadata(b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0".to_vec()).unwrap();
+        lying.write_with_encoder(to).unwrap();
+        let (small, card) = (small_picture(&path, 30).unwrap(), thumbnail(&path).unwrap());
+        std::fs::write(&path, "no picture").unwrap();
+        let broken = small_picture(&path, 30).is_some() || thumbnail(&path).is_some();
         let _ = std::fs::remove_file(&path);
-        assert!(thumb.is_some());
+        assert!(!broken);
+        assert_eq!((small.width(), small.height(), card.width(), card.height()), (30, 30, 44, 88));
+        for p in [&small, &card] {
+            let at = |x: u32, y: u32| p.as_slice()[(y * p.width() + x) as usize];
+            let (up, down) = (at(p.width() / 2, 4), at(p.width() / 2, p.height() - 5));
+            assert!(up.r > 180 && up.g < 60 && down.g > 160 && down.r < 60, "{up:?} {down:?}");
+        }
+        let alpha = |x: u32, y: u32| small.as_slice()[(y * 30 + x) as usize].a;
+        assert_eq!([alpha(0, 0), alpha(29, 0), alpha(0, 29), alpha(29, 29), alpha(15, 0), alpha(0, 15), alpha(4, 4)], [0, 0, 0, 0, 255, 255, 255], "round corners");
     }
 
     #[test]

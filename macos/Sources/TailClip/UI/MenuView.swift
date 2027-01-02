@@ -254,6 +254,8 @@ struct MenuView: View {
 /// An older clip. A click copies it again.
 struct RecentRow: View {
     static let height: CGFloat = 36
+    private static let pictureSize: CGFloat = 28
+    @Environment(AppModel.self) private var model
     var clip: AppModel.Recent
     var fetching: Bool
     /// How much of its file is here, in percent, while it is on its way.
@@ -266,6 +268,8 @@ struct RecentRow: View {
     var perform: () -> Void
     @State private var pointed = false
     private var hover: Bool { selected ?? pointed }
+    /// What a picture looks like, once that is known.
+    private var picture: CGImage? { clip.kind == "image" ? model.pictures[clip.sha] : nil }
 
     private var symbol: String {
         switch clip.kind {
@@ -293,7 +297,7 @@ struct RecentRow: View {
             }
             .foregroundStyle(hover ? .white : .primary)
             .padding(.leading, 8)
-            .padding(.trailing, 8 + (clip.canPin ? 22 : 0) + (hover && remove != nil ? 22 : 0))
+            .padding(.trailing, 8 + (clip.canPin ? 22 : 0) + (picture != nil ? Self.pictureSize + 4 : 0) + (hover && remove != nil ? 22 : 0))
             .frame(height: Self.height)
             .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(hover ? Color.selection : .clear))
             .contentShape(Rectangle())
@@ -316,10 +320,22 @@ struct RecentRow: View {
                     button(clip.pinned ? "pin.fill" : "pin", clip.pinned ? "Unpin" : "Pin", pin)
                         .help(clip.pinned ? "Unpin" : "Pin: keep it in the list, also after a restart")
                 }
+                if let picture { small(picture) }
             }
             .padding(.trailing, 2)
         }
         .onHover { pointed = $0 }
+        .task(id: model.canShow(clip)) { await model.makePicture(of: clip) }
+    }
+
+    private func small(_ picture: CGImage) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+        return Image(decorative: picture, scale: 2).resizable().scaledToFill()
+            .frame(width: Self.pictureSize, height: Self.pictureSize).clipShape(shape)
+            // Or a white page would have no edge.
+            .overlay { shape.strokeBorder(Color.primary.opacity(0.15), lineWidth: 0.5) }
+            .padding(.leading, 2).padding(.trailing, 4)
+            .allowsHitTesting(false)
     }
 
     private func button(_ symbol: String, _ label: String, _ action: @escaping () -> Void) -> some View {
