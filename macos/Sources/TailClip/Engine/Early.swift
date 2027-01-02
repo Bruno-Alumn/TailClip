@@ -79,7 +79,7 @@ final class Connection: Sendable {
             to.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             to.sin_family = sa_family_t(AF_INET)
             guard parts.count == 2, let port = UInt16(parts[1]), inet_pton(AF_INET, String(parts[0]), &to.sin_addr) == 1 else { return .failure(URLError(.badURL)) }
-            guard Tailnet.staysInside(addr) else { return .failure(URLError(.cannotConnectToHost)) }
+            guard Tailnet.mayCall(addr) else { return .failure(URLError(.cannotConnectToHost)) }
             to.sin_port = port.bigEndian
             let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
             guard s >= 0 else { return .failure(URLError(.cannotConnectToHost)) }

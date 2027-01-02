@@ -1440,14 +1440,14 @@ impl Node {
             None => (true, DiskState::Absent),
             Some(Ok(bytes)) => {
                 let (newest, ok) = load_newest(&bytes);
-                saved.newest = newest;
+                // Of a damaged file, what an older version left in state.json is better than nothing.
+                if ok {
+                    saved.newest = newest;
+                }
                 let disk = if ok { DiskState::Present(bytes_hash(&bytes)) } else { DiskState::Unknown };
                 (ok, disk)
             }
-            Some(Err(_)) => {
-                saved.newest = None;
-                (false, DiskState::Unknown)
-            }
+            Some(Err(_)) => (false, DiskState::Unknown),
         };
 
         // Load pinned.json if present; fall back to legacy state.json only when pinned.json does not exist.
@@ -1455,14 +1455,13 @@ impl Node {
             None => (true, DiskState::Absent),
             Some(Ok(bytes)) => {
                 let (pinned, ok) = load_pinned(&bytes);
-                saved.pinned = pinned;
+                if ok || !pinned.is_empty() {
+                    saved.pinned = pinned;
+                }
                 let disk = if ok { DiskState::Present(bytes_hash(&bytes)) } else { DiskState::Unknown };
                 (ok, disk)
             }
-            Some(Err(_)) => {
-                saved.pinned = Vec::new();
-                (false, DiskState::Unknown)
-            }
+            Some(Err(_)) => (false, DiskState::Unknown),
         };
 
         let bad_state = (!state_ok).then(|| keep_unreadable(&state_path));
@@ -2000,7 +1999,11 @@ impl Node {
     }
 
     /// Records a device we heard from (a request carried its PeerInfo, or gossip named it).
-    pub fn learn(&self, info: PeerInfo, seen: bool) {
+    pub fn learn(&self, mut info: PeerInfo, seen: bool) {
+        // One that can't be called must not take the place of one that can.
+        if !is_peer_address(&info.addr) {
+            info.addr.clear();
+        }
         let me = self.me();
         if info.id == me.id || info.id.is_empty() || (!info.addr.is_empty() && info.addr == me.addr) {
             return;
@@ -2198,7 +2201,7 @@ impl Node {
         if self.has_left() {
             return Err(CallError::Gone(HAS_LEFT.into()));
         }
-        if !stays_inside(addr, &self.me().addr, sent_from) {
+        if !may_call(addr, &self.me().addr) {
             return Err(CallError::Gone("Tailscale isn't carrying calls to it".into()));
         }
         let mut req = self
@@ -2250,7 +2253,7 @@ impl Node {
         let accept = header(&res, packed::ACCEPT).map(str::to_string);
         let h: Hello = read_reply(&mut res)?;
         let mut info = h.me.clone();
-        if info.addr.is_empty() {
+        if !is_peer_address(&info.addr) {
             info.addr = addr.to_string();
         }
         if self.parts_from(&info) {
@@ -2440,6 +2443,10 @@ impl Node {
     }
 
     fn local_unless(&self, off: &AtomicBool, clip: &Clip, dir: &Path) -> Option<PathBuf> {
+        // It becomes the name of a file, and it is another device's word.
+        if !is_sha256(&clip.sha256) {
+            return None;
+        }
         let state = |p: &Path| file_state(p).filter(|now| now.0 == clip.size && p.is_file());
         let known = self.blobs.lock().unwrap().iter().find(|b| b.sha == clip.sha256).map(|b| (b.path.clone(), b.read));
         // Nothing was written to it since it was last read, so it needn't be read again.
@@ -2528,7 +2535,7 @@ impl Node {
             let _ = fs::rename(p, &part);
         }
         let me = self.me().addr;
-        let found = sources.into_iter().filter(|p| stays_inside(&p.addr, &me, sent_from)).any(|p| self.fetch_from(&p, clip, &part, off));
+        let found = sources.into_iter().filter(|p| may_call(&p.addr, &me)).any(|p| self.fetch_from(&p, clip, &part, off));
         if self.arriving.lock().unwrap().remove(&clip.sha256).is_some() {
             let _ = self.events.send(Event::Arriving);
         }
@@ -2997,7 +3004,7 @@ pub fn link(c: &Clip) -> Option<&str> {
 
 /// A connection to another device, made within `limit`. `me` is the address of this one.
 fn connect(addr: &str, me: &str, limit: Duration) -> Option<std::net::TcpStream> {
-    let to = addr.parse().ok().filter(|_| stays_inside(addr, me, sent_from))?;
+    let to = addr.parse().ok().filter(|_| may_call(addr, me))?;
     let s = std::net::TcpStream::connect_timeout(&to, limit).ok()?;
     s.set_nodelay(true).ok()?;
     Some(s)
@@ -3024,6 +3031,19 @@ fn in_tailscale_range(ip: std::net::IpAddr) -> bool {
         std::net::IpAddr::V4(ip) => ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64,
         std::net::IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
     }
+}
+
+/// Whether `addr` can be another device's: an IPv4 address of Tailscale's, or this computer itself
+/// in tests, and a port, written the one usual way. Addresses come from other devices, and the
+/// group's key goes along with every call: never to a name, or to a device outside Tailscale.
+fn is_peer_address(addr: &str) -> bool {
+    addr.parse::<std::net::SocketAddrV4>()
+        .is_ok_and(|to| to.port() != 0 && to.to_string() == addr && (to.ip().is_loopback() || in_tailscale_range((*to.ip()).into())))
+}
+
+/// Whether another device may be called at `addr`. `me` is the address of this one.
+fn may_call(addr: &str, me: &str) -> bool {
+    is_peer_address(addr) && stays_inside(addr, me, sent_from)
 }
 
 /// Whether a call to `addr` stays inside Tailscale, given our own address there ("" if not
@@ -5004,6 +5024,38 @@ mod tests {
     }
 
     #[test]
+    fn only_a_checksum_names_a_file() {
+        let dir = std::env::temp_dir().join(format!("tailclip-name-{}", uuid::Uuid::new_v4()));
+        let node = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
+        let secret = dir.join("secret");
+        fs::write(&secret, "secret").unwrap();
+        let mut clip = Clip { size: 6, kind: "file".into(), text: None, ..Clip::text("secret".into()) };
+        for name in [secret.to_str().unwrap(), "../secret", "secret", ""] {
+            clip.sha256 = name.into();
+            assert_eq!(node.local_blob(&clip, &dir.join("blobs")), None, "{name}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The same addresses are in TailnetTests.swift and PeerNodeTest.kt.
+    #[test]
+    fn only_a_tailscale_address_and_a_port_is_another_devices() {
+        for good in ["100.64.0.1:8788", "100.127.255.254:1", "100.100.1.2:65535", "127.0.0.1:8788", "127.0.0.2:9"] {
+            assert!(is_peer_address(good), "{good}");
+        }
+        for bad in [
+            "", ":", "100.64.0.1", "100.64.0.1:", "100.64.0.1:0", "100.64.0.1:65536", "100.64.0.1:+80", "100.64.0.1:-7", "100.64.0.1:08788", "100.64.0.1:8788 ",
+            " 100.64.0.1:8788", "100.64.0.1:8788\n", "100.64.0.1:٨٧٨٨", "100.64.0.+1:8788", "100.64.0.01:8788", "100.64.1:8788", "100.64.0.1.1:8788", "100.64.0.256:8788",
+            "100.64.0.1:8788@example.com", "100.64.0.1:8788/x", "100.64.0.1:8788?x", "100.64.0.1:8788#x", "100.64.0.1:80:80", "a@100.64.0.1:8788",
+            "example.com:8788", "phone.tail1234.ts.net:8788", "localhost:8788", "192.168.1.9:8788", "10.0.0.5:8788", "8.8.8.8:80", "0.0.0.0:8788", "169.254.169.254:80",
+            "100.63.255.255:8788", "100.128.0.1:8788", "[::1]:8788", "[fd7a:115c:a1e0::2]:8788", "1681915905:8788", "0x64.64.0.1:8788",
+        ] {
+            assert!(!is_peer_address(bad), "{bad:?}");
+            assert!(!may_call(bad, ""), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn nothing_is_sent_to_a_tailscale_address_over_another_network() {
         let from = |ip: [u8; 4]| move |_| Some(std::net::IpAddr::from(ip));
         let (peer, me) = ("100.64.0.2:8788", "100.64.0.1:8788");
@@ -5183,6 +5235,18 @@ mod tests {
         let resumed_pinned: Vec<String> = resumed.recent().into_iter().filter(|r| r.pinned).map(|r| r.line).collect();
         assert_eq!(resumed_pinned, ["pin one", "pin two"]);
         assert!(dir.join("pinned.json").exists());
+
+        // Both damaged, with the older version's state.json still there: what that has is kept.
+        fs::write(dir.join("state.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        fs::write(dir.join("newest.json"), "{half").unwrap();
+        fs::write(dir.join("pinned.json"), "[{half").unwrap();
+        let damaged = Node::open_in(dir.clone(), key.clone(), "A".into());
+        damaged.flush();
+        assert!(damaged.unreadable.is_some());
+        assert_eq!(damaged.newest().map(|c| c.id), legacy["newest"]["id"].as_str().map(str::to_string));
+        assert_eq!(damaged.recent().iter().filter(|r| r.pinned).count(), 2);
+        assert_eq!(fs::read(&unreadable(&dir.join("newest.json"))[0]).unwrap(), b"{half");
+        assert_eq!(fs::read(&unreadable(&dir.join("pinned.json"))[0]).unwrap(), b"[{half");
 
         // Unpinning all clips removes pinned.json.
         assert!(resumed.pin(&sha256_hex(b"pin one"), false));

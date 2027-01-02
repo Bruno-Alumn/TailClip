@@ -31,6 +31,21 @@ final class TailnetTests: XCTestCase {
         XCTAssertNil(Tailnet.parse(Data("{}".utf8)))
     }
 
+    /// The same addresses are in core/src/lib.rs and PeerNodeTest.kt.
+    func testOnlyATailscaleAddressAndAPortIsAnotherDevices() {
+        for good in ["100.64.0.1:8788", "100.127.255.254:1", "100.100.1.2:65535", "127.0.0.1:8788", "127.0.0.2:9"] { XCTAssertTrue(Tailnet.isPeerAddress(good), good) }
+        for bad in [
+            "", ":", "100.64.0.1", "100.64.0.1:", "100.64.0.1:0", "100.64.0.1:65536", "100.64.0.1:+80", "100.64.0.1:-7", "100.64.0.1:08788", "100.64.0.1:8788 ",
+            " 100.64.0.1:8788", "100.64.0.1:8788\n", "100.64.0.1:٨٧٨٨", "100.64.0.+1:8788", "100.64.0.01:8788", "100.64.1:8788", "100.64.0.1.1:8788", "100.64.0.256:8788",
+            "100.64.0.1:8788@example.com", "100.64.0.1:8788/x", "100.64.0.1:8788?x", "100.64.0.1:8788#x", "100.64.0.1:80:80", "a@100.64.0.1:8788",
+            "example.com:8788", "phone.tail1234.ts.net:8788", "localhost:8788", "192.168.1.9:8788", "10.0.0.5:8788", "8.8.8.8:80", "0.0.0.0:8788", "169.254.169.254:80",
+            "100.63.255.255:8788", "100.128.0.1:8788", "[::1]:8788", "[fd7a:115c:a1e0::2]:8788", "1681915905:8788", "0x64.64.0.1:8788",
+        ] {
+            XCTAssertFalse(Tailnet.isPeerAddress(bad), bad)
+            XCTAssertFalse(Tailnet.mayCall(bad), bad)
+        }
+    }
+
     func testNothingIsSentToATailscaleAddressOverAnotherNetwork() {
         let peer = "100.64.0.2:8788", me = { Optional("100.64.0.1") }
         // Tailscale is up: the call leaves from this Mac's Tailscale address.
@@ -48,6 +63,25 @@ final class TailnetTests: XCTestCase {
         // The system's own answer, for an address that is always there.
         XCTAssertEqual(Tailnet.sentFrom("127.0.0.1"), "127.0.0.1")
         XCTAssertNil(Tailnet.sentFrom("nonsense"))
+    }
+
+    func testAHubIsOnlyCalledThroughTailscaleIfThatIsWhereItIs() {
+        let on = { Optional("100.64.0.1") }, off: () -> String? = { nil }
+        func stays(_ host: String, _ found: String..., me: () -> String?, from: String?) -> Bool { Tailnet.hubStaysInside(host, found: found, me: me) { _ in from } }
+        for host in ["100.64.0.9", "hub", "hub.tail1234.ts.net", "HUB.tail1234.TS.net."] {
+            XCTAssertTrue(stays(host, "100.64.0.9", me: on, from: "100.64.0.1"), host)
+            XCTAssertFalse(stays(host, "100.64.0.9", me: off, from: "192.168.1.20"), host)
+        }
+        XCTAssertTrue(stays("hub.tail1234.ts.net", "100.64.0.9", "fd7a:115c:a1e0::9", me: on, from: "100.64.0.1"))
+        XCTAssertFalse(stays("fd7a:115c:a1e0::9", "fd7a:115c:a1e0::9", me: off, from: nil))
+        // A name of Tailscale's that leads somewhere else is not that hub.
+        XCTAssertFalse(stays("hub.tail1234.ts.net", "192.168.1.5", me: on, from: "100.64.0.1"))
+        XCTAssertFalse(stays("hub.tail1234.ts.net.", "100.64.0.9", "203.0.113.5", me: on, from: "100.64.0.1"))
+        // On the home network it is called as ever.
+        XCTAssertTrue(stays("192.168.1.5", "192.168.1.5", me: off, from: "192.168.1.20"))
+        XCTAssertTrue(stays("server.local", "10.0.0.5", "fe80::1%en0", me: off, from: "10.0.0.2"))
+        XCTAssertFalse(stays("nowhere", me: on, from: "100.64.0.1"))
+        XCTAssertEqual(Tailnet.addresses(of: "127.0.0.1"), ["127.0.0.1"])
     }
 
     func testTailscaleInstalledWhileTailClipRunsIsFound() throws {

@@ -48,6 +48,8 @@ final class HTTPServer {
         return q
     }()
     /// Where files are packed that are on their way.
+    /// How many files are packed at once. Each takes a good part of a core; more than that go as they are.
+    let packingTurns = DispatchSemaphore(value: 8)
     private let packing = DispatchQueue(label: "tailclip.packing", qos: .userInitiated, attributes: .concurrent)
     /// Guards `listener` and `ip`: the app asks from the main thread, the node moves the
     /// listener from its own queue, and a failure arrives on ours.
@@ -271,8 +273,8 @@ final class HTTPServer {
         func head(_ length: String, packed: Bool) -> Data {
             Data("HTTP/1.1 \(r.status) \(reasons[r.status] ?? "Error")\r\nContent-Type: \(type.isEmpty ? "application/octet-stream" : type)\r\n\(length)\(r.range.map { "\r\nContent-Range: \($0)" } ?? "")\(packed ? "\r\n\(Packing.encoding): \(Packing.name)" : "")\r\n\(Packing.accept): \(accepts)\r\nConnection: close\r\n\r\n".utf8)
         }
-        if packed, let file = r.file, Packing.pays(file.handle, file.count) {
-            return sendPacked(file, after: head("Transfer-Encoding: chunked", packed: true), on: c, watchdog)
+        if packed, let file = r.file, Packing.pays(file.handle, file.count), let turn = Turn(packingTurns) {
+            return sendPacked(file, turn, after: head("Transfer-Encoding: chunked", packed: true), on: c, watchdog)
         }
         if let file = r.file {
             // Piece by piece off `queue`: a file can be 2 GB, and each piece that is through shows
@@ -307,12 +309,14 @@ final class HTTPServer {
     /// Sends a file packed. How long that gets isn't known before, so it goes in chunks that each
     /// say their own length. Without the empty one at the end, the other device knows that some
     /// of it is missing.
-    private func sendPacked(_ file: (handle: FileHandle, count: Int), after head: Data, on c: NWConnection, _ watchdog: Watchdog) {
+    private func sendPacked(_ file: (handle: FileHandle, count: Int), _ turn: Turn, after head: Data, on c: NWConnection, _ watchdog: Watchdog) {
         let packer = FilePacker()
         var choice = Choice()
         func next(_ head: Data, left: Int) {
             // Aside: packing takes a while, and other devices want their answers meanwhile.
             packing.async {
+                // Until the last piece is sent, or the connection is gone.
+                defer { withExtendedLifetime(turn) {} }
                 let start = DispatchTime.now(), before = left
                 var out = head, left = left
                 do {
@@ -341,6 +345,19 @@ final class HTTPServer {
         }
         next(head, left: file.count)
     }
+}
+
+/// One of a few turns, given back once nobody has it any more.
+private final class Turn: Sendable {
+    private let turns: DispatchSemaphore
+
+    /// Nil if they are all taken.
+    init?(_ turns: DispatchSemaphore) {
+        guard turns.wait(timeout: .now()) == .success else { return nil }
+        self.turns = turns
+    }
+
+    deinit { turns.signal() }
 }
 
 private extension DispatchTimeInterval {

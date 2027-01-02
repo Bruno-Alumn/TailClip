@@ -413,13 +413,15 @@ class PeerNode(
         }
         // What it says can stand still for a while on its way. Only the start has to come at once.
         s.soTimeout = 6 * requestTimeoutMs
-        val length = headers["content-length"]?.toLongOrNull() ?: 0
+        val length = headers["content-length"].let { if (it == null) 0 else it.toLongOrNull() }
         val accepts = accepts(headers["x-tailclip-accept"])
         // So much of the body is a file, after the JSON.
         val file = headers["x-tailclip-file"]?.let { n -> n.takeIf { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }?.toLongOrNull() ?: -1 }
         val reply = when {
             // Before reading the body, so only the group can make the phone hold one.
             !constantTimeEquals(headers["x-tailclip-key"] ?: "", token) -> Reply(401)
+            // Not a number: where the body ends isn't known.
+            length == null -> Reply(400)
             length !in 0..MAX_BODY -> Reply(413)
             file != null && (file !in 0..length || "x-tailclip-encoding" in headers) -> Reply(400).also { Along(input, length).skip() }
             else -> {
@@ -754,7 +756,9 @@ class PeerNode(
     }
 
     /** Returns whether that is news for the screen, which can wait until a clip that came along is on the clipboard. */
-    private fun learn(info: PeerInfo, seen: Boolean): Boolean {
+    private fun learn(told: PeerInfo, seen: Boolean): Boolean {
+        // An address that can't be called must not take the place of one that can.
+        val info = if (isPeerAddress(told.addr)) told else told.copy(addr = "")
         if (info.id.isEmpty() || info.id == store.id) return false
         if (info.addr.isNotEmpty() && info.addr == me().addr) return false
         val old: Peer?
@@ -863,7 +867,7 @@ class PeerNode(
 
     private fun open(addr: String, path: String, method: String = "GET"): HttpURLConnection {
         if (hasLeft) throw IOException("this phone has left the group")
-        if (!staysInside(addr, { store.address()?.address })) throw IOException("Tailscale isn't carrying calls to $addr")
+        if (!isPeerAddress(addr) || !staysInside(addr, { store.address()?.address })) throw IOException("Tailscale isn't carrying calls to $addr")
         // Straight to the device: a proxy set for the Wi-Fi network can't reach the tailnet.
         val c = URL("http://$addr$path").openConnection(Proxy.NO_PROXY) as HttpURLConnection
         c.requestMethod = method
@@ -1009,7 +1013,7 @@ class PeerNode(
     /** Takes what a device answered to a hello. `answered` is as for `greet`. Returns that device if its newest clip is older than ours. */
     private fun met(addr: String, c: HttpURLConnection, progress: Arriving = Arriving(c.contentLengthLong), answered: () -> Unit = {}): PeerInfo? {
         val h = json(c, progress)
-        val info = PeerInfo.from(h.getJSONObject("me")).let { if (it.addr.isEmpty()) it.copy(addr = addr) else it }
+        val info = PeerInfo.from(h.getJSONObject("me")).let { if (isPeerAddress(it.addr)) it else it.copy(addr = addr) }
         heard(info.id, c)
         var news = learn(info, seen = true)
         h.optJSONArray("peers")?.let { a -> for (i in 0 until a.length()) a.optJSONObject(i)?.let { news = learn(PeerInfo.from(it), seen = false) || news } }
@@ -1355,7 +1359,11 @@ class PeerNode(
      * An image or file that is being fetched or waited for. Once its clip is taken off the list, it
      * is `off`: what is here of it goes, and nobody gets it.
      */
-    private class Coming(val sha: String) { @Volatile var off = false }
+    private class Coming(val sha: String) {
+        @Volatile var off = false
+        /** The answer that is being read. */
+        @Volatile var from: HttpURLConnection? = null
+    }
     private val coming = mutableListOf<Coming>()
 
     private inline fun <T> coming(clip: JSONObject, fetch: (Coming) -> T): T {
@@ -1430,6 +1438,8 @@ class PeerNode(
         try {
             val c = open(p.addr, "/v1/blob/$sha")
             c.readTimeout = 30_000
+            coming.from = c
+            if (coming.off) return false
             if (here > 0) c.setRequestProperty("Range", "bytes=$here-")
             val code = c.responseCode
             answered = true
@@ -1469,6 +1479,8 @@ class PeerNode(
             part.delete()
             return false
         } catch (e: Exception) {
+            // Hung up on by this phone: that says nothing about the device.
+            if (coming.off) return false
             // Out of reach, or its address, another device's word, isn't one.
             // So that its next hello counts as coming back.
             markOffline(p.id, if (answered) System.nanoTime() else asked)
@@ -1532,7 +1544,7 @@ class PeerNode(
             val ended = coming.filter { !isLatest(it.sha) && !recent.has(it.sha) }.onEach { it.off = true }
             Triple(gone, ended, System.currentTimeMillis())
         }
-        if (ended.isNotEmpty()) stir()
+        end(ended)
         sweep(gone, now) { true }
     }
 
@@ -1546,10 +1558,17 @@ class PeerNode(
             if (!recent.remove(sha)) return false
             coming.filter { it.sha == sha }.onEach { it.off = true } to System.currentTimeMillis()
         }
-        // For who waits for a device that has it.
-        if (ended.isNotEmpty()) stir()
+        end(ended)
         sweep(setOf(sha), now) { it == sha }
         return true
+    }
+
+    /** Ends what was called off: a device that went silent could hold it up for half a minute. Not waited for. */
+    private fun end(called: List<Coming>) {
+        if (called.isEmpty()) return
+        // For who waits for a device that has it.
+        stir()
+        called.mapNotNull { it.from }.forEach { c -> pool.execute { runCatching { c.disconnect() } } }
     }
 
     /** Deletes the copies that are `over`, by their SHA-256, unless they are needed: those that are `gone` from the list since `now`, and older ones. */
@@ -1638,6 +1657,20 @@ class PeerNode(
         }
 
         /**
+         * Whether `addr` can be another device's: an IPv4 address of Tailscale's, or this device itself in
+         * tests, and a port, written the one usual way. Addresses come from other devices, and the
+         * group's key goes along with every call: never to a name, or to a device outside Tailscale.
+         */
+        fun isPeerAddress(addr: String): Boolean {
+            val parts = addr.split(':')
+            val port = parts.getOrNull(1)?.toIntOrNull()?.takeIf { it in 1..65535 } ?: return false
+            val ip = parts[0].split('.').map { it.toUByteOrNull() ?: return false }
+            // Written out again it is the same, so nothing else was in there.
+            if (ip.size != 4 || "${ip.joinToString(".")}:$port" != addr) return false
+            return ip[0].toInt() == 127 || inTailscaleRange(ip.toUByteArray().toByteArray())
+        }
+
+        /**
          * Whether a call to `addr` stays inside Tailscale, given the phone's own address there
          * and the one it would send from. With Tailscale off, or to a device that has left the
          * tailnet, a call to a Tailscale address goes out over whatever network there is:
@@ -1653,10 +1686,10 @@ class PeerNode(
         }
 
         /** 100.64.0.0/10. A mobile carrier may hand out the same addresses. */
-        private fun inTailscaleRange(ip: ByteArray) = ip.size == 4 && ip[0].toInt() == 100 && ip[1].toInt() and 0xc0 == 64
+        fun inTailscaleRange(ip: ByteArray) = ip.size == 4 && ip[0].toInt() == 100 && ip[1].toInt() and 0xc0 == 64
 
         /** The IPv4 address this phone would send from to reach `ip`, a numeric one. Asking sends nothing. */
-        private fun sentFrom(ip: String): ByteArray? = runCatching {
+        fun sentFrom(ip: String): ByteArray? = runCatching {
             DatagramSocket().use { s ->
                 s.connect(InetSocketAddress(ip, 9))
                 s.localAddress.takeUnless { it.isAnyLocalAddress }?.address?.takeIf { it.size == 4 }

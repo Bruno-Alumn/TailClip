@@ -644,7 +644,14 @@ final class Node {
         if gone { saveSoon(); changed() }
     }
 
-    func learn(_ info: PeerInfo, seen: Bool) {
+    func learn(_ told: PeerInfo, seen: Bool) {
+        var info = told
+        // One that can't be called must not take the place of one that can.
+        if !Tailnet.isPeerAddress(info.addr) { info.addr = "" }
+        learn(checked: info, seen: seen)
+    }
+
+    private func learn(checked info: PeerInfo, seen: Bool) {
         let mine = me
         guard !info.id.isEmpty, info.id != mine.id, info.addr.isEmpty || info.addr != mine.addr else { return }
         var unsaved = false
@@ -736,7 +743,7 @@ final class Node {
     private func request(_ addr: String, _ path: String, method: String = "GET", body: Data? = nil, timeout: TimeInterval = 5) throws -> URLRequest {
         // Addresses come from other devices; one that isn't an address must not take the app down.
         guard let url = URL(string: "http://\(addr)\(path)") else { throw URLError(.badURL) }
-        guard !hasLeft, Tailnet.staysInside(addr) else { throw URLError(.cannotConnectToHost) }
+        guard !hasLeft, Tailnet.mayCall(addr) else { throw URLError(.cannotConnectToHost) }
         var r = URLRequest(url: url, timeoutInterval: timeout)
         r.httpMethod = method
         r.setValue(token, forHTTPHeaderField: "X-TailClip-Key")
@@ -893,7 +900,7 @@ final class Node {
         guard let (data, resp) = try? await ask(r), resp.statusCode == 200,
               let h = try? JSONDecoder().decode(Hello.self, from: data) else { return false }
         var info = h.me
-        if info.addr.isEmpty { info.addr = addr }
+        if !Tailnet.isPeerAddress(info.addr) { info.addr = addr }
         if parts(from: info) { return await greet(addr) }
         learn(info, seen: true)
         heard(from: info.id, resp.value(forHTTPHeaderField: Packing.accept))
@@ -1533,7 +1540,8 @@ final class Node {
 
     /// Fetches an announced image or file, trying again after each of `waits` (seconds): the
     /// device that has it may be asleep or still reconnecting. Also tries as soon as a device
-    /// comes back. Stops once a newer clip arrives, unless someone asked for this one.
+    /// comes back. Stops once a newer clip arrives, but not for the same file sent again or for something
+    /// that was given to this Mac only, nor if someone asked for this one.
     func fetchBlob(_ clip: Clip, retryingAfter waits: [TimeInterval], askedFor: Bool = false) async -> URL? {
         await fetching(clip) { await self.fetchBlob(clip, $0, retryingAfter: waits, askedFor: askedFor) }
     }
@@ -1548,13 +1556,16 @@ final class Node {
             while true {
                 let stirred = await nap(until: end, since: seen)
                 seen = q.sync { stirs }
-                guard askedFor || newest?.id == clip.id, !q.sync(execute: { it.off }) else { return nil }
+                guard askedFor || isLatest(clip.sha256), !q.sync(execute: { it.off }) else { return nil }
                 if let got = await fetchBlob(clip, it) { return got.file }
                 if !stirred { break }
             }
         }
         return nil
     }
+
+    /// Whether it is the newest clip here or in the group.
+    private func isLatest(_ sha: String) -> Bool { q.sync { [newestClip, behind].contains { $0?.sha256 == sha } } }
 
     /// The same for the app: tries again for a while, then waits up to a day for a device that
     /// has it to come back.
@@ -1593,8 +1604,10 @@ final class Node {
         disk.async { [self] in
             // A file that was sent again is older than its last clip, so its age alone doesn't tell.
             // Two places go by age, for one that was written a moment ago and isn't among these yet.
-            var keep: Set<String?> = [sha, newest?.sha256]
-            for b in q.sync(execute: { blobs }).reversed() where keep.count < Storage.keepBlobs - 2 { keep.insert(b.sha) }
+            // The group's newest clip stays too while something given to this Mac is newer: the others may ask for it.
+            let (latest, held) = q.sync { ([newestClip, behind], blobs) }
+            var keep = Set([sha] + latest.compactMap { $0?.sha256 })
+            for b in held.reversed() where keep.count < Storage.keepBlobs - 2 { keep.insert(b.sha) }
             Storage.pruneBlobs(in: blobDir, keeping: keep)
         }
     }

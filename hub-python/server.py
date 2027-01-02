@@ -16,6 +16,7 @@ import json
 import mimetypes
 import os
 import queue
+import re
 import secrets
 import shutil
 import socket
@@ -329,7 +330,10 @@ class TailClipHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _base_url(self) -> str:
-        host = self.headers.get("Host") or f"{TAILSCALE_IP}:{PORT}"
+        # It ends up in scripts that people run, and the header can say anything.
+        host = self.headers.get("Host") or ""
+        if not re.fullmatch(r"[A-Za-z0-9.\-:\[\]_]{1,255}", host):
+            host = f"{TAILSCALE_IP}:{PORT}"
         return f"http://{host}"
 
     def do_GET(self):

@@ -118,6 +118,34 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(asked.first?.headers["x-tailclip-device"])
     }
 
+    func testTheHubsTokenGoesNowhereElse() async throws {
+        let other = HTTPServer(), lock = NSLock()
+        var there = 0, asked = 0
+        other.handler = { _ in lock.withLock { there += 1 }; return .json(["ok": true]) }
+        other.listen(on: "127.0.0.1", port: 0)
+        defer { other.stop() }
+        await until { (other.port ?? 0) != 0 }
+        let elsewhere = "http://127.0.0.1:\(other.port!)/"
+        let hub = try NWListener.local()
+        hub.newConnectionHandler = { c in
+            c.start(queue: .global())
+            c.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { _, _, _, _ in
+                lock.withLock { asked += 1 }
+                c.send(content: Data("HTTP/1.1 302 Found\r\nLocation: \(elsewhere)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in c.cancel() })
+            }
+        }
+        hub.start(queue: .global())
+        defer { hub.cancel() }
+        await until { (hub.port?.rawValue ?? 0) != 0 }
+        let bridge = HubBridge(base: "http://127.0.0.1:\(hub.port!.rawValue)", token: "aaaaaaaaaaaaaaaa", device: "Mac")
+        await bridge.sendText("hi")
+        // One that isn't used any more can still be asked, without harm.
+        bridge.stop()
+        await bridge.sendText("hi")
+        XCTAssertEqual(lock.withLock { [asked, there] }, [2, 0])
+        await HubBridge(base: "http://a b", token: "aaaaaaaaaaaaaaaa", device: "Mac").sendText("an address that isn't one is harmless")
+    }
+
     func testFormattingGoesAlongBothWays() async {
         pb.clearContents()
         pb.setString("fett", forType: .string)

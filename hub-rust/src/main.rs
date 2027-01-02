@@ -725,9 +725,15 @@ fn is_authed(state: &AppState, headers: &HeaderMap, qs: &HashMap<String, String>
     !tok.is_empty() && ct_eq(&tok, &state.token)
 }
 
+/// Whether this is a name or an address, with a port or without. It ends up in scripts that people
+/// run, and a `Host` header can say anything.
+fn is_host(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 255 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]_".contains(&b))
+}
+
 fn base_url(state: &AppState, headers: &HeaderMap) -> String {
     if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-        if !host.is_empty() {
+        if is_host(host) {
             return format!("http://{}", host);
         }
     }
@@ -2349,6 +2355,17 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpStream;
+
+    #[test]
+    fn test_only_a_host_gets_into_the_install_scripts() {
+        for good in ["100.64.0.1:8787", "hub.tail1234.ts.net", "my_hub:8787", "[fd7a:115c:a1e0::1]:8787"] {
+            assert!(is_host(good), "{good}");
+        }
+        for bad in ["", "a b", "a\"; id; \"", "$(id)", "`id`", "a'b", "a/b", "a@b", "a\\b", "a;b", "a&b", "a|b", "hüb"] {
+            assert!(!is_host(bad), "{bad}");
+        }
+        assert!(!is_host(&"a".repeat(256)));
+    }
 
     #[test]
     fn test_safe_filename_sanitizes_traversal() {

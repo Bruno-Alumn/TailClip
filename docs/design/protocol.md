@@ -95,6 +95,10 @@ all three.
     its file.
   - If no answer came in time, what is left of the file may still be in front of the second try: give that
     10 s more to connect, however small the file is. For the next 10 minutes, that peer gets its clips without files.
+- **Only to a Tailscale address:** addresses come from other devices, and the group's key goes along
+  with every call. Call a peer only at an IPv4 address in 100.64.0.0/10 and a port, written the usual
+  way (`100.64.0.1:8788`), never at a name or anywhere else; 127.0.0.0/8 is for tests. What comes
+  with a `PeerInfo` and isn't such an address counts as `""`.
 - **Only through Tailscale:** before a call to an address in 100.64.0.0/10, check
   that the system would send it from this device's own Tailscale address (connect
   a UDP socket and read its local address; that sends nothing). With Tailscale

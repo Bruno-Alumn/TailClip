@@ -1082,6 +1082,18 @@ class PeerNodeTest {
         }
     }
 
+    /** The same addresses are in core/src/lib.rs and TailnetTests.swift. */
+    @Test fun `only a Tailscale address and a port is another device's`() {
+        for (good in listOf("100.64.0.1:8788", "100.127.255.254:1", "100.100.1.2:65535", "127.0.0.1:8788", "127.0.0.2:9")) assertTrue(good, PeerNode.isPeerAddress(good))
+        for (bad in listOf(
+            "", ":", "100.64.0.1", "100.64.0.1:", "100.64.0.1:0", "100.64.0.1:65536", "100.64.0.1:+80", "100.64.0.1:-7", "100.64.0.1:08788", "100.64.0.1:8788 ",
+            " 100.64.0.1:8788", "100.64.0.1:8788\n", "100.64.0.1:٨٧٨٨", "100.64.0.+1:8788", "100.64.0.01:8788", "100.64.1:8788", "100.64.0.1.1:8788", "100.64.0.256:8788",
+            "100.64.0.1:8788@example.com", "100.64.0.1:8788/x", "100.64.0.1:8788?x", "100.64.0.1:8788#x", "100.64.0.1:80:80", "a@100.64.0.1:8788",
+            "example.com:8788", "phone.tail1234.ts.net:8788", "localhost:8788", "192.168.1.9:8788", "10.0.0.5:8788", "8.8.8.8:80", "0.0.0.0:8788", "169.254.169.254:80",
+            "100.63.255.255:8788", "100.128.0.1:8788", "[::1]:8788", "[fd7a:115c:a1e0::2]:8788", "1681915905:8788", "0x64.64.0.1:8788",
+        )) assertFalse(bad, PeerNode.isPeerAddress(bad))
+    }
+
     @Test fun `nothing is sent to a Tailscale address over another network`() {
         fun ip(s: String) = InetAddress.getByName(s).address
         val peer = "100.64.0.2:8788"
@@ -1098,6 +1110,31 @@ class PeerNodeTest {
         assertTrue(PeerNode.staysInside(peer, me) { null })
         assertTrue(PeerNode.staysInside("127.0.0.1:8788", me) { throw AssertionError("asked") })
         assertTrue(PeerNode.staysInside("not an address", me) { throw AssertionError("asked") })
+    }
+
+    @Test fun `a hub is only called through Tailscale if that is where it is`() {
+        fun ip(s: String) = InetAddress.getByName(s)
+        fun stays(host: String, vararg found: String, me: String?, from: String?) =
+            Hub.staysInside(host, found.map(::ip), { me?.let { ip(it).address } }) { from?.let { ip(it).address } }
+        for (host in listOf("100.64.0.9", "hub", "hub.tail1234.ts.net", "HUB.tail1234.TS.net.")) {
+            assertTrue(host, stays(host, "100.64.0.9", me = "100.64.0.1", from = "100.64.0.1"))
+            assertFalse(host, stays(host, "100.64.0.9", me = null, from = "192.168.1.20"))
+        }
+        assertTrue(stays("hub.tail1234.ts.net", "100.64.0.9", "fd7a:115c:a1e0::9", me = "100.64.0.1", from = "100.64.0.1"))
+        assertFalse(stays("[fd7a:115c:a1e0::9]", "fd7a:115c:a1e0::9", me = null, from = null))
+        // A name of Tailscale's that leads somewhere else is not that hub.
+        assertFalse(stays("hub.tail1234.ts.net", "192.168.1.5", me = "100.64.0.1", from = "100.64.0.1"))
+        assertFalse(stays("hub.tail1234.ts.net.", "100.64.0.9", "203.0.113.5", me = "100.64.0.1", from = "100.64.0.1"))
+        // On the home network it is called as ever.
+        assertTrue(stays("192.168.1.5", "192.168.1.5", me = null, from = "192.168.1.20"))
+        assertFalse(stays("nowhere", me = "100.64.0.1", from = "100.64.0.1"))
+    }
+
+    @Test fun `a hub's token goes nowhere else`() {
+        val (elsewhere, asked) = scripted(answer("200 OK", "{}".toByteArray()))
+        val (hub, _) = scripted(answer("302 Found", ByteArray(0), "Location: http://$elsewhere/"))
+        assertEquals(302, (runCatching { Hub("http://$hub", "token", "Phone").info() }.exceptionOrNull() as HubError).status)
+        assertEquals(0, asked.size)
     }
 
     @Test fun `a device outside the group gets nothing`() {
@@ -1126,6 +1163,7 @@ class PeerNodeTest {
         val auth = "X-TailClip-Key: $token\r\nX-TailClip-Peer: %%%\r\n"
         assertEquals("HTTP/1.1 413 Content Too Large", raw("POST /v1/clip HTTP/1.1\r\n${auth}Content-Length: 2000000000\r\n\r\n"))
         assertEquals("HTTP/1.1 413 Content Too Large", raw("POST /v1/clip HTTP/1.1\r\n${auth}Content-Length: -5\r\n\r\n"))
+        for (bad in listOf("x", "", "99999999999999999999")) assertEquals("HTTP/1.1 400 Bad Request", raw("POST /v1/clip HTTP/1.1\r\n${auth}Content-Length: $bad\r\n\r\n"))
         assertNull(raw("POST /v1/clip HTTP/1.1\r\n${auth}Content-Length: 50\r\n\r\n{\"id\":"))
         assertEquals("HTTP/1.1 400 Bad Request", raw("POST /v1/clip HTTP/1.1\r\n${auth}Content-Length: 6\r\n\r\n{\"id\":"))
         assertEquals("HTTP/1.1 404 Not Found", raw("GET /v1/blob/../../state HTTP/1.1\r\n$auth\r\n"))

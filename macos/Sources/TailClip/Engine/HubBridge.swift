@@ -20,6 +20,14 @@ final class HubBridge {
     private let device: String
     private var task: Task<Void, Never>?
     private let session: URLSession
+    private static let lookups = DispatchQueue(label: "tailclip.hub", qos: .utility, attributes: .concurrent)
+
+    /// Follows no redirect: the token would go along to wherever it leads.
+    private final class StayingThere: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
 
     /// Called on the main queue.
     var onItem: (Item) -> Void = { _ in }
@@ -41,7 +49,9 @@ final class HubBridge {
         self.device = device
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 70
-        session = URLSession(configuration: cfg)
+        // Straight to the hub, as for peers: a web proxy has no business seeing what was copied.
+        cfg.connectionProxyDictionary = [:]
+        session = URLSession(configuration: cfg, delegate: StayingThere(), delegateQueue: nil)
     }
 
     func start() {
@@ -49,7 +59,7 @@ final class HubBridge {
             var backoff: UInt64 = 1
             while !Task.isCancelled, let self {
                 do {
-                    var r = self.request("/api/events?device=\(self.device.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")&platform=\(platformName)&version=\(appVersion)")
+                    var r = try await self.request("/api/events?device=\(self.device.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")&platform=\(platformName)&version=\(appVersion)")
                     r.timeoutInterval = 70
                     let (bytes, resp) = try await self.session.bytes(for: r)
                     guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.userAuthenticationRequired) }
@@ -71,17 +81,32 @@ final class HubBridge {
         }
     }
 
-    func stop() { task?.cancel() }
+    func stop() {
+        task?.cancel()
+        session.getAllTasks { $0.forEach { $0.cancel() } }
+    }
 
-    private func request(_ path: String) -> URLRequest {
-        var r = URLRequest(url: URL(string: base + path)!)
+    /// The session would stay for as long as the app runs. Only here, once nothing uses it any more:
+    /// a request that was made on one that has ended would take the app down.
+    deinit { session.invalidateAndCancel() }
+
+    /// Fails for a hub that Tailscale should carry when it doesn't: with Tailscale off, whoever has that
+    /// address on this network would get the token and every copy. A hub on the home network is called as ever.
+    private func request(_ path: String) async throws -> URLRequest {
+        guard let url = URL(string: base + path), let host = url.host else { throw URLError(.badURL) }
+        let stays = await withCheckedContinuation { c in
+            Self.lookups.async { c.resume(returning: Tailnet.hubStaysInside(host, found: Tailnet.addresses(of: host))) }
+        }
+        guard stays else { throw URLError(.cannotConnectToHost) }
+        try Task.checkCancellation()
+        var r = URLRequest(url: url)
         r.setValue(token, forHTTPHeaderField: "X-TailClip-Token")
         r.setValue(platformName, forHTTPHeaderField: "X-TailClip-Platform")
         return r
     }
 
     func sendText(_ text: String) async {
-        var r = request("/api/clip")
+        guard var r = try? await request("/api/clip") else { return }
         r.httpMethod = "POST"
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.httpBody = try? JSONSerialization.data(withJSONObject: ["text": text, "device": device, "platform": platformName])
@@ -90,7 +115,7 @@ final class HubBridge {
 
     func sendFile(_ url: URL, name: String, mime: String, kind: String) async {
         // Not in a header, which can't hold every name: Macs are called "Anna’s MacBook".
-        var r = request("/api/clip?device=\(device.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")")
+        guard var r = try? await request("/api/clip?device=\(device.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")") else { return }
         r.httpMethod = "POST"
         r.setValue(mime, forHTTPHeaderField: "Content-Type")
         r.setValue(name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "file", forHTTPHeaderField: "X-TailClip-Filename")
@@ -99,7 +124,7 @@ final class HubBridge {
     }
 
     func download(_ item: Item) async -> URL? {
-        guard let (tmp, resp) = try? await session.download(for: request("/api/files/\(item.id)")),
+        guard let r = try? await request("/api/files/\(item.id)"), let (tmp, resp) = try? await session.download(for: r),
               (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return tmp
     }

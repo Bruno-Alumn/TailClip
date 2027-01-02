@@ -8,6 +8,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.Proxy
 import java.net.URL
 import java.net.URLEncoder
 import java.text.Normalizer
@@ -101,7 +103,14 @@ class Hub(baseUrl: String, private val token: String, private val device: String
     val base = baseUrl.trimEnd('/')
 
     fun open(path: String, method: String = "GET", readTimeoutMs: Int = 30_000): HttpURLConnection {
-        val c = URL(base + path).openConnection() as HttpURLConnection
+        val url = URL(base + path)
+        // With Tailscale off, whoever has a hub's address there on this network would get the token and
+        // every copy. A hub on the home network is called as ever.
+        if (!staysInside(url.host, InetAddress.getAllByName(url.host).toList(), { P2P.tailscaleIp()?.address })) throw IOException("Tailscale isn't carrying calls to the hub")
+        // Straight to the hub, as for peers: a web proxy has no business seeing what was copied.
+        val c = url.openConnection(Proxy.NO_PROXY) as HttpURLConnection
+        // Wherever that leads, the token would go with it.
+        c.instanceFollowRedirects = false
         c.requestMethod = method
         c.connectTimeout = 10_000
         c.readTimeout = readTimeoutMs
@@ -184,6 +193,26 @@ class Hub(baseUrl: String, private val token: String, private val device: String
             // A bare name can be MagicDNS, but home routers answer for names as well.
             return host.endsWith(".ts.net") || (parts.size == 4 && parts[0] == 100 && parts[1] in 64..127)
         }
+
+        /**
+         * Whether `host`, found at the addresses `found`, may be called: a Tailscale address only from the phone's own
+         * address there, and a name of Tailscale's (`*.ts.net`) only if it leads to such an address.
+         */
+        fun staysInside(host: String, found: List<InetAddress>, me: () -> ByteArray?, sentFrom: (String) -> ByteArray? = PeerNode::sentFrom): Boolean {
+            val named = host.trimEnd('.').endsWith(".ts.net", ignoreCase = true)
+            // Which one is called isn't known, so it has to be fine for all of them.
+            return found.isNotEmpty() && found.all {
+                val ip = it.address
+                when {
+                    ip.size == 16 && ip.take(6) == TAILSCALE_V6 -> me() != null
+                    PeerNode.inTailscaleRange(ip) -> PeerNode.staysInside("${it.hostAddress}:0", me, sentFrom)
+                    else -> !named
+                }
+            }
+        }
+
+        /** fd7a:115c:a1e0::/48 */
+        private val TAILSCALE_V6 = listOf(0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0).map { it.toByte() }
 
         /**
          * Reads a pairing link like `http://100.x.y.z:8787/?token=abc` (what the web app's

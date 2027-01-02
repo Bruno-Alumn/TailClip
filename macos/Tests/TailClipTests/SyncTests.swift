@@ -157,6 +157,28 @@ final class SyncTests: XCTestCase {
         }
     }
 
+    func testAFileIsStillWaitedForWhenItIsSentAgainOrSomethingIsGivenToThisMac() async throws {
+        let b = await device(.generate(), "B"), data = try file(50_000).data
+        let clip = fileClip(data, stamp: b.stampNow() + 1)
+        b.accept(clip, how: "test")
+        async let coming = b.fetchBlob(clip, retryingAfter: [60])
+        await until { b.isFetching }
+        await until { !b.isFetching }
+        // The same file once more, and then something for this Mac alone.
+        var again = clip
+        (again.id, again.stamp) = ("again", clip.stamp + 1)
+        b.accept(again, how: "test")
+        b.acceptGiven(Clip(id: "given", origin: "z", originName: "Z", stamp: clip.stamp + 2, kind: "text", text: "for you", name: nil, mime: nil, size: 7, sha256: Data("for you".utf8).sha256Hex, createdAt: ""))
+        XCTAssertEqual(b.newest?.text, "for you")
+        try await Task.sleep(for: .milliseconds(300))
+        let o = try await other(of: b, .held(whole(data)))
+        defer { o.stop() }
+        await until { o.requests.last?.head.contains("/v1/blob/") == true }
+        o.release()
+        let got = await coming
+        XCTAssertEqual(try got.map { try Data(contentsOf: $0) }, data)
+    }
+
     /// A device that answers its one request with `answer`, and hangs up once `enough`. Returns
     /// its address, and later what it was sent.
     private func answering(_ answer: Data, enough: @escaping () -> Bool = { true }) async throws -> (addr: String, asked: () async -> String) {
@@ -1460,8 +1482,18 @@ final class SyncTests: XCTestCase {
             let got = await b.fetchBlob(clip)
             XCTAssertEqual(try Data(contentsOf: XCTUnwrap(got)), data, name)
 
-            // The rest of it, packed by itself.
             guard packs else { continue }
+            // While too many are being packed, it goes as it is.
+            let turns = a.server.packingTurns
+            let take = { (most: TimeInterval) in turns.wait(timeout: .now() + most) == .success }
+            for _ in 0..<8 { XCTAssertTrue(take(5)) }
+            XCTAssertFalse(take(0), "all were given back, and no more than that")
+            let busy = await wire(a, clip.sha256, "X-TailClip-Accept: deflate\r\n")
+            XCTAssertFalse(busy.head.contains("Encoding"), name)
+            XCTAssertEqual(busy.body, data, name)
+            for _ in 0..<8 { turns.signal() }
+
+            // The rest of it, packed by itself.
             let rest = await wire(a, clip.sha256, "X-TailClip-Accept: deflate\r\nRange: bytes=1000001-\r\n")
             XCTAssertTrue(rest.head.hasPrefix("HTTP/1.1 206") && rest.head.contains("Content-Range: bytes 1000001-\(data.count - 1)/\(data.count)\r\n"), rest.head)
             XCTAssertEqual(try Packing.unpack(rest.body, atMost: data.count), data[1_000_001...])

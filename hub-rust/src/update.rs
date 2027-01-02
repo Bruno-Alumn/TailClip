@@ -111,8 +111,10 @@ pub fn sum_for(sums: &str, name: &str) -> Option<String> {
 
 fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
     let ua = format!("TailClip/{VERSION}");
+    // Nor by way of a redirect. Plain only from a server of one's own, for testing.
+    let schemes = if api_url().starts_with("http://") { "=https,http" } else { "=https" };
     let out = Command::new("curl")
-        .args(["-fsSL", "--proto", "=https,http", "-A", &ua])
+        .args(["-fsSL", "--proto", schemes, "-A", &ua])
         .args(args)
         .stdin(Stdio::null())
         .output()

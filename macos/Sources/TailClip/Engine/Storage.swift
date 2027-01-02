@@ -205,6 +205,8 @@ enum Storage {
     /// Loads `state.json`, `newest.json`, and `pinned.json` independently, falling back to legacy
     /// inline `newest`/`pinned` in `state.json` when the split sidecar files are not present yet.
     static func load(from dir: URL) -> Loaded {
+        keeping.lock()
+        defer { keeping.unlock() }
         let stateURL = dir.appendingPathComponent(stateFile)
         let newestURL = dir.appendingPathComponent(newestFile)
         let pinnedURL = dir.appendingPathComponent(pinnedFile)
@@ -324,8 +326,11 @@ enum Storage {
     /// Writes `data` atomically to `file` with 0600 permissions, keeping any unreadable file first.
     static func writeFile(_ data: Data, to file: URL) -> Error? {
         do {
-            guard keeping.withLock({ !notKept.contains(file) || keep(file) != nil }) else { return CocoaError(.fileWriteNoPermission) }
-            try data.write(to: file, options: [.atomic])
+            // In one step: whoever reads it meanwhile would keep the old one once more.
+            try keeping.withLock {
+                guard !notKept.contains(file) || keep(file) != nil else { throw CocoaError(.fileWriteNoPermission) }
+                try data.write(to: file, options: [.atomic])
+            }
         } catch {
             return error
         }
@@ -561,6 +566,21 @@ enum Tailnet {
         return Status(selfIP: v4(me), selfName: me["HostName"] as? String, online: online, others: others)
     }
 
+    /// Whether `addr` can be another device's: an IPv4 address of Tailscale's, or this Mac itself in
+    /// tests, and a port, written the one usual way. Addresses come from other devices, and the
+    /// group's key goes along with every call: never to a name, or to a device outside Tailscale.
+    static func isPeerAddress(_ addr: String) -> Bool {
+        let parts = addr.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, let port = UInt16(parts[1]), port != 0 else { return false }
+        let ip = parts[0].split(separator: ".", omittingEmptySubsequences: false).compactMap { UInt8($0) }
+        // Written out again it is the same, so nothing else was in there.
+        guard ip.count == 4, Array("\(ip.map(String.init).joined(separator: ".")):\(port)".utf8) == Array(addr.utf8) else { return false }
+        return ip[0] == 127 || inRange(String(parts[0]))
+    }
+
+    /// Whether another device may be called at `addr`.
+    static func mayCall(_ addr: String) -> Bool { isPeerAddress(addr) && staysInside(addr) }
+
     /// Whether a call to `addr` stays inside Tailscale, given this Mac's own address there and
     /// the one the system would send it from. With Tailscale off, or to a device that has left
     /// the tailnet, a call to a Tailscale address goes out over whatever network there is:
@@ -570,6 +590,31 @@ enum Tailnet {
         // Where nothing can be sent at all, nothing leaks either.
         guard inRange(to), let from = sentFrom(to) else { return true }
         return from == me()
+    }
+
+    /// The same rule for a 0.x hub, which may also be on the home network: whether `host`, found at
+    /// the addresses `found`, may be called. A name of Tailscale's (`*.ts.net`) that leads somewhere
+    /// else is not that hub.
+    static func hubStaysInside(_ host: String, found: [String], me: () -> String? = localIP, sentFrom: (String) -> String? = sentFrom) -> Bool {
+        var name = host.lowercased()
+        while name.hasSuffix(".") { name.removeLast() }
+        // Which one is called isn't known, so it has to be fine for all of them.
+        return !found.isEmpty && found.allSatisfy { ip in
+            if ip.lowercased().hasPrefix("fd7a:115c:a1e0:") { return me() != nil }
+            return inRange(ip) ? staysInside(ip, me: me, sentFrom: sentFrom) : !name.hasSuffix(".ts.net")
+        }
+    }
+
+    /// The addresses of a host. Waits for the network.
+    static func addresses(of host: String) -> [String] {
+        var hints = addrinfo(), first: UnsafeMutablePointer<addrinfo>?
+        hints.ai_socktype = SOCK_STREAM
+        guard getaddrinfo(host, nil, &hints, &first) == 0, let first else { return [] }
+        defer { freeaddrinfo(first) }
+        return sequence(first: first, next: { $0.pointee.ai_next }).compactMap {
+            var name = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            return getnameinfo($0.pointee.ai_addr, $0.pointee.ai_addrlen, &name, socklen_t(name.count), nil, 0, NI_NUMERICHOST) == 0 ? String(cString: name) : nil
+        }
     }
 
     /// Tailscale's addresses, 100.64.0.0/10.
