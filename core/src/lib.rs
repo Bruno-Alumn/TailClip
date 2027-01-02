@@ -426,19 +426,41 @@ struct SplitStore {
     state_disk: DiskState,
     newest_disk: DiskState,
     pinned_disk: DiskState,
+    /// The clips that those two files hold. None if that isn't known.
+    newest_there: Option<Vec<ClipKey>>,
+    pinned_there: Option<Vec<ClipKey>>,
 }
+
+/// Tells clips apart without looking at what is in them, which can be megabytes: a clip doesn't
+/// change, and sent again it has another stamp.
+type ClipKey = (u64, String, String, String);
+
+fn clip_keys<'a>(clips: impl IntoIterator<Item = &'a Clip>) -> Vec<ClipKey> {
+    clips.into_iter().map(|c| (c.stamp, c.origin.clone(), c.id.clone(), c.sha256.clone())).collect()
+}
+
+/// Clips to save, and what tells them apart.
+type Changed = Option<(Vec<ClipKey>, Vec<Clip>)>;
 
 impl SplitStore {
     fn sync(&mut self, node: &Node) -> std::io::Result<()> {
-        let (saved, newest, pinned) = node.snapshot();
-        let newest_bytes = newest.as_ref().map(serde_json::to_vec).transpose().map_err(std::io::Error::other)?;
-        let pinned_bytes = (!pinned.is_empty()).then(|| serde_json::to_vec(&pinned)).transpose().map_err(std::io::Error::other)?;
+        let (saved, newest, pinned) = node.snapshot(self.newest_there.as_deref(), self.pinned_there.as_deref());
         let state_bytes = serde_json::to_vec(&saved).map_err(std::io::Error::other)?;
 
         // Write & sync newest.json and pinned.json BEFORE replacing state.json so a crash
         // mid-migration from a monolithic legacy state.json never loses data.
-        Self::sync_optional(&self.newest_path, newest_bytes.as_deref(), &mut self.newest_disk)?;
-        Self::sync_optional(&self.pinned_path, pinned_bytes.as_deref(), &mut self.pinned_disk)?;
+        if let Some((keys, newest)) = newest {
+            self.newest_there = None;
+            let bytes = newest.first().map(serde_json::to_vec).transpose().map_err(std::io::Error::other)?;
+            Self::sync_optional(&self.newest_path, bytes.as_deref(), &mut self.newest_disk)?;
+            self.newest_there = Some(keys);
+        }
+        if let Some((keys, pinned)) = pinned {
+            self.pinned_there = None;
+            let bytes = (!pinned.is_empty()).then(|| serde_json::to_vec(&pinned)).transpose().map_err(std::io::Error::other)?;
+            Self::sync_optional(&self.pinned_path, bytes.as_deref(), &mut self.pinned_disk)?;
+            self.pinned_there = Some(keys);
+        }
         Self::sync_required(&self.state_path, &state_bytes, &mut self.state_disk)?;
         Ok(())
     }
@@ -1494,7 +1516,7 @@ impl Node {
             .build()
             .into();
         let label = state_path.display().to_string();
-        let mut store = SplitStore { state_path, newest_path, pinned_path, state_disk, newest_disk, pinned_disk };
+        let mut store = SplitStore { state_path, newest_path, pinned_path, state_disk, newest_disk, pinned_disk, newest_there: None, pinned_there: None };
         let node = Arc::new_cyclic(|this: &Weak<Self>| Self {
             me: Mutex::new(PeerInfo { id, name, platform: platform().into(), addr: String::new(), version: VERSION.into() }),
             token: key.request_token(),
@@ -1694,8 +1716,9 @@ impl Node {
         self.saver.flush();
     }
 
-    /// What belongs on the disk now, split into metadata, shared newest clip, and pinned clips.
-    fn snapshot(&self) -> (Saved, Option<Clip>, Vec<Clip>) {
+    /// What belongs on the disk now: metadata, and the group's newest clip and the pinned ones if they
+    /// aren't those that are there already.
+    fn snapshot(&self, newest_there: Option<&[ClipKey]>, pinned_there: Option<&[ClipKey]>) -> (Saved, Changed, Changed) {
         let id = self.me().id;
         let (blobs, read) = {
             let held = self.blobs.lock().unwrap();
@@ -1716,8 +1739,12 @@ impl Node {
             removed: st.removed.iter().cloned().collect(),
             pinned: Vec::new(),
         };
-        let newest = st.shared().cloned();
-        let pinned = st.pinned.clone();
+        let changed = |clips: &[&Clip], there: Option<&[ClipKey]>| {
+            let keys = clip_keys(clips.iter().copied());
+            (there != Some(&keys[..])).then(|| (keys, clips.iter().copied().cloned().collect()))
+        };
+        let newest = changed(&st.shared().into_iter().collect::<Vec<_>>(), newest_there);
+        let pinned = changed(&st.pinned.iter().collect::<Vec<_>>(), pinned_there);
         (saved, newest, pinned)
     }
 
@@ -5020,6 +5047,48 @@ mod tests {
         // It didn't answer once, and still is.
         node.mark_offline("c", Instant::now());
         assert_eq!(node.to_greet(&net), ["100.64.0.4:8788"], "nor is any other device of theirs asked");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clips_are_only_copied_to_be_saved_if_they_changed() {
+        let dir = std::env::temp_dir().join(format!("tailclip-changed-{}", uuid::Uuid::new_v4()));
+        let node = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
+        let keys = |changed: &Changed| changed.as_ref().map(|(keys, clips)| { assert_eq!(*keys, clip_keys(clips)); keys.clone() });
+        let (_, none, no_pins) = node.snapshot(None, None);
+        assert_eq!((keys(&none), keys(&no_pins)), (Some(vec![]), Some(vec![])), "what is there isn't known");
+        let first = node.new_text_clip("first".into());
+        assert!(node.pin(&first.sha256, true));
+        let (_, newest, pinned) = node.snapshot(keys(&none).as_deref(), keys(&no_pins).as_deref());
+        let (newest, pinned) = (keys(&newest), keys(&pinned));
+        assert!(newest.is_some() && pinned.is_some());
+        let (_, same, same_pins) = node.snapshot(newest.as_deref(), pinned.as_deref());
+        assert!(same.is_none() && same_pins.is_none());
+        // The same text again is another clip, and the pin is still the one it was.
+        node.new_text_clip("first".into());
+        assert!(node.snapshot(newest.as_deref(), None).1.is_some());
+        // Something given to this device only doesn't go there.
+        let (_, latest, _) = node.snapshot(None, None);
+        node.accept_given(Clip { id: "given".into(), origin: "z".into(), ..Clip::text("for you".into()) });
+        assert!(node.snapshot(keys(&latest).as_deref(), None).1.is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A write that fails is made up for, though the clip is the same by then.
+    #[test]
+    fn a_clip_that_could_not_be_saved_is_saved_later() {
+        let dir = std::env::temp_dir().join(format!("tailclip-later-{}", uuid::Uuid::new_v4()));
+        let node = Node::open_in(dir.clone(), GroupKey::generate(), "A".into());
+        node.flush();
+        // A folder in the place of the file.
+        fs::create_dir_all(dir.join("newest.json/x")).unwrap();
+        node.new_text_clip("kept".into());
+        node.flush();
+        assert!(dir.join("newest.json").is_dir());
+        fs::remove_dir_all(dir.join("newest.json")).unwrap();
+        node.flush();
+        let saved: Clip = serde_json::from_slice(&fs::read(dir.join("newest.json")).unwrap()).unwrap();
+        assert_eq!(saved.text.as_deref(), Some("kept"));
         let _ = fs::remove_dir_all(dir);
     }
 

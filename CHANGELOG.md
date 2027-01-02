@@ -3,6 +3,31 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.34.0] - 2027-01-02
+
+Stricter about where your clips go, and easier to use with a keyboard, a screen reader or large letters.
+
+### Security
+- Devices are only called at Tailscale addresses. A device in the group could name any other address, and the group's key would have gone there.
+- Mac and Android: the connection to an older hub no longer goes through a web proxy, follows no redirect, and waits while Tailscale is off if the hub is on Tailscale.
+- Hub: the install scripts only take a plain host name or address from the request, and updates are only downloaded over HTTPS.
+
+### Changed
+- Windows and Linux: saving the list of devices no longer copies the latest clip and the pinned texts each time.
+- Mac: at most eight files are packed at the same time for other devices. More than that are sent as they are.
+- Windows and Linux: Enter downloads a large file that waits, and the arrow keys work from every row of the panel. The welcome window grows with its text, and "Leave group" has to be confirmed again after the settings were closed.
+- Mac: ⌘, and ⌘Q work in the menu, and VoiceOver says each button once and tells when a clip is pinned or removed.
+- Android: "Clear" is large enough for a finger, and the notice that Tailscale is off comes before the other hints.
+- Mac, Windows and Linux: a long device name no longer hides the time or how much of a file is here.
+
+### Fixed
+- Mac: a file is still waited for when it is sent again, or when something is sent to this Mac only meanwhile.
+- Windows and Linux: if the file with the latest clip or the pinned texts is damaged, what an older version had saved is used.
+- Windows and Linux: why an older file couldn't be copied is shown in full.
+- Android: removing a clip ends its download right away, even if the other device went silent.
+- Android: what was typed to find a clip no longer hides clips after the list was cleared.
+- Android: settings say so when the QR code scanner can't start.
+
 ## [0.33.0] - 2027-01-02
 
 Lighter state saving on desktop and more resilient multi-file unpacking on Android.
