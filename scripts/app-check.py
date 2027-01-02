@@ -1020,7 +1020,10 @@ class Check:
                     st = json.load(f)
                 with open(self.path("daemon", "newest.json"), encoding="utf-8") as f:
                     nw = json.load(f)
-                return nw.get("sha256") == clip["sha256"] and clip["sha256"] in st.get("blobs", {})
+                return (
+                    isinstance(nw, dict) and nw.get("sha256") == clip["sha256"]
+                    and any(isinstance(b, list) and b and b[0] == clip["sha256"] for b in st.get("blobs", []))
+                )
             except (OSError, ValueError):
                 return False
         until("the daemon saved its clip", daemon_saved)
