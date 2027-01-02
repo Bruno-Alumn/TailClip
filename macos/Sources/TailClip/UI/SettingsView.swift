@@ -23,6 +23,7 @@ struct SettingsView: View {
 // MARK: General
 
 private struct GeneralTab: View {
+    private static let taken = "Another app uses these keys. Choose others."
     @Environment(AppModel.self) private var model
     @State private var name = ""
     @State private var login = false
@@ -45,7 +46,8 @@ private struct GeneralTab: View {
                     Text("Open recent clips with")
                     Text("From any app: choose a clip with the arrow keys or type to find it, press Return, and paste. ⇧Return leaves out its formatting.")
                 }
-                if model.shortcutTaken { Warning("Another app uses these keys. Choose others.") }
+                .onChange(of: model.shortcutTaken) { if $1 { announce(Self.taken) } }
+                if model.shortcutTaken { Warning(Self.taken) }
                 if model.shortcut != .off {
                     Toggle(isOn: $model.pasteChosen) {
                         Text("Paste the clip you choose")
@@ -292,7 +294,7 @@ private struct AboutTab: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            Image(nsImage: appIcon).resizable().frame(width: 72, height: 72)
+            Image(nsImage: appIcon).resizable().frame(width: 72, height: 72).accessibilityHidden(true)
             Text("TailClip").font(.title2.weight(.semibold))
             Text("Version \(appVersion)").foregroundStyle(.secondary)
             if let u = model.update {

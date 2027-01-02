@@ -31,6 +31,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -288,7 +289,7 @@ private fun PairScreen(onPaired: () -> Unit) {
                         .addOnFailureListener { error = res.getString(R.string.pair_scan_failed) }
                 },
                 enabled = !busy,
-                modifier = Modifier.fillMaxWidth().height(52.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
             ) {
                 Icon(Icons.Outlined.QrCodeScanner, null)
                 Spacer(Modifier.width(10.dp))
@@ -334,6 +335,9 @@ private fun updateAction(installing: Int?, byHand: Boolean): String = when {
 }
 
 // ---------------------------------------------------------------------------- home
+
+/** Up to so many clips can be seen at a glance. More can be searched. */
+private const val MANY = 6
 
 /** Between the parts of the home screen. */
 private val GAP = 12.dp
@@ -386,6 +390,9 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
         LaunchedEffect(search) {
             if (search.isNotEmpty()) list.layoutInfo.visibleItemsInfo.find { it.key == "search" }?.let { list.animateScrollBy(it.offset.toFloat()) }
         }
+        // Without the field there is nothing to see of it, and it would hide clips once the field is back.
+        val searchable = status.items.size > MANY
+        LaunchedEffect(searchable) { if (!searchable) search = "" }
         LazyColumn(
             Modifier.fillMaxSize().padding(pad).imePadding(), list,
             contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp - GAP + barBelow()),
@@ -394,12 +401,12 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
             // lie against each other, which is why the space between the others is not the list's.
             fun part(key: String? = null, content: @Composable () -> Unit) = item(key) { Box(Modifier.padding(bottom = GAP)) { content() } }
             if (status.conn == Conn.Unauthorized) part {
-                Notice(stringResource(R.string.unauth_title), stringResource(R.string.unauth_body), stringResource(R.string.pair_again), onPairAgain)
+                Notice(stringResource(R.string.unauth_title), stringResource(R.string.unauth_body), stringResource(R.string.pair_again), onAction = onPairAgain)
             }
             update?.let { u ->
                 part {
                     val body = updateResult ?: stringResource(if (byHand) R.string.update_body_by_hand else R.string.update_body)
-                    Notice(stringResource(R.string.update_title, u.version), body, updateAction(installing, byHand)) { Updates.install(ctx) }
+                    Notice(stringResource(R.string.update_title, u.version), body, updateAction(installing, byHand), enabled = installing == null) { Updates.install(ctx) }
                 }
             }
             part { SetupHints(onSettings) }
@@ -422,15 +429,16 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
                     part {
                         Row(verticalAlignment = Alignment.Bottom) {
                             Box(Modifier.weight(1f)) { SectionTitle(stringResource(R.string.recent)) }
-                            // A hub keeps its own history. Not a TextButton: its height would push the list down.
-                            if (!prefs.hubPaired) Text(
-                                stringResource(R.string.clear), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.clip(CircleShape).clickable(role = Role.Button) { P2P.clearRecent(prefs) }.padding(start = 12.dp, top = 8.dp, end = 12.dp),
-                            )
+                            // A hub keeps its own history. Large enough for a finger; the text stays level with the title.
+                            val clear = stringResource(R.string.clear_recent)
+                            if (!prefs.hubPaired) Box(
+                                Modifier.clip(CircleShape).clickable(role = Role.Button) { search = ""; P2P.clearRecent(prefs) }
+                                    .defaultMinSize(48.dp, 48.dp).padding(horizontal = 12.dp),
+                                contentAlignment = Alignment.BottomCenter,
+                            ) { Text(stringResource(R.string.clear), Modifier.semantics { contentDescription = clear }, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary) }
                         }
                     }
-                    // A few can be seen at a glance.
-                    if (items.size > 6) part("search") {
+                    if (searchable) part("search") {
                         OutlinedTextField(
                             value = search, onValueChange = { search = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, shape = CircleShape,
                             placeholder = { Text(stringResource(R.string.search_clips)) },
@@ -438,13 +446,15 @@ private fun HomeScreen(typed: MutableState<String>, onSettings: () -> Unit, onPa
                             trailingIcon = { if (search.isNotEmpty()) IconButton(onClick = { search = "" }) { Icon(Icons.Outlined.Close, stringResource(R.string.clear_search)) } },
                         )
                     }
-                    val found = items.drop(1).filter { items.size <= 6 || it.has(search.trim()) }
+                    val found = items.drop(1).filter { !searchable || it.has(search.trim()) }
+                    // A row stays what it is when others come and go, for TalkBack too. Two that are the same would end the app.
+                    val keys = HashSet<String>().let { had -> found.mapIndexed { i, c -> if (had.add(c.sha256)) "clip ${c.sha256}" else "clip $i" } }
                     if (found.isEmpty()) part {
                         Text(
                             stringResource(R.string.nothing_found), Modifier.fillMaxWidth().padding(vertical = 24.dp).semantics { liveRegion = LiveRegionMode.Polite },
                             color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                         )
-                    } else items(found.size, contentType = { "clip" }) { i ->
+                    } else items(found.size, key = { keys[it] }, contentType = { "clip" }) { i ->
                         // Together they look like one card.
                         val card = MaterialTheme.shapes.medium
                         val top = if (i == 0) card.topStart else ZeroCornerSize
@@ -496,14 +506,14 @@ private fun SectionTitle(text: String) {
 }
 
 @Composable
-private fun Notice(title: String, body: String, action: String, onAction: () -> Unit) {
+private fun Notice(title: String, body: String, action: String, enabled: Boolean = true, onAction: () -> Unit) {
     Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
         Column(Modifier.padding(16.dp)) {
             Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(4.dp))
             Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(12.dp))
-            Button(onClick = onAction) { Text(action) }
+            Button(onClick = onAction, enabled = enabled) { Text(action) }
         }
     }
 }
@@ -530,6 +540,8 @@ private fun SetupHints(onSettings: () -> Unit) {
     val tailscaleOff = tailscaleOff(prefs)
     val needsBattery = !ctx.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName)
     when {
+        // Without it, nothing is synced. The others can wait.
+        tailscaleOff -> TailscaleOffNotice()
         needsNotif -> Notice(stringResource(R.string.hint_notif_title), stringResource(R.string.hint_notif_body), stringResource(R.string.allow)) {
             refusedOnceBefore = refusedNotificationsOnce(activity)
             notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -537,7 +549,6 @@ private fun SetupHints(onSettings: () -> Unit) {
         needsBattery -> Notice(stringResource(R.string.hint_battery_title), stringResource(R.string.hint_battery_body), stringResource(R.string.allow)) {
             requestBatteryExemption(ctx)
         }
-        tailscaleOff -> TailscaleOffNotice()
         !prefs.sawStartup && prefs.needsTailscale -> Notice(stringResource(R.string.hint_startup_title), stringResource(R.string.hint_startup_body), stringResource(R.string.hint_startup_show)) {
             prefs.sawStartup = true
             onSettings()
@@ -1080,7 +1091,7 @@ private fun SettingsScreen(onBack: () -> Unit, onUnpaired: () -> Unit) {
                         else -> result ?: stringResource(R.string.set_about_help)
                     },
                     if (update != null) updateAction(installing, byHand) else stringResource(R.string.check),
-                    live = checking || result != null,
+                    live = checking || result != null, enabled = !checking && installing == null,
                 ) { if (update != null) Updates.install(ctx) else Updates.check(ctx, force = true) }
                 if (Updates.CAN_BE_ALONE) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -1123,7 +1134,7 @@ private fun HubPairRow() {
                     note = res.getString(R.string.set_hub_paired)
                 }.onFailure { note = res.getString(R.string.pair_unreachable, url.removePrefix("http://")) }
             }
-        }
+        }.addOnFailureListener { note = res.getString(R.string.scan_failed) }
     }
 }
 
@@ -1148,7 +1159,7 @@ private fun P2PSettings(onUnpaired: () -> Unit) {
                 prefs.p2pSeed = invite.second
                 joined = true
                 Thread { P2P.start(ctx) }.start()
-            }
+            }.addOnFailureListener { note = res.getString(R.string.scan_failed) }
         }
     } else {
         val online = peers.values.count { it.online }
@@ -1253,7 +1264,7 @@ private fun SwitchRow(title: String, help: String, checked: Boolean, onChange: (
 }
 
 @Composable
-private fun ActionRow(title: String, help: String, action: String?, live: Boolean = false, onAction: () -> Unit) {
+private fun ActionRow(title: String, help: String, action: String?, live: Boolean = false, enabled: Boolean = true, onAction: () -> Unit) {
     val words: @Composable (Modifier) -> Unit = { modifier ->
         Column(modifier) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
@@ -1265,12 +1276,12 @@ private fun ActionRow(title: String, help: String, action: String?, live: Boolea
     if (action != null && androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.5f) Column(Modifier.fillMaxWidth().padding(16.dp)) {
         words(Modifier)
         Spacer(Modifier.height(8.dp))
-        FilledTonalButton(onClick = onAction) { Text(action) }
+        FilledTonalButton(onClick = onAction, enabled = enabled) { Text(action) }
     } else Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
         words(Modifier.weight(1f))
         if (action != null) {
             Spacer(Modifier.width(12.dp))
-            FilledTonalButton(onClick = onAction) { Text(action) }
+            FilledTonalButton(onClick = onAction, enabled = enabled) { Text(action) }
         }
     }
 }

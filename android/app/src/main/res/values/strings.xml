@@ -43,6 +43,7 @@
     <string name="pair_not_a_link">That isn’t a TailClip pairing code. Scan the QR code another of your devices shows.</string>
     <string name="pair_bad_token">The hub didn’t accept that token. Show the QR code again and scan the new one.</string>
     <string name="pair_unreachable">Couldn’t reach the hub at %s. Check that Tailscale is on.</string>
+    <string name="scan_failed">The scanner didn’t start. It needs Google Play services.</string>
     <string name="pair_scan_failed">The scanner didn’t start. Try pasting the invite instead.</string>
     <string name="pair_again">Pair again</string>
 
@@ -62,6 +63,7 @@
     <string name="latest">Latest</string>
     <string name="recent">Recent</string>
     <string name="clear">Clear</string>
+    <string name="clear_recent">Clear recent clips</string>
     <string name="search_clips">Search recent clips</string>
     <string name="clear_search">Clear search</string>
     <string name="nothing_found">Nothing found</string>

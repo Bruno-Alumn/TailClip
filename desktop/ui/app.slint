@@ -21,6 +21,8 @@ export struct AppRow {
 export struct RecentRow {
     sha: string,
     line: string,
+    // The device it is from, which may be cut short, and what comes after it, which isn't.
+    from: string,
     meta: string,
     pinned: bool,
     can-pin: bool,
@@ -48,6 +50,8 @@ export global AppState {
     in-out property <bool> clip-is-several;
     in-out property <string> clip-text;
     in-out property <string> clip-name;
+    // The device it is from, which may be cut short, and what comes after it, which isn't.
+    in-out property <string> clip-from;
     in-out property <string> clip-meta;
     // An image's or file's size, and what keeps it from being here.
     in-out property <string> clip-detail;
@@ -62,6 +66,8 @@ export global AppState {
     // The clips before the newest one, or all that match what was typed (`search`).
     in-out property <[RecentRow]> recent;
     in-out property <string> search;
+    // Why one of them couldn't be copied.
+    in-out property <string> recent-note;
     // Goes up each time the panel opens.
     in-out property <int> openings;
     // Goes up when an arrow key asks for the list of recent clips.
@@ -226,6 +232,8 @@ component PanelRow inherits Rectangle {
     callback pin();
     // Delete.
     callback remove();
+    // One of a list. Any other leaves those four to the panel.
+    in property <bool> in-list;
     // The mouse is over the row, or it has the keyboard.
     out property <bool> pointed: area.has-hover || keys.has-focus;
     public function take-focus() { keys.focus(); }
@@ -244,6 +252,7 @@ component PanelRow inherits Rectangle {
         key-pressed(event) => {
             if (event.text == Key.Return && event.modifiers.shift) { root.plain(); return accept; }
             if (event.text == Key.Return || event.text == " ") { root.clicked(); return accept; }
+            if (!root.in-list) { return reject; }
             if (event.text == Key.DownArrow) { root.step(1); return accept; }
             if (event.text == Key.UpArrow) { root.step(-1); return accept; }
             if (event.text == "p" && event.modifiers.control && !event.modifiers.alt) { root.pin(); return accept; }
@@ -275,6 +284,15 @@ component MenuRow inherits PanelRow {
         Rectangle { horizontal-stretch: 1; }
         Text { text: shortcut; vertical-alignment: center; font-size: 12px; color: Palette.foreground.with-alpha(0.6); }
     }
+}
+
+// Where a clip is from, and when or how far along. Only the device's name is cut short.
+component FromAndMeta inherits HorizontalLayout {
+    in property <string> from;
+    in property <string> meta;
+    Text { text: root.from; font-size: 11px; overflow: elide; color: Palette.foreground.with-alpha(0.6); accessible-label: root.from + root.meta; }
+    Text { text: root.meta; font-size: 11px; color: Palette.foreground.with-alpha(0.6); accessible-role: none; }
+    Rectangle { horizontal-stretch: 1; }
 }
 
 // The clips before the newest one. Each shows one line; the app passes no more than that,
@@ -328,7 +346,8 @@ component RecentClips inherits VerticalLayout {
                 changed wanted => { if (self.wanted) { self.take-focus(); } }
                 changed unseen => { if (self.unseen != "") { AppState.make-picture(self.unseen); } }
                 init => { if (self.unseen != "") { AppState.make-picture(self.unseen); } }
-                label: "Copy " + clip.line + ", " + clip.meta;
+                in-list: true;
+                label: "Copy " + clip.line + ", " + (clip.pinned ? "pinned, " : "") + clip.from + clip.meta;
                 height: root.row-height;
                 next: root.search != "" && root.at < 0 && i == 0;
                 clicked => { AppState.copy-recent(clip.sha, false); }
@@ -347,7 +366,7 @@ component RecentClips inherits VerticalLayout {
                     alignment: center;
                     spacing: 1px;
                     Text { text: clip.line; overflow: elide; color: Palette.foreground; }
-                    Text { text: clip.meta; font-size: 11px; overflow: elide; color: Palette.foreground.with-alpha(0.6); }
+                    FromAndMeta { from: clip.from; meta: clip.meta; }
                 }
                 if row.in-view && clip.has-picture: Rectangle {
                     x: parent.width - self.width - 12px;
@@ -435,6 +454,7 @@ export component Flyout inherits Window {
                     return accept;
                 }
                 if (event.text == Key.Return && (AppState.clip-is-text || AppState.clip-has-file)) { AppState.copy-clip(event.modifiers.shift); return accept; }
+                if (event.text == Key.Return && AppState.clip-can-download) { AppState.download(); return accept; }
                 if (event.text == Key.DownArrow) { AppState.to-recent += 1; return accept; }
                 if (event.text == "p" && event.modifiers.control && !event.modifiers.alt) { AppState.pin(AppState.search != "" && AppState.recent.length > 0 ? AppState.recent[0].sha : ""); return accept; }
                 // Anything else is typed to find a clip. AltGr, which some letters take, counts as Ctrl and Alt.
@@ -494,7 +514,7 @@ export component Flyout inherits Window {
                                 spacing: 4px;
                                 Text { text: "Latest"; font-size: 11px; font-weight: 600; color: Palette.foreground.with-alpha(0.6); }
                                 Rectangle { horizontal-stretch: 1; }
-                                Text { text: AppState.clip-meta; font-size: 11px; color: Palette.foreground.with-alpha(0.6); overflow: elide; }
+                                FromAndMeta { horizontal-stretch: 0; from: AppState.clip-from; meta: AppState.clip-meta; }
                             }
                             if AppState.clip-is-text: Text {
                                 text: AppState.clip-text;
@@ -544,6 +564,12 @@ export component Flyout inherits Window {
                     }
 
                     if AppState.recent.length > 0 || AppState.search != "": RecentClips { rows-in-view: AppState.notice-title == "" ? 4 : 2; }
+
+                    if AppState.recent-note != "": HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        Text { text: AppState.recent-note; wrap: word-wrap; font-size: 12px; color: Palette.foreground.with-alpha(0.7); accessible-live-region: polite; }
+                    }
 
                     if !AppState.has-clip: VerticalLayout {
                         padding: 14px;
@@ -606,6 +632,11 @@ export component SettingsWindow inherits Window {
     min-height: 480px;
     /// "Leave group…" was clicked and waits for a second click.
     property <bool> leaving: false;
+    // Not any more once the settings are opened again, or something else in them.
+    property <int> opened: AppState.settings-opened;
+    changed opened => { root.leaving = false; }
+    property <int> tab: AppState.settings-tab;
+    changed tab => { root.leaving = false; }
     background: Palette.background;
     default-font-size: 13px;
 
@@ -666,9 +697,10 @@ export component SettingsWindow inherits Window {
                         }
                         if AppState.shortcuts.length > 0: Row {
                             label: "Open TailClip with";
-                            hint: AppState.shortcut-taken ? "Another app uses these keys. Choose others." : "From any app: choose a clip with the arrow keys or type to find it, press Enter, and paste. Shift+Enter leaves out its formatting.";
+                            hint: "From any app: choose a clip with the arrow keys or type to find it, press Enter, and paste. Shift+Enter leaves out its formatting.";
                             ComboBox { accessible-label: "Open TailClip with"; model: AppState.shortcuts; current-index <=> AppState.shortcut; width: 170px; selected => { AppState.set-shortcut(self.current-index); } }
                         }
+                        if AppState.shortcuts.length > 0 && AppState.shortcut-taken: Problem { text: "Another app uses these keys. Choose others."; }
                         if AppState.keys-available: Row {
                             label: "Open TailClip with a shortcut";
                             hint: AppState.keys-hint;
@@ -766,8 +798,8 @@ export component SettingsWindow inherits Window {
                         }
                         if AppState.hub-status == "": HorizontalLayout {
                             spacing: 8px;
-                            hub := LineEdit { accessible-label: "Hub pairing link"; placeholder-text: "http://100.x.y.z:8787/?token=…"; horizontal-stretch: 1; accepted(t) => { AppState.pair-hub(t); } }
-                            Button { text: "Pair"; clicked => { AppState.pair-hub(hub.text); } }
+                            hub := LineEdit { accessible-label: "Hub pairing link"; placeholder-text: "http://100.x.y.z:8787/?token=…"; horizontal-stretch: 1; edited(t) => { AppState.hub-error = ""; } accepted(t) => { AppState.pair-hub(t); } }
+                            Button { text: "Pair"; enabled: hub.text != ""; clicked => { AppState.pair-hub(hub.text); } }
                         }
                         if AppState.hub-error != "": Problem { text: AppState.hub-error; }
                     }
@@ -817,7 +849,9 @@ export component WelcomeWindow inherits Window {
     title: "Welcome to TailClip";
     icon: @image-url("../assets/icon-64.png");
     width: 440px;
-    height: 420px;
+    // As tall as it takes: with a notice, or in large letters, the buttons would be cut off.
+    min-height: max(420px, content.preferred-height);
+    max-height: self.min-height;
     background: Palette.background;
     default-font-size: 13px;
     in-out property <int> step: 0;
@@ -832,7 +866,7 @@ export component WelcomeWindow inherits Window {
         // A key that is still held down from the step before doesn't press anything in the next.
         capture-key-pressed(e) => { e.repeat && (e.text == Key.Return || e.text == Key.Space) ? accept : reject }
 
-        VerticalLayout {
+        content := VerticalLayout {
             padding: 32px;
             spacing: 14px;
             alignment: start;

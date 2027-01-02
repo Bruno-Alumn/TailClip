@@ -41,7 +41,7 @@ struct WelcomeView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Image(nsImage: appIcon).resizable().frame(width: 64, height: 64).padding(.top, 28)
+            Image(nsImage: appIcon).resizable().frame(width: 64, height: 64).accessibilityHidden(true).padding(.top, 28)
             Group {
                 switch step {
                 case 0: start

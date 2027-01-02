@@ -163,6 +163,7 @@ final class QuickList {
         guard clips.indices.contains(i), clips[i].canPin else { return false }
         select(i)
         model.togglePin(clips[i].id)
+        announce(clips[i].pinned ? "Unpinned" : "Pinned")
         return true
     }
 
@@ -173,6 +174,7 @@ final class QuickList {
         if clips.count > 1 { select(i + 1 < clips.count ? i + 1 : i - 1) } else { chosen = nil }
         if model.fetching == clips[i].id { calledOff = clips[i].id }
         model.removeRecent(clips[i])
+        announce("Removed")
         return true
     }
 
@@ -220,6 +222,11 @@ struct QuickView: View {
     /// wasn't in view.
     private func show(_ clip: AppModel.Recent, in view: ScrollViewProxy) { DispatchQueue.main.async { view.scrollTo(clip.id) } }
 
+    private struct Chosen: Equatable {
+        var search: String
+        var row: Int
+    }
+
     /// How many rows are in view. Half a row more shows that there are others below.
     private static let most = 9.5
 
@@ -227,7 +234,7 @@ struct QuickView: View {
         VStack(alignment: .leading, spacing: 6) {
             let clips = list.clips, selected = list.selected
             HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 16)
+                Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 16).accessibilityHidden(true)
                 TextField("Type to find a clip", text: $list.search).textFieldStyle(.plain).font(.system(size: 13)).focused($searching)
             }
             .padding(.horizontal, 8).padding(.top, 3).padding(.bottom, 1)
@@ -248,12 +255,15 @@ struct QuickView: View {
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 .frame(height: RecentRow.height * min(CGFloat(list.atFirst), Self.most))
-                .onChange(of: selected) { _, i in
-                    guard clips.indices.contains(i) else { return }
-                    show(clips[i], in: view)
-                    say(clips[i])
+                // Together: what is typed also changes which one is chosen, and it is said once.
+                .onChange(of: Chosen(search: list.search, row: selected)) { was, now in
+                    guard clips.indices.contains(now.row) else {
+                        if was.search != now.search { say(nil) }
+                        return
+                    }
+                    if was.row != now.row { show(clips[now.row], in: view) }
+                    say(clips[now.row])
                 }
-                .onChange(of: list.search) { say(clips.isEmpty ? nil : clips[0]) }
             }
             if let note = model.recentNote ?? list.note {
                 Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 8)

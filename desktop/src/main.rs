@@ -851,6 +851,9 @@ impl App {
             recent = n.find(&search);
         }
         let note = self.recent_note.borrow().clone();
+        let fetching = |sha: &str| note.as_ref().is_some_and(|(s, what)| s == sha && *what == FETCHING);
+        // It doesn't fit into a row.
+        let gone = note.as_ref().filter(|(_, what)| *what != FETCHING).and_then(|(sha, what)| recent.iter().find(|c| c.sha256 == *sha).map(|c| format!("{}: {what}", c.line)));
         let side = ((30.0 * self.flyout.window().scale_factor()).round() as u32).max(1);
         if self.picture_side.replace(side) != side {
             self.pictures.borrow_mut().clear();
@@ -863,12 +866,11 @@ impl App {
             has_picture: img.is_some(),
             wants_picture: preview.is_none() && c.kind == "image" && self.files.borrow().contains_key(&c.sha256),
             picture: img.unwrap_or_default(),
-            meta: match &note {
-                Some((sha, note)) if *sha == c.sha256 => (*note).into(),
-                _ if node.as_ref().is_some_and(|n| n.arriving(&c.sha256).is_some()) => {
-                    format!("{} · {}% received", c.origin_name, node.as_ref().and_then(|n| n.arriving(&c.sha256)).unwrap_or_default()).into()
-                }
-                _ => format!("{} · {}", c.origin_name, relative_time(&c.created_at)).into(),
+            from: if fetching(&c.sha256) { SharedString::new() } else { c.origin_name.into() },
+            meta: match node.as_ref().and_then(|n| n.arriving(&c.sha256)) {
+                _ if fetching(&c.sha256) => FETCHING.into(),
+                Some(percent) => format!(" · {percent}% received").into(),
+                None => format!(" · {}", relative_time(&c.created_at)).into(),
             },
             can_remove: node.as_ref().is_some_and(|n| n.can_remove(&c.sha256)),
             line: c.line.into(),
@@ -927,7 +929,8 @@ impl App {
                 g.set_clip_name(c.title().into());
                 g.set_clip_is_several(c.items.is_some_and(|n| n > 1));
                 let left_out = self.left_out.borrow().as_ref().filter(|(sha, _)| *sha == c.sha256).map(|(_, n)| format!(" · {n} couldn’t be read"));
-                g.set_clip_meta(format!("{} · {}{}", c.origin_name, relative_time(&c.created_at), left_out.unwrap_or_default()).into());
+                g.set_clip_from(c.origin_name.clone().into());
+                g.set_clip_meta(format!(" · {}{}", relative_time(&c.created_at), left_out.unwrap_or_default()).into());
                 g.set_clip_is_arriving(arriving.is_some());
                 // Under the name, where a long name of a device doesn't push it out.
                 g.set_clip_detail(if c.kind == "text" { String::new() } else { detail(file_size(c.size), arriving, not_here) }.into());
@@ -938,6 +941,7 @@ impl App {
             if let Some(t) = &thumb {
                 g.set_clip_thumb(t.clone());
             }
+            g.set_recent_note(gone.clone().unwrap_or_default().into());
             g.set_not_sent(self.not_sent.borrow().clone().unwrap_or_default().into());
             g.set_paste(settings.paste);
             g.set_notice_title(notice_title.into());

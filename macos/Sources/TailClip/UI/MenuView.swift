@@ -118,9 +118,9 @@ struct MenuView: View {
         if let c = model.newest {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("Latest").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    Text("Latest").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary).accessibilityAddTraits(.isHeader)
                     Spacer()
-                    Text("\(c.originName) · \(relativeTime(c.created))\(model.leftOut(of: c))").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    FromLine(from: c.originName, rest: "\(relativeTime(c.created))\(model.leftOut(of: c))").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 if c.isText {
                     // Laying out megabytes of text to show six lines would freeze the app.
@@ -238,8 +238,8 @@ struct MenuView: View {
                 MenuRow(title: model.paused ? "Resume Syncing" : "Pause Syncing", symbol: model.paused ? "play" : "pause") { model.paused.toggle() }
                 MenuRow(title: "Add a Device…", symbol: "plus") { openSettingsTab("devices") }
             }
-            MenuRow(title: "Settings…", symbol: "gearshape", shortcut: "⌘,") { openSettingsTab("general") }
-            MenuRow(title: "Quit TailClip", symbol: "power", shortcut: "⌘Q") { NSApp.terminate(nil) }
+            MenuRow(title: "Settings…", symbol: "gearshape", shortcut: ",") { openSettingsTab("general") }
+            MenuRow(title: "Quit TailClip", symbol: "power", shortcut: "q") { NSApp.terminate(nil) }
         }
         .padding(.horizontal, 6)
     }
@@ -248,6 +248,20 @@ struct MenuView: View {
         Storage.settings.set(tab, forKey: "settingsTab")
         openSettings()
         NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+/// Where a clip is from, and when or how far along. Only the device's name is cut short.
+struct FromLine: View {
+    var from: String
+    var rest: String
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Text(from).lineLimit(1)
+            Text(" · \(rest)").lineLimit(1).layoutPriority(1)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -285,7 +299,7 @@ struct RecentRow: View {
                 Image(systemName: symbol).font(.system(size: 12)).frame(width: 16).foregroundStyle(hover ? .white : .secondary)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(clip.line).font(.system(size: 12.5)).lineLimit(1).truncationMode(clip.kind == "text" ? .tail : .middle)
-                    Text("\(clip.from) · \(arriving.map { "\($0)% received" } ?? relativeTime(clip.created))").font(.system(size: 10.5)).lineLimit(1)
+                    FromLine(from: clip.from, rest: arriving.map { "\($0)% received" } ?? relativeTime(clip.created)).font(.system(size: 10.5))
                         .foregroundStyle(hover ? .white.opacity(0.9) : .secondary)
                 }
                 Spacer(minLength: 0)
@@ -323,6 +337,8 @@ struct RecentRow: View {
                 if let picture { small(picture) }
             }
             .padding(.trailing, 2)
+            // The row has these as actions, which say the same once.
+            .accessibilityHidden(true)
         }
         .onHover { pointed = $0 }
         .task(id: model.canShow(clip)) { await model.makePicture(of: clip) }
@@ -352,17 +368,20 @@ struct RecentRow: View {
 struct MenuRow: View {
     var title: String
     var symbol: String
-    var shortcut: String? = nil
+    /// Together with ⌘.
+    var shortcut: KeyEquivalent? = nil
     var perform: () -> Void
     @State private var hover = false
 
     var body: some View {
         Button(action: perform) {
             HStack(spacing: 8) {
-                Image(systemName: symbol).font(.system(size: 12)).frame(width: 16).foregroundStyle(hover ? .white : .secondary)
+                Image(systemName: symbol).font(.system(size: 12)).frame(width: 16).foregroundStyle(hover ? .white : .secondary).accessibilityHidden(true)
                 Text(title).font(.system(size: 13))
                 Spacer()
-                if let shortcut { Text(shortcut).font(.system(size: 12)).foregroundStyle(hover ? .white.opacity(0.9) : .secondary) }
+                if let shortcut {
+                    Text("⌘\(shortcut.character.uppercased())").font(.system(size: 12)).foregroundStyle(hover ? .white.opacity(0.9) : .secondary).accessibilityHidden(true)
+                }
             }
             .foregroundStyle(hover ? .white : .primary)
             .padding(.horizontal, 8)
@@ -371,6 +390,7 @@ struct MenuRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .keyboardShortcut(shortcut.map { KeyboardShortcut($0) })
         .onHover { hover = $0 }
     }
 }
