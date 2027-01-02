@@ -647,12 +647,6 @@ fn safe_name(name: &str, windows: bool) -> String {
         base.chars().map(|c| if c.is_control() || is_unseen(c) || (windows && r#"<>:"|?*"#.contains(c)) { '_' } else { c }).collect();
     if windows {
         s.truncate(s.trim_end_matches([' ', '.']).len());
-        let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-        // Windows takes these small digits for the others.
-        let port = ["COM", "LPT"].iter().any(|p| stem.strip_prefix(p).is_some_and(|n| n.chars().count() == 1 && n.contains(|c: char| c.is_ascii_digit() || "¹²³".contains(c))));
-        if port || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
-            s.insert(0, '_');
-        }
     }
     // File systems stop at 255 bytes; leave room for " (2)" and keep the extension.
     if s.len() > 200 {
@@ -665,6 +659,15 @@ fn safe_name(name: &str, windows: bool) -> String {
         s.push_str(&ext);
         if windows {
             s.truncate(s.trim_end_matches([' ', '.']).len());
+        }
+    }
+    // Only now: a long name can be one of these once it is cut.
+    if windows {
+        let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        // Windows takes these small digits for the others.
+        let port = ["COM", "LPT"].iter().any(|p| stem.strip_prefix(p).is_some_and(|n| n.chars().count() == 1 && n.contains(|c: char| c.is_ascii_digit() || "¹²³".contains(c))));
+        if port || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+            s.insert(0, '_');
         }
     }
     if matches!(s.as_str(), "" | "." | "..") {
@@ -5521,6 +5524,10 @@ mod tests {
         let spaces = format!("{}   {}", "a".repeat(198), "b".repeat(50));
         let cleaned_spaces = safe_name(&spaces, true);
         assert!(!cleaned_spaces.ends_with(' '), "{cleaned_spaces:?}");
+        // What is left may be a name Windows keeps for itself.
+        assert_eq!(safe_name(&format!("CON{}x", " ".repeat(198)), true), "_CON");
+        let cut = safe_name(&format!("nul{}x.txt", " ".repeat(300)), true);
+        assert!(cut.starts_with("_nul ") && cut.ends_with(" .txt"), "{cut:?}");
     }
 
     #[test]

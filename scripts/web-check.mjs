@@ -200,6 +200,7 @@ try {
   const icon = readFileSync(new URL("../web/icons/icon-192.png", import.meta.url));
   await text("Desk", "windows", "https://example.com/a/rather/long/path/to/a/page?with=a&query=that-goes-on-and-on-and-on-without-any-place-to-break");
   await text("Phone", "android", "Bring the blue folder on Friday, please.\nAnd the keys.");
+  await text("Phone", "android", "שלום");
   await file("Laptop", "macos", "holiday.png", "image/png", icon);
   await file("A computer with quite a long name in the basement", "linux", "The quarterly numbers, final version with comments from everyone (2).pdf", "application/pdf", "%PDF-1.4 not really");
   await text("Laptop", "macos", "A longer text that is cut off somewhere sensible. ".repeat(30));
@@ -210,6 +211,14 @@ try {
     await p.check("clips");
     await p.run(`const d = document.querySelector("#draft"); d.value = "Something new"; d.dispatchEvent(new Event("input", { bubbles: true })); window.scrollTo(0, document.body.scrollHeight)`);
     await p.check("clips, further down");
+    const row = `[...document.querySelectorAll("#earlier .item")].find((e) => e.textContent.includes("שלום"))`;
+    await p.run(`${row}.querySelector(".row-main").click()`);
+    await p.shows("the whole text", `!!${row}.querySelector(".row-text")`);
+    await p.run(`${row}.scrollIntoView({ block: "center" })`);
+    const gap = await p.run(`(() => { const t = ${row}.querySelector(".row-text"), r = document.createRange(); r.selectNodeContents(t); return t.getBoundingClientRect().right - r.getBoundingClientRect().right; })()`);
+    if (gap > 2) say(`${o.screen}, ${o.mode}`, `an opened Hebrew text ends ${Math.round(gap)} px from the right`);
+    await p.check("an opened text");
+    await p.run(`${row}.querySelector(".row-main").click()`);
     await p.run(`window.scrollTo(0, 0); document.querySelector("#devicesBtn").click()`);
     await p.shows("the devices", `document.querySelector("#devices").open`);
     await p.check("devices");

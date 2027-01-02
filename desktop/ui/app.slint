@@ -653,7 +653,7 @@ export component Flyout inherits Window {
                         text: "Quit TailClip";
                         symbol: @image-url("../assets/ui/quit.svg");
                         clicked => { AppState.quit(); }
-                        step(by) => { if (by < 0) { menu-settings.take-focus(); } }
+                        step(by) => { if (by < 0) { menu-settings.take-focus(); } else { panel-keys.focus(); } }
                     }
                 }
             }

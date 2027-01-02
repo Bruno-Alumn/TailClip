@@ -13,7 +13,7 @@ Long texts can be read in full on Android, notifications open TailClip, and many
 - Mac, Windows and Linux: a click on the notification about a large file opens TailClip, where it can be downloaded.
 
 ### Changed
-- Windows and Linux: the up and down arrows go on from the recent clips to "Clear" and the menu.
+- Windows and Linux: the up and down arrows go on from the recent clips to "Clear" and the menu, and from the end back to the top.
 - Windows: the tray menu says "Pause syncing" or "Resume syncing", whichever it does, and the panel shows fewer clips on a small screen.
 - Mac, Windows and Linux: TailClip says so when 50 clips are pinned already and no other can be.
 - Mac: the menu shows "Copied" after a copy, the keyboard's place is visible, and settings say so when "Open at login" couldn't be changed.
@@ -29,7 +29,7 @@ Long texts can be read in full on Android, notifications open TailClip, and many
 - Mac, Windows and Linux: leaving the group ends the downloads that are waiting.
 - Mac, Windows and Linux: files that grow while they are packed no longer make a package that is too large for the other devices.
 - Windows: opened from the tray's menu, the panel comes up at the bottom right, not at the top of the screen.
-- Windows: very long file names can no longer end in a dot or a space.
+- Windows: very long file names can no longer end in a dot or a space, or become a name that Windows keeps for itself.
 - Hub: a copied file or image is sent again if storing it failed the first time, and a second click on "Update" is turned down while the first is at work.
 - Web: Enter that ends the writing of a Japanese, Chinese or Korean word reaches the keyboard's input method.
 

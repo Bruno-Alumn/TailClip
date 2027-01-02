@@ -761,6 +761,8 @@ impl App {
     /// devices who is there now.
     fn before_showing(&self) {
         self.search.borrow_mut().clear();
+        // It answered a key or a click that is long past.
+        self.recent_note.borrow_mut().take_if(|(_, what)| *what == PINS_FULL);
         self.show_state(true);
         if let Some(n) = self.node.borrow().as_ref() {
             n.look_now();
@@ -881,7 +883,7 @@ impl App {
         let note = self.recent_note.borrow().clone();
         let fetching = |sha: &str| note.as_ref().is_some_and(|(s, what)| s == sha && *what == FETCHING);
         // It doesn't fit into a row.
-        let gone = note.as_ref().filter(|(_, what)| *what != FETCHING).and_then(|(sha, what)| recent.iter().find(|c| c.sha256 == *sha).map(|c| format!("{}: {what}", c.line)));
+        let gone = note_to_show(note.as_ref(), &first, &recent);
         let side = ((30.0 * self.flyout.window().scale_factor()).round() as u32).max(1);
         if self.picture_side.replace(side) != side {
             self.pictures.borrow_mut().clear();
@@ -3134,9 +3136,31 @@ fn note_pin(note: &mut Option<(String, &'static str)>, sha: String, done: bool) 
     }
 }
 
+/// The note under the list, with the clip it is about: the latest one, which the list leaves out, or one
+/// of the others. None about one that is gone, nor while a file is fetched, which its own row says.
+fn note_to_show(note: Option<&(String, &'static str)>, latest: &[core::Recent], recent: &[core::Recent]) -> Option<String> {
+    let (sha, what) = note.filter(|(_, what)| *what != FETCHING)?;
+    latest.iter().chain(recent).find(|c| c.sha256 == *sha).map(|c| format!("{}: {what}", c.line))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_note_about_too_many_pins_shows_for_the_latest_clip_too() {
+        let clip = |line: &str| core::Recent { sha256: format!("sha of {line}"), kind: "text".into(), line: line.into(), origin_name: "Desk".into(), created_at: String::new(), pinned: false, can_pin: true };
+        let (latest, recent) = ([clip("new")], [clip("old")]);
+        let mut note = None;
+        for line in ["new", "old"] {
+            note_pin(&mut note, format!("sha of {line}"), false);
+            assert_eq!(note_to_show(note.as_ref(), &latest, &recent), Some(format!("{line}: {PINS_FULL}")));
+        }
+        note_pin(&mut note, "sha of one that is gone".into(), false);
+        assert_eq!(note_to_show(note.as_ref(), &latest, &recent), None);
+        assert_eq!(note_to_show(Some(&("sha of old".into(), FETCHING)), &latest, &recent), None);
+        assert_eq!(note_to_show(None, &latest, &recent), None);
+    }
 
     #[test]
     fn the_note_about_too_many_pins_goes_once_another_clip_is_unpinned() {

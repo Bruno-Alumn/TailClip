@@ -1154,6 +1154,9 @@ class Check:
         # Only these three are in the list then. Down from the last one is the menu, and up from there the last one.
         self.panel_takes("panel before the menu", *"stop", "Down", "Down", "Down", "Down", "Up", "Return", before_the_last="panel back from the menu")
         until("the last row is on the clipboard, reached again from the menu", lambda: self.clip.text() == "first stop")
+        # Up from the top is the end of the menu, and down from there the top again.
+        self.panel_takes("panel before going around", "Up", "Down", "Down", "Return")
+        until("the first row is on the clipboard, reached by way of the end", lambda: self.clip.text() == "second stop")
 
     def older_clip_is_removed(self):
         """Delete takes the chosen clip off the list, and the next one is chosen."""
