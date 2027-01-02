@@ -3,6 +3,20 @@
 Every release of TailClip, newest first. Each version's section becomes the notes on
 its GitHub release, and the hub shows its bullet points when it offers the update.
 
+## [0.31.0] - 2027-01-02
+
+See what your recent pictures look like, right in the list.
+
+### Added
+- Mac, Windows and Linux: pictures in the list of recent clips have a small preview, as on Android.
+
+### Fixed
+- An older picture or file can be copied again as long as it is still where you copied it from, or in Downloads. The Mac used to say that none of your devices has it any more. The others first got it from another device again, which took longer and used data.
+- Android, Windows and Linux: a photo that was taken upright is shown upright. It used to lie on its side.
+- Mac: a large file is copied again right away if nothing in it has changed. TailClip used to read all of it first, also after each start.
+- A picture or file that is sent to you again just after you removed it arrives. It could be deleted together with the one before.
+- A clip that you remove at the very moment it is copied again is no longer pasted, or saved to Downloads.
+
 ## [0.30.1] - 2027-01-02
 
 A clip that is taken off the list stays away, also while its file is still on its way.
