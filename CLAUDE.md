@@ -45,7 +45,7 @@ clone with `git config core.hooksPath .githooks`.
   pasteboard; `Mover.swift` offers to move an app opened from its disk image to Applications; `UI/` holds the menu panel, Settings and the welcome window.
   `make` builds and signs a universal `dist/TailClip.app` (version from `VERSION`);
   `scripts/release-macos.sh` notarizes and attaches the DMG to a release.
-  `TailClip --snapshot <dir>` renders the screens to PNGs, light and dark.
+  `TailClip --snapshot <dir>` renders the screens to PNGs, light and dark; CI keeps them.
 - `desktop/` is the Windows and Linux tray app: Rust, `tailclip-core`, a Slint UI
   (`ui/app.slint`, Fluent style). `src/clip/` holds the event-driven clipboard
   code per platform (`win.rs`: Win32 clipboard listener; `linux/`: Wayland

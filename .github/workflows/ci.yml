@@ -189,9 +189,19 @@ jobs:
       - name: Build
         working-directory: macos
         run: swift build -c release
+      - name: Draw its screens
+        timeout-minutes: 3
+        run: '"$(cd macos && swift build -c release --show-bin-path)/TailClip" --snapshot shots'
       - name: Moves from its disk image to Applications
         timeout-minutes: 8
         run: scripts/mac-move-check.sh "$(cd macos && swift build -c release --show-bin-path)/TailClip"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshots-mac
+          path: shots
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Beside the app's own job, which would take twice as long: the tests are another build.
   macos-tests:
