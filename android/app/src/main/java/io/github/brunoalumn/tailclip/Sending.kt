@@ -156,6 +156,9 @@ object Outgoing {
         }
     }
 
+    /** Files that are read once they are needed. */
+    fun sources(ctx: Context, uris: List<Uri>) = uris.map { uri -> FileBundle.Source(nameAndSize(ctx, uri).first) { open(ctx, uri) } }
+
     /** What to say about files that couldn't be read; null if there are none. */
     private fun leftOut(ctx: Context, sent: Int, unreadable: Int): String? = when {
         unreadable == 0 -> null
@@ -169,8 +172,7 @@ object Outgoing {
         var sha = ""
         var packed = FileBundle.Packed("", 0, 0)
         val error = try {
-            val files = uris.map { uri -> FileBundle.Source(nameAndSize(ctx, uri).first) { open(ctx, uri) } }
-            val sent = node.sendFiles(files, to, again) { sha = it; latest?.sending(it) } ?: return null
+            val sent = node.sendFiles(sources(ctx, uris), to, again) { sha = it; latest?.sending(it) } ?: return null
             packed = sent.packed
             // The hub gets the same file: devices that use both can tell that it is one clip.
             if (hub != null) sent.file.inputStream().use { hub.sendFile(it, packed.name, "application/zip", sent.file.length()) }

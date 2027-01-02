@@ -741,6 +741,64 @@ final class SyncTests: XCTestCase {
         }
     }
 
+    /// This Mac's own copies and what it offers make way for newer files, but what was copied or saved
+    /// is still where it was.
+    func testAnOlderFileIsFoundWhereItWasCopiedFrom() async throws {
+        let b = await device(.generate(), "B"), dir = tempDir(), blobs = dirs[0].appendingPathComponent("blobs")
+        let notes = dir.appendingPathComponent("notes.txt"), photos = dir.appendingPathComponent("Photos", isDirectory: true)
+        try Data("notes".utf8).write(to: notes)
+        try FileManager.default.createDirectory(at: photos, withIntermediateDirectories: true)
+        try Data("sea".utf8).write(to: photos.appendingPathComponent("sea.png"))
+        func share(_ file: URL, items: UInt32? = nil) throws -> Clip {
+            try XCTUnwrap(b.share(kind: "file", file: file, name: file.lastPathComponent, mime: "x/y", items: items))
+        }
+        let alone = try share(notes), together = try share(XCTUnwrap(FileBundle.pack([photos], into: blobs)).file, items: 1)
+        func offered(_ clip: Clip) async throws -> Bool { try await get(b, "/v1/blob/\(clip.sha256)").0.statusCode == 200 }
+        func copyTwentyOthers() async throws {
+            for i in 0..<Storage.keepBlobs { _ = try share(file(1000 + i).url) }
+            for clip in [alone, together] { let still = try await offered(clip); XCTAssertFalse(still) }
+            try? FileManager.default.removeItem(at: blobs.appendingPathComponent(together.sha256))
+        }
+        try await copyTwentyOthers()
+        let none = await b.fetchListed(alone)
+        XCTAssertNil(none)
+        let found = [await b.fetchListed(alone, known: [notes]), await b.fetchListed(together, known: [photos])]
+        XCTAssertEqual(found, [notes, blobs.appendingPathComponent(together.sha256)])
+        for clip in [alone, together] { let again = try await offered(clip); XCTAssertTrue(again) }
+
+        // Not if it has changed since.
+        try await copyTwentyOthers()
+        try Data("other".utf8).write(to: notes)
+        try Data("other".utf8).write(to: photos.appendingPathComponent("sea.png"))
+        let changed = [await b.fetchListed(alone, known: [notes]), await b.fetchListed(together, known: [photos])]
+        XCTAssertEqual(changed, [nil, nil])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path), [], "nothing that was packed stays")
+    }
+
+    func testAnOlderFileThatIsRemovedWhileItIsReadAgainIsNotOffered() async throws {
+        let b = await device(.generate(), "B"), dir = tempDir(), blobs = dirs[0].appendingPathComponent("blobs")
+        for (bytes, items) in [(400_000_000, nil), (140_000_000, 1 as UInt32?)] {
+            // It takes a while to read, but no space.
+            let large = dir.appendingPathComponent("\(bytes)")
+            FileManager.default.createFile(atPath: large.path, contents: nil)
+            let h = try FileHandle(forWritingTo: large)
+            try h.truncate(atOffset: UInt64(bytes))
+            try h.close()
+            let from = items == nil ? large : try XCTUnwrap(FileBundle.pack([large], into: blobs)).file
+            let clip = try XCTUnwrap(b.share(kind: "file", file: from, name: "large", mime: "x/y", items: items))
+            for i in 0..<Storage.keepBlobs { b.share(kind: "file", file: try file(1000 + i).url, name: "x", mime: "x/y") }
+            try? FileManager.default.removeItem(at: blobs.appendingPathComponent(clip.sha256))
+            async let reading = b.fetchListed(clip, known: [large])
+            await until { b.isFetching }
+            XCTAssertTrue(b.removeRecent(clip.sha256))
+            let got = await reading
+            XCTAssertNil(got)
+            let status = try await get(b, "/v1/blob/\(clip.sha256)").0.statusCode
+            XCTAssertEqual(status, 404)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path), [], "nothing that was packed stays")
+        }
+    }
+
     func testNoFileStaysAfterLeaving() async throws {
         let b = await device(.generate(), "B"), dir = dirs.last!, blobs = dir.appendingPathComponent("blobs")
         let mine = try file(10), theirs = try file(20), late = try file(30)

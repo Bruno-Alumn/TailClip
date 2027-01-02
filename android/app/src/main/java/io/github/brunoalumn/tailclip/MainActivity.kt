@@ -719,9 +719,9 @@ private suspend fun copyAgain(ctx: Context, clip: Clip, say: (String) -> Unit) {
     if (!P2P.has(clip)) return
     Incoming.setClipboard(ctx, data)
     say(ctx.getString(R.string.copied))
-    // The copy kept for other devices may be gone while the one in Downloads is still there.
+    // The copy kept for other devices may be gone while the one in Downloads is still there, as it was or edited.
     withContext(Dispatchers.IO) {
-        val reached = P2P.sendAgain(prefs, clip) ?: (P2P.has(clip) && Outgoing.sendUris(ctx, uris, again = clip.sha256).error == null)
+        val reached = P2P.sendAgain(prefs, clip, Outgoing.sources(ctx, uris)) ?: (P2P.has(clip) && Outgoing.sendUris(ctx, uris, again = clip.sha256).error == null)
         // Only then does the Clipboard button have nothing left to send.
         if (reached) prefs.lastReceivedUri = uris.joinToString("\n")
     }

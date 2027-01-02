@@ -1148,11 +1148,12 @@ final class Node {
     }
 
     /// The same for a clip that someone chose in the list: nothing is fetched if it was taken off
-    /// the list, also if that was just before this.
-    func fetchListed(_ clip: Clip) async -> URL? {
+    /// the list, also if that was just before this. `known` is where its file or files were copied
+    /// from or saved to: once this Mac's own copy has made way for newer ones, they may still be there.
+    func fetchListed(_ clip: Clip, known: [URL] = []) async -> URL? {
         await fetching(clip) { it in
             guard self.recent.contains(where: { $0.sha256 == clip.sha256 }) else { return nil }
-            return await self.fetchBlob(clip, it)
+            return await self.fetchBlob(clip, it, known: known)
         }
     }
 
@@ -1163,7 +1164,7 @@ final class Node {
         return await fetch(it)
     }
 
-    private func fetchBlob(_ clip: Clip, _ it: Coming) async -> URL? {
+    private func fetchBlob(_ clip: Clip, _ it: Coming, known: [URL] = []) async -> URL? {
         q.sync { fetches += 1 }
         defer { q.sync { fetches -= 1 } }
         guard isSha256(clip.sha256) else { return nil }
@@ -1179,6 +1180,7 @@ final class Node {
             // The list may have been cleared since, too.
             if FileManager.default.fileExists(atPath: file.path) { return file }
         }
+        if let again = holdAgain(clip, it, known) { return again }
         let dest = blobDir.appendingPathComponent(clip.sha256)
         let sources = q.sync { () -> [PeerInfo] in
             let all = peerMap.values.filter { !$0.info.addr.isEmpty }
@@ -1220,6 +1222,26 @@ final class Node {
         }
         if found || q.sync(execute: { self.left || it.off }) || Self.size(part) <= Self.size(left) || Darwin.rename(part.path, left.path) != 0 { try? fm.removeItem(at: part) }
         return nil
+    }
+
+    /// Makes a clip's file available once more from where it was copied from or saved to, if it is
+    /// still the same there. What was copied together is packed again.
+    private func holdAgain(_ clip: Clip, _ it: Coming, _ known: [URL]) -> URL? {
+        guard let first = known.first, !q.sync(execute: { it.off }) else { return nil }
+        let made = clip.items == nil ? nil : FileBundle.packAside(known, in: blobDir)
+        // Unless it has gone to its place by then.
+        defer { if let made { try? FileManager.default.removeItem(at: made.file) } }
+        guard let found = clip.items == nil ? Contents(first) : made?.contents, found.sha == clip.sha256 else { return nil }
+        let file = made == nil ? first : blobDir.appendingPathComponent(clip.sha256)
+        // In one step: removed meanwhile, it isn't held again.
+        let held = q.sync {
+            guard !left, !it.off, made.map({ Darwin.rename($0.file.path, file.path) == 0 }) ?? true else { return false }
+            hold(clip.sha256, file, made == nil ? found.from : nil)
+            return true
+        }
+        guard held else { return nil }
+        save()
+        return file
     }
 
     /// What there is of a file that didn't arrive whole: left by a try that ended, or by an app

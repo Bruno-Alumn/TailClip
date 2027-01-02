@@ -1207,28 +1207,54 @@ class PeerNode(
     /** An image or file this phone holds, by SHA-256. */
     fun blob(sha: String): File? = if (SHA256.matches(sha)) File(store.blobDir, sha).takeIf { it.isFile } else null
 
+    /**
+     * Holds an image or file of the list once more, from where it was `saved`, if it is still the same
+     * there: this phone's own copy of an older one makes way for newer ones, and fetching it from another
+     * device would take longer. Blocking; returns whether it is held.
+     */
+    fun holdAgain(clip: JSONObject, saved: List<FileBundle.Source>): Boolean {
+        val sha = clip.optString("sha256")
+        if (blob(sha) != null) return true
+        store.blobDir.mkdirs()
+        val part = File.createTempFile("blob", ".part", store.blobDir)
+        try {
+            val found = if (clip.has("items")) FileBundle.pack(saved, part)?.let { hash(part) }
+            else saved.singleOrNull()?.open()?.use { copy(it, part, clip.optLong("size")) }
+            return found == sha && keep(part, sha, again = sha).wanted
+        } catch (_: IOException) {
+            return false
+        } finally {
+            part.delete()
+        }
+    }
+
     /** Copies a stream into the blob folder. Null if it's longer than `limit`. For `again` see `keep`. */
     private fun store(input: InputStream, limit: Long, again: String?): Kept? {
         store.blobDir.mkdirs()
         val part = File.createTempFile("blob", ".part", store.blobDir)
         try {
-            val digest = MessageDigest.getInstance("SHA-256")
-            var size = 0L
-            part.outputStream().use { out ->
-                val buf = ByteArray(64 * 1024)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    size += n
-                    if (size > limit) return null
-                    digest.update(buf, 0, n)
-                    out.write(buf, 0, n)
-                }
-            }
-            return keep(part, hex(digest.digest()), again)
+            return copy(input, part, limit)?.let { keep(part, it, again) }
         } finally {
             part.delete()
         }
+    }
+
+    /** Copies a stream into a file. Returns its SHA-256, or null if it's longer than `limit`. */
+    private fun copy(input: InputStream, to: File, limit: Long): String? {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var size = 0L
+        to.outputStream().use { out ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                size += n
+                if (size > limit) return null
+                digest.update(buf, 0, n)
+                out.write(buf, 0, n)
+            }
+        }
+        return hex(digest.digest())
     }
 
     private fun hash(file: File): String {

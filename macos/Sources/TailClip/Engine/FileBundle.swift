@@ -44,25 +44,33 @@ enum FileBundle {
     /// Packs files and folders into `dir`, under the SHA-256 of the result. Nil if there is
     /// nothing to pack or too much of it.
     static func pack(_ urls: [URL], into dir: URL) -> Packed? {
-        guard let all = try? collect(urls), !all.names.isEmpty else { return nil }
-        let names = all.names
-        let part = dir.appendingPathComponent("\(UUID().uuidString).part")
+        guard var made = packAside(urls, in: dir) else { return nil }
+        let part = made.file
         defer { try? FileManager.default.removeItem(at: part) }
-        guard (try? write(all.entries, to: part)) != nil, let contents = Node.Contents(part) else { return nil }
-        let file = dir.appendingPathComponent(contents.sha)
-        try? FileManager.default.removeItem(at: file)
-        guard (try? FileManager.default.moveItem(at: part, to: file)) != nil else { return nil }
+        made.file = dir.appendingPathComponent(made.contents.sha)
+        try? FileManager.default.removeItem(at: made.file)
+        return (try? FileManager.default.moveItem(at: part, to: made.file)) == nil ? nil : made
+    }
+
+    /// The same, but the result stays under a name that nobody looks for. Whoever calls this moves it
+    /// to its place or deletes it.
+    static func packAside(_ urls: [URL], in dir: URL) -> Packed? {
+        guard let all = try? collect(urls), !all.names.isEmpty else { return nil }
+        let names = all.names, part = dir.appendingPathComponent("\(UUID().uuidString).part")
+        guard (try? write(all.entries, to: part)) != nil, let contents = Node.Contents(part) else {
+            try? FileManager.default.removeItem(at: part)
+            return nil
+        }
         let title = names.count == 1 ? names[0] : "\(names[0]) and \(names.count - 1) more"
-        return Packed(file: file, contents: contents, name: title + ".zip", items: UInt32(names.count), unreadable: all.unreadable)
+        return Packed(file: part, contents: contents, name: title + ".zip", items: UInt32(names.count), unreadable: all.unreadable)
     }
 
     /// The SHA-256 of what `pack` would make of these. None of it stays in `dir`.
     static func sha(of urls: [URL], in dir: URL) -> String? {
-        guard let all = try? collect(urls), !all.names.isEmpty else { return nil }
-        let part = dir.appendingPathComponent("\(UUID().uuidString).part")
-        defer { try? FileManager.default.removeItem(at: part) }
-        guard (try? write(all.entries, to: part)) != nil else { return nil }
-        return Node.Contents(part)?.sha
+        packAside(urls, in: dir).map { made in
+            try? FileManager.default.removeItem(at: made.file)
+            return made.contents.sha
+        }
     }
 
     /// Whether `pack` turns these down because they are too large together, or too many.

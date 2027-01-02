@@ -243,11 +243,14 @@ object P2P {
         }
     }
 
-    /** Makes a clip on screen the newest one everywhere. Blocking; whether a device has it, or null if its image or file is nowhere to be found. */
-    fun sendAgain(prefs: Prefs, clip: Clip): Boolean? {
+    /**
+     * Makes a clip on screen the newest one everywhere. `saved` is its image or file, or its files, in
+     * Downloads. Blocking; whether a device has it, or null if its image or file is nowhere to be found.
+     */
+    fun sendAgain(prefs: Prefs, clip: Clip, saved: List<FileBundle.Source> = emptyList()): Boolean? {
         val c = find(clip) ?: return null
-        // The one in Downloads can be sent, without fetching it a second time.
-        if (clip.isLarge && node?.blob(clip.sha256) == null) return null
+        // What is in Downloads isn't fetched a second time. A large one that was edited there is sent as it is now.
+        if (!clip.isText && node?.holdAgain(c, saved) != true && clip.isLarge) return null
         prefs.latest.sending(clip.sha256)
         val reached = node?.sendAgain(c)
         if (reached != true) prefs.latest.notSent(clip.sha256)

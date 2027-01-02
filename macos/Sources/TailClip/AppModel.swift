@@ -167,8 +167,9 @@ final class AppModel {
     /// How the clipboard was then. If something that stays on this Mac was copied since, the same
     /// clip sent again is wanted.
     @ObservationIgnored private var lastChanges = 0
-    /// Where the files are that were copied here together, by the SHA-256 of their bundle.
-    @ObservationIgnored private var bundled: [String: [URL]] = [:]
+    /// Where the files of the clips in the list are, by their SHA-256: where they were copied from, or saved
+    /// to. TailClip's own copy of an older one makes way for newer ones.
+    @ObservationIgnored private var places: [String: [URL]] = [:]
     /// SHA-256 of `newestFiles`, to tell whose files they are.
     private var newestFileSha = ""
     private(set) var copiesUnderWay = 0
@@ -356,7 +357,7 @@ final class AppModel {
         Storage.forgetGroup()
         peers = []
         (newest, recent, rows, fetching, recentNote) = (nil, [], [:], nil, nil)
-        (newestFiles, newestFileSha, askedFor) = ([], "", nil)
+        (newestFiles, newestFileSha, places, askedFor) = ([], "", [:], nil)
         (lastSha, awaited) = ("", nil)
         (phase, keyIsLocked) = (.welcome, false)
         // One that was left open stays on its last step.
@@ -430,7 +431,10 @@ final class AppModel {
                 let (saved, exists) = Storage.findSaved(name: c.name ?? "clip", sha: c.sha256, size: c.size)
                 return exists ? [saved] : c.isPNG ? [held] : nil
             }
-            if let found, node === n, newestFile == nil, n.newest?.sha256 == c.sha256 { (newestFiles, newestFileSha) = (found, c.sha256) }
+            if let found, node === n, newestFile == nil, n.newest?.sha256 == c.sha256 {
+                (newestFiles, newestFileSha) = (found, c.sha256)
+                remember(found, of: c.sha256)
+            }
         }
     }
 
@@ -596,8 +600,6 @@ final class AppModel {
             if urls.count > 1 || urls.first.map(Self.isFolder) == true,
                let b = await aside({ FileBundle.pack(urls, into: Storage.blobDir) }) {
                 guard let node, isNews(b.contents.sha, copied) else { return }
-                bundled = bundled.filter { sha, _ in node.recent.contains { $0.sha256 == sha } }
-                bundled[b.contents.sha] = urls
                 guard send(b.file, b.contents, name: b.name, mime: "application/zip", kind: "file", node, items: b.items, files: urls, copied: copied), b.unreadable > 0 else { return }
                 unreadable = (b.contents.sha, b.unreadable)
                 return notify(b.unreadable == 1 ? "One item wasn’t sent" : "\(b.unreadable) items weren’t sent", "TailClip isn’t allowed to read them. The rest is on your other devices.")
@@ -625,11 +627,20 @@ final class AppModel {
     /// Whether it was sent: not if another device's clip has come after `copied`.
     @discardableResult
     private func send(_ file: URL, _ contents: Node.Contents, name: String, mime: String, kind: String, _ node: Node, items: UInt32? = nil, files: [URL]? = nil, copied: UInt64? = nil) -> Bool {
-        guard node.share(kind: kind, file: file, name: name, mime: mime, contents: contents, items: items, copied: copied) != nil else { return false }
+        let sent = node.share(kind: kind, file: file, name: name, mime: mime, contents: contents, items: items, copied: copied) != nil
+        // It is in the list either way.
+        remember(files ?? [file], of: contents.sha)
+        guard sent else { return false }
         (lastSha, awaited) = (contents.sha, nil)
         (newestFiles, newestFileSha) = (files ?? [file], contents.sha)
         if let hub, contents.size <= maxUnasked { work { await hub.sendFile(file, name: name, mime: mime, kind: kind) } }
         return true
+    }
+
+    private func remember(_ files: [URL], of sha: String) {
+        let listed = Set(node?.recent.map(\.sha256) ?? [])
+        places = places.filter { listed.contains($0.key) }
+        places[sha] = files
     }
 
     /// What the panel adds to a clip that isn't everything that was copied.
@@ -822,6 +833,7 @@ final class AppModel {
         let png = asPicture ? await aside { try? Data(contentsOf: files[0]) } : nil
         // The panel can offer it either way.
         if node?.newest?.sha256 == mine.sha { (newestFiles, newestFileSha) = (files, mine.sha) }
+        remember(files, of: mine.sha)
         guard awaited == mine else { return .overtaken }
         awaited = nil
         guard watcher.isUnchanged(since: mine.changes) else { return .clipboardInUse }
@@ -926,11 +938,12 @@ final class AppModel {
         fetching = id
         Task {
             defer { if fetching == id { fetching = nil } }
-            if c.isLarge, hasNoRoom(for: c), await aside({ node.heldFile(c.sha256) }) == nil {
+            let known = places[c.sha256] ?? []
+            if c.isLarge, hasNoRoom(for: c), await aside({ node.heldFile(c.sha256) == nil && known.first.flatMap { Node.Contents($0) }?.sha != c.sha256 }) {
                 if awaited == mine { awaited = nil; recentNote = "There isn’t enough free space on this Mac for “\(c.line)”." }
                 return
             }
-            guard let held = await node.fetchListed(c) else {
+            guard let held = await node.fetchListed(c, known: known) else {
                 if awaited == mine { awaited = nil; recentNote = "Couldn’t get “\(c.line)”. None of your devices that are on has it any more." }
                 return
             }
@@ -940,7 +953,7 @@ final class AppModel {
             // What was copied here is still where it was, or is a picture without a file.
             let ours = c.origin == node.me.id && c.isPNG
             var files = [held]
-            if let from = bundled[c.sha256], await aside({ FileBundle.sha(of: from, in: Storage.blobDir) == c.sha256 }) { files = from }
+            if c.items != nil, !known.isEmpty, await aside({ FileBundle.sha(of: known, in: Storage.blobDir) == c.sha256 }) { files = known }
             else if node.isOwnCopy(held), !ours { files = await download(held, as: c) }
             guard await put(files, mine, asPicture: c.isPNG) == .done, self.node === node, listed() else { return }
             defer { then() }

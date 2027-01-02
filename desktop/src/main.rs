@@ -1649,21 +1649,22 @@ impl App {
         }
         *self.recent_note.borrow_mut() = Some((c.sha256.clone(), FETCHING));
         self.refresh();
-        let (known, last_sha) = (self.files_of(&c), Arc::clone(&self.last_sha));
+        let (known, last_sha) = (self.files_of(&c).unwrap_or_default(), Arc::clone(&self.last_sha));
         let opening = self.openings.get();
         let (last_then, changes) = (last_sha.lock().unwrap().clone(), CHANGES.load(Ordering::SeqCst));
         self.rt.spawn_blocking(move || {
-            let same = |p: &Vec<PathBuf>| match c.items {
-                // Packed again, they give the same bytes if nothing in them has changed. The other
-                // devices get those if there is no copy left.
-                Some(_) => bundle::pack_aside(p, &settings::blob_dir())
-                    .is_ok_and(|b| b.is_some_and(|b| to.node.keep_again(&b.sha256, &b.path, &settings::blob_dir()) && b.sha256 == c.sha256)),
-                None => core::sha256_file(&p[0]).is_ok_and(|(s, _)| s == c.sha256),
-            };
-            let blob = to.node.fetch_listed(&c, &settings::blob_dir());
+            let blob = to.node.fetch_listed(&c, &known, &settings::blob_dir());
             // Taken off the list meanwhile: then it isn't wanted any more, here or on another device.
             let listed = || to.node.recent_clip(&c.sha256).is_some();
-            let files = if listed() { known.filter(same).or_else(|| pasteable(&c, blob.clone()?, Some(&to.node))) } else { None };
+            let found = blob.filter(|_| listed()).and_then(|blob| {
+                // What was copied or saved is pasted as long as nothing in it has changed.
+                let same = match c.items {
+                    Some(_) => bundle::sha256(&known, &settings::blob_dir()).as_ref() == Some(&c.sha256),
+                    None => known.first().is_some_and(|f| *f == blob || core::sha256_file(f).is_ok_and(|(s, _)| s == c.sha256)),
+                };
+                let files = if same { known } else { pasteable(&c, blob.clone(), Some(&to.node))? };
+                Some((blob, files))
+            });
             if !listed() {
                 on_ui(move |a| {
                     a.recent_note.borrow_mut().take_if(|(s, _)| *s == c.sha256);
@@ -1671,7 +1672,7 @@ impl App {
                 });
                 return;
             }
-            let Some(files) = files else {
+            let Some((blob, files)) = found else {
                 on_ui(move |a| {
                     notify_gone(&c);
                     *a.recent_note.borrow_mut() = Some((c.sha256, "None of your devices that are on has it any more"));
@@ -1691,8 +1692,7 @@ impl App {
             }
             let sha = c.sha256.clone();
             if current && !paused {
-                // What was packed again is in its place.
-                let path = if c.items.is_some() { blob.unwrap_or_else(|| settings::blob_dir().join(&sha)) } else { files[0].clone() };
+                let path = if c.items.is_some() { blob } else { files[0].clone() };
                 if let Some(clip) = to.node.listed_clip_again(c) {
                     send_everywhere(clip, Some((path, files.clone())), to);
                 }

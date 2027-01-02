@@ -776,6 +776,37 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(app.fetching)
     }
 
+    /// The list is longer than what TailClip keeps copies of.
+    func testAFileIsCopiedAgainAfterManyOthersFromWhereItIs() async throws {
+        let mine = dir.appendingPathComponent("mine.txt"), theirs = dir.appendingPathComponent("theirs.txt")
+        try Data("mine".utf8).write(to: mine)
+        try Data("theirs".utf8).write(to: theirs)
+        pb.clearContents()
+        pb.writeObjects([mine as NSURL])
+        await until { self.phone.newest?.name == "mine.txt" }
+        phone.share(kind: "file", file: theirs, name: "theirs.txt", mime: "text/plain")
+        await until { self.filesOnClipboard.first?.lastPathComponent == "theirs.txt" }
+        let saved = try XCTUnwrap(filesOnClipboard.first)
+        XCTAssertTrue(saved.path.hasPrefix(Storage.downloadsDir.standardizedFileURL.path))
+        for i in 0..<Storage.keepBlobs {
+            let other = dir.appendingPathComponent("other \(i)")
+            try Data("other \(i)".utf8).write(to: other)
+            mac.share(kind: "file", file: other, name: "other \(i)", mime: "text/plain")
+        }
+        phone.server.stop()
+        for (name, file) in [("mine.txt", mine.standardizedFileURL), ("theirs.txt", saved)] {
+            let old = try XCTUnwrap(app.recent.first { $0.line == name })
+            // As soon as as many others have come from other devices.
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent("mac/blobs/\(old.sha)"))
+            XCTAssertNil(mac.heldFile(old.sha))
+            app.copyAgain(old.id)
+            await until { self.mac.newest?.name == name || self.app.recentNote != nil }
+            XCTAssertNil(app.recentNote)
+            XCTAssertEqual(filesOnClipboard, [file])
+            XCTAssertEqual(mac.heldFile(old.sha)?.standardizedFileURL, file, "the others can get it")
+        }
+    }
+
     func testAFilesNameHasItsAccentsTheWayOthersLookForThem() async throws {
         let file = dir.appendingPathComponent("U\u{308}bersicht.txt")
         try Data("notes".utf8).write(to: file)

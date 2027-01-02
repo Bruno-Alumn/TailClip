@@ -1613,32 +1613,6 @@ impl Node {
         self.save_soon();
     }
 
-    /// For an app that has made a recent clip's file once more, as `part` in `dir`, its own folder: it
-    /// goes to its place there if none is held, unless the clip was taken off the list meanwhile.
-    /// Returns whether one is held now.
-    pub fn keep_again(&self, sha: &str, part: &Path, dir: &Path) -> bool {
-        let (held, moved) = {
-            // In one step: after a removal the clip isn't listed, and one after this finds the file held.
-            let st = self.state.lock().unwrap();
-            let _coming = self.coming.lock().unwrap();
-            let mut blobs = self.blobs.lock().unwrap();
-            let listed = st.listed().any(|c| c.sha256 == sha);
-            let held = blobs.iter().any(|b| b.sha == sha);
-            let to = dir.join(sha);
-            let moved = listed && !held && fs::rename(part, &to).is_ok();
-            if moved {
-                hold_in(&mut blobs, sha, &to, file_state(&to), false);
-            }
-            (listed && held || moved, moved)
-        };
-        if moved {
-            self.save_soon();
-        } else {
-            let _ = fs::remove_file(part);
-        }
-        held
-    }
-
     /// The version this node reports to peers (the app's, not the library's).
     pub fn set_version(&self, v: &str) {
         self.me.lock().unwrap().version = v.to_string();
@@ -2257,18 +2231,19 @@ impl Node {
 
     /// Fetches an announced image or file into `dir/<sha256>`: from its origin first, then any peer.
     pub fn fetch_blob(&self, clip: &Clip, dir: &Path) -> Option<PathBuf> {
-        self.fetch_unless(&Coming::new(self, &clip.sha256).off, clip, dir)
+        self.fetch_unless(&Coming::new(self, &clip.sha256).off, clip, &[], dir)
     }
 
     /// The same for a clip that someone chose in the list: nothing is fetched if it was taken off
-    /// the list, also if that was just before this.
-    pub fn fetch_listed(&self, clip: &Clip, dir: &Path) -> Option<PathBuf> {
+    /// the list, also if that was just before this. `known` is where its file or files were copied
+    /// from or saved to: once this app's own copy has made way for newer ones, they may still be there.
+    pub fn fetch_listed(&self, clip: &Clip, known: &[PathBuf], dir: &Path) -> Option<PathBuf> {
         let coming = Coming::new(self, &clip.sha256);
         self.recent_clip(&clip.sha256)?;
-        self.fetch_unless(&coming.off, clip, dir)
+        self.fetch_unless(&coming.off, clip, known, dir)
     }
 
-    fn fetch_unless(&self, off: &AtomicBool, clip: &Clip, dir: &Path) -> Option<PathBuf> {
+    fn fetch_unless(&self, off: &AtomicBool, clip: &Clip, known: &[PathBuf], dir: &Path) -> Option<PathBuf> {
         if self.has_left() || !is_sha256(&clip.sha256) {
             return None;
         }
@@ -2276,6 +2251,10 @@ impl Node {
         if let Some(p) = self.local_unless(off, clip, dir) {
             self.used_again(&clip.sha256);
             return if off.load(Ordering::SeqCst) { None } else { Some(p) };
+        }
+        if let Some(p) = self.hold_again(off, clip, known, dir) {
+            self.save_soon();
+            return Some(p);
         }
         if off.load(Ordering::SeqCst) {
             return None;
@@ -2326,6 +2305,28 @@ impl Node {
             let _ = fs::remove_file(&part);
         }
         None
+    }
+
+    /// Makes a clip's file available once more from where it was copied from or saved to, if it is
+    /// still the same there. What was copied together is packed again.
+    fn hold_again(&self, off: &AtomicBool, clip: &Clip, known: &[PathBuf], dir: &Path) -> Option<PathBuf> {
+        let wanted = || !off.load(Ordering::SeqCst) && !self.has_left();
+        let made = if clip.items.is_some() { Some(bundle::pack_aside(known, dir).ok()??) } else { None };
+        let (sha, file) = match &made {
+            Some(m) => (m.sha256.clone(), dir.join(&m.sha256)),
+            None => (sha256_file_while(known.first()?, wanted).ok()?.0, known.first()?.clone()),
+        };
+        // In one step: removed meanwhile, it isn't held again.
+        let coming = self.coming.lock().unwrap();
+        let held = sha == clip.sha256 && wanted() && made.as_ref().is_none_or(|m| fs::rename(&m.path, &file).is_ok());
+        if held {
+            let read = if made.is_some() { None } else { state_when_read(&file, &sha) };
+            self.hold(&sha, &file, read.or_else(|| file_state(&file)), false);
+        } else if let Some(m) = made {
+            let _ = fs::remove_file(m.path);
+        }
+        drop(coming);
+        held.then_some(file)
     }
 
     /// Fetches what is missing of a clip's file into `part`. Returns whether it is all there, and
@@ -2507,7 +2508,7 @@ impl Node {
     async fn try_fetch(self: &Arc<Self>, coming: &Coming<'_>, clip: &Clip, dir: &Path) -> Option<PathBuf> {
         let (node, off, clip, dir) = (Arc::clone(self), Arc::clone(&coming.off), clip.clone(), dir.to_path_buf());
         self.fetching.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let got = tokio::task::spawn_blocking(move || node.fetch_unless(&off, &clip, &dir)).await;
+        let got = tokio::task::spawn_blocking(move || node.fetch_unless(&off, &clip, &[], &dir)).await;
         self.fetching.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         got.ok().flatten()
     }
@@ -3764,43 +3765,89 @@ mod tests {
     fn a_clip_that_was_removed_just_before_is_not_made_fetched_or_sent_again() {
         let (node, dir) = alone();
         let blobs = dir.join("blobs");
-        fs::create_dir_all(&blobs).unwrap();
-        let sha = sha256_hex(b"packed");
-        let (part, copy) = (blobs.join("x.part"), blobs.join(&sha));
-        let clip = Clip { id: "p".into(), origin: "b".into(), stamp: 1, ..Clip::file("file", "p.zip".into(), "application/zip".into(), sha.clone(), 6) };
-        let again = |bytes: &str| {
-            fs::write(&part, bytes).unwrap();
-            let held = node.keep_again(&sha, &part, &blobs);
-            assert!(!part.exists());
-            held
-        };
-        assert!(node.accept(clip.clone(), "received"));
-        let newer = node.new_text_clip("newer".into());
-        // It is in the list: other devices get it from there. One that is held stays as it is.
-        assert!(again("packed") && node.offered(&sha) == Some(copy.clone()));
-        assert!(again("other") && fs::read_to_string(&copy).unwrap() == "packed");
-        assert_eq!(node.fetch_listed(&clip, &blobs), Some(copy.clone()));
-
-        assert!(node.remove_recent(&sha, &blobs));
-        let end = Instant::now() + Duration::from_secs(20);
-        while copy.exists() {
-            assert!(Instant::now() < end, "its copy is still there");
-            std::thread::sleep(Duration::from_millis(5));
+        let known = [dir.join("a.txt"), dir.join("b.txt")];
+        known.iter().for_each(|f| fs::write(f, "packed").unwrap());
+        let made = bundle::pack(&known, &blobs).unwrap().unwrap();
+        fs::remove_file(&made.path).unwrap();
+        let (sha, copy) = (made.sha256, made.path);
+        let together = Clip { id: "p".into(), origin: "b".into(), stamp: 1, items: Some(2), ..Clip::file("file", made.name, "application/zip".into(), sha.clone(), made.size) };
+        let alone = Clip { id: "a".into(), origin: "b".into(), stamp: 2, ..Clip::file("file", "a.txt".into(), "text/plain".into(), sha256_hex(b"packed"), 6) };
+        let nothing_is_left = || fs::read_dir(&blobs).unwrap().next().is_none();
+        for clip in [&together, &alone] {
+            assert!(node.accept(clip.clone(), "received"));
         }
-        assert!(!again("packed") && node.offered(&sha).is_none() && !copy.exists());
+        let newer = node.new_text_clip("newer".into());
+        // They are in the list: other devices get them from where they were copied from.
+        for (clip, file) in [(&together, &copy), (&alone, &known[0])] {
+            assert_eq!(node.fetch_listed(clip, &known, &blobs).as_ref(), Some(file));
+            assert_eq!(node.offered(&clip.sha256).as_ref(), Some(file));
+            assert_eq!(node.fetch_listed(clip, &[], &blobs).as_ref(), Some(file), "it is held");
+
+            assert!(node.remove_recent(&clip.sha256, &blobs));
+            let end = Instant::now() + Duration::from_secs(20);
+            while copy.exists() {
+                assert!(Instant::now() < end, "its copy is still there");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(node.fetch_listed(clip, &known, &blobs), None);
+            // Nor if it was removed while it was read or packed.
+            assert_eq!(node.hold_again(&AtomicBool::new(true), clip, &known, &blobs), None);
+            assert!(node.offered(&clip.sha256).is_none() && nothing_is_left());
+            assert_eq!(node.listed_clip_again(clip.clone()), None);
+        }
+        assert!(known.iter().all(|f| f.exists()), "what was copied stays where it is");
         fs::write(&copy, "packed").unwrap();
-        assert_eq!(node.fetch_listed(&clip, &blobs), None);
+        assert_eq!(node.fetch_listed(&together, &[], &blobs), None);
         assert!(node.offered(&sha).is_none());
-        assert_eq!(node.listed_clip_again(clip.clone()), None);
         assert_eq!(node.newest().unwrap().id, newer.id);
         fs::remove_file(&copy).unwrap();
 
         // Received once more, it is as good as new.
-        assert!(node.accept(Clip { id: "q".into(), stamp: newer.stamp + 1, ..clip.clone() }, "received"));
+        assert!(node.accept(Clip { id: "q".into(), stamp: newer.stamp + 1, ..together.clone() }, "received"));
         node.new_text_clip("newer still".into());
-        assert!(again("packed") && node.offered(&sha) == Some(copy.clone()));
-        let sent = node.listed_clip_again(clip).unwrap();
+        assert_eq!(node.fetch_listed(&together, &known, &blobs).as_ref(), Some(&copy));
+        let sent = node.listed_clip_again(together).unwrap();
         assert!(sent.sha256 == sha && sent.origin == node.me().id && node.newest().unwrap().id == sent.id);
+        assert_eq!(node.offered(&sha), Some(copy));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_older_file_is_found_where_it_was_copied_from() {
+        let (node, dir) = alone();
+        let blobs = dir.join("blobs");
+        let copied = |name: &str| {
+            fs::write(dir.join(name), name).unwrap();
+            node.new_file_clip("file", &dir.join(name), name.into(), "x/y".into()).unwrap()
+        };
+        let (photos, notes) = ([dir.join("Photos")], [dir.join("notes")]);
+        fs::create_dir(&photos[0]).unwrap();
+        fs::write(photos[0].join("sea.png"), "sea").unwrap();
+        let alone = copied("notes");
+        let made = bundle::pack(&photos, &blobs).unwrap().unwrap();
+        let copy = made.path.clone();
+        let together = node.copied_here(Clip { items: Some(1), ..Clip::file("file", made.name, "application/zip".into(), made.sha256.clone(), made.size) });
+        node.keep_copied(&made.sha256, &copy);
+        let many_others = || {
+            (0..KEEP_BLOBS).for_each(|i| drop(copied(&i.to_string())));
+            let _ = fs::remove_file(&copy);
+        };
+        many_others();
+        for (clip, known, file) in [(&alone, &notes, &notes[0]), (&together, &photos, &copy)] {
+            assert_eq!(node.offered(&clip.sha256), None);
+            assert_eq!(node.fetch_listed(clip, &[], &blobs), None);
+            assert_eq!(node.fetch_listed(clip, known, &blobs).as_ref(), Some(file));
+            assert_eq!(node.offered(&clip.sha256).as_ref(), Some(file), "the others can get it again");
+        }
+        // Not if it has changed since.
+        many_others();
+        fs::write(&notes[0], "other").unwrap();
+        fs::write(photos[0].join("sea.png"), "other").unwrap();
+        for (clip, known) in [(&alone, &notes), (&together, &photos)] {
+            assert_eq!(node.fetch_listed(clip, known, &blobs), None);
+            assert_eq!(node.offered(&clip.sha256), None);
+        }
+        assert!(fs::read_dir(&blobs).unwrap().next().is_none(), "nothing that was packed stays");
         let _ = fs::remove_dir_all(dir);
     }
 

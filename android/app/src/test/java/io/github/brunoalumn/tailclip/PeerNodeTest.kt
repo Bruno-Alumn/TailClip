@@ -688,6 +688,34 @@ class PeerNodeTest {
         assertEquals("first", b.text)
     }
 
+    @Test fun `what was saved is held again without asking another device`() {
+        val a = device("A")
+        fun saved(vararg files: Pair<String, String>, read: () -> Unit = {}) = files.map { (name, bytes) -> FileBundle.Source(name) { read(); bytes.byteInputStream() } }
+        val sea = arrayOf("sea.jpg" to "sea", "sky.jpg" to "sky")
+        a.node.sendFile("photo".byteInputStream(), "photo.png", "image/png")
+        a.node.sendFiles(saved(*sea))
+        val (together, alone) = a.node.recent.clips
+        a.node.sendText("newer")
+        // The name it got there doesn't matter, unless it was packed with others.
+        for ((clip, there, edited) in listOf(Triple(alone, arrayOf("photo (1).png" to "photo"), "photo.png" to "phot0"), Triple(together, sea, "sea.jpg" to "see"))) {
+            val sha = clip.getString("sha256")
+            // Its place was taken by newer ones.
+            assertTrue(a.node.blob(sha)!!.delete())
+            assertFalse(a.node.holdAgain(clip, emptyList()))
+            assertFalse(a.node.holdAgain(clip, saved(edited, *there.drop(1).toTypedArray())))
+            assertFalse(a.node.holdAgain(clip, saved(*there) { throw FileBundle.Unreadable() }))
+            assertNull(a.node.blob(sha))
+            assertTrue(a.node.holdAgain(clip, saved(*there)))
+            assertEquals(sha, PeerNode.sha256Hex(a.node.blob(sha)!!.readBytes()))
+            assertTrue("it is there", a.node.holdAgain(clip, emptyList()))
+            // Taken off the list while it is read, it isn't.
+            assertTrue(a.node.blob(sha)!!.delete())
+            assertFalse(a.node.holdAgain(clip, saved(*there) { a.node.removeRecent(sha) }))
+        }
+        assertEquals(listOf("newer"), a.recent)
+        assertEquals(emptyList<String>(), a.blobDir.list()!!.toList())
+    }
+
     @Test fun `nothing of the group stays after leaving it`() {
         val b = device("B")
         val data = some(100_000, 3)

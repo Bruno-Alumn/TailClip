@@ -49,8 +49,16 @@ pub fn pack(paths: &[PathBuf], dir: &Path) -> io::Result<Option<Packed>> {
     Ok(Some(Packed { path, ..packed }))
 }
 
-/// The same under a name that nobody looks for, to see first whether it is wanted.
-pub fn pack_aside(paths: &[PathBuf], dir: &Path) -> io::Result<Option<Packed>> {
+/// The SHA-256 of what `pack` would make of these. None of it stays in `dir`.
+pub fn sha256(paths: &[PathBuf], dir: &Path) -> Option<String> {
+    let made = pack_aside(paths, dir).ok()??;
+    let _ = fs::remove_file(made.path);
+    Some(made.sha256)
+}
+
+/// The same as `pack`, but the result stays under a name that nobody looks for. Whoever calls this moves
+/// it to its place or deletes it.
+pub(crate) fn pack_aside(paths: &[PathBuf], dir: &Path) -> io::Result<Option<Packed>> {
     let Ok(Collected { names, entries, unreadable, .. }) = collect(paths) else { return Ok(None) };
     if names.is_empty() {
         return Ok(None);
