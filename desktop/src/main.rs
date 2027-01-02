@@ -32,6 +32,8 @@ pub const PLATFORM: &str = if cfg!(windows) { "windows" } else { "linux" };
 const FETCHING: &str = "Fetching…";
 /// The same for the latest one.
 const COMING: &str = "Waiting for the device that has it";
+/// Said about a clip that can't be pinned because so many are.
+const PINS_FULL: &str = "You can pin up to 50 clips. Unpin one first.";
 const NO_ROOM: &str = "Not enough space on this computer";
 pub const REPO: &str = "Bruno-Alumn/TailClip";
 /// Apps can write one copy in several steps. It's read once nothing has changed for this long.
@@ -672,10 +674,12 @@ impl App {
         let (cx, icon_top, icon_bottom) = self.flyout_at.get();
         let (left, top, right, bottom) = work_area();
         let margin = 12.0 * self.flyout.window().scale_factor() as f64;
-        let cx = if cx.is_nan() { right - w / 2.0 - margin } else { cx };
+        // Opened from the tray's menu or a notification: at the bottom right.
+        let no_icon = cx.is_nan();
+        let cx = if no_icon { right - w / 2.0 - margin } else { cx };
         // The upper bound is kept above the lower one: `clamp` panics otherwise.
         let x = (cx - w / 2.0).clamp(left + margin, (right - w - margin).max(left + margin));
-        let y = if icon_top >= bottom - 4.0 || icon_bottom > bottom || cx.is_nan() { bottom - h - margin } else if icon_bottom <= top + 4.0 { top + margin } else { bottom - h - margin };
+        let y = if icon_top >= bottom - 4.0 || icon_bottom > bottom || no_icon { bottom - h - margin } else if icon_bottom <= top + 4.0 { top + margin } else { bottom - h - margin };
         self.flyout.window().set_position(slint::PhysicalPosition::new(x as i32, y.max(top) as i32));
     }
 
@@ -710,6 +714,8 @@ impl App {
             return self.show_up();
         }
         if !self.flyout.window().is_visible() {
+            // The click may have taken the focus from the open panel, and so closed it.
+            self.flyout_hidden_at.set(None);
             #[cfg(windows)]
             self.toggle_flyout(f64::NAN, 0.0, 0.0);
             #[cfg(not(windows))]
@@ -1819,12 +1825,10 @@ impl App {
     fn pin(&self, sha: &str) {
         if let Some(n) = self.node.borrow().as_ref() {
             if let Some(c) = n.recent().into_iter().find(|c| sha.is_empty() || c.sha256 == sha) {
-                let target = !c.pinned;
-                let ok = n.pin(&c.sha256, target);
-                if !ok && target {
-                    *self.recent_note.borrow_mut() = Some((c.sha256, "You can pin up to 50 clips. Unpin one first."));
-                } else {
-                    self.recent_note.borrow_mut().take_if(|(s, _)| *s == c.sha256);
+                // Ctrl+P does nothing to a picture, a file or a very long text.
+                if c.pinned || c.can_pin {
+                    let done = n.pin(&c.sha256, !c.pinned) || c.pinned;
+                    note_pin(&mut self.recent_note.borrow_mut(), c.sha256, done);
                 }
             }
         }
@@ -3120,9 +3124,32 @@ fn reveal(path: &std::path::Path) {
     }
 }
 
+/// What the panel says after a clip was pinned or unpinned, or couldn't be pinned. Any change
+/// ends the note about too many pins: it may be another clip that made room.
+fn note_pin(note: &mut Option<(String, &'static str)>, sha: String, done: bool) {
+    if done {
+        note.take_if(|(s, what)| *s == sha || *what == PINS_FULL);
+    } else {
+        *note = Some((sha, PINS_FULL));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_note_about_too_many_pins_goes_once_another_clip_is_unpinned() {
+        let mut note = None;
+        note_pin(&mut note, "a".into(), false);
+        assert_eq!(note, Some(("a".to_string(), PINS_FULL)));
+        note_pin(&mut note, "b".into(), true);
+        assert_eq!(note, None);
+        // What is said about another clip for another reason stays.
+        note = Some(("a".into(), FETCHING));
+        note_pin(&mut note, "b".into(), true);
+        assert_eq!(note, Some(("a".to_string(), FETCHING)));
+    }
 
     #[test]
     fn a_clip_waits_for_a_copy_that_is_not_read_yet() {

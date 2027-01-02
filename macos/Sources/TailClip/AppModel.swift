@@ -1055,6 +1055,7 @@ final class AppModel {
     func togglePin(_ id: Recent.ID) -> Bool {
         guard let node, let c = node.recent.first(where: { $0.id == id }) else { return false }
         let target = !node.pinned.contains(c.sha256)
+        guard !target || RecentClips.canPin(c) else { return false }
         let changed = node.pin(c.sha256, target)
         if !changed && target {
             recentNote = "You can pin up to 50 clips. Unpin one first."

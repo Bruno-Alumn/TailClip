@@ -265,21 +265,18 @@ impl Updater {
             s.error = None;
         }));
         let result = install_binary(&asset_url, &sums_url, &latest);
+        let result = result.map_err(|e| format!("Update failed: {e}"));
+        // Before the next one may begin, or it would install the same version over `.prev`.
+        let st = self.set(|s| match &result {
+            Ok(_) => s.state = "restarting".into(),
+            Err(msg) => {
+                s.state = "error".into();
+                s.error = Some(msg.clone());
+            }
+        });
         self.busy.store(false, Ordering::SeqCst);
-        match result {
-            Ok(path) => {
-                notify(&self.set(|s| s.state = "restarting".into()));
-                Ok(path)
-            }
-            Err(e) => {
-                let msg = format!("Update failed: {e}");
-                notify(&self.set(|s| {
-                    s.state = "error".into();
-                    s.error = Some(msg.clone());
-                }));
-                Err(msg)
-            }
-        }
+        notify(&st);
+        result
     }
 }
 

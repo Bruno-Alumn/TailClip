@@ -186,7 +186,7 @@ class WindowsClipboard:
             }""", keys=self.codes(keys))
 
     def codes(self, keys):
-        codes = {**{c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz"}, "shift": 0x10, "ctrl": 0x11, "alt": 0x12, "Down": 0x28, "Return": 0x0D, "BackSpace": 0x08, "Delete": 0x2E, "Escape": 0x1B}
+        codes = {**{c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz"}, "shift": 0x10, "ctrl": 0x11, "alt": 0x12, "Up": 0x26, "Down": 0x28, "Return": 0x0D, "BackSpace": 0x08, "Delete": 0x2E, "Escape": 0x1B}
         return " ".join("+".join(str(codes[k]) for k in together.split("+")) for together in keys)
 
     def typed_into_a_window(self, *keys):
@@ -1142,6 +1142,19 @@ class Check:
         if "<b>" in self.clip.html() or "html" in self.copied_here("the daemon has it too", kind="text", text="the budget"):
             raise Failed("the formatting is still there")
 
+    def arrows_go_through_the_panel(self):
+        """Above the recent clips is “Clear”, and below them the menu: the arrow keys go there and back."""
+        for text in ("first stop", "second stop", "third stop"):
+            self.send(text=text)
+            until(f"“{text}” is on the clipboard", lambda: self.clip.text() == text)
+        if WINDOWS and not self.taskbar:
+            return
+        self.panel_takes("panel before the arrows", "Down", "Up", "Down", "Return")
+        until("the first row is on the clipboard, reached again from “Clear”", lambda: self.clip.text() == "second stop")
+        # Only these three are in the list then. Down from the last one is the menu, and up from there the last one.
+        self.panel_takes("panel before the menu", *"stop", "Down", "Down", "Down", "Down", "Up", "Return", before_the_last="panel back from the menu")
+        until("the last row is on the clipboard, reached again from the menu", lambda: self.clip.text() == "first stop")
+
     def older_clip_is_removed(self):
         """Delete takes the chosen clip off the list, and the next one is chosen."""
         for text in ("what came before", "a secret", "something harmless"):
@@ -1413,7 +1426,7 @@ class Check:
                   self.late_file_arrives_with_its_device, self.large_file_waits, self.long_text]
         if WINDOWS or shutil.which("xdotool"):
             # A pinned text comes first in the list, so that one is last.
-            checks += [self.pictures_show_in_the_list, self.older_clip_is_chosen_with_the_keyboard, self.older_clip_is_removed, *([self.chosen_clip_is_pasted] if WINDOWS else []), self.pinned_text_stays_at_the_top]
+            checks += [self.pictures_show_in_the_list, self.older_clip_is_chosen_with_the_keyboard, self.arrows_go_through_the_panel, self.older_clip_is_removed, *([self.chosen_clip_is_pasted] if WINDOWS else []), self.pinned_text_stays_at_the_top]
         if self.clip.set_secret:
             checks += [self.password_stays, self.app_that_was_turned_off_keeps_its_copies, self.cells_are_text, self.formatted_text_leaves]
         if not WINDOWS and shutil.which("dunstctl"):  # A notification service that takes orders.

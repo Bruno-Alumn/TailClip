@@ -304,6 +304,16 @@ component FromAndMeta inherits HorizontalLayout {
 component RecentClips inherits VerticalLayout {
     in property <int> rows-in-view;
     callback leave-up();
+    callback leave-down();
+    // Counts up to give "Clear" the keyboard: a row can't name what is shown only at times.
+    property <int> to-clear;
+    // To row `i`, or to what is above or below the rows.
+    function go(i: int) {
+        if (i >= AppState.recent.length) { root.leave-down(); }
+        else if (i >= 0) { root.at = i; }
+        else if (root.search == "") { root.to-clear += 1; }
+        else { root.leave-up(); }
+    }
     property <int> at <=> AppState.at;
     property <int> openings: AppState.openings;
     changed openings => { root.at = -1; view.content-y = 0; }
@@ -329,6 +339,8 @@ component RecentClips inherits VerticalLayout {
         if root.search == "": Text { text: "  Type to find one"; font-size: 11px; vertical-alignment: center; color: Palette.foreground.with-alpha(0.6); }
         Rectangle { horizontal-stretch: 1; height: 24px; }
         if root.search == "": PanelRow {
+            property <int> asked: root.to-clear;
+            changed asked => { self.take-focus(); }
             label: "Clear recent clips";
             arrows: true;
             width: clear.preferred-width + 24px;
@@ -364,7 +376,7 @@ component RecentClips inherits VerticalLayout {
                 plain => { AppState.copy-recent(clip.sha, true); }
                 pin => { AppState.pin(clip.sha); }
                 remove => { AppState.remove-recent(clip.sha); }
-                step(by) => { root.at = clamp(i + by, 0, AppState.recent.length - 1); }
+                step(by) => { root.go(i + by); }
                 left => { if (root.at == i) { root.at = -1; } }
                 focused => {
                     root.at = i;
@@ -399,7 +411,7 @@ component RecentClips inherits VerticalLayout {
                         AppState.pin(clip.sha);
                     }
                     focused => { root.show(i); }
-                    step(by) => { root.at = clamp(i + by, 0, AppState.recent.length - 1); }
+                    step(by) => { root.go(i + by); }
                 }
                 // Only in the row that is used: nobody should hit it by accident.
                 remove-button := RowButton {
@@ -412,7 +424,7 @@ component RecentClips inherits VerticalLayout {
                         AppState.remove-recent(clip.sha);
                     }
                     focused => { root.show(i); }
-                    step(by) => { root.at = clamp(i + by, 0, AppState.recent.length - 1); }
+                    step(by) => { root.go(i + by); }
                 }
             }
         }
@@ -470,7 +482,7 @@ export component Flyout inherits Window {
                     return accept;
                 }
                 if (event.text == Key.UpArrow) {
-                    if (AppState.recent.length > 0) { AppState.at = AppState.recent.length - 1; } else { menu-quit.take-focus(); }
+                    menu-quit.take-focus();
                     return accept;
                 }
                 if ((event.text == "p" || event.text == "P") && event.modifiers.control && !event.modifiers.alt) {
@@ -590,6 +602,7 @@ export component Flyout inherits Window {
                     if AppState.recent.length > 0 || AppState.search != "": RecentClips {
                         rows-in-view: AppState.notice-title == "" ? AppState.recent-rows-cap : min(2, AppState.recent-rows-cap);
                         leave-up => { panel-keys.focus(); }
+                        leave-down => { menu-pause.take-focus(); }
                     }
 
                     if AppState.recent-note != "": HorizontalLayout {
